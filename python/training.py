@@ -245,6 +245,10 @@ class MeshCheckpointWorker:
         self._executor.shutdown(wait=True)
         self.flush()
 
+    def cancel_pending(self) -> None:
+        self._closed = True
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
 
 @dataclass
 class IterationGradientResult:
@@ -1166,6 +1170,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                 global_iteration = resume_iteration_offset + iteration
                 if viewer_session:
                     patch = viewer_session.boundary(config, global_iteration - 1)
+                    if viewer_session.stop_requested:
+                        mesh_checkpoint_worker.cancel_pending()
+                        return
                     if patch:
                         learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
                         depth_distortion_base_weight = float(config.depth_distort_weight)
@@ -1174,11 +1181,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                         use_depth_distortion = depth_distortion_base_weight != 0.0
                         use_normal_consistency = normal_consistency_weight != 0.0
                         use_intra_slab_depth = intra_slab_depth_weight != 0.0
-                    if viewer_session.stop_requested:
-                        iteration -= 1
-                        if iteration == 0:
-                            return
-                        raise KeyboardInterrupt
                 topology_updates_enabled = helpers.topology_updates_allowed(
                     global_iteration, final_global_iteration, int(config.topology_freeze_last_iterations),
                 )

@@ -9,7 +9,7 @@ export module Pale.Log; // ── named module
 export namespace Pale {
     class Log {
     public:
-        static void init(int level = spdlog::level::trace) {
+        static void init(int level = spdlog::level::trace, spdlog::sink_ptr additionalSink = {}) {
             static std::atomic_uint64_t loggerInstanceCounter{0};
 
             const uint64_t loggerInstanceIndex = loggerInstanceCounter.fetch_add(1, std::memory_order_relaxed);
@@ -17,6 +17,7 @@ export namespace Pale {
 
             s_coreLogger = spdlog::stdout_color_mt(loggerName);
             s_coreLogger->set_pattern("[CORE] [%H:%M:%S.%e] [%^%l%$] %v");
+            if (additionalSink) s_coreLogger->sinks().push_back(std::move(additionalSink));
             s_coreLogger->set_level(static_cast<spdlog::level::level_enum>(level));
 
             s_coreLogger->info("Logger initialized");

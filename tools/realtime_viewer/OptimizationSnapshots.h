@@ -14,10 +14,11 @@ namespace viewer {
         uint64_t iteration = 0u;
         std::filesystem::file_time_type writeTime = std::filesystem::file_time_type::min();
     };
+    inline constexpr int kFirstSavedCheckpoint = -3;
     inline constexpr int kLatestSavedCheckpoint = 3;
 
     [[nodiscard]] inline std::size_t checkpointNavigationIndex(const std::vector<PointCloudSnapshot>& saved,uint64_t current,int direction) {
-        if(saved.empty())return 0;
+        if(saved.empty() || direction==kFirstSavedCheckpoint)return 0;
         if(direction==kLatestSavedCheckpoint)return saved.size()-1;
         if(direction==-1) {
             auto it=std::lower_bound(saved.begin(),saved.end(),current,[](const auto& item,uint64_t step){return item.iteration<step;});
@@ -214,6 +215,12 @@ namespace viewer {
         }
 
         [[nodiscard]] bool active() const { return !folder.empty(); }
+
+        [[nodiscard]] std::filesystem::path runDirectory() const {
+            auto path = pointsDirectory.value_or(folder);
+            if (path.filename().empty()) path = path.parent_path();
+            return path.filename() == "points" ? path.parent_path() : path;
+        }
 
         // Resolve a collection once, then stay in that run even if another starts.
         // An empty folder can be retried when its first checkpoint is written.

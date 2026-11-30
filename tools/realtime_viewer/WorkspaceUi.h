@@ -10,6 +10,7 @@
 namespace viewer::ui {
     inline constexpr const char* appName="PBdR";
     inline constexpr const char* sceneTreeTitle = "Scene Tree";
+    inline constexpr const char* consoleTitle = "Console";
     // PBdR workspace tokens from the approved Figma / supplied SVG.
     inline constexpr ImVec4 canvas{.145f, .157f, .176f, 1};
     inline constexpr ImVec4 panel{.114f, .125f, .141f, 1};
@@ -22,6 +23,12 @@ namespace viewer::ui {
     inline constexpr ImVec4 selection{.286f, .235f, .169f, 1};
     inline constexpr ImVec4 blue{.478f, .663f, .910f, 1};
     inline constexpr ImVec4 green{.569f, .737f, .553f, 1};
+    inline void drawSpinner(ImVec2 center, float radius) {
+        const float angle = static_cast<float>(ImGui::GetTime()) * 5.f;
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->PathArcTo(center, radius, angle, angle + 4.8f, 18);
+        draw->PathStroke(ImGui::GetColorU32(accent), 0, 2.f);
+    }
     enum class Icon { Select, Tune, View, Camera, Folder, Light, Cube, Material, Tools, Grid, Move, Rotate, Scale, Refresh, Play, Save, Maximize };
     enum class Inspector { Reconstruction, Selection, View, Camera, Files, Advanced };
     inline void applyStyle() {
@@ -155,7 +162,8 @@ namespace viewer::ui {
         const float monitorFraction=std::clamp(280.f/viewport->WorkSize.y,.20f,.33f);
         ImGui::DockBuilderSplitNode(main,ImGuiDir_Down,monitorFraction,&monitor,&main);
         ImGui::DockBuilderDockWindow(sceneTreeTitle,tree); ImGui::DockBuilderDockWindow("Properties",inspector);
-        ImGui::DockBuilderDockWindow("Run monitor",monitor); ImGui::DockBuilderDockWindow("Viewport",main);
+        ImGui::DockBuilderDockWindow("Run monitor",monitor); ImGui::DockBuilderDockWindow(consoleTitle,monitor);
+        ImGui::DockBuilderDockWindow("Viewport",main);
         ImGui::DockBuilderGetNode(main)->LocalFlags |= ImGuiDockNodeFlags_HiddenTabBar;
         ImGui::DockBuilderFinish(id);
     }

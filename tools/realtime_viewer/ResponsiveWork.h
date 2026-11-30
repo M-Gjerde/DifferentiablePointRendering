@@ -12,6 +12,25 @@
 #include <utility>
 
 namespace viewer {
+    struct InteractionPreview {
+        enum class Edit { Camera, Emitter, Surfel };
+        using Clock = std::chrono::steady_clock;
+        bool camera = true, emitter = true, surfel = false;
+
+        void record(Edit edit, Clock::time_point now = Clock::now()) {
+            lastEdit_ = edit;
+            expires_ = now + std::chrono::milliseconds(180);
+        }
+        [[nodiscard]] bool active(Clock::time_point now = Clock::now()) const {
+            if (now >= expires_) return false;
+            if (lastEdit_ == Edit::Camera) return camera;
+            return lastEdit_ == Edit::Emitter ? emitter : surfel;
+        }
+    private:
+        Edit lastEdit_ = Edit::Camera;
+        Clock::time_point expires_{};
+    };
+
     // Retain the prior CPU presentation through both worker completion and GL
     // upload. A later metadata/export failure must not roll back an image that
     // has already been presented successfully.

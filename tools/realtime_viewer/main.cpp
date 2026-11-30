@@ -24,6 +24,7 @@
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <GLFW/glfw3.h>
@@ -67,6 +68,7 @@
 #include "ViewportGrid.h"
 #include "NavigationGizmo.h"
 #include "TrainingControls.h"
+#include "ViewerConsole.h"
 #include "MeshExportControls.h"
 #include "SceneTree.h"
 #include "ViewportLayout.h"
@@ -494,18 +496,12 @@ namespace {
 
         void orbit(const ImVec2 delta) {
             if (orbitRestoresPerspective) setOrthographic(false);
-            const auto yaw = glm::angleAxis(-delta.x * kLookSensitivity, kWorldUp);
-            const auto pitch = glm::angleAxis(-delta.y * kLookSensitivity, glm::vec3(1.0f, 0.0f, 0.0f));
-            // World-space yaw multiplies on the left, and camera-local pitch on the right.
-            orientation = glm::normalize(yaw * orientation * pitch);
+            rotateView(delta, kLookSensitivity);
         }
 
         void lookAround(const ImVec2 delta) {
             const glm::vec3 eye = position();
-            constexpr float sensitivity = 0.5f * kLookSensitivity;
-            const auto yaw = glm::angleAxis(-delta.x * sensitivity, glm::vec3(0.0f, 1.0f, 0.0f));
-            const auto pitch = glm::angleAxis(-delta.y * sensitivity, glm::vec3(1.0f, 0.0f, 0.0f));
-            orientation = glm::normalize(orientation * yaw * pitch);
+            rotateView(delta, 0.5f * kLookSensitivity);
             target = eye + distance * forward();
         }
 
@@ -576,6 +572,13 @@ namespace {
         static constexpr float kLookSensitivity = 0.005f;
         static constexpr float minDistance = 0.001f;
         static constexpr float maxDistance = 10000.0f;
+
+        void rotateView(ImVec2 delta, float sensitivity) {
+            const auto yaw = glm::angleAxis(-delta.x * sensitivity, kWorldUp);
+            const auto pitch = glm::angleAxis(-delta.y * sensitivity, glm::vec3(1.0f, 0.0f, 0.0f));
+            // World-space yaw multiplies on the left, and camera-local pitch on the right.
+            orientation = glm::normalize(yaw * orientation * pitch);
+        }
 
         [[nodiscard]] float tanHalfFov() const {
             return std::tan(0.5f * glm::radians(fovyDegrees));
@@ -1262,12 +1265,6 @@ namespace {
         const std::filesystem::path& path) {
         Pale::AssimpMeshLoader loader;
         return loader.load(Pale::AssetHandle{}, makeAssetMeta(path, Pale::AssetType::Mesh));
-    }
-
-    [[nodiscard]] std::shared_ptr<Pale::PointAsset> loadPointCloudPlyForValidation(
-        const std::filesystem::path& path) {
-        Pale::PLYPointLoader loader;
-        return loader.load(Pale::AssetHandle{}, makeAssetMeta(path, Pale::AssetType::PointCloud));
     }
 
     [[nodiscard]] std::vector<FileBrowserEntry> listBrowserEntries(const std::filesystem::path& directory) {
@@ -2312,6 +2309,14 @@ namespace {
         return preview;
     }
 
+    Pale::SurfelBrdfKind reconstructionSurfelBrdf(const YAML::Node& config) {
+        const auto renderer = config["renderer_settings"];
+        // Training used Lambertian before the material model was recorded.
+        auto bsdf = viewer::reconstructionSetting(config, "surfel_bsdf").as<std::string>("lambertian");
+        if (renderer && renderer.IsMap()) bsdf = renderer["surfel_bsdf"].as<std::string>(bsdf);
+        return bsdf == "ggx" ? Pale::SurfelBrdfKind::Ggx : Pale::SurfelBrdfKind::Lambertian;
+    }
+
     Pale::PathTracerSettings makeDefaultSettings() {
         Pale::PathTracerSettings settings{};
         settings.integratorKind = Pale::IntegratorKind::photonMapping;
@@ -2818,7 +2823,8 @@ int main(int argc, char** argv) {
         const std::filesystem::path savedInitialPointCloudPath =
             savedViewerDefaultPath(originalInitialPointCloudPath);
 
-        Pale::Log::init(spdlog::level::level_enum::info);
+        auto viewerConsole = std::make_shared<viewer::ViewerConsole>();
+        Pale::Log::init(spdlog::level::info, viewerConsole);
         Pale::enableAdjointKernelProgress(true);
         glfwSetErrorCallback(glfwErrorCallback);
 
@@ -2887,11 +2893,14 @@ int main(int argc, char** argv) {
         bool hasWorkingSnapshot = false;
         auto workingView = viewer::TrainingView::Snapshot;
         auto modelReadOnly = [&]() { return training.hasRun() && !training.viewingEditableScene(); };
+        auto useFileShortcuts = [&]() { return !training.hasRun() || training.view == viewer::TrainingView::SceneFiles; };
+        std::optional<int> viewportCheckpointShortcut;
 
         uint32_t renderWidth = args.width;
         uint32_t renderHeight = args.height;
+        const bool useDefaultRenderSize = args.width == 0 && args.height == 0;
         if (renderWidth == 0 || renderHeight == 0) {
-            if (args.width == 0 && args.height == 0) {
+            if (useDefaultRenderSize) {
                 renderWidth = kDefaultViewportImageExtent;
                 renderHeight = kDefaultViewportImageExtent;
             } else if (!buildProducts.cameraGPUs.empty()) {
@@ -2904,6 +2913,12 @@ int main(int argc, char** argv) {
         }
 
         Pale::PathTracerSettings settings = makeDefaultSettings();
+        const auto loadPointCloudShading = [&](const std::filesystem::path& cloud) {
+            const auto directory = viewer::reconstructionDirectory(std::filesystem::absolute(cloud).parent_path());
+            const auto config = viewer::readJson(directory / "run_config.json");
+            if (config.IsMap()) settings.surfelBrdfKind = reconstructionSurfelBrdf(config);
+        };
+        loadPointCloudShading(startupPointCloudPath);
         settings.rendererDebugMaxLocalSurfelHits = preset["max_local_surfel_hits"].as<uint32_t>(settings.rendererDebugMaxLocalSurfelHits);
         settings.rendererDebugLocalLayerDepthEpsilon = preset["local_layer_depth_epsilon"].as<float>(settings.rendererDebugLocalLayerDepthEpsilon);
         settings.rendererDebugLocalLayerNormalCosineThreshold = preset["local_layer_normal_cosine_threshold"].as<float>(settings.rendererDebugLocalLayerNormalCosineThreshold);
@@ -3122,6 +3137,7 @@ int main(int argc, char** argv) {
         std::future<std::vector<uint8_t>> datasetReferenceWork;
         std::string datasetReferenceError;
         bool showTrainingProgress = true;
+        bool showConsole = true;
         bool selectTrainingTab = false;
         bool showSceneTree = true;
         constexpr bool showAdvancedTools = true;
@@ -3134,9 +3150,9 @@ int main(int argc, char** argv) {
         bool sceneUploadPending = false;
         viewer::CameraImageView cameraImageView;
         std::string cameraImageKey;
-        std::chrono::steady_clock::time_point lastNavigationInput{};
+        viewer::InteractionPreview interactionPreview;
+        using PreviewEdit = viewer::InteractionPreview::Edit;
         bool interactivePreview=false,lastPreviewInteractive=false;
-        bool fastEmitterEditing=true,fastSurfelEditing=false;
         viewer::PreviewWork previewWork;
         viewer::PreviewRecovery previewRecovery;
         viewer::PreviewWatchdog previewWatchdog;
@@ -3237,8 +3253,9 @@ int main(int argc, char** argv) {
         const char* glslVersion = "#version 130";
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-        const std::array<int, 2> initialWindowSize =
-            initialViewerWindowSize(renderWidth, renderHeight);
+        const auto initialWindowSize = useDefaultRenderSize
+            ? std::array{1600, 900}
+            : initialViewerWindowSize(renderWidth, renderHeight);
         GLFWwindow* window = glfwCreateWindow(
             initialWindowSize[0],
             initialWindowSize[1],
@@ -3380,6 +3397,7 @@ int main(int argc, char** argv) {
             pointCloudStatus = "Loaded " + std::to_string(surfelCount) + " surfels";
             cameraDirty = true;
             if (!keepLatestOptimizationMode) {
+                loadPointCloudShading(requestedPath);
                 optimizationFolderAnchor.clear();
                 latestOptimizationMode = false;
                 latestOptimizationPointsDirectory.clear();
@@ -3498,8 +3516,7 @@ int main(int argc, char** argv) {
         bool snapshotEditPending=false;
         auto beginSnapshotEdit=[&] {
             const bool emitter=sceneSelectionKind==viewer::SceneItemKind::Emitter||sceneSelectionKind==viewer::SceneItemKind::SurfelEmitter;
-            if(emitter?fastEmitterEditing:fastSurfelEditing)
-                lastNavigationInput=std::chrono::steady_clock::now();
+            interactionPreview.record(emitter ? PreviewEdit::Emitter : PreviewEdit::Surfel);
             followLaunchAfterPreview=false;
             if(!modelReadOnly())return;
             training.view=viewer::TrainingView::Snapshot;
@@ -3508,6 +3525,7 @@ int main(int argc, char** argv) {
             workingIteration=training.viewedIteration;hasWorkingSnapshot=false;snapshotEditPending=true;
             training.message="Editing a private copy of iteration "+std::to_string(workingIteration);
         };
+        auto workingSurfelBrdf = settings.surfelBrdfKind;
         auto saveWorkingSnapshot = [&]() -> bool {
             if (modelReadOnly()) return hasWorkingSnapshot;
             const auto handle = firstPointCloudHandle(scene);
@@ -3515,7 +3533,8 @@ int main(int argc, char** argv) {
             if (!points) { training.message = "No editable point cloud to save"; return false; }
             try {
                 if (workingDirectory.empty()) workingDirectory = viewer::reserveDirectory(repositoryRoot / "output/viewer_snapshots", "snapshot_");
-                if (workingSourceScene.empty()) workingSourceScene = std::filesystem::absolute(currentScenePath);
+                if (workingSourceScene.empty() || training.view == viewer::TrainingView::SceneFiles)
+                    workingSourceScene = std::filesystem::absolute(currentScenePath);
                 std::string failure;
                 bool written=false;
                 viewer::runWithEventPump([&] { written=writePointCloudPly(*points, workingDirectory / "points.ply", failure); },[] { glfwPollEvents(); });
@@ -3552,6 +3571,7 @@ int main(int argc, char** argv) {
                 viewer::writeJsonAtomic(workingDirectory / "workspace.json", state);
                 hasWorkingSnapshot = true;
                 workingView = training.view;
+                workingSurfelBrdf = settings.surfelBrdfKind;
                 training.message = "Saved editable snapshot: " + workingDirectory.string();
                 return true;
             } catch (const std::exception& error) { training.message = error.what(); return false; }
@@ -3638,6 +3658,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            settings.surfelBrdfKind = workingSurfelBrdf;
             rebuildSceneGpu();
             training.view = workingView;
             training.viewedIteration = workingIteration;
@@ -3704,6 +3725,7 @@ int main(int argc, char** argv) {
             if (!training.status["scene"].IsScalar()) return;
             invalidateSceneMaterials();
             if (!replaceSceneAndPointCloud(training.status["scene"].as<std::string>(), latest.path, true)) return;
+            if (loadedTrainingSceneRun != training.runIdentity()) loadPointCloudShading(latest.path);
             training.view = viewer::TrainingView::Snapshot;
             workingDirectory.clear(); workingSourceScene = std::filesystem::absolute(currentScenePath);
             workingIteration = latest.iteration; training.viewedIteration = workingIteration;
@@ -3733,14 +3755,12 @@ int main(int argc, char** argv) {
         };
         std::filesystem::path previewSettingsRun, framedTrainingRun;
         auto pollTrainingScene = [&]() {
-            if (training.view == viewer::TrainingView::Frozen) return;
-            if (training.hasRun() && previewSettingsRun != training.runIdentity() && training.status["scene"].IsScalar()) {
-                const auto savedRun = viewer::readJson(training.runDirectory() / "run_config.json");
+            if (!modelReadOnly() || training.view == viewer::TrainingView::Frozen) return;
+            const auto& savedRun = training.recordedConfig();
+            if (previewSettingsRun != training.runIdentity() && savedRun.IsMap()) {
                 const auto saved = savedRun["renderer_settings"];
-                if (saved.IsMap()) {
-                    const auto surfelBrdfKind = settings.surfelBrdfKind;
+                if (saved && saved.IsMap()) {
                     settings = Pale::PathTracerSettings{};
-                    settings.surfelBrdfKind = surfelBrdfKind;
                     settings.integratorKind = Pale::IntegratorKind::photonMapping;
                     settings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
                     settings.pointGeometrySupportRadius = 0.1f;
@@ -3763,11 +3783,11 @@ int main(int argc, char** argv) {
                     if (saved["local_layer_depth_mode"])
                         settings.rendererDebugLocalLayerDepthMode = saved["local_layer_depth_mode"].as<std::string>() == "normal_distance"
                             ? Pale::LocalLayerDepthMode::NormalDistance : Pale::LocalLayerDepthMode::SymmetricRayDepth;
-                    previewSettingsRun = training.runIdentity();
-                    tracerDirty = renderRequested = true;
                 }
+                settings.surfelBrdfKind = reconstructionSurfelBrdf(savedRun);
+                previewSettingsRun = training.runIdentity();
+                tracerDirty = renderRequested = true;
             }
-            if (!modelReadOnly()) return;
             // Do not replace the model beneath a transform gesture that began
             // against the displayed snapshot. The first real edit forks it.
             if(ImGuizmo::IsUsingAny()||viewportGizmoMouseCapture)return;
@@ -3814,6 +3834,9 @@ int main(int argc, char** argv) {
                     if(*loaded)loadedLivePacket=packetLease;
                     if(training.runIdentity()!=run)return;
                     if (!*loaded) throw std::runtime_error("Scene update failed: " + pointCloudStatus);
+                    // Returning from an editable cloud can re-enter the same training run.
+                    if (loadedTrainingSceneRun != run && training.recordedConfig().IsMap())
+                        settings.surfelBrdfKind = reconstructionSurfelBrdf(training.recordedConfig());
                     loadedTrainingSceneRun = run;
                     training.loadedGeneration = generation;
                     pendingTrainingPreview = TrainingPreview{run, step, generation};
@@ -3821,10 +3844,22 @@ int main(int argc, char** argv) {
             } catch (const std::exception& error) { training.message = error.what(); }
         };
 
-        auto refreshLatestOptimizationPointCloud = [&]() {
+        auto selectFileSnapshot = [&](std::vector<PointCloudSnapshot> snapshots, std::size_t index) {
+            const auto pointsDirectory = snapshots[index].path.parent_path();
+            if (!latestOptimizationMode || pointsDirectory != latestOptimizationPointsDirectory ||
+                training.view != viewer::TrainingView::SceneFiles)
+                loadPointCloudShading(snapshots[index].path);
+            latestOptimizationMode = true;
+            latestOptimizationPointsDirectory = pointsDirectory;
+            if (training.view == viewer::TrainingView::SceneFiles)
+                workingIteration = training.viewedIteration = snapshots[index].iteration;
+            latestOptimizationSnapshots = std::move(snapshots);
+            latestOptimizationSnapshotIndex = index;
+        };
+        auto refreshLatestOptimizationPointCloud = [&](viewer::OptimizationFolderAnchor& anchor) {
             std::optional<std::filesystem::path> latestPointCloud;
-            if (optimizationFolderAnchor.active()) {
-                if (const auto pointsDirectory = optimizationFolderAnchor.resolve()) {
+            if (anchor.active()) {
+                if (const auto pointsDirectory = anchor.resolve()) {
                     const auto snapshots = listOptimizationPointCloudSnapshots(*pointsDirectory);
                     if (!snapshots.empty()) latestPointCloud = snapshots.back().path;
                 }
@@ -3832,11 +3867,11 @@ int main(int argc, char** argv) {
                 latestPointCloud = findLatestOptimizationPointCloud(optimizationOutputDirectory);
             }
             if (!latestPointCloud) {
-                const auto searchDirectory = optimizationFolderAnchor.active()
-                    ? optimizationFolderAnchor.pointsDirectory.value_or(optimizationFolderAnchor.folder)
+                const auto searchDirectory = anchor.active()
+                    ? anchor.pointsDirectory.value_or(anchor.folder)
                     : optimizationOutputDirectory;
                 pointCloudStatus = "No optimization point snapshot found in " + searchDirectory.string();
-                return;
+                return false;
             }
 
             std::filesystem::path pointsDirectory = latestPointCloud->parent_path();
@@ -3849,22 +3884,21 @@ int main(int argc, char** argv) {
                 });
             if (snapshotIterator == snapshots.end()) {
                 pointCloudStatus = "Latest optimization snapshot disappeared: " + latestPointCloud->string();
-                return;
+                return false;
             }
             const std::size_t latestSnapshotIndex =
                 static_cast<std::size_t>(std::distance(snapshots.begin(), snapshotIterator));
 
             if (replaceOptimizationPointCloud(*latestPointCloud, true)) {
-                latestOptimizationMode = true;
-                latestOptimizationPointsDirectory = pointsDirectory;
-                latestOptimizationSnapshots = std::move(snapshots);
-                latestOptimizationSnapshotIndex = latestSnapshotIndex;
+                selectFileSnapshot(std::move(snapshots), latestSnapshotIndex);
                 pointCloudStatus =
                     "Latest optimization snapshot " +
                     std::to_string(latestOptimizationSnapshotIndex + 1u) + "/" +
                     std::to_string(latestOptimizationSnapshots.size()) + ": " +
                     latestPointCloud->filename().string();
+                return true;
             }
+            return false;
         };
 
         auto stepLatestOptimizationSnapshot = [&](int offset, std::optional<uint64_t> iterationStep = std::nullopt) {
@@ -3877,7 +3911,7 @@ int main(int argc, char** argv) {
 
             if (!latestOptimizationMode || latestOptimizationPointsDirectory.empty()) {
                 if (optimizationFolderAnchor.active()) {
-                    refreshLatestOptimizationPointCloud();
+                    refreshLatestOptimizationPointCloud(optimizationFolderAnchor);
                 } else {
                     pointCloudStatus = "Press R, drop a training folder, or Load latest run PLY before using snapshot navigation";
                 }
@@ -3964,9 +3998,7 @@ int main(int argc, char** argv) {
             }
             const std::filesystem::path nextPath = snapshots[nextIndex].path;
             if (replacePointCloud(nextPath, true)) {
-                latestOptimizationMode = true;
-                latestOptimizationSnapshots = std::move(snapshots);
-                latestOptimizationSnapshotIndex = nextIndex;
+                selectFileSnapshot(std::move(snapshots), nextIndex);
                 pointCloudStatus =
                     "Optimization snapshot " +
                     std::to_string(latestOptimizationSnapshotIndex + 1u) + "/" +
@@ -4007,10 +4039,7 @@ int main(int argc, char** argv) {
             const std::size_t targetIndex = latestSnapshot ? snapshots.size() - 1u : 0u;
             const std::filesystem::path targetPath = snapshots[targetIndex].path;
             if (replaceOptimizationPointCloud(targetPath, true)) {
-                latestOptimizationMode = true;
-                latestOptimizationPointsDirectory = pointsDirectory;
-                latestOptimizationSnapshots = std::move(snapshots);
-                latestOptimizationSnapshotIndex = targetIndex;
+                selectFileSnapshot(std::move(snapshots), targetIndex);
                 pointCloudStatus =
                     std::string(latestSnapshot ? "Latest" : "Earliest") +
                     " optimization snapshot " +
@@ -4093,24 +4122,15 @@ int main(int argc, char** argv) {
             std::error_code error;
             if (!std::filesystem::exists(droppedPath, error) || error) {
                 meshStatus = "Dropped PLY file does not exist: " + droppedPath.string();
-                return;
+                return false;
             }
 
             const std::shared_ptr<Pale::Mesh> validationMesh = loadMeshPlyForValidation(droppedPath);
             if (validationMesh && countMeshTriangles(*validationMesh) > 0) {
-                loadRuntimeMesh(droppedPath);
-                return;
+                return loadRuntimeMesh(droppedPath);
             }
 
-            const std::shared_ptr<Pale::PointAsset> validationPointCloud =
-                loadPointCloudPlyForValidation(droppedPath);
-            if (validationPointCloud && countSurfels(*validationPointCloud) > 0) {
-                replacePointCloud(droppedPath);
-                return;
-            }
-
-            meshStatus = "Dropped PLY is neither a triangle mesh nor a surfel point cloud";
-            pointCloudStatus = meshStatus;
+            return replacePointCloud(droppedPath);
         };
 
         auto computeTargetLoss = [&]() {
@@ -5193,7 +5213,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        const auto handleViewportModeShortcuts = [&](bool busy) {
+        const auto handleViewportShortcuts = [&](bool busy) {
             const auto selected=busy?queuedView.value_or(viewImageMode):viewImageMode;
             const auto current=static_cast<std::size_t>(std::find(
                 kViewImageModeCycleOrder.begin(),kViewImageModeCycleOrder.end(),selected)-
@@ -5201,6 +5221,24 @@ int main(int argc, char** argv) {
             if(const auto index=viewportModeShortcuts.readFrame(current,kViewImageModeCycleOrder.size())) {
                 const auto requested=kViewImageModeCycleOrder[*index];
                 if(busy)queuedView=requested;else setViewImageMode(requested);
+            }
+            if (io.WantTextInput || io.KeyCtrl || io.KeyAlt || io.KeySuper || ImGui::GetTopMostPopupModal()) return;
+            // Queue taps in event order, even if a preview still owns the scene.
+            for (const auto& event : ImGui::GetCurrentContext()->InputEventsTrail) {
+                if (event.Type != ImGuiInputEventType_Key || !event.Key.Down) continue;
+                switch (event.Key.Key) {
+                    case ImGuiKey_R: viewportCheckpointShortcut = 0; break;
+                    case ImGuiKey_F: viewportCheckpointShortcut = viewer::kFirstSavedCheckpoint; break;
+                    case ImGuiKey_L:
+                        if (!useFileShortcuts()) continue;
+                        viewportCheckpointShortcut = viewer::kLatestSavedCheckpoint;
+                        break;
+                    case ImGuiKey_N: viewportCheckpointShortcut = -2; break;
+                    case ImGuiKey_M: viewportCheckpointShortcut = 2; break;
+                    default: continue;
+                }
+                training.checkpointSelection.reset();
+                training.checkpointNavigation.reset();
             }
         };
 
@@ -5543,6 +5581,28 @@ int main(int argc, char** argv) {
             }
         };
 
+        const auto updateWalkNavigation = [&](OrbitCamera& camera) {
+            // Consume the captured GLFW cursor once across both idle and preview-worker frames.
+            double cursorX, cursorY;
+            glfwGetCursorPos(window, &cursorX, &cursorY);
+            const ImVec2 delta{static_cast<float>(cursorX - walkCursorX), static_cast<float>(cursorY - walkCursorY)};
+            walkCursorX = cursorX;
+            walkCursorY = cursorY;
+            walkSpeed = std::clamp(walkSpeed * std::exp(io.MouseWheel * 0.2f), 0.01f, 1000.0f);
+            const glm::vec3 direction{
+                static_cast<float>(ImGui::IsKeyDown(ImGuiKey_D)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_A)),
+                static_cast<float>(ImGui::IsKeyDown(ImGuiKey_W)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_S)),
+                static_cast<float>(ImGui::IsKeyDown(ImGuiKey_E)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_Q))};
+            const bool looking = delta.x != 0.0f || delta.y != 0.0f;
+            const bool moving = glm::dot(direction, direction) > 0.0f;
+            if (looking) camera.lookAround(delta);
+            if (moving) {
+                const float speedMultiplier = io.KeyShift ? 4.0f : (io.KeyAlt ? 0.25f : 1.0f);
+                camera.walk(direction, walkSpeed * speedMultiplier * std::min(io.DeltaTime, 0.1f));
+            }
+            return looking || moving;
+        };
+
         const auto finishWalkNavigation = [&](bool cancel) {
             if (!walkNavigationActive) {
                 return;
@@ -5703,6 +5763,7 @@ int main(int argc, char** argv) {
                 if (ImGui::BeginMenu("Window")) {
                     ImGui::MenuItem(viewer::ui::sceneTreeTitle, nullptr, &showSceneTree);
                     ImGui::MenuItem("Run monitor", nullptr, &showTrainingProgress);
+                    ImGui::MenuItem(viewer::ui::consoleTitle, nullptr, &showConsole);
                     ImGui::MenuItem("Ground truth comparison", nullptr, &showDatasetReference);
                     if (ImGui::MenuItem("Restore workspace layout")) dockLayoutInitialized=false;
                     ImGui::Separator();
@@ -5766,6 +5827,7 @@ int main(int argc, char** argv) {
                     case viewer::TrainingView::History: source = "Checkpoint history"; break;
                     case viewer::TrainingView::Snapshot: break;
                     case viewer::TrainingView::Initializer: source = "Initialized point cloud"; break;
+                    case viewer::TrainingView::SceneFiles: source = "Scene files"; break;
                 }
                 if(ImGui::BeginCombo("##SceneSource",source)) {
                     if(!training.openedReconstruction&&(training.process.active()||(training.stopRequested&&training.live.IsMap()))&&ImGui::Selectable(liveSource,training.view==viewer::TrainingView::Live)) {
@@ -5921,7 +5983,7 @@ int main(int argc, char** argv) {
                     cameraChanged = true;
                 }
             }
-            if (cameraChanged) lastNavigationInput = std::chrono::steady_clock::now();
+            if (cameraChanged) interactionPreview.record(PreviewEdit::Camera);
             return std::pair{input.capturesMouse, cameraChanged};
         };
 
@@ -6143,7 +6205,7 @@ int main(int argc, char** argv) {
         startPreviewJob=[&](std::function<void()> work,std::function<void()> completion,const char* activity) {
             capturePreviewUi();previewActivity=activity;previewCompletion=std::move(completion);
             previewJobScene=currentScenePath;previewJobPointCloud=currentPointCloudPath;previewJobView=viewImageModeLabel(viewImageMode);
-            interactivePreview=std::chrono::steady_clock::now()-lastNavigationInput<std::chrono::milliseconds(180);
+            interactivePreview = interactionPreview.active();
             previewWatchdog.begin();
             try {previewWork.start(std::move(work));}
             catch(const std::exception& error) {previewWatchdog.finish();previewCompletion={};recordPreviewFailure(error.what());}
@@ -6197,6 +6259,7 @@ int main(int argc, char** argv) {
                 }
                 if (cameraSource == CameraSource::Viewport && !orbit.isOrthographic()) {
                     if (ImGui::DragFloat("FOV", &orbit.fovyDegrees, 0.25f, 5.0f, 160.0f, "%.1f deg")) {
+                        interactionPreview.record(PreviewEdit::Camera);
                         cameraDirty = true;
                     }
                 }
@@ -6396,19 +6459,15 @@ int main(int argc, char** argv) {
             },"Updating training scene");
             training.loadingInitializer=previewWork.busy();
         };
+        bool closeAfterReconstruction = false;
         const auto drawBusyFrame=[&] {
             // The worker exclusively owns scene/renderer state. This frame reads
             // CPU snapshots and UI-owned training state, never in-flight buffers.
             ImGui_ImplOpenGL3_NewFrame();ImGui_ImplGlfw_NewFrame();
             io.ConfigInputTrickleEventQueue=true;ImGui::NewFrame();
-            handleViewportModeShortcuts(true);
+            handleViewportShortcuts(true);
             auto launch=launchTrainingRequested;
             launchTrainingRequested.reset();
-            if(!io.WantTextInput&&!io.KeyCtrl&&!io.KeyAlt&&!io.KeySuper&&!ImGui::GetTopMostPopupModal()) {
-                if(ImGui::IsKeyPressed(ImGuiKey_R))training.checkpointNavigation=0;
-                if(ImGui::IsKeyPressed(ImGuiKey_N))training.checkpointNavigation=-2;
-                if(ImGui::IsKeyPressed(ImGuiKey_M))training.checkpointNavigation=2;
-            }
             if(const auto requested=drawApplicationMenu(true))launch=requested;
             auto* viewport=ImGui::GetMainViewport();const auto dock=ImHashStr("PaleRealtimeViewerDockSpace");
             if(!dockLayoutInitialized) {viewer::ui::defaultDockLayout(dock,viewport);dockLayoutInitialized=true;}
@@ -6454,7 +6513,9 @@ int main(int argc, char** argv) {
                     const auto previousView=training.view;
                     training.launch({},*launch);showTrainingProgress=true;
                     if(preserve) {training.view=previousView;followLaunchAfterPreview=true;}
-                } catch(const std::exception& error) {training.message=error.what();}
+                } catch(const std::exception& error) {
+                    training.reportFailure(std::string("Could not start reconstruction. ") + error.what(), false);
+                }
             }
             ImGui::Begin("Viewport",nullptr,ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
             drawViewportToolbar(true);
@@ -6531,7 +6592,7 @@ int main(int argc, char** argv) {
                         if(panInput)cameraImageView.drag(io.MouseDelta);
                         if(io.MouseWheel!=0)cameraImageView.zoomAt(io.MousePos,canvas,available,io.MouseWheel);
                     } else if(orbitInput||panInput||io.MouseWheel!=0) {
-                        lastNavigationInput=std::chrono::steady_clock::now();
+                        interactionPreview.record(PreviewEdit::Camera);
                         if(navigationSource==CameraSource::SceneXml&&busySceneCamera)
                             queuedOrbit=makeOrbitCameraFromSceneCamera(*busySceneCamera,busyBounds,queuedOrbit);
                         if(orbitInput)queuedOrbit.orbit(io.MouseDelta);
@@ -6549,11 +6610,9 @@ int main(int argc, char** argv) {
             navigationGizmo.draw(*ImGui::GetWindowDrawList(), viewportBackgroundColor);
             drawAdjointKernelStatus(viewportCanvas,kernelStatus);
             if(walkNavigationActive&&!queuedWalkFinish) {
-                queuedOrbit.lookAround(io.MouseDelta);
-                const glm::vec3 direction{float(ImGui::IsKeyDown(ImGuiKey_D))-float(ImGui::IsKeyDown(ImGuiKey_A)),float(ImGui::IsKeyDown(ImGuiKey_W))-float(ImGui::IsKeyDown(ImGuiKey_S)),float(ImGui::IsKeyDown(ImGuiKey_E))-float(ImGui::IsKeyDown(ImGuiKey_Q))};
-                if(glm::dot(direction,direction)>0||io.MouseDelta.x||io.MouseDelta.y) {
-                    lastNavigationInput=std::chrono::steady_clock::now();
-                    queuedOrbit.walk(direction,walkSpeed*(io.KeyShift?4.f:io.KeyAlt?.25f:1.f)*std::min(io.DeltaTime,.1f));queuedOrbitChanged=true;
+                if (updateWalkNavigation(queuedOrbit)) {
+                    interactionPreview.record(PreviewEdit::Camera);
+                    queuedOrbitChanged = true;
                 }
                 if(ImGui::IsKeyPressed(ImGuiKey_Enter)||ImGui::IsKeyPressed(ImGuiKey_Escape)||!glfwGetWindowAttrib(window,GLFW_FOCUSED)) {
                     queuedWalkFinish=ImGui::IsKeyPressed(ImGuiKey_Escape)||!glfwGetWindowAttrib(window,GLFW_FOCUSED);
@@ -6561,12 +6620,16 @@ int main(int argc, char** argv) {
                 }
             }
             drawViewportStatus(true);
-            ImGui::End();training.drawProgress(showTrainingProgress);training.drawReconstructionBrowser();
+            ImGui::End();
+            training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
+            viewerConsole->draw(showConsole);
+            training.drawReconstructionBrowser();
             if(drawProfilingWindow(showProfilingWindow,busyTimerProfilingEnabled,busyGpuCounterProfilingEnabled,
                 busyRenderMs,busyFrameTimes,busyCamera.width,busyCamera.height,busyProfilingScene,busyProfilingCounters,busyTimerRecords))
                 queuedProfilingSettings=true;
             if(meshExport.draw(showMeshExport,displayedExportMetadata.IsMap(),displayedOverlayPointCloud.filename().string()))meshExportRequested=true;
-            launchMeshExport(true);
+            if (!closeAfterReconstruction) launchMeshExport(true);
+            training.drawStopDialog();
             ImGui::Render();int width=0,height=0;glfwGetFramebufferSize(window,&width,&height);
             glViewport(0,0,width,height);glClearColor(kBlenderViewportBackground.x,kBlenderViewportBackground.y,kBlenderViewportBackground.z,1);
             glClear(GL_COLOR_BUFFER_BIT);ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());glfwSwapBuffers(window);
@@ -6586,9 +6649,20 @@ int main(int argc, char** argv) {
             }
         } viewerWorkLifetime{training.process,meshExport.process,previewWork,cancelOrbitVideo};
 
-        while (!glfwWindowShouldClose(window)) {
+        while (true) {
             glfwPollEvents();
             training.poll();
+            if (glfwWindowShouldClose(window)) {
+                if (!training.process.active()) break;
+                glfwSetWindowShouldClose(window, GLFW_FALSE);
+                if (!closeAfterReconstruction) {
+                    closeAfterReconstruction = true;
+                    training.send("stop");
+                    meshExport.shutdown();
+                    cancelOrbitVideo.store(true);
+                }
+            }
+            if (closeAfterReconstruction && !training.process.active()) break;
             meshExport.poll();
             if(previewWork.ready()) {
                 previewWatchdog.finish();
@@ -6685,26 +6759,52 @@ int main(int argc, char** argv) {
             if (walkNavigationActive && !glfwGetWindowAttrib(window, GLFW_FOCUSED)) {
                 finishWalkNavigation(true);
             }
-            if (glfwWindowShouldClose(window)) { break; }
+            if (glfwWindowShouldClose(window)) continue;
 
-            if (modelReadOnly() && dropState.hasPendingPath) {
-                dropState.hasPendingPath = false;
-                training.message = "Switch to an editable snapshot before loading other geometry";
-            }
-            if (dropState.hasPendingPath) {
+            // Finish an earlier R request first so its async result cannot replace the drop.
+            if (dropState.hasPendingPath && !training.openingSaved()) {
                 const std::filesystem::path droppedPath = dropState.pendingPath;
                 dropState.hasPendingPath = false;
                 finishWalkNavigation(false);
                 std::error_code error;
+                const auto previousPointCloud = currentPointCloudPath;
+                bool accepted;
                 if (std::filesystem::is_directory(droppedPath, error)) {
-                    optimizationFolderAnchor.set(droppedPath);
-                    latestOptimizationMode = false;
-                    latestOptimizationPointsDirectory.clear();
-                    latestOptimizationSnapshots.clear();
-                    latestOptimizationSnapshotIndex = 0u;
-                    refreshLatestOptimizationPointCloud();
+                    viewer::OptimizationFolderAnchor anchor;
+                    anchor.set(droppedPath);
+                    // An empty folder also owns navigation while it waits for checkpoints.
+                    accepted = refreshLatestOptimizationPointCloud(anchor) || !anchor.pointsDirectory;
+                    if (accepted) {
+                        if (!anchor.pointsDirectory) {
+                            latestOptimizationMode = false;
+                            latestOptimizationPointsDirectory.clear();
+                            latestOptimizationSnapshots.clear();
+                            latestOptimizationSnapshotIndex = 0;
+                        }
+                        optimizationFolderAnchor = std::move(anchor);
+                        training.folderHistory = {};
+                        training.requestedMonitorTab = 1;
+                        showTrainingProgress = true;
+                    }
                 } else {
-                    handleDroppedPly(droppedPath);
+                    accepted = handleDroppedPly(droppedPath);
+                }
+                if (accepted) {
+                    training.view = viewer::TrainingView::SceneFiles;
+                    if (previousPointCloud != currentPointCloudPath)
+                        training.viewedIteration = viewer::parseIterationPointCloudFilename(currentPointCloudPath).value_or(0);
+                    workingIteration = training.viewedIteration;
+                    training.loadedGeneration = 0;
+                    training.checkpointNavigation.reset();
+                    training.checkpointSelection.reset();
+                    viewportCheckpointShortcut.reset();
+                    pendingTrainingPreview.reset();
+                    displayedTrainingPreview.reset();
+                    loadedTrainingSceneRun.clear();
+                    loadedLivePacket = livePacketLeases.retain(currentPointCloudPath);
+                    workingDirectory.clear();
+                    hasWorkingSnapshot = false;
+                    previewRecovery.manualRetry();
                 }
             }
 
@@ -6715,7 +6815,7 @@ int main(int argc, char** argv) {
             if(inspectorInput.pending())inspectorHandoffFrames=std::max(inspectorHandoffFrames,2);
             inspectorInput.deliver(static_cast<int>(inspectorPage),inspectorContextKey(inspectorPage),glfwGetMouseButton(window,GLFW_MOUSE_BUTTON_LEFT)==GLFW_PRESS);
             ImGui::NewFrame();
-            handleViewportModeShortcuts(false);
+            handleViewportShortcuts(false);
             // Snapshot the actual object representation to detect every settings
             // control without coupling cache invalidation to individual widgets.
             std::array<unsigned char, sizeof(settings)> settingsBeforeUi;
@@ -6736,27 +6836,10 @@ int main(int argc, char** argv) {
                            viewerKeyPressed(ImGuiKey_Backslash) ||
                            walkMouseClicked(ImGuiMouseButton_Left)) {
                     finishWalkNavigation(false);
-                } else {
-                    double cursorX = 0.0, cursorY = 0.0;
-                    glfwGetCursorPos(window, &cursorX, &cursorY);
-                    const ImVec2 lookDelta{
-                        static_cast<float>(cursorX - walkCursorX),
-                        static_cast<float>(cursorY - walkCursorY)};
-                    walkCursorX = cursorX;
-                    walkCursorY = cursorY;
-                    walkSpeed = std::clamp(walkSpeed * std::exp(io.MouseWheel * 0.2f), 0.01f, 1000.0f);
-                    const glm::vec3 direction{
-                        static_cast<float>(ImGui::IsKeyDown(ImGuiKey_D)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_A)),
-                        static_cast<float>(ImGui::IsKeyDown(ImGuiKey_W)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_S)),
-                        static_cast<float>(ImGui::IsKeyDown(ImGuiKey_E)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_Q))};
-                    if (lookDelta.x != 0.0f || lookDelta.y != 0.0f || glm::dot(direction, direction) > 0.0f) {
-                        lastNavigationInput = std::chrono::steady_clock::now();
-                        orbit.lookAround(lookDelta);
-                        const float speedMultiplier = io.KeyShift ? 4.0f : (io.KeyAlt ? 0.25f : 1.0f);
-                        orbit.walk(direction, walkSpeed * speedMultiplier * std::min(io.DeltaTime, 0.1f));
-                        cameraDirty = true;
-                        renderRequested = true;
-                    }
+                } else if (updateWalkNavigation(orbit)) {
+                    interactionPreview.record(PreviewEdit::Camera);
+                    cameraDirty = true;
+                    renderRequested = true;
                 }
             } else if (navigationShortcutAllowed && viewerKeyPressed(ImGuiKey_Backslash)) {
                 orbitBeforeWalk = orbit;
@@ -6812,33 +6895,11 @@ int main(int argc, char** argv) {
                 !io.KeyCtrl &&
                 !io.KeyAlt &&
                 !io.KeySuper && !ImGui::GetTopMostPopupModal()) {
-                if (viewerKeyPressed(ImGuiKey_R)) {
-                    training.checkpointNavigation=0;
-                }
-
-                if (!training.hasRun() && viewerKeyPressed(ImGuiKey_F)) {
-                    jumpToOptimizationSnapshotBoundary(false);
-                }
-
-                if (!training.hasRun() && viewerKeyPressed(ImGuiKey_L)) {
-                    jumpToOptimizationSnapshotBoundary(true);
-                }
-
-                if (viewerKeyPressed(ImGuiKey_N)) {
-                    if(training.hasRun())training.checkpointNavigation=-2;
-                    else stepLatestOptimizationSnapshot(-1,kSnapshotIterationStep);
-                }
-
-                if (viewerKeyPressed(ImGuiKey_M)) {
-                    if(training.hasRun())training.checkpointNavigation=2;
-                    else stepLatestOptimizationSnapshot(1,kSnapshotIterationStep);
-                }
-
-                if (!training.hasRun() && ImGui::IsKeyDown(ImGuiKey_LeftArrow)) {
+                if (useFileShortcuts() && ImGui::IsKeyDown(ImGuiKey_LeftArrow)) {
                     stepLatestOptimizationSnapshot(-1);
                 }
 
-                if (!training.hasRun() && ImGui::IsKeyDown(ImGuiKey_RightArrow)) {
+                if (useFileShortcuts() && ImGui::IsKeyDown(ImGuiKey_RightArrow)) {
                     stepLatestOptimizationSnapshot(1);
                 }
 
@@ -6861,7 +6922,7 @@ int main(int argc, char** argv) {
                             tracerDirty = true;
                             renderRequested = true;
                         }
-                    } else if (!training.hasRun()) {
+                    } else if (useFileShortcuts()) {
                         stepLatestOptimizationSnapshot(verticalArrowStep);
                     }
                 }
@@ -7448,8 +7509,9 @@ int main(int argc, char** argv) {
             }
             if (inspectorPage == viewer::ui::Inspector::View) {
                 if(ImGui::CollapsingHeader("Interaction preview")) {
-                    ImGui::Checkbox("Fast preview for emitter edits",&fastEmitterEditing);
-                    ImGui::Checkbox("Fast preview for surfel edits",&fastSurfelEditing);
+                    ImGui::Checkbox("Fast preview for viewport camera edits", &interactionPreview.camera);
+                    ImGui::Checkbox("Fast preview for emitter edits", &interactionPreview.emitter);
+                    ImGui::Checkbox("Fast preview for surfel edits", &interactionPreview.surfel);
                     ImGui::TextWrapped("Lower preview quality while editing for faster feedback. Full quality returns when interaction stops.");
                 }
             }
@@ -7488,10 +7550,10 @@ int main(int argc, char** argv) {
                     latestOptimizationPointsDirectory.clear();
                     latestOptimizationSnapshots.clear();
                     latestOptimizationSnapshotIndex = 0u;
-                    refreshLatestOptimizationPointCloud();
+                    refreshLatestOptimizationPointCloud(optimizationFolderAnchor);
                 }
                 if (ImGui::Button(optimizationFolderAnchor.active() ? "Refresh latest checkpoint (R)" : "Load latest run PLY")) {
-                    refreshLatestOptimizationPointCloud();
+                    refreshLatestOptimizationPointCloud(optimizationFolderAnchor);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("First")) {
@@ -8435,13 +8497,16 @@ int main(int argc, char** argv) {
                 launchTrainingRequested.reset();
                 try {
                     if (!training.process.active()) {
-                        if (!modelReadOnly() && !saveWorkingSnapshot()) training.message = "Could not preserve the editable scene";
+                        if (!modelReadOnly() && !saveWorkingSnapshot())
+                            training.reportFailure("Could not preserve the editable scene. " + training.message, false);
                         else {
                             training.launch(training.usesWorkingSnapshot(*launch)?workingDirectory/"workspace.json":std::filesystem::path{},*launch);
                             showTrainingProgress=true;
                         }
                     }
-                } catch (const std::exception& error) { training.message = error.what(); }
+                } catch (const std::exception& error) {
+                    training.reportFailure(std::string("Could not start reconstruction. ") + error.what(), false);
+                }
             }
 
             ImGui::Begin(
@@ -8684,7 +8749,7 @@ int main(int argc, char** argv) {
                             cameraSource = CameraSource::Viewport;
                             renderRequested = true;
                         }
-                        if(orbitDragging||panDragging||zooming)lastNavigationInput=std::chrono::steady_clock::now();
+                        if (orbitDragging || panDragging || zooming) interactionPreview.record(PreviewEdit::Camera);
                         if (orbitDragging) {
                             orbit.orbit(io.MouseDelta);
                             cameraDirty = true;
@@ -8723,10 +8788,11 @@ int main(int argc, char** argv) {
                     cameraDirty=renderRequested=true;
                 }
             }
-            training.drawProgress(showTrainingProgress);
+            training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
+            viewerConsole->draw(showConsole);
             training.drawReconstructionBrowser();
             if(meshExport.draw(showMeshExport,displayedExportMetadata.IsMap(),displayedOverlayPointCloud.filename().string()))meshExportRequested=true;
-            launchMeshExport(false);
+            if (!closeAfterReconstruction) launchMeshExport(false);
 
             const bool previousGpuCounterProfilingEnabled = gpuCounterProfilingEnabled;
             const bool profilingSettingsChanged = drawProfilingWindow(
@@ -8756,6 +8822,7 @@ int main(int argc, char** argv) {
                 if (viewImageMode == ViewImageMode::TransportScore) renderRequested = true;
                 if (viewImageMode == ViewImageMode::TargetLoss) renderRequested = true;
             }
+            training.drawStopDialog();
             ImGui::Render();
             int displayW = 0;
             int displayH = 0;
@@ -8769,14 +8836,26 @@ int main(int argc, char** argv) {
             glClear(GL_COLOR_BUFFER_BIT);
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
-            if (orbitVideoRequested && !glfwWindowShouldClose(window)) {
+            if (!closeAfterReconstruction && orbitVideoRequested && !glfwWindowShouldClose(window)) {
                 startOrbitVideo();
                 if (previewWork.busy()) continue;
             }
-            if(!glfwWindowShouldClose(window)) {
+            if(!closeAfterReconstruction && !glfwWindowShouldClose(window)) {
                 const auto now=viewer::PreviewRecovery::Clock::now();
                 if(previewRecovery.retryDue(now))renderRequested=true;
-                if(lastPreviewInteractive&&std::chrono::steady_clock::now()-lastNavigationInput>=std::chrono::milliseconds(180))renderRequested=true;
+                if (lastPreviewInteractive && !interactionPreview.active(now)) renderRequested = true;
+                const auto shortcut = std::exchange(viewportCheckpointShortcut, std::nullopt);
+                if (shortcut && !training.checkpointSelection && !training.checkpointNavigation) {
+                    const int direction = *shortcut;
+                    if (direction == 0 && training.hasRun() && training.view == viewer::TrainingView::SceneFiles && optimizationFolderAnchor.active())
+                        refreshLatestOptimizationPointCloud(optimizationFolderAnchor);
+                    else if (useFileShortcuts() && (direction == viewer::kFirstSavedCheckpoint || direction == viewer::kLatestSavedCheckpoint))
+                        jumpToOptimizationSnapshotBoundary(direction == viewer::kLatestSavedCheckpoint);
+                    else if (direction != 0 && useFileShortcuts())
+                        stepLatestOptimizationSnapshot(direction, kSnapshotIterationStep);
+                    else
+                        training.checkpointNavigation = direction;
+                }
                 if(training.checkpointNavigation||training.checkpointSelection)navigateCheckpoints();
                 // Render each accepted scene before accepting another live
                 // generation, even if training publishes faster than we draw.
@@ -8801,9 +8880,6 @@ int main(int argc, char** argv) {
                     },"Rendering / compiling preview kernels");
             }
         }
-        // Stop the owned optimizer immediately, before waiting for any long
-        // in-flight preview/JIT work to release renderer resources.
-        training.process.shutdown();
         meshExport.shutdown();
         cancelOrbitVideo.store(true);
         glfwHideWindow(window);

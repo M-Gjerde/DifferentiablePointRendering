@@ -86,7 +86,7 @@ namespace viewer {
     inline constexpr std::array<const char*, 10> trainingParameterLabels{
         "Position LR", "Rotation LR", "Scale LR", "Albedo LR", "Opacity LR", "Beta LR",
         "Alpha weight", "Depth distortion weight", "Normal consistency weight", "Slab weight"};
-    enum class TrainingView { Live, Frozen, Saved, History, Snapshot, Initializer };
+    enum class TrainingView { Live, Frozen, Saved, History, Snapshot, Initializer, SceneFiles };
     enum class TrainingLaunch { Primary, New };
     inline std::string trainingNumber(double value) {
         char buffer[32];
@@ -355,10 +355,56 @@ namespace viewer {
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
         DensificationControls densification;
-        bool rollingMetrics=false,logMetrics=false;
+        bool rollingMetrics=false,logMetrics=true;
         int metricWindow=10'000;
         int requestedMonitorTab=-1;
         TrainingMetrics metrics,geometryMetrics,statusLossMetrics;
+        std::filesystem::path objectiveRun;
+        TrainingMetrics::Series objectiveSeries{{"loss_rgb_mean", "Image loss (left)"}, {"loss_total_mean", "Total loss (right)"}};
+        void selectObjectiveRun(const std::filesystem::path& directory) {
+            if (directory == objectiveRun) return;
+            objectiveRun = directory;
+            auto& label = objectiveSeries.front().second;
+            label = "Image loss (left)";
+            if (directory.empty()) return;
+            const auto metadata = readJson(directory / "rgb_objective.json");
+            auto objective = metadata.IsMap() ? metadata["objective"].as<std::string>("") : "";
+            if (objective.empty()) {
+                const auto config = readJson(directory / "run_config.json");
+                if (config.IsMap()) {
+                    const auto recorded = reconstructionSetting(config, "rgb_objective");
+                    // Checkpoints from before HDR objectives used linear half-MSE.
+                    objective = recorded.IsScalar() ? recorded.Scalar() : "linear";
+                }
+            }
+            if (objective == "asinh") label = "Asinh half-MSE (left)";
+            if (objective == "linear") label = "Linear half-MSE (left)";
+        }
+        struct FolderHistory {
+            std::filesystem::path directory;
+            std::string dataset;
+            TrainingMetrics loss, geometry;
+            std::chrono::steady_clock::time_point nextRead{};
+
+            void update(const std::filesystem::path& source) {
+                if (directory != source) {
+                    *this = {};
+                    directory = source;
+                    if (!directory.empty()) {
+                        const auto config = readJson(directory / "run_config.json");
+                        const auto recorded = reconstructionSetting(config, "dataset_path");
+                        dataset = recorded.IsScalar() ? std::filesystem::path(recorded.as<std::string>()).lexically_normal().string()
+                                                      : directory.string();
+                    }
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (directory.empty() || now < nextRead) return;
+                // Read one chunk per CSV per frame until the plots catch up.
+                const bool readLoss = loss.update(directory / "metrics.csv");
+                const bool readGeometry = geometry.update(directory / "geometry_metrics.csv", true);
+                if (!readLoss && !readGeometry) nextRead = now + std::chrono::milliseconds(500);
+            }
+        } folderHistory;
         ReconstructionBrowser reconstructionBrowser;
         bool choosingControl=false;
         std::map<std::string,std::string> controlRuns;
@@ -367,8 +413,8 @@ namespace viewer {
         std::chrono::steady_clock::time_point nextControlRead{};
         std::string controlError;
         std::string controlDataset() const {
-            const auto& config=openedReconstruction?openedReconstruction->config:runConfig;
-            const auto recorded=reconstructionSetting(config,"dataset_path");
+            if (!folderHistory.directory.empty()) return folderHistory.dataset;
+            const auto recorded=reconstructionSetting(recordedConfig(),"dataset_path");
             return (recorded.IsScalar()?std::filesystem::path(recorded.as<std::string>()):
                 std::filesystem::path(dataset.data())).lexically_normal().string();
         }
@@ -430,10 +476,12 @@ namespace viewer {
         TrainingView view = TrainingView::Snapshot;
         YAML::Node status, live, runConfig;
         std::string message, log, selectableLog;
+        std::string stopRequestError;
+        std::string failureNotice;
+        bool revealFailure = false;
         std::string adjointKernelStatus;
         ImGuiID logScrollInput=0,logScrollWindow=0;
         TrainingLog logReader;
-        std::vector<float> losses;
         uint64_t plottedIteration = 0, viewedIteration = 0, loadedGeneration = 0;
         std::chrono::steady_clock::time_point lastPoll{};
         std::filesystem::path preferences;
@@ -558,8 +606,8 @@ namespace viewer {
         [[nodiscard]] bool pending() const { return process.active() && !stopRequested && process.commandSequence > integer("ack"); }
         [[nodiscard]] bool hasRun() const {return openedReconstruction.has_value()||process.launched();}
         [[nodiscard]] bool initializingDataset() const {return initializedPointCloudRequest.has_value()||loadingInitializer;}
-        [[nodiscard]] bool hasCurrentRun() const {return hasRun()&&view!=TrainingView::Initializer&&!initializingDataset();}
-        [[nodiscard]] bool viewingEditableScene() const {return view==TrainingView::Snapshot||view==TrainingView::Initializer;}
+        [[nodiscard]] bool hasCurrentRun() const {return hasRun()&&view!=TrainingView::Initializer&&view!=TrainingView::SceneFiles&&!initializingDataset();}
+        [[nodiscard]] bool viewingEditableScene() const {return view==TrainingView::Snapshot||view==TrainingView::Initializer||view==TrainingView::SceneFiles;}
         [[nodiscard]] bool openingSaved() const {return reconstructionLoad.valid()||preparedReconstruction.has_value();}
         [[nodiscard]] bool continuesSavedRun(TrainingLaunch mode=TrainingLaunch::Primary) const {
             return mode==TrainingLaunch::Primary&&hasCurrentRun()&&openedReconstruction&&!openedReconstruction->completed();
@@ -575,6 +623,7 @@ namespace viewer {
             return nullptr;
         }
         [[nodiscard]] std::string progressState() const {
+            if (!openedReconstruction && !stopRequested && process.exitCode.value_or(0) != 0) return "Failed";
             const auto phase=state();
             if((process.active()&&phase!="completed")||!hasRun())return phase;
             const bool completed=openedReconstruction?openedReconstruction->completed():
@@ -591,6 +640,9 @@ namespace viewer {
         }
         [[nodiscard]] const std::filesystem::path& runDirectory() const {
             return openedReconstruction?openedReconstruction->entry.directory:process.runDirectory;
+        }
+        [[nodiscard]] const YAML::Node& recordedConfig() const {
+            return openedReconstruction ? openedReconstruction->config : runConfig;
         }
         void openRunOutputFolder() {
             if(!hasCurrentRun()) {
@@ -658,9 +710,10 @@ namespace viewer {
             status["ground_truth"]=reconstructionSetting(saved.config,"ground_truth");
             const float time=metrics.latest("iteration_time_sec");
             if(std::isfinite(time))status["iteration_ms"]=jsonNumber(static_cast<double>(time)*1000.);
-            losses.clear();statusLossMetrics.reset();plottedIteration=0;loadedGeneration=0;stopRequested=false;
+            statusLossMetrics.reset();plottedIteration=0;loadedGeneration=0;stopRequested=false;
             checkpointNavigation.reset();checkpointSelection.reset();historyPath.clear();historyIteration=0;
             logReader.reset();log=std::move(saved.log);selectableLog.clear();logScrollInput=logScrollWindow=0;
+            failureNotice.clear();revealFailure=false;
             view=TrainingView::Saved;useWorkingSnapshot=false;if(!sameRun)requestedMonitorTab=1;
             message="Opened "+saved.entry.label+" · "+std::to_string(metrics.iterations.size())+" loss samples · "+
                 std::to_string(geometryMetrics.iterations.size())+" geometry evaluations";
@@ -699,6 +752,12 @@ namespace viewer {
             if (!appliedParameters || liveParameters == *appliedParameters) liveParameters = next;
             appliedParameters = next;
         }
+        void reportFailure(std::string reason, bool showLog) {
+            failureNotice = std::move(reason);
+            message = failureNotice;
+            requestedMonitorTab = showLog ? 3 : 0;
+            revealFailure = true;
+        }
         void poll() {
             try {
                 if(const auto folder=datasetBrowser.poll()) {
@@ -706,14 +765,16 @@ namespace viewer {
                     message="Dataset selected for the next reconstruction";
                 }
             }catch(const std::exception& error) {message=error.what();}
+            const bool wasRunning = process.active();
             process.poll();
+            const bool failed = wasRunning && process.exitCode.value_or(0) != 0 && !stopRequested;
             if(reconstructionLoad.valid()&&reconstructionLoad.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                 try {preparedReconstruction=reconstructionLoad.get();}
                 catch(const std::exception& error) {message="Could not open reconstruction: "+std::string(error.what());}
             }
             if(openedReconstruction)return;
             const auto now = std::chrono::steady_clock::now();
-            if (!process.launched() || now - lastPoll < std::chrono::milliseconds(250)) return;
+            if (!process.launched() || (!failed && now - lastPoll < std::chrono::milliseconds(250))) return;
             lastPoll = now;
             if (const auto next = readJson(process.directory / "status.json"); next.IsMap()) {
                 status = next;
@@ -728,8 +789,8 @@ namespace viewer {
                 try {
                     const auto loss=status["loss"].as<float>();
                     if(std::isfinite(loss)) {
-                        losses.push_back(loss);
                         statusLossMetrics.iterations.push_back(static_cast<float>(integer("iteration")));
+                        statusLossMetrics.columns["loss_rgb_mean"].push_back(status["rgb_loss"].as<float>(std::numeric_limits<float>::quiet_NaN()));
                         statusLossMetrics.columns["loss_total_mean"].push_back(loss);
                     }
                 } catch (...) {}
@@ -739,18 +800,23 @@ namespace viewer {
             metrics.update(process.runDirectory/"metrics.csv");
             geometryMetrics.update(process.runDirectory/"geometry_metrics.csv",true);
             if(stopRequested&&process.exitCode)message="Reconstruction stopped";
-            else if (process.exitCode && *process.exitCode != 0)
-                message = "Training exited with code " + std::to_string(*process.exitCode) + ". Open Run monitor > Log for details.";
+            else if (failed) {
+                std::string detail;
+                if (state() == "failed") detail = status["message"].as<std::string>("");
+                if (detail.empty()) {
+                    TrainingLog tail;
+                    tail.append(tailText(process.directory / "training.log"));
+                    detail = tail.lastLine();
+                }
+                auto summary = "Reconstruction failed (exit " + std::to_string(*process.exitCode) + ").";
+                if (!detail.empty()) summary += " " + detail;
+                reportFailure(std::move(summary), true);
+            }
         }
         void request(const char* command, bool tune = false) {
             if (!process.active() || stopRequested) return;
-            if(std::string(command)=="stop") {
-                // Kill the owned process group without waiting for a training
-                // boundary, final PLY/mesh extraction, or textured glTF export.
-                stopRequested=true;process.shutdown();message="Stopping reconstruction...";
-                return;
-            }
-            if(pending())return;
+            const bool stopping = std::string_view(command) == "stop";
+            if (!stopping && pending()) return;
             YAML::Node request;
             if (tune) {
                 if (!appliedParameters || liveParameters == *appliedParameters) return;
@@ -767,8 +833,17 @@ namespace viewer {
                 request["include_mesh"].SetTag("tag:yaml.org,2002:bool");
             }
             request["sequence"] = jsonNumber(++process.commandSequence); request["command"] = command;
+            if (stopping) {
+                stopRequested = true;
+                stopRequestError.clear();
+                message = "Stopping reconstruction...";
+            }
             try { writeJsonAtomic(process.directory / "command.json", request); }
-            catch (...) { --process.commandSequence; throw; }
+            catch (const std::exception& error) {
+                --process.commandSequence;
+                if (stopping) stopRequestError = error.what();
+                throw;
+            }
         }
         void send(const char* command, bool tune = false) {
             try { request(command, tune); } catch (const std::exception& error) { message = error.what(); }
@@ -857,9 +932,10 @@ namespace viewer {
                     "--iterations",std::to_string(reconstructionCompletionIteration)});
             } else addNewRunArguments(args,cwd,workspace);
             process.launch(expandedPath(output.data(), cwd), cwd, args);
+            failureNotice.clear();revealFailure=false;
             openedReconstruction.reset();
             status = YAML::Node(); live = YAML::Node(); runConfig = YAML::Node();
-            losses.clear(); appliedParameters.reset();
+            appliedParameters.reset();
             metrics.reset();geometryMetrics.reset();statusLossMetrics.reset();stopRequested=false;
             logReader.reset();log.clear();selectableLog.clear();adjointKernelStatus.clear();
             checkpointNavigation.reset();checkpointSelection.reset();historyPath.clear();
@@ -998,10 +1074,9 @@ namespace viewer {
                 ImGui::TreePop();
             }
             drawHyperparameters();
-            const auto& recordedConfig = openedReconstruction ? openedReconstruction->config : runConfig;
             const char* recordedTitle = openedReconstruction ? "Saved run values" :
                 process.active() ? "Current run values" : "Last run values";
-            if (densification.draw(recordedConfig, recordedTitle)) saveDensificationPreferences();
+            if (densification.draw(recordedConfig(), recordedTitle)) saveDensificationPreferences();
             if(continuesSavedRun())
                 ImGui::TextWrapped("Continue %s to 30,000 iterations using its saved settings.",openedReconstruction->entry.label.c_str());
             start=drawRunButtons(ImVec2(-1,32),previewBusy&&useWorkingSnapshot);
@@ -1024,9 +1099,32 @@ namespace viewer {
             if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
             return start;
         }
-        void drawProgress(bool& visible) {
+        void drawProgress(bool& visible, const OptimizationFolderAnchor& folder = {}) {
+            if (revealFailure || requestedMonitorTab >= 0) {
+                visible = true;
+                ImGui::SetNextWindowCollapsed(false);
+                ImGui::SetNextWindowFocus();
+                revealFailure = false;
+            }
             if (!visible) return;
-            ImGui::Begin("Run monitor", &visible);
+            if (!ImGui::Begin("Run monitor", &visible)) {
+                ImGui::End();
+                return;
+            }
+            folderHistory.update(view == TrainingView::SceneFiles ? folder.runDirectory() : std::filesystem::path{});
+            const bool showingFolder = !folderHistory.directory.empty();
+            const auto& runLoss = metrics.iterations.empty() && !openedReconstruction ? statusLossMetrics : metrics;
+            const auto& lossHistory = showingFolder ? folderHistory.loss : runLoss;
+            const auto& geometryHistory = showingFolder ? folderHistory.geometry : geometryMetrics;
+            // Training writes the resolved objective before publishing loss samples.
+            selectObjectiveRun(lossHistory.iterations.empty() ? std::filesystem::path{} :
+                               showingFolder ? folderHistory.directory : runDirectory());
+            if (!failureNotice.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::accent);
+                ImGui::TextWrapped("%s", failureNotice.c_str());
+                ImGui::PopStyleColor();
+            }
+            if (showingFolder) ImGui::TextWrapped("Graphs from %s", folderHistory.directory.string().c_str());
             const int requested=requestedMonitorTab;requestedMonitorTab=-1;
             if(ImGui::BeginTabBar("MonitorTabs")) {
                 if(ImGui::BeginTabItem("Progress",nullptr,requested==0?ImGuiTabItemFlags_SetSelected:0)) {
@@ -1034,16 +1132,16 @@ namespace viewer {
                     if(ImGui::BeginTable("RunOverview",3,ImGuiTableFlags_SizingStretchSame|ImGuiTableFlags_BordersInnerV)) {
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("Reconstruction objective");
-                        if(!metrics.iterations.empty())metrics.plot("Objective",{{"loss_total_mean","Total"}},rollingMetrics,metricWindow,logMetrics,100);
-                        else if(!losses.empty()) {
-                            statusLossMetrics.plot("Objective",{{"loss_total_mean","Total"}},rollingMetrics,metricWindow,logMetrics,100);
-                        } else ImGui::TextWrapped("Start a reconstruction to track its objective here.");
+                        if(!lossHistory.iterations.empty())lossHistory.plot("Objective",objectiveSeries,rollingMetrics,metricWindow,logMetrics,100,true);
+                        else if(showingFolder) ImGui::TextDisabled("Waiting for metrics.csv");
+                        else ImGui::TextWrapped("Start a reconstruction to track its objective here.");
                         ImGui::TableNextColumn();
                         ImGui::Text("Iteration %llu / %llu",static_cast<unsigned long long>(integer("iteration")),static_cast<unsigned long long>(integer("target_iteration")));
                         const float progress=integer("target_iteration") ? static_cast<float>(integer("iteration"))/integer("target_iteration") : 0;
                         ImGui::ProgressBar(progress,ImVec2(-1,7),"");
                         ImGui::TextDisabled("Viewing %llu  ·  Saved %llu",static_cast<unsigned long long>(viewedIteration),static_cast<unsigned long long>(integer("saved_iteration")));
-                        ImGui::TextDisabled("%s",view==TrainingView::Initializer?"Viewing initialized point cloud":
+                        ImGui::TextDisabled("%s",view==TrainingView::SceneFiles?"Viewing scene files":
+                            view==TrainingView::Initializer?"Viewing initialized point cloud":
                             view==TrainingView::Snapshot?"Editable snapshot · training independent":openedReconstruction?"Read-only saved reconstruction":"Read-only training view");
                         ImGui::TableNextColumn();
                         ImGui::TextColored(process.active()?ui::green:ui::muted,"%s",progressState().c_str());
@@ -1076,11 +1174,10 @@ namespace viewer {
                     ImGui::Checkbox("Rolling window",&rollingMetrics);ImGui::SameLine();
                     if(ImGui::SmallButton("Metrics..."))requestedMonitorTab=1;
                     ImGui::SameLine();
-                    if(std::isfinite(geometryMetrics.latest("cd")))ImGui::Text("CD %.5g  Accuracy %.5g  Completion %.5g",geometryMetrics.latest("cd"),geometryMetrics.latest("accuracy"),geometryMetrics.latest("completion"));
-                    if(!openedReconstruction&&!stopRequested&&process.exitCode&&*process.exitCode!=0)ImGui::TextWrapped("%s",message.c_str());
+                    if(std::isfinite(geometryHistory.latest("cd")))ImGui::Text("CD %.5g  Accuracy %.5g  Completion %.5g",geometryHistory.latest("cd"),geometryHistory.latest("accuracy"),geometryHistory.latest("completion"));
                     ImGui::EndTabItem();
                 }
-                if(ImGui::BeginTabItem("Metrics",nullptr,requested==1?ImGuiTabItemFlags_SetSelected:0)) {drawMetrics();ImGui::EndTabItem();}
+                if(ImGui::BeginTabItem("Metrics",nullptr,requested==1?ImGuiTabItemFlags_SetSelected:0)) {drawMetrics(lossHistory,geometryHistory);ImGui::EndTabItem();}
                 if(ImGui::BeginTabItem("Checkpoints",nullptr,requested==2?ImGuiTabItemFlags_SetSelected:0)) {drawCheckpoints();ImGui::EndTabItem();}
                 if(ImGui::BeginTabItem("Log",nullptr,requested==3?ImGuiTabItemFlags_SetSelected:0)) {
                     if(ImGui::Button("Copy log"))ImGui::SetClipboardText(log.c_str());
@@ -1091,6 +1188,8 @@ namespace viewer {
                     if(!hasCommand)ImGui::EndDisabled();
                     ImGui::SameLine(); ImGui::TextDisabled("%s",runDirectory().filename().string().c_str());
                     if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",runDirectory().string().c_str());
+                    if (!openedReconstruction && process.launched())
+                        ImGui::TextWrapped("Log file: %s", (process.directory / "training.log").string().c_str());
                     if(openedReconstruction&&log.empty())ImGui::TextDisabled("No training log was retained for this reconstruction.");
                     drawLogText(); ImGui::EndTabItem();
                 }
@@ -1144,9 +1243,43 @@ namespace viewer {
             if(disabled)ImGui::EndDisabled();
             if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("%s",stopRequested?"Stopping reconstruction...":
-                    "Stop reconstruction immediately, including mesh extraction and glTF export. Keep the last displayed scene and existing checkpoints.");
+                    "Stop reconstruction and keep the last displayed scene and existing checkpoints.");
             if(pressed&&!disabled)send("stop");
             return pressed&&!disabled;
+        }
+        void drawStopDialog() {
+            constexpr const char* title = "Stopping reconstruction";
+            const bool stopping = stopRequested && process.active();
+            const bool popupOpen = ImGui::IsPopupOpen(title);
+            if (!stopping && !popupOpen) return;
+            if (stopping && !popupOpen) ImGui::OpenPopup(title);
+            ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(.5f, .5f));
+            if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+            if (stopping) {
+                const bool forcing = process.shutdownRequested();
+                const float lineHeight = ImGui::GetTextLineHeight();
+                const auto position = ImGui::GetCursorScreenPos();
+                ui::drawSpinner(ImVec2(position.x + lineHeight * .5f, position.y + lineHeight * .5f), lineHeight * .34f);
+                ImGui::Dummy(ImVec2(lineHeight, lineHeight));
+                ImGui::SameLine();
+                ImGui::TextUnformatted(forcing ? "Force shutdown requested." : stopRequestError.empty()
+                    ? "Waiting for the optimizer to exit." : "Could not request a clean stop.");
+                ImGui::Spacing();
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 24.f);
+                if (!forcing && !stopRequestError.empty()) ImGui::TextUnformatted(stopRequestError.c_str());
+                ImGui::TextUnformatted("Forcing shutdown can require kernel recompilation on the next run.");
+                ImGui::PopTextWrapPos();
+                ImGui::Spacing();
+                ImGui::BeginDisabled(forcing);
+                if (ImGui::Button("Force shutdown")) {
+                    process.poll();
+                    process.shutdown();
+                }
+                ImGui::EndDisabled();
+            } else {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
         }
         bool drawStartButton(ImVec2 size, bool previewBlocked=false) {
             const bool running=process.active(),continuing=continuesSavedRun();
@@ -1168,10 +1301,7 @@ namespace viewer {
             if(running) {
                 const float text=ImGui::CalcTextSize(caption).x;
                 const ImVec2 center(min.x+std::max(9.f,(max.x-min.x-text)*.5f-12.f),(min.y+max.y)*.5f);
-                const float angle=static_cast<float>(ImGui::GetTime())*5.f;
-                auto* draw=ImGui::GetWindowDrawList();
-                draw->PathArcTo(center,5.f,angle,angle+4.8f,18);
-                draw->PathStroke(ImGui::GetColorU32(ui::accent),0,2.f);
+                ui::drawSpinner(center, 5.f);
             }
             if(disabled&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("%s",running?"A reconstruction is running. You can launch another after it exits.":openingSaved()?"A saved reconstruction is loading.":
@@ -1206,12 +1336,11 @@ namespace viewer {
                 ImGui::TextDisabled("%zu saved checkpoints · %s",saved.size(),openedReconstruction?"saved output inspection":"browsing leaves optimization running");
             }
         }
-        void drawMetrics() {
+        void drawMetrics(const TrainingMetrics& lossHistory, const TrainingMetrics& geometryHistory) {
             ImGui::Checkbox("Rolling window##metrics",&rollingMetrics);ImGui::SameLine();
             ImGui::SetNextItemWidth(100);ImGui::InputInt("Window (iterations)",&metricWindow);metricWindow=std::max(1,metricWindow);
-            ImGui::SameLine();ImGui::Checkbox("Log Y scale",&logMetrics);
+            ImGui::SameLine();ImGui::Checkbox("Log vertical scale",&logMetrics);
             refreshControlMetrics();
-            static const TrainingMetrics::Series imageSeries{{"loss_rgb_mean","RGB"},{"loss_rgb_l2_mean","RGB L2"},{"loss_total_mean","Total"}};
             static const TrainingMetrics::Series regularizerSeries{
                 {"loss_normal_consistency_weighted_mean","Normal (left)"},
                 {"loss_depth_distortion_weighted_mean","Depth (right)"},
@@ -1223,33 +1352,33 @@ namespace viewer {
                 series.emplace_back("control_cd","Control CD");
                 return series;
             }();
-            const auto combined=controlMetrics.iterations.empty()?std::nullopt:std::optional{geometryMetrics.withControlCD(controlMetrics)};
-            const auto& distances=combined?*combined:geometryMetrics;
+            const auto combined=controlMetrics.iterations.empty()?std::nullopt:std::optional{geometryHistory.withControlCD(controlMetrics)};
+            const auto& distances=combined?*combined:geometryHistory;
             const auto& distanceSeries=combined?comparisonSeries:geometrySeries;
-            const bool showDistances=combined.has_value()||!geometryMetrics.iterations.empty();
+            const bool showDistances=combined.has_value()||!geometryHistory.iterations.empty();
             constexpr const char* imageTitle="Image loss / objective";
             constexpr const char* regularizerTitle="Weighted regularizers";
             constexpr const char* distanceTitle="Ground truth distances";
             const int count=ImGui::GetContentRegionAvail().x>900?3:2;
             if(ImGui::BeginTable("MetricPanels",count,ImGuiTableFlags_SizingStretchSame)) {
-                ImGui::TableNextColumn();metrics.drawPlotHeading(imageTitle,imageSeries);
-                ImGui::TableNextColumn();metrics.drawPlotHeading(regularizerTitle,regularizerSeries);
+                ImGui::TableNextColumn();lossHistory.drawPlotHeading(imageTitle,objectiveSeries);
+                ImGui::TableNextColumn();lossHistory.drawPlotHeading(regularizerTitle,regularizerSeries);
                 if(count==3&&showDistances) {
                     ImGui::TableNextColumn();distances.drawPlotHeading(distanceTitle,distanceSeries);
                 }
                 // A separate row keeps plot tops aligned even when a legend wraps.
                 ImGui::TableNextRow();
-                ImGui::TableNextColumn();metrics.drawPlotArea(imageTitle,imageSeries,rollingMetrics,metricWindow,logMetrics);
+                ImGui::TableNextColumn();lossHistory.drawPlotArea(imageTitle,objectiveSeries,rollingMetrics,metricWindow,logMetrics,120,true);
                 ImGui::TableNextColumn();
-                metrics.drawPlotArea(regularizerTitle,regularizerSeries,rollingMetrics,metricWindow,logMetrics,120,true);
+                lossHistory.drawPlotArea(regularizerTitle,regularizerSeries,rollingMetrics,metricWindow,logMetrics,120,true);
                 ImGui::TableNextColumn();
                 if(showDistances) {
                     if(count==2)distances.drawPlotHeading(distanceTitle,distanceSeries);
                     distances.drawPlotArea(distanceTitle,distanceSeries,rollingMetrics,metricWindow,logMetrics);
                 }
-                if(!geometryMetrics.iterations.empty()) {
-                    ImGui::TextDisabled("Evaluated mesh at iteration %.0f · evaluation distance units",geometryMetrics.iterations.back());
-                } else if(openedReconstruction)ImGui::TextWrapped("No Chamfer, accuracy or completion evaluations were saved for this reconstruction.");
+                if(!geometryHistory.iterations.empty()) {
+                    ImGui::TextDisabled("Evaluated mesh at iteration %.0f · evaluation distance units",geometryHistory.iterations.back());
+                } else if(!folderHistory.directory.empty() || openedReconstruction)ImGui::TextWrapped("No Chamfer, accuracy or completion evaluations were saved for this reconstruction.");
                 else if(status.IsMap()&&status["ground_truth"].IsNull())ImGui::TextWrapped("GT evaluation is disabled for this run.");
                 else ImGui::TextWrapped("GT Chamfer, accuracy and completion appear after mesh checkpoint evaluation. Configure mesh_extraction_interval in config.py to control evaluation cadence.");
                 drawControlPicker();
@@ -1257,24 +1386,24 @@ namespace viewer {
             }
             if(ImGui::TreeNodeEx("Geometry / density / runtime",ImGuiTreeNodeFlags_DefaultOpen)) {
                 if(ImGui::BeginTable("PopulationPanels",3,ImGuiTableFlags_SizingStretchSame)) {
-                    ImGui::TableNextColumn();metrics.plot("Primitive population",{{"num_points","Surfels"},{"densification_clone_points_active","Clones"},{"densification_split_points_active","Splits"}},rollingMetrics,metricWindow,false,120,false,true);
-                    ImGui::TableNextColumn();metrics.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
-                    ImGui::TableNextColumn();metrics.plot("Iteration runtime (seconds)",{{"iteration_time_sec","Update"}},rollingMetrics,metricWindow);
+                    ImGui::TableNextColumn();lossHistory.plot("Primitive population",{{"num_points","Surfels"},{"densification_clone_points_active","Clones"},{"densification_split_points_active","Splits"}},rollingMetrics,metricWindow,false,120,false,true);
+                    ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
+                    ImGui::TableNextColumn();lossHistory.plot("Iteration runtime (seconds)",{{"iteration_time_sec","Update"}},rollingMetrics,metricWindow);
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();
             }
             if(ImGui::TreeNode("Other regularizers / raw terms / gradients")) {
-                metrics.plot("Other weighted regularizers",{{"loss_alpha_weighted_mean","Alpha"},{"loss_intra_slab_depth_weighted_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
-                metrics.plot("Raw consistency terms",{{"loss_normal_consistency_raw_mean","Normal"},{"loss_depth_distortion_raw_mean","Depth"},{"loss_intra_slab_depth_raw_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
-                metrics.plot("Position gradient norms",{{"grad_position_renderer_norm","RGB"},{"grad_position_surface_regularizer_norm","Regularizer"},{"grad_position_total_norm","Total"}},rollingMetrics,metricWindow,logMetrics);
-                metrics.plot("Opacity gradients",{{"grad_opacity_total_norm","Norm"},{"grad_opacity_total_max","Maximum"}},rollingMetrics,metricWindow,logMetrics);
+                lossHistory.plot("Other weighted regularizers",{{"loss_alpha_weighted_mean","Alpha"},{"loss_intra_slab_depth_weighted_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
+                lossHistory.plot("Raw consistency terms",{{"loss_normal_consistency_raw_mean","Normal"},{"loss_depth_distortion_raw_mean","Depth"},{"loss_intra_slab_depth_raw_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
+                lossHistory.plot("Position gradient norms",{{"grad_position_renderer_norm","RGB"},{"grad_position_surface_regularizer_norm","Regularizer"},{"grad_position_total_norm","Total"}},rollingMetrics,metricWindow,logMetrics);
+                lossHistory.plot("Opacity gradients",{{"grad_opacity_total_norm","Norm"},{"grad_opacity_total_max","Maximum"}},rollingMetrics,metricWindow,logMetrics);
                 ImGui::TreePop();
             }
             if(ImGui::TreeNode("All recorded metrics (latest row)")) {
                 if(ImGui::BeginTable("AllMetricValues",2,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_SizingStretchProp)) {
-                    for(const auto& [name,value]:metrics.latestText) {ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::TextUnformatted(name.c_str());ImGui::TableNextColumn();ImGui::TextUnformatted(value.c_str());}
-                    for(const auto& [name,value]:geometryMetrics.latestText) {ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::Text("GT %s",name.c_str());ImGui::TableNextColumn();ImGui::TextUnformatted(value.c_str());}
+                    for(const auto& [name,value]:lossHistory.latestText) {ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::TextUnformatted(name.c_str());ImGui::TableNextColumn();ImGui::TextUnformatted(value.c_str());}
+                    for(const auto& [name,value]:geometryHistory.latestText) {ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::Text("GT %s",name.c_str());ImGui::TableNextColumn();ImGui::TextUnformatted(value.c_str());}
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();

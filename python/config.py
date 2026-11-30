@@ -85,14 +85,14 @@ class OptimizationConfig:
     learning_rate: float = 1.0
     learning_rate_position: float = 0.00016
     use_position_lr_scene_scale: bool = True  # Multiply position LR by 1.1 * training-camera radius.
-    learning_rate_rotation: float = 0.005
-    learning_rate_scale: float = 0.004
+    learning_rate_rotation: float = 0.002
+    learning_rate_scale: float = 0.005
     learning_rate_albedo: float = 0.001
     learning_rate_opacity: float = 0.003
     learning_rate_beta: float = 0.0005
     # Positive material rates require surfel_bsdf="ggx".
-    learning_rate_roughness: float = 0.001
-    learning_rate_metalness: float = 0.001
+    learning_rate_roughness: float = 0.00
+    learning_rate_metalness: float = 0.00
 
     # Optimizer: learning-rate schedules
     # All parameter groups receive the optional exponential global scale;
@@ -108,16 +108,16 @@ class OptimizationConfig:
     # Decay duration independent of training length; hold final scales afterward.
     lr_decay_max_steps: int = 30_000
 
-    depth_distort_weight: float = 0.0005
+    depth_distort_weight: float = 0.008 # weight of 500 NDC is roughly 0.01 for world squared and 0.0004 for world absolute
     depth_distort_world_space: bool = True  # False: 2DGS squared NDC differences; True: absolute camera-forward differences in scene units.
     depth_distort_squared: bool = True  # World-space only: True uses squared depth di21fferences, False absolute; NDC always uses squared differences.
     depth_distort_start_iteration: int = 0
-    normal_consistency_weight: float = 1.0e-3
+    normal_consistency_weight: float = 0.002
     normal_consistency_start_iteration: int = 0
-    normal_from_depth_use_mean_depth: bool = False
+    normal_from_depth_use_mean_depth: bool = True
     median_depth_retain_last_hit: bool = False  # Training median depth and depth-derived normals: retain sub-threshold last hits.
     # Differentiates opacity and footprint geometry; zero disables this term.
-    alpha_loss_weight: float = 0.000025
+    alpha_loss_weight: float = 0.0
     alpha_loss_start_iteration: int = 0  # Global iteration at which alpha loss becomes active.
     alpha_loss_absolute: bool = True  # True: absolute alpha error; False: half squared alpha error.
     alpha_loss_opacity_only: bool = True  # True : Detach position, rotation, scales, and beta for alpha loss.
@@ -125,7 +125,7 @@ class OptimizationConfig:
     intra_slab_depth_weight: float = 0.0e-5
 
     # Rendering model
-    surfel_bsdf: str = "ggx" # ggx or lambertian
+    surfel_bsdf: str = "lambertian" # ggx or lambertian
     minimum_roughness: float = 0.12  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
     renderer_seed: int = 137
@@ -141,13 +141,13 @@ class OptimizationConfig:
 
     # Pruning and topology maintenance
     min_surfel_area: float = math.pi * 1.0e-4
-    min_surfel_opacity: float = 0.2  # Strict opacity < threshold; 0 disables opacity pruning.
+    min_surfel_opacity: float = 0.05  # Strict opacity < threshold; 0 disables opacity pruning.
     topology_freeze_last_iterations: int = 0  # 0 disables the final densification/pruning freeze.
     # Pruning and topology maintenance
     prune_interval: int = 100
     prune_after: int = 0
     # Mean support per camera pass over the pruning interval; 0 disables transport pruning.
-    inactive_transport_min_score: float = 10.0
+    inactive_transport_min_score: float = 4.0
 
     # Densification: schedule
     densification_seed: int | None = 42  # Torch seed for placing split and clone children.

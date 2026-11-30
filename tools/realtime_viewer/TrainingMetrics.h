@@ -170,7 +170,7 @@ namespace viewer {
             }
             if(!std::isfinite(low[0])&&(!independentRightAxis||!std::isfinite(low[1]))) {ImGui::PopID();return;}
             for(int axis=0;axis<(independentRightAxis?2:1);++axis) {
-                if(!std::isfinite(low[axis])) {low[axis]=0;high[axis]=1;}
+                if(!std::isfinite(low[axis])) continue;
                 if(high[axis]<=low[axis])high[axis]=low[axis]+std::max(std::numeric_limits<double>::min(),low[axis]==0?1.:std::abs(low[axis])*.1);
             }
             const float margin=independentRightAxis?std::min(48.f,size.x*.22f):5.f;
@@ -182,6 +182,7 @@ namespace viewer {
                 for(int tick=0;tick<=2;++tick) {
                     const float fraction=tick*.5f,y=bottom-(bottom-top)*fraction;
                     for(int axis=0;axis<2;++axis) {
+                        if (!std::isfinite(low[axis])) continue;
                         const double scaled=low[axis]+(high[axis]-low[axis])*fraction;
                         const double value=logarithmic?std::pow(10.,scaled):scaled;
                         char text[48];std::snprintf(text,sizeof(text),"%.2g",value);
@@ -221,7 +222,7 @@ namespace viewer {
                 }
             }
             char range[160];
-            if(independentRightAxis)std::snprintf(range,sizeof(range),"Iteration %.0f — %.0f%s",first,last,logarithmic?"  ·  Log Y":"");
+            if(independentRightAxis)std::snprintf(range,sizeof(range),"Iteration %.0f — %.0f%s",first,last,logarithmic?"  ·  Log vertical scale":"");
             else std::snprintf(range,sizeof(range),integerCounts?"Iteration %.0f — %.0f    %sY %.0f … %.0f":"Iteration %.0f — %.0f    %sY %.4g … %.4g",first,last,logarithmic?"log10 ":"",low[0],high[0]);
             draw->AddText(ImVec2(left,bottom+3),ImGui::GetColorU32(ui::muted),range);
             if(hovered) {

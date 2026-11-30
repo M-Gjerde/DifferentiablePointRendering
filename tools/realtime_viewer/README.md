@@ -3,7 +3,10 @@
 The v1 reconstruction workspace launches the existing Python PBdR optimizer,
 inspects its current scene, tunes supported hyperparameters, and edits independent
 snapshots. The viewport remains the main work area, with a searchable scene tree,
-an icon inspector on the right, and a collapsible bottom run monitor. Styling
+an icon inspector on the right, and a collapsible bottom run monitor. The **Console**
+tab beside **Run monitor** shows timestamped viewer and renderer messages, with
+warnings and errors highlighted. It retains the latest 2,000 lines, including
+startup output. Reopen it from **Window → Console**. Styling
 follows the approved Figma/SVG palette, proportions and compact controls.
 
 ## Build
@@ -146,6 +149,7 @@ its exact argument list and stdout/stderr in a private `.viewer_sessions` siblin
 directory. Execution passes arguments directly, including paths with spaces.
 Only the process launched by this viewer is controlled; there is no external-run
 attachment or process-discovery interface. Closing the viewer terminates its reconstruction and its worker processes.
+A failed optimizer opens **Run monitor → Log** with the exit code, error message, and log file path, including failures during argument parsing.
 A viewer crash also triggers cleanup. Existing logs and completed checkpoints
 remain on disk; closing is not a request to finish another training update.
 
@@ -226,12 +230,18 @@ emitter changes can seed a new run.
 **Run monitor → Progress** shows training/viewed/saved iterations, objective history,
 update time with iterations per second, a larger objective plot,
 the output directory and log, and **Pause**, **Continue**, **Stop**, and **Save
-checkpoint** actions. **Stop** immediately terminates the viewer-owned optimizer
-and its mesh/glTF workers, including during finalization or an unacknowledged
-command. It keeps the displayed scene and existing saved checkpoints, without
-waiting for a final save or starting an export. Normal completion still performs
-the configured mesh/glTF export. **Metrics** retains the complete objective and image-loss history, with an optional
-rolling iteration window and log scale. Weighted normal and depth regularizers share a separate plot with independent
+checkpoint** actions. **Stop** requests exit at the next iteration boundary so
+AdaptiveCpp can persist its kernel cache index. It keeps the displayed scene and
+existing checkpoints and skips final saving and export. The stopping dialog stays
+open until the optimizer exits. **Force shutdown** terminates the optimizer and
+its mesh/glTF workers and can require kernel recompilation on the next run.
+Closing the viewer during reconstruction opens the same dialog and closes the
+window when the optimizer exits. Normal completion performs the configured
+mesh/glTF export. The objective graph plots the run’s image loss
+(asinh or linear half-MSE) on the left axis and total loss on the right.
+**Metrics** retains the full history, with an optional rolling iteration window.
+**Log vertical scale** is enabled by default for loss, distance, and gradient plots.
+Weighted normal and depth regularizers share a separate plot with independent
 left (normal) and right (depth) Y-axes. Alpha/slab losses have their own plot under
 **Other regularizers / raw terms / gradients**. Population, pruning, runtime, gradients and all recorded latest
 CSV fields are available below. GT Chamfer distance, accuracy and completion
@@ -311,6 +321,11 @@ camera also opens **Ground truth comparison**. Large surfel-emitter collections
 show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
 
+The viewport reads the surfel shading model from `run_config.json` for live
+reconstructions, saved runs, and dropped checkpoints. Older configurations that
+omit the model use Lambertian. **Surfel properties → Surfel BSDF** shows the
+active model and lets you change it for inspection.
+
 The Properties icon rail has hover/focus tooltips:
 
 - Cursor: selected geometry, material or emitter properties.
@@ -365,10 +380,11 @@ Controls:
 - `Median depth settings`: adjust the accumulated-opacity threshold from 0.001 to 0.999 (default 0.5). `Retain last accepted depth` keeps the last surface hit when the threshold is never reached (default on). Empty rays still produce zero depth; the existing traversal-limit fallback is unchanged. Both controls request a fresh render, including depth-derived diagnostics.
 - `Add surfel`: create a camera-facing surfel at the current viewport focus and select it for editing
 - **File → Save editable snapshot** saves the private working scene without overwriting the source PLY
-- Drop a training run, its `points` folder, or a parent such as `output/pbdr_blade`: load its latest checkpoint and anchor navigation to that run. A parent selects the run with the most recently updated `metrics.csv`.
+- Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
+- Drop a training run, its `points` folder, or a parent such as `output/pbdr_blade` to load its latest checkpoint and open **Run monitor → Metrics**. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
 - `R`: load the selected run's latest scene (live while its owned optimizer is active; newest saved PLY otherwise). With no selected run, open the newest loadable reconstruction beneath the configured output root or anchored folder, including its plots.
 - `N` / `M`: jump to the saved checkpoint nearest the previous/next 1,000-iteration boundary
-- `F`: load the first `iter_*_points.ply` in the active optimization `points` folder
+- `F`: jump to the earliest saved checkpoint in the selected reconstruction or active optimization folder. If a preview is rendering, the jump runs as soon as the viewer can switch scenes. During training, the view stays on that checkpoint until you resume following with `R`.
 - `L`: load the last `iter_*_points.ply` in the active optimization `points` folder
 - Left/right arrows: step through snapshots in the active optimization run
 - Up/down arrows with a scene camera selected: next/previous scene camera, wrapping at either end; hold to keep cycling once per frame
@@ -385,9 +401,10 @@ the folder anchor. Without an anchor, `R` opens the newest usable full
 reconstruction from the configured output root. **Load latest run PLY** retains
 the standalone PLY search.
 
-These file-loading shortcuts inspect saved files in the standalone editable
-workspace. For a viewer-launched run, **N/M** and the Checkpoints panel browse that run
-independently of training, and **R** always returns to its live read-only view.
+With a run open and a folder dropped, **R** refreshes that folder's latest
+checkpoint and **N/M** browse its snapshots. The scene-source dropdown and the
+Checkpoints panel can still return you to the open run. After dropping a single
+surfel PLY, **R** returns to the open run's latest scene.
 
 ### Training workflow checks
 
@@ -471,15 +488,13 @@ click **Render** first to capture camera or scene edits that have not yet render
 
 ### Responsive navigation
 
-While the viewport camera moves, preview rendering temporarily uses two maximum
-splat events and shared local-layer direct lighting. After 180 ms without camera
-motion, a full-quality preview restores the configured settings. The footer keeps
-navigation guidance stable throughout a gesture. Hover it for preview timing and
-rendering details; the window title and header stay fixed. This affects viewport
-rendering only; it does not change
-training settings or the values shown in the inspector. **View → Interaction
-preview** adds independent fast-preview switches for emitter edits (on by
-default) and surfel edits (off by default).
+Under **View → Interaction preview**, clear **Fast preview for viewport camera
+edits** to keep full render quality while moving the camera. Camera and emitter
+fast previews are on by default. Surfel fast preview is off by default.
+
+Fast preview temporarily limits viewport rendering to two splat events and uses
+shared local-layer direct lighting. After 180 ms without input, the viewer
+renders at the configured quality. Hover the viewport footer for preview timing.
 
 ### Slab distance modes
 

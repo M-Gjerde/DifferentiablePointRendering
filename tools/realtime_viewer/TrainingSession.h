@@ -156,6 +156,7 @@ namespace viewer {
                 (void)::kill(-pid_, SIGKILL);
             }
         }
+        [[nodiscard]] bool shutdownRequested() const { return shutdownRequested_; }
         [[nodiscard]] bool active() const { return pid_ > 0 && !exitCode; }
         [[nodiscard]] bool launched() const { return pid_ > 0; }
         void poll() {

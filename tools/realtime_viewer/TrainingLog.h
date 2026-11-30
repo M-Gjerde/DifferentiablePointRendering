@@ -77,6 +77,11 @@ namespace viewer {
             for(std::size_t i=0;i<lines_.size();++i) {if(i)result+='\n';result+=lines_[i];}
             return result;
         }
+        [[nodiscard]] std::string lastLine() const {
+            for (auto it = lines_.rbegin(); it != lines_.rend(); ++it)
+                if (it->find_first_not_of(" \t") != std::string::npos) return *it;
+            return {};
+        }
         bool update(const std::filesystem::path& path) {
             std::error_code error;const auto size=std::filesystem::file_size(path,error);
             if(error)return false;
