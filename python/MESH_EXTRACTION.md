@@ -56,8 +56,23 @@ python extract_mesh.py --run-dir OptimizationOutput/MY_RUN \
 PALE retains `fuse.ply` / `fuse_post.ply` naming and adds `extraction.json` in the
 mesh directory. Its depth flag is `--depth-key median_depth` (default) or
 `--depth-key mean_depth`. GLB export is still enabled unless disabled explicitly.
-Point lights are included by default; cameras are omitted unless `--export-cameras`
+Emissive beta-surfel meshes are included by default. Cameras are included when `--export-cameras`
 is passed. Use `--no-export-lights` to omit lights.
+
+For PBdR surfels, `surface_depth_use_slab_consensus` in `config.py` controls the
+depth map used for median-depth normals and TSDF extraction. Its default is
+`False`. When enabled, the opacity crossing selects a local layer, and a
+weighted fit to the intersected surfel planes estimates a depth within that
+layer. A single contributing surfel keeps its own intersection depth. The
+optional primitive-ID map always identifies the surfel that selected the layer.
+Mesh exports inherit the training estimator by default. On the training command,
+pass `--mesh-extraction-use-slab-consensus` to fit depth only for mesh exports,
+or `--no-mesh-extraction-use-slab-consensus` to export hard depth when training
+uses the fit. Periodic, final and standalone exports honor this saved choice.
+On `extract_mesh.py`, use `--surface-depth-use-slab-consensus` or
+`--no-surface-depth-use-slab-consensus` to override it for one extraction.
+Use a distinct `--mesh-output-subdir` for each result. The `mean_depth` map
+always uses the opacity-weighted average.
 
 PALE allocates backward buffers on first use. Mesh extraction only calls
 `render_forward()`, so it does not allocate adjoint ray/event scratch, gradient

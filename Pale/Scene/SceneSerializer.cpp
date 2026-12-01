@@ -8,6 +8,7 @@ module;
 #include <optional>
 #include <cmath>
 #include <glm/glm.hpp>
+#include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/quaternion.hpp>
 
 module Pale.SceneSerializer;
@@ -231,8 +232,16 @@ namespace Pale {
                     2.0f * std::atan(static_cast<float>(filmHeight) / (2.0f * fy))
                 );
             } else {
-                // Orthographic handling (unchanged)
                 cameraComponent.pinholeIntrinsics.isValid = false;
+                const auto left = readFloatByName(sensor, "float", "name", "left");
+                const auto right = readFloatByName(sensor, "float", "name", "right");
+                const auto bottom = readFloatByName(sensor, "float", "name", "bottom");
+                const auto top = readFloatByName(sensor, "float", "name", "top");
+                const bool explicitBounds = left || right || bottom || top;
+                if (farClip <= nearClip || (explicitBounds &&
+                    !(left && right && bottom && top && *right > *left && *top > *bottom))) return false;
+                projectionMatrix = glm::orthoRH_ZO(left.value_or(-1.f), right.value_or(1.f),
+                    bottom.value_or(-1.f), top.value_or(1.f), nearClip, farClip);
             }
 
             // Store camera state

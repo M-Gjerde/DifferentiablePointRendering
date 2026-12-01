@@ -48,17 +48,19 @@ namespace Pale {
         float metalness{kDefaultSurfelMetalness};
         float3 albedo{0.0f};
         float alpha_t{0.0f};
+        float diffuseTransmission{0.0f};
+        float ior{1.5f};
         float alpha_r{0.0f};
         float opacity{0.0f};
         float beta{0.0f};
         float shape{0.0f};
-        float flux{0.0f}; // positive tags an emitter, including one with zero amplitudes
+        bool emitter = false; // keep designated emitters even at zero radiance
         float3 emission{0.0f}; // integrated spectral radiance in the three fixed RBFs
 
         uint64_t pointId{0};
 
         bool isEmissive() const {
-            return flux > 0.0f;
+            return emitter;
         };
     };
 
@@ -230,6 +232,7 @@ namespace Pale {
 
     struct GPULightRecord {
         LightType lightType; // 0 = mesh area
+        double selectionCdf = 0.0;
         uint32_t geometryIndex;
         uint32_t transformIndex;
         uint32_t materialIndex;
@@ -301,6 +304,7 @@ namespace Pale {
         uint32_t materialIndex{0}; // mesh only; point cloud = kInvalidMaterialIndex
         uint32_t transformIndex{0}; // index into transforms
         uint32_t blasRangeIndex; // index into bottomLevelRanges of mesh or pointcloud
+        uint32_t firstLight{0}, lightCount{0};
         char name[16];
     };
 
@@ -424,6 +428,7 @@ namespace Pale {
         float alphaGeom;
         float3 hitPositionW;
         float2 uv{0.0f, 0.0f};
+        bool emitterFrontFacing = false;
     };
 
     struct PointCloudLocalLayer {
@@ -440,7 +445,7 @@ namespace Pale {
 
     struct AdjointPrimarySlabCacheEntry {
         PointCloudLocalLayer layer;
-        // Deterministic point-light irradiance at each member's own hit point.
+        // Sampled area-light irradiance at each member's own hit point.
         // Lazily populated by the first reflecting sample, cleared by spp0.
         float3 incidentIrradiance[kMaxLocalSurfelHits];
         uint32_t lightingValid = 0u;
@@ -523,6 +528,7 @@ namespace Pale {
     };
 
     struct PointCloudSurfaceRecord {
+        bool emitterFrontFacing = false;
         uint32_t primitiveIndex = UINT32_MAX;
         float2 uv = float2{FLT_MAX, FLT_MAX};
         float alphaGeom = FLT_MAX;
@@ -685,6 +691,7 @@ namespace Pale {
         float3 emitterNormalW{0.0f};
         float emitterOpacityOverPdf = 0.0f;
         uint32_t emitterPrimitiveIndex = kInvalidIndex;
+        uint32_t emitterTransform = kInvalidIndex;
         uint32_t surfaceLightGeometryMask = 0u;
     };
 
@@ -839,7 +846,8 @@ namespace Pale {
     enum class IntegratorKind : uint32_t {
         lightTracing = 0x0001,
         lightTracingCylinderRay = 0x0002,
-        photonMapping = 0x0004
+        photonMapping = 0x0004,
+        pathTracing = 0x0008
     };
 
     enum class CameraGatherKernelKind : uint32_t {
@@ -873,6 +881,11 @@ namespace Pale {
         Random random{}; // should be more than maxBounces
         RayGenMode rayGenMode = RayGenMode::Emitter;
         uint32_t maxBounces = 6;
+        uint32_t pathBounces = 4;
+        uint32_t pathSamples = 8;
+        uint32_t pathLightSamples = 1;
+        uint32_t pathRouletteStart = 4;
+        uint32_t pathSampleOffset = 0;
         uint32_t numForwardPasses = 6;
         uint32_t maxAdjointBounces = 6;
         uint32_t adjointSamplesPerPixel = 6;
@@ -886,9 +899,10 @@ namespace Pale {
         uint32_t russianRouletteStart = 12; // Which bounce to start RR
         spectrum::Response emitterResponse = spectrum::relativeResponse();
         uint32_t numShadowRays = 8;
+        uint32_t emitterSamplePass = 0;
         uint32_t numGatherPasses = 1;
         CameraGatherKernelKind cameraGatherKernelKind = CameraGatherKernelKind::CameraGatherKernel2;
-        SurfelBrdfKind surfelBrdfKind = SurfelBrdfKind::Lambertian;
+        SurfelBrdfKind surfelBrdfKind = SurfelBrdfKind::Ggx;
         bool stableGgx = false;
         uint32_t numAdjointShadowRays = 8;
         bool renderDebugGradientImages = false;
@@ -905,6 +919,8 @@ namespace Pale {
         // Request dominant primitive IDs for diagnostic views.
         bool computeVisiblePrimitiveDiagnostics = false;
         bool normalFromDepthUseMeanDepth = false;
+        // Refine median depth and its world point within its physical surfel slab.
+        bool surfaceDepthUseSlabConsensus = false;
         // Absolute accumulated opacity required to select the surface depth.
         float medianDepthThreshold = 0.5f;
         // Also keep the last accepted hit when a transparent ray ends naturally.
@@ -927,7 +943,7 @@ namespace Pale {
         bool sharedHeightEnabled = false;
         int sharedHeightMemberA = -1; // -1 selects the first non-emissive surfel
         int sharedHeightMemberB = -1; // -1 selects the next non-emissive surfel
-        int sharedHeightShading = 0; // 0: unshadowed point lights, 1: albedo, 2: normals, 3: slab weights
+        int sharedHeightShading = 0; // 0: unshadowed area lights, 1: albedo, 2: normals, 3: slab weights
         bool sharedHeightTwoSlabs = false;
         int sharedHeightSlabStartA = 0;
         int sharedHeightSlabStartB = 4;

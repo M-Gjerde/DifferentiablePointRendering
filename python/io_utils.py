@@ -325,6 +325,7 @@ def save_gaussians_to_ply(
         densification_position_sample_counts: np.ndarray | None = None,
         densification_position_threshold: float | np.ndarray | None = None,
         *,
+        emitter_amplitudes: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> None:
@@ -340,6 +341,15 @@ def save_gaussians_to_ply(
 
     num_points = pos.shape[0]
     material_values = {}
+    if emitter_amplitudes is not None:
+        amplitudes = np.asarray(emitter_amplitudes, dtype=np.float32)
+        selected = power_values > 0
+        if amplitudes.shape != (np.count_nonzero(selected), 3) or not np.all(np.isfinite(amplitudes) & (amplitudes >= 0)):
+            raise ValueError("Expected three finite nonnegative spectral amplitudes per emitter")
+        emission = np.zeros((num_points, 3), dtype=np.float32)
+        emission[selected] = amplitudes
+        for k, name in enumerate(("emission_r", "emission_g", "emission_b")):
+            material_values[name] = emission[:, k]
     for name, tensor in (("roughness", roughness), ("metalness", metalness)):
         if tensor is not None:
             values = tensor.detach().cpu().numpy().reshape(-1)
@@ -559,13 +569,19 @@ def resolve_dataset_file(dataset_folder: Path, filename: str, description: str) 
     return file_path.resolve()
 
 
+def dataset_image_directory(dataset_folder: Path) -> Path:
+    images = Path(dataset_folder) / "images"
+    primary = images / "exposure_0ev"
+    return primary if primary.is_dir() else images
+
+
 def configure_paths_from_dataset_folder(config) -> None:
     dataset_folder = resolve_existing_path(Path(config.dataset_path), "dataset folder")
 
     if not dataset_folder.is_dir():
         raise RuntimeError(f"--dataset-path must point to a dataset folder: {dataset_folder}")
 
-    images_folder = dataset_folder / "images"
+    images_folder = dataset_image_directory(dataset_folder)
     if not images_folder.is_dir():
         raise RuntimeError(f"Dataset folder is missing images folder: {images_folder}")
 

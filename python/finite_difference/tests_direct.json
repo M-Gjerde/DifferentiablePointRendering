@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "description": "Progressive deterministic direct point-light adjoint finite-difference suite.",
+  "description": "Progressive deterministic direct area-light adjoint finite-difference suite.",
   "defaults": {
     "scene": "fd_direct",
     "camera": "camera",

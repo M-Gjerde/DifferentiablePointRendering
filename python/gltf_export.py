@@ -1,4 +1,4 @@
-"""Export reconstructed reflectance and point lights as a self-contained glTF 2.0 GLB.
+"""Export reconstructed reflectance and beta-surfel area lights as a self-contained glTF 2.0 GLB.
 
 The textures sample optimized surfel material parameters at UV texel positions.
 Transferring a surfel field to a triangle surface is an approximation;
@@ -21,9 +21,6 @@ from scipy.spatial import cKDTree
 from tqdm import tqdm
 
 
-# Blender's standard glTF importer uses this RGB rendering convention. This is
-# not a spectral watts-to-lumens conversion for arbitrary real-world emitters.
-BLENDER_WATTS_TO_LUMENS = 683.0
 Z_UP_TO_Y_UP = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float32)
 # Match the native surfel defaults and roughness floor in OptimizationConstraints.h.
 SURFEL_MATERIAL_DEFAULTS = {"roughness": 0.5, "metalness": 0.0}
@@ -113,6 +110,12 @@ def validate_parameters(parameters: dict) -> dict[str, np.ndarray]:
         raise ValueError("Reconstructed albedos must be linear RGB in [0, 1]")
     if np.any((result["opacity"] < 0) | (result["opacity"] > 1)):
         raise ValueError("Surfel opacity must be in [0, 1]")
+    if "emission" in parameters:
+        emission = np.asarray(parameters["emission"], dtype=float)
+        if emission.shape != (count, 3) or not np.all(np.isfinite(emission) & (emission >= 0)):
+            raise ValueError("Expected three nonnegative spectral amplitudes per surfel")
+        result["emission"] = emission
+        result["power"] = np.where(np.any(emission > 0, axis=1), 1., result["power"])
     for name in SURFEL_MATERIAL_DEFAULTS:
         if name in parameters:
             value = np.asarray(parameters[name], dtype=np.float64).reshape(-1)
@@ -156,9 +159,16 @@ def load_surfel_parameters(points_path: Path) -> dict[str, np.ndarray]:
     mapping = {"position": ["x", "y", "z"], "rotation": ["rot_w", "rot_x", "rot_y", "rot_z"],
                "scale": ["su", "sv"], "albedo": ["albedo_r", "albedo_g", "albedo_b"],
                "opacity": ["opacity"], "beta": ["beta"], "power": ["power"]}
+    emission_names = ["emission_r", "emission_g", "emission_b"]
+    if any(field in properties for field in emission_names):
+        mapping["emission"] = emission_names
+        if "power" not in properties:
+            del mapping["power"]
     mapping.update({name: [name] for name in SURFEL_MATERIAL_DEFAULTS if name in properties})
     result = {name: values[:, [properties.index(field) for field in fields]]
               for name, fields in mapping.items()}
+    if "power" not in result:
+        result["power"] = np.any(result["emission"] > 0, axis=1).astype(float)
     return validate_parameters(result)
 
 
@@ -447,15 +457,79 @@ class GlbBuilder:
             stream.write(binary)
 
 
+def append_beta_emitter(builder, p, index, meters_per_unit, response):
+    """Tessellate the ellipse and interpolate beta coverage with vertex alpha."""
+    from scipy.spatial.transform import Rotation
+
+    radii = p["scale"][index].copy()
+    center = p["position"][index]
+    quat = p["rotation"][index].copy()
+    opacity = float(p["opacity"][index])
+    exponent = 4 * math.exp(float(p["beta"][index]))
+    if "emission" in p:
+        amplitudes = p["emission"][index]
+    else:
+        if np.any(radii <= 0):
+            receivers = p["position"][p["power"] == 0]
+            target = (receivers.min(0) + receivers.max(0))/2 if receivers.size else np.zeros(3)
+            direction = target - center
+            distance = np.linalg.norm(direction)
+            radii[:] = .01 * (distance or 1.)
+            opacity = 1.
+            if np.linalg.norm(quat) < 1e-10 and distance > 0:
+                n = direction / distance
+                quat = np.array([1+n[2], -n[1], n[0], 0]) if n[2] > -.999999 else np.array([0,1,0,0])
+        amplitudes = p["albedo"][index] * p["power"][index] * (1+exponent) / (math.pi**2 * radii.prod())
+    if np.any(radii <= 0):
+        raise ValueError(f"Emitter {index} needs positive radii")
+
+    rotation = Rotation.from_quat(quat[[1,2,3,0]]) if np.linalg.norm(quat) > 1e-10 else Rotation.identity()
+    # Contours concentrate vertices in narrow lobes. Include the support boundary.
+    rings = 20
+    segments = 48
+    r = np.linspace(0, 1, rings+1)
+    if exponent >= 1:
+        r[1:-1] = np.sqrt(-np.expm1(np.log1p(-r[1:-1]) / exponent))
+    angles = 2*np.pi*np.arange(segments)/segments
+    circle = np.column_stack((radii[0]*np.cos(angles), radii[1]*np.sin(angles), np.zeros(segments)))
+    vertices = np.vstack((np.zeros((1,3)), (r[1:,None,None]*circle).reshape(-1,3)))
+    positions = (rotation.apply(vertices) + center) @ Z_UP_TO_Y_UP.T * meters_per_unit
+    colors = np.ones((len(vertices), 4))
+    colors[:, 3] = opacity * np.r_[1, np.repeat((1-r[1:]**2)**exponent, segments)]
+    triangles = []
+    for j in range(segments):
+        a, b = 1+j, 1+(j+1)%segments
+        triangles.append((0, a, b))
+        for ring in range(1, rings):
+            triangles.extend(((a,a+segments,b+segments), (a,b+segments,b)))
+            a, b = a+segments, b+segments
+
+    rgb = response @ amplitudes
+    strength = max(1., float(rgb.max()))
+    name = f"Beta emitter {index}"
+    doc = builder.document
+    material = len(doc["materials"])
+    doc["materials"].append({"name": name, "alphaMode": "BLEND", "doubleSided": False,
+        "pbrMetallicRoughness": {"baseColorFactor": [0,0,0,1], "metallicFactor": 0, "roughnessFactor": 1},
+        "emissiveFactor": (rgb/strength).tolist(),
+        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": strength}}})
+    mesh = len(doc["meshes"])
+    doc["meshes"].append({"name": name, "primitives": [{
+        "attributes": {"POSITION": builder.accessor(positions, "VEC3"), "COLOR_0": builder.accessor(colors, "VEC4")},
+        "indices": builder.accessor(np.asarray(triangles).ravel(), "SCALAR", indices=True), "material": material}]})
+    builder.node({"name": name, "mesh": mesh, "extras": {"pale_surfel_index": int(index),
+        "emission_amplitudes": amplitudes.tolist(), "opacity": opacity, "beta": float(p["beta"][index])}})
+
+
 def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
-                              *, surfel_bsdf: str = "lambertian", cameras=(), texture_size: int = 2048,
+                              *, surfel_bsdf: str = "ggx", cameras=(), texture_size: int = 2048,
                               meters_per_unit: float = 1.0,
                               uv_partitions: int = 0, uv_threads: int = 0,
-                              include_lights: bool = True) -> Path:
+                              include_lights: bool = True, emitter_response_matrix=None) -> Path:
     """Export a textured Lambertian or metallic-roughness material and optional scene nodes.
 
     Input coordinates use PALE's Z-up convention. Cameras use OpenCV extrinsics.
-    Power is total RGB radiant flux; light conversion matches Blender's SPEC mode.
+    Emitter meshes carry linear RGB radiance and the original spectral amplitudes.
     """
     import io
 
@@ -518,24 +592,17 @@ def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
         {"attributes": attributes, "indices": indices, "material": 0, "mode": 4}]}]
     builder.node({"name": "Reconstruction", "mesh": 0})
 
-    lights = []
-    if include_lights:
-        for index in np.flatnonzero(parameters["power"] > 0):
-            light_id = len(lights)
-            power = float(parameters["power"][index])
-            lights.append({"name": f"Point light {index}", "type": "point",
-                           "color": parameters["albedo"][index].tolist(),
-                           # Geometry rescaling needs square-scaled power to preserve
-                           # irradiance at the reconstructed surface.
-                           "intensity": power * meters_per_unit**2 * BLENDER_WATTS_TO_LUMENS / (4 * math.pi),
-                           "extras": {"pale_power": power, "pale_surfel_index": int(index)}})
-            position = Z_UP_TO_Y_UP @ parameters["position"][index] * meters_per_unit
-            builder.node({"name": lights[-1]["name"], "translation": position.tolist(),
-                          "extensions": {"KHR_lights_punctual": {"light": light_id}}})
-    if lights:
-        doc["extensions"] = {"KHR_lights_punctual": {"lights": lights}}
-        doc.setdefault("extensionsUsed", []).append("KHR_lights_punctual")
-        doc.setdefault("extensionsRequired", []).append("KHR_lights_punctual")
+    lights = np.flatnonzero(parameters["power"] > 0) if include_lights else []
+    if len(lights):
+        if emitter_response_matrix is None:
+            from pale import default_emitter_response
+            emitter_response_matrix = default_emitter_response()
+        response = np.asarray(emitter_response_matrix, dtype=float)
+        if response.shape != (3,3) or not np.all(np.isfinite(response) & (response >= 0)):
+            raise ValueError("Invalid emitter response matrix")
+        for index in lights:
+            append_beta_emitter(builder, parameters, index, meters_per_unit, response)
+        doc.setdefault("extensionsUsed", []).append("KHR_materials_emissive_strength")
 
     omitted_cameras = []
     for camera in cameras:
@@ -560,9 +627,8 @@ def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
                        "fx": camera.fx, "fy": camera.fy, "cx": camera.cx, "cy": camera.cy}})
         builder.node({"name": camera.name, "camera": camera_id,
                       "matrix": transform.flatten(order="F").tolist()})
-    diagnostics.update(export_lights=include_lights, point_lights=len(lights), cameras=len(doc.get("cameras", [])),
-                       omitted_cameras=omitted_cameras, meters_per_unit=meters_per_unit,
-                       watts_to_lumens=BLENDER_WATTS_TO_LUMENS)
+    diagnostics.update(export_lights=include_lights, area_lights=len(lights), cameras=len(doc.get("cameras", [])),
+                       omitted_cameras=omitted_cameras, meters_per_unit=meters_per_unit)
     doc["asset"]["extras"] = diagnostics
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_suffix(".glb.tmp")
@@ -573,6 +639,6 @@ def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
         temporary.unlink(missing_ok=True)
     for suffix, data in pngs.items():
         output_path.with_name(f"{output_path.stem}_{suffix}.png").write_bytes(data)
-    print(f"Scene saved at {output_path} ({len(lights)} point lights, "
+    print(f"Scene saved at {output_path} ({len(lights)} area lights, "
           f"{len(doc.get('cameras', []))} cameras)", flush=True)
     return output_path

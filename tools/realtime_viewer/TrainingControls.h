@@ -14,6 +14,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <iterator>
+#include <sstream>
 #include <string_view>
 
 namespace viewer {
@@ -79,12 +80,12 @@ namespace viewer {
         file.seekg(size > static_cast<std::streamoff>(limit) ? size - static_cast<std::streamoff>(limit) : std::streampos(0));
         return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     }
-    inline constexpr std::array<const char*, 10> trainingParameterNames{
+    inline constexpr std::array<const char*, 11> trainingParameterNames{
         "learning_rate_position", "learning_rate_rotation", "learning_rate_scale", "learning_rate_albedo",
-        "learning_rate_opacity", "learning_rate_beta", "alpha_loss_weight", "depth_distort_weight",
+        "learning_rate_opacity", "learning_rate_beta", "learning_rate_emission", "alpha_loss_weight", "depth_distort_weight",
         "normal_consistency_weight", "intra_slab_depth_weight"};
-    inline constexpr std::array<const char*, 10> trainingParameterLabels{
-        "Position LR", "Rotation LR", "Scale LR", "Albedo LR", "Opacity LR", "Beta LR",
+    inline constexpr std::array<const char*, 11> trainingParameterLabels{
+        "Position LR", "Rotation LR", "Scale LR", "Albedo LR", "Opacity LR", "Beta LR", "Emission LR",
         "Alpha weight", "Depth distortion weight", "Normal consistency weight", "Slab weight"};
     enum class TrainingView { Live, Frozen, Saved, History, Snapshot, Initializer, SceneFiles };
     enum class TrainingLaunch { Primary, New };
@@ -255,7 +256,7 @@ namespace viewer {
         }
 
         static void drawRecordedSettings(const YAML::Node& config, const char* title) {
-            if (!config.IsMap() || !ImGui::TreeNode(title)) return;
+            if (!config.IsMap() || !ui::section(title)) return;
             const std::array fields{
                 std::pair{"Interval", "densification_interval"},
                 std::pair{"Start iteration", "densify_after"},
@@ -276,11 +277,10 @@ namespace viewer {
                 }
                 ImGui::EndTable();
             }
-            ImGui::TreePop();
         }
 
         bool draw(const YAML::Node& runConfig = {}, const char* recordedTitle = "Current run values") {
-            if (!ImGui::TreeNodeEx("Densification", ImGuiTreeNodeFlags_Framed)) return false;
+            if (!ui::section("Densification")) return false;
             bool selectionChanged = false;
             ImGui::TextUnformatted("Profile for new runs");
             const auto index = static_cast<std::size_t>(preset);
@@ -335,7 +335,6 @@ namespace viewer {
                 if (const auto* error = validationError(settings)) ImGui::TextWrapped("%s", error);
             }
             drawRecordedSettings(runConfig, recordedTitle);
-            ImGui::TreePop();
             return rememberCurrentProfile() || selectionChanged;
         }
     };
@@ -744,6 +743,10 @@ namespace viewer {
             ParameterValues next;
             for (std::size_t i = 0; i < next.size(); ++i) {
                 const auto value = values[trainingParameterNames[i]];
+                if (!value && std::string_view(trainingParameterNames[i]) == "learning_rate_emission") {
+                    next[i] = 0.0;
+                    continue;
+                }
                 if (!value || !value.IsScalar()) return;
                 const auto parsed = trainingParameterValue(value.Scalar().c_str());
                 if (!parsed) return;
@@ -880,7 +883,8 @@ namespace viewer {
                 if (!*text) continue;
                 if (!trainingParameterValue(text))
                     throw std::runtime_error(std::string(trainingParameterLabels[i]) + " must be finite and non-negative");
-                std::string flag = i < 6 ? std::string("--lr-") + std::array<const char*,6>{"pos","rot","scale","albedo","opacity","beta"}[i]
+                constexpr std::array lrFlags{"pos","rot","scale","albedo","opacity","beta","emission"};
+                std::string flag = i < lrFlags.size() ? std::string("--lr-") + lrFlags[i]
                     : std::string("--") + trainingParameterNames[i];
                 std::replace(flag.begin(), flag.end(), '_', '-');
                 args.insert(args.end(), {flag, text});
@@ -898,6 +902,18 @@ namespace viewer {
                 if (!saved.IsMap()) throw std::runtime_error("Invalid snapshot workspace");
                 std::filesystem::copy_file(saved["pointcloud"].as<std::string>(), seed / "points.ply");
                 saved["pointcloud"] = (seed / "points.ply").string();
+                const std::filesystem::path sourceScene = saved["source_scene"].as<std::string>();
+                if (sourceScene.parent_path() == workspace.parent_path()) {
+                    std::filesystem::copy_file(sourceScene, seed / "scene.xml");
+                    saved["source_scene"] = (seed / "scene.xml").string();
+                }
+                if (saved["surfel_bsdf"])
+                    args.insert(args.end(), {"--surfel-bsdf", saved["surfel_bsdf"].as<std::string>()});
+                if (saved["emitter_response_matrix"]) {
+                    std::ostringstream response;
+                    writeJsonValue(response, saved["emitter_response_matrix"]);
+                    args.insert(args.end(), {"--emitter-response-matrix", response.str()});
+                }
                 writeJsonAtomic(seed / "workspace.json", saved);
                 args.insert(args.end(), {"--viewer-workspace", (seed / "workspace.json").string()});
             }
@@ -959,11 +975,10 @@ namespace viewer {
         }
 
         void drawHyperparameters() {
-            if (!ImGui::TreeNodeEx("Hyperparameters", ImGuiTreeNodeFlags_Framed)) return;
+            if (!ui::section("Hyperparameters")) return;
             const bool running = process.active();
             if (running && !appliedParameters) {
                 ImGui::TextWrapped("Waiting for the optimizer to report its values.");
-                ImGui::TreePop();
                 return;
             }
             ImGui::TextUnformatted(running ? "Current run" : "New reconstruction");
@@ -1006,14 +1021,11 @@ namespace viewer {
                     ImGui::TextWrapped("%s", error.Scalar().c_str());
             }
             ImGui::TextWrapped("Learning rates are bases for scaling and decay.");
-            ImGui::TreePop();
         }
         // Returns true when the user requests a launch; ownership changes live in main.cpp.
         bool drawSetup(bool hasWorkspace, bool previewBusy=false) {
             bool start = false;
-            ImGui::TextColored(ui::accent,"JOINT PBdR");
-            ImGui::TextDisabled("Geometry  /  Materials  /  Emitters");
-            ImGui::Spacing(); ImGui::SeparatorText("Dataset");
+            if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
             const auto selected=std::find_if(datasets.begin(),datasets.end(),[&](const auto& entry){return entry.directory==std::filesystem::path(dataset.data());});
             const std::string label=selected==datasets.end() ? (dataset[0] ? std::filesystem::path(dataset.data()).filename().string() : "Choose dataset") : selected->label;
             const float datasetButtonWidth=28.f;
@@ -1046,13 +1058,15 @@ namespace viewer {
             if(ImGui::IsItemHovered())ImGui::SetTooltip("Inspect the selected dataset's starting point cloud without starting reconstruction.");
             if(groundTruth[0])ImGui::Checkbox("Evaluate with dataset ground truth",&evaluateGroundTruth);
             else ImGui::TextDisabled("Ground truth optional · not included");
-            ImGui::Spacing(); ImGui::SeparatorText("Reconstruction");
+            }
+            if (ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("Override run settings from config.py",&overrideRunSettings);
             if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
             else ImGui::TextWrapped("Iterations, sampling and checkpoint cadence use config.py.");
             if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
-            else useWorkingSnapshot = false;
-            if (ImGui::TreeNode("Python environment")) {
+            }
+            if (!hasWorkspace) useWorkingSnapshot = false;
+            if (ui::section("Python environment")) {
                 ImGui::SetNextItemWidth(-1);
                 ui::pathInput("Python executable",python);
                 ui::pathInput("Working directory",workingDirectory);
@@ -1061,9 +1075,8 @@ namespace viewer {
                     set(python,detectedPython); set(moduleDirectory,detectedModuleDirectory);
                 }
                 ImGui::TextWrapped("Leave module directory empty to inherit PYTHONPATH. Select the same Python environment used by your training script.");
-                ImGui::TreePop();
             }
-            if(ImGui::TreeNode("Run options")) {
+            if(ui::section("Run options")) {
                 if(overrideRunSettings) {ImGui::InputInt("Snapshot every", &snapshotInterval);ImGui::InputInt("Adjoint samples", &samples);}
                 ImGui::DragFloat("Live interval (s)", &liveInterval, .1f, .1f, 60.f, "%.1f");
                 ui::pathInput("Output root",output);
@@ -1071,7 +1084,6 @@ namespace viewer {
                 if(ImGui::Button("Rescan library"))refreshDatasets();
                 ImGui::SameLine();if(ImGui::Button("Open library folder"))openDatasetLibrary();
                 ui::pathInput("GT override",groundTruth);
-                ImGui::TreePop();
             }
             drawHyperparameters();
             const char* recordedTitle = openedReconstruction ? "Saved run values" :

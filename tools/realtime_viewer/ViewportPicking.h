@@ -12,7 +12,7 @@ namespace viewer {
     // current camera (a resized or newly selected camera may still be rendering).
     [[nodiscard]] inline std::optional<glm::vec2> projectViewportPoint(
         const Pale::CameraGPU& camera, glm::vec3 worldPoint,
-        glm::vec2 imageMin, glm::vec2 imageSize) {
+        glm::vec2 imageMin, glm::vec2 imageSize, bool clipToImage = true) {
         if (camera.width == 0u || camera.height == 0u ||
             !(imageSize.x > 0.0f && imageSize.y > 0.0f)) return std::nullopt;
         const auto point = camera.view * Pale::float4{worldPoint.x, worldPoint.y, worldPoint.z, 1.0f};
@@ -32,7 +32,8 @@ namespace viewer {
             uv = {(cx + fx * point.x() / -point.z()) / camera.width,
                   (cy - fy * point.y() / -point.z()) / camera.height};
         }
-        if (!(uv.x >= 0 && uv.x < 1 && uv.y >= 0 && uv.y < 1)) return std::nullopt;
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y) ||
+            (clipToImage && !(uv.x >= 0 && uv.x < 1 && uv.y >= 0 && uv.y < 1))) return std::nullopt;
         return imageMin + uv * imageSize;
     }
 

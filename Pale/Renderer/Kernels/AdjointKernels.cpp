@@ -8,6 +8,7 @@
 #include "Core/ScopedTimer.h"
 #include "IntersectionKernels.h"
 #include "CameraCoverage.h"
+#include "SelectedLayerDepth.h"
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "spdlog/fmt/bundled/base.h"
 #include <atomic>
@@ -134,14 +135,11 @@ namespace Pale {
                     reconstructedState.orientedNormal,
                     surfel.alpha_r * surfel.albedo, settings, rng128) * alpha;
         */
-        const float3 directRadiance = estimateDirectPointSampledPointLights(
-                                          scene, settings, reconstructedState.position,
+        const float3 directRadiance = estimateDirectAreaLights(
+                                          scene, settings, surfaceRecord.pathId, reconstructedState.position,
                                           reconstructedState.orientedNormal, surfel.alpha_r * surfel.albedo) * alpha;
-        float3 emittedRadiance{0.0f};
-        if (reconstructedState.areaWorld > 1.0e-12f && sycl::isfinite(reconstructedState.areaWorld)) {
-            emittedRadiance = surfel.albedo * (surfel.flux / (M_PIf * reconstructedState.areaWorld)) * alpha;
-        }
-        if (surfel.flux > 0.0f && surfaceRecord.sideSign < 0) { emittedRadiance = float3{0.0f, 0.0f, 0.0f}; }
+        const auto emittedRadiance = surfaceRecord.emitterFrontFacing ?
+            projectEmission(settings.emitterResponse, surfel.emission) * alpha : float3{0.0f};
         return emittedRadiance + directRadiance + indirectRadiance;
     }
 
@@ -161,8 +159,8 @@ namespace Pale {
                 reconstructedState.orientedNormal,
                 surfel.alpha_r * surfel.albedo, settings, rng128) * alpha;
         */
-        const float3 directRadiance = estimateDirectPointSampledPointLights(
-                                          scene, settings, reconstructedState.position,
+        const float3 directRadiance = estimateDirectAreaLights(
+                                          scene, settings, surfaceRecord.pathId, reconstructedState.position,
                                           reconstructedState.orientedNormal, surfel.alpha_r * surfel.albedo) * alpha;
         return directRadiance + indirectRadiance;
     }
@@ -182,8 +180,8 @@ namespace Pale {
                 reconstructedState.orientedNormal,
                 surfel.alpha_r * surfel.albedo, settings, rng128);
         */
-        const float3 directRadiance = estimateDirectPointSampledPointLights(
-            scene, settings, reconstructedState.position, reconstructedState.orientedNormal,
+        const float3 directRadiance = estimateDirectAreaLights(
+            scene, settings, surfaceRecord.pathId, reconstructedState.position, reconstructedState.orientedNormal,
             surfel.alpha_r * surfel.albedo);
         return directRadiance + indirectRadiance;
     }
@@ -446,53 +444,49 @@ namespace Pale {
                     reconstructSharedSlabDirectLightVertex(eventRecord, scene, pointCount);
             if (sharedVertex.valid != 0u) {
                 for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
-                    const GPULightRecord &light = scene.lights[lightIndex];
-                    if (light.lightType != LightType::Surfel ||
-                        light.primitiveIndex == kInvalidIndex ||
-                        light.primitiveIndex >= scene.pointCount) {
-                        continue;
-                    }
+                    for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
+                        const auto sample = sampleDirectEmitter(scene, settings, eventRecord.xSurface[0].pathId, lightIndex, j);
+                        if (!sample.valid) continue;
+                        const float3 toLight = sample.positionW - sharedVertex.positionW;
+                        const float distanceSquared = dot(toLight, toLight);
+                        if (distanceSquared <= 1.0e-12f) {
+                            continue;
+                        }
+                        const float3 lightDirection = toLight / sycl::sqrt(distanceSquared);
+                        const float shadowTransmission = traceShadowTransmissionToPoint(
+                            scene,
+                            settings,
+                            sharedVertex.positionW,
+                            sharedVertex.anchorNormalW,
+                            sample.positionW, sharedVertex.directLightEpsilon, nullptr, 0, nullptr, 1,
+                            sample.surface.primitiveIndex, scene.lights[lightIndex].transformIndex);
+                        if (shadowTransmission <= 0.0f) {
+                            continue;
+                        }
 
-                    const Point &lightSurfel = scene.points[light.primitiveIndex];
-                    const float3 toLight = lightSurfel.position - sharedVertex.positionW;
-                    const float distanceSquared = dot(toLight, toLight);
-                    if (distanceSquared <= 1.0e-12f) {
-                        continue;
-                    }
-                    const float3 lightDirection = toLight / sycl::sqrt(distanceSquared);
-                    const float shadowTransmission = traceShadowTransmissionToPoint(
-                        scene,
-                        settings,
-                        sharedVertex.positionW,
-                        sharedVertex.anchorNormalW,
-                        lightSurfel.position,
-                        sharedVertex.directLightEpsilon);
-                    if (shadowTransmission <= 0.0f) {
-                        continue;
-                    }
-
-                    const float3 radiantIntensity =
-                            light.flux * light.color * (1.0f / (4.0f * M_PIf));
-                    const float3 sharedIncident =
-                            radiantIntensity * shadowTransmission * (1.0f / distanceSquared);
-                    for (uint32_t i = 0u; i < slabCount; ++i) {
-                        const float surfaceCosine =
-                                sycl::fmax(0.0f, dot(orientedNormals[i], lightDirection));
-                        const uint32_t primitiveIndex = eventRecord.xSurface[i].primitiveIndex;
-                        if (surfaceCosine <= 0.0f || primitiveIndex >= pointCount) continue;
-                        const float3 incident = sharedIncident * surfaceCosine;
-                        if (ggx) {
-                            SurfelBrdfMaterialDerivatives material;
-                            const auto &surface = eventRecord.xSurface[i];
-                            const float3 brdf = evaluateSurfelBrdf(
-                                settings.stableGgx, settings.surfelBrdfKind, scene.points[primitiveIndex], orientedNormals[i],
-                                lightDirection, -surface.incomingDirection, &material);
-                            directRadianceOut[i] += incident * brdf;
-                            materialOut[i].baseColor += incident * material.baseColor;
-                            materialOut[i].roughness += incident * material.roughness;
-                            materialOut[i].metalness += incident * material.metalness;
-                        } else {
-                            materialOut[i].baseColor += incident;
+                        const float3 radiantIntensity =
+                                sample.radianceOverPdf * (sycl::fmax(0.f,dot(sample.normalW,-lightDirection)) / settings.numShadowRays);
+                        const float3 sharedIncident =
+                                radiantIntensity * shadowTransmission * (1.0f / distanceSquared);
+                        for (uint32_t i = 0u; i < slabCount; ++i) {
+                            const float surfaceCosine =
+                                    sycl::fmax(0.0f, dot(orientedNormals[i], lightDirection));
+                            const uint32_t primitiveIndex = eventRecord.xSurface[i].primitiveIndex;
+                            if (surfaceCosine <= 0.0f || primitiveIndex >= pointCount) continue;
+                            const float3 incident = sharedIncident * surfaceCosine;
+                            if (ggx) {
+                                SurfelBrdfMaterialDerivatives material;
+                                const auto &surface = eventRecord.xSurface[i];
+                                const float3 brdf = evaluateSurfelBrdf(
+                                    settings.stableGgx, settings.surfelBrdfKind, scene.points[primitiveIndex], orientedNormals[i],
+                                    lightDirection, -surface.incomingDirection, &material);
+                                directRadianceOut[i] += incident * brdf;
+                                materialOut[i].baseColor += incident * material.baseColor;
+                                materialOut[i].roughness += incident * material.roughness;
+                                materialOut[i].metalness += incident * material.metalness;
+                            } else {
+                                materialOut[i].baseColor += incident;
+                            }
                         }
                     }
                 }
@@ -507,19 +501,18 @@ namespace Pale {
                 const ReconstructedSurfelState state =
                         reconstructSurfelState(scene.points[primitiveIndex], surface);
                 if (ggx) {
-                    directRadianceOut[i] = estimateDirectSurfelPointLights(
-                        scene, settings, state.position, state.orientedNormal, scene.points[primitiveIndex],
+                    directRadianceOut[i] = estimateDirectSurfelAreaLights(
+                        scene, settings, surface.pathId, state.position, state.orientedNormal, scene.points[primitiveIndex],
                         -surface.incomingDirection, eventRecord.directLightEps[i],
                         nullptr, 0u, nullptr, 1.0f, &materialOut[i]);
                 } else {
-                    materialOut[i].baseColor = computeIncidentRadianceFromPointLights(
-                        scene, settings, state.position, state.orientedNormal, eventRecord.directLightEps[i]);
+                    materialOut[i].baseColor = estimateDirectAreaLights(
+                        scene, settings, surface.pathId, state.position, state.orientedNormal, float3{M_PIf}, eventRecord.directLightEps[i]);
                 }
             }
         }
 
-        if (ggx) return;
-        if (primaryCache != nullptr && primaryCache->lightingValid == 0u) {
+        if (!ggx && primaryCache != nullptr && primaryCache->lightingValid == 0u) {
             for (uint32_t i = 0u; i < slabCount; ++i) {
                 primaryCache->incidentIrradiance[i] = materialOut[i].baseColor;
             }
@@ -531,22 +524,25 @@ namespace Pale {
                 continue;
             }
             const Point &surfel = scene.points[primitiveIndex];
-            directRadianceOut[i] =
-                    materialOut[i].baseColor * (surfel.alpha_r * surfel.albedo * M_1_PIf);
-            materialOut[i].baseColor *= surfel.alpha_r * M_1_PIf;
+            if (!ggx) {
+                directRadianceOut[i] = materialOut[i].baseColor * (surfel.alpha_r * surfel.albedo * M_1_PIf);
+                materialOut[i].baseColor *= surfel.alpha_r * M_1_PIf;
+            }
+            if (eventRecord.xSurface[i].emitterFrontFacing)
+                directRadianceOut[i] += projectEmission(settings.emitterResponse, surfel.emission);
         }
     }
 
-    static inline bool adjointPointLightEventsEnabled(const PathTracerSettings &settings) {
+    static inline bool adjointAreaLightEventsEnabled(const PathTracerSettings &settings) {
         return settings.enableAdjointDirectLight &&
-               (!settings.rendererDebugShareLocalLayerDirectLighting || settings.numAdjointPathShadowRays > 0u);
+               settings.numAdjointPathShadowRays > 0u && settings.numShadowRays > 0u;
     }
 
     template<typename SettingsType, typename SceneType, typename IntermediatesType>
-    static inline void appendAdjointMeasurementDirectPointLightSlabEvents(
+    static inline void appendAdjointMeasurementAreaLightEvents(
         const SettingsType &settings, const SceneType &scene, const IntermediatesType &intermediates,
         const MeasurementGradientEvent &slabEvent, const RayState &currentRayState, float qReflect) {
-        if (!adjointPointLightEventsEnabled(settings) || slabEvent.surfelSlabCount == 0u) { return; }
+        if (!adjointAreaLightEventsEnabled(settings) || slabEvent.surfelSlabCount == 0u) { return; }
         SharedSlabDirectLightVertex sharedVertex{};
         if (settings.rendererDebugShareLocalLayerDirectLighting) {
             sharedVertex = reconstructSharedSlabDirectLightVertex(
@@ -558,72 +554,74 @@ namespace Pale {
             }
         }
         for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
-            const GPULightRecord &light = scene.lights[lightIndex];
-            if (light.lightType != LightType::Surfel || light.primitiveIndex == kInvalidIndex) { continue; }
-            const Point &lightCarrier = scene.points[light.primitiveIndex];
-            const float3 lightPositionW = lightCarrier.position;
-
-            uint32_t surfaceLightGeometryMask = 0u;
-            float3 sharedLightDirection{0.0f};
-            bool validSharedLightDirection = false;
-            if (settings.rendererDebugShareLocalLayerDirectLighting) {
-                const float3 toLight = lightPositionW - sharedVertex.positionW;
-                const float distanceSquared = dot(toLight, toLight);
-                if (distanceSquared > 1.0e-12f) {
-                    sharedLightDirection = toLight / sycl::sqrt(distanceSquared);
-                    validSharedLightDirection = true;
+            for (uint32_t j = 0; j < settings.numAdjointPathShadowRays; ++j) {
+                const auto sample = sampleDirectEmitter(scene, settings, currentRayState.pathId, lightIndex, j);
+                if (!sample.valid) continue;
+                const auto lightPositionW = sample.positionW;
+                uint32_t surfaceLightGeometryMask = 0u;
+                float3 sharedLightDirection{0.0f};
+                bool validSharedLightDirection = false;
+                if (settings.rendererDebugShareLocalLayerDirectLighting) {
+                    const float3 toLight = lightPositionW - sharedVertex.positionW;
+                    const float distanceSquared = dot(toLight, toLight);
+                    if (distanceSquared > 1.0e-12f) {
+                        sharedLightDirection = toLight / sycl::sqrt(distanceSquared);
+                        validSharedLightDirection = dot(sample.normalW, -sharedLightDirection) > 0;
+                    }
                 }
-            }
-            for (uint32_t i = 0u; i < slabEvent.surfelSlabCount; ++i) {
-                const PointCloudSurfaceRecord &surface = slabEvent.xSurface[i];
-                const uint32_t primitiveIndex = surface.primitiveIndex;
-                if (primitiveIndex == kInvalidIndex || primitiveIndex >= scene.pointCount) {
+                for (uint32_t i = 0u; i < slabEvent.surfelSlabCount; ++i) {
+                    const PointCloudSurfaceRecord &surface = slabEvent.xSurface[i];
+                    const uint32_t primitiveIndex = surface.primitiveIndex;
+                    if (primitiveIndex == kInvalidIndex || primitiveIndex >= scene.pointCount) {
+                        continue;
+                    }
+
+                    const Point &surfel = scene.points[primitiveIndex];
+                    const ReconstructedSurfelState state = reconstructSurfelState(surfel, surface);
+                    if (settings.rendererDebugShareLocalLayerDirectLighting) {
+                        if (validSharedLightDirection &&
+                            dot(state.orientedNormal, sharedLightDirection) > 0.0f) {
+                            surfaceLightGeometryMask |= 1u << i;
+                        }
+                    } else {
+                        AreaLightGeometry geometry{};
+                        if (computeAreaLightGeometry(state.position, state.orientedNormal, lightPositionW, sample.normalW, geometry)) {
+                            surfaceLightGeometryMask |= 1u << i;
+                        }
+                    }
+                }
+
+                if (surfaceLightGeometryMask == 0u) {
                     continue;
                 }
 
-                const Point &surfel = scene.points[primitiveIndex];
-                const ReconstructedSurfelState state = reconstructSurfelState(surfel, surface);
-                if (settings.rendererDebugShareLocalLayerDirectLighting) {
-                    if (validSharedLightDirection &&
-                        dot(state.orientedNormal, sharedLightDirection) > 0.0f) {
-                        surfaceLightGeometryMask |= 1u << i;
-                    }
-                } else {
-                    PointLightGeometry pointLightGeometry{};
-                    if (computePointLightGeometry(state.position, state.orientedNormal, lightPositionW,
-                                                  pointLightGeometry)) {
-                        surfaceLightGeometryMask |= 1u << i;
-                    }
+                // -------------------------------------------------------------
+                // An XY event is only needed if at least one constituent of the
+                // target slab has an opacity-bearing surfel on its shadow segment.
+                // -------------------------------------------------------------
+                MeasurementGradientEventXY event{};
+                event.sampleMultiplicity = slabEvent.sampleMultiplicity;
+                event.surfelSlabCount = slabEvent.surfelSlabCount;
+                for (uint32_t i = 0u; i < slabEvent.surfelSlabCount; ++i) {
+                    event.xSurface[i] = slabEvent.xSurface[i];
+                    event.layerWeights[i] = slabEvent.layerWeights[i];
+                    event.directLightEps[i] = slabEvent.directLightEps[i];
                 }
+                event.sharedDirectLightPositionW = slabEvent.sharedDirectLightPositionW;
+                event.sharedDirectLightAnchorNormalW = slabEvent.sharedDirectLightAnchorNormalW;
+                event.sharedDirectLightEps = slabEvent.sharedDirectLightEps;
+                event.sharedDirectLightVertexValid = slabEvent.sharedDirectLightVertexValid;
+                event.xPathThroughput = currentRayState.transmission * currentRayState.pathThroughput / qReflect;
+                event.emitterPositionW = lightPositionW;
+                event.emitterNormalW = sample.normalW;
+                event.emitterRadianceOverPdf = sample.radianceOverPdf / float(settings.numAdjointPathShadowRays);
+                event.emitterOpacityOverPdf = sample.opacityOverPdf / settings.numAdjointPathShadowRays;
+                event.emitterPrimitiveIndex = sample.surface.primitiveIndex;
+                event.emitterTransform = scene.lights[lightIndex].transformIndex;
+                event.surfaceLightGeometryMask = surfaceLightGeometryMask;
+                appendEventAtomic(intermediates.countMeasurementTwoPointEvents, intermediates.measurementTwoPointEvents,
+                                  intermediates.maxMeasurementTwoPointEventCount, event);
             }
-
-            if (surfaceLightGeometryMask == 0u) {
-                continue;
-            }
-
-            // -------------------------------------------------------------
-            // An XY event is only needed if at least one constituent of the
-            // target slab has an opacity-bearing surfel on its shadow segment.
-            // -------------------------------------------------------------
-            MeasurementGradientEventXY event{};
-            event.sampleMultiplicity = slabEvent.sampleMultiplicity;
-            event.surfelSlabCount = slabEvent.surfelSlabCount;
-            for (uint32_t i = 0u; i < slabEvent.surfelSlabCount; ++i) {
-                event.xSurface[i] = slabEvent.xSurface[i];
-                event.layerWeights[i] = slabEvent.layerWeights[i];
-                event.directLightEps[i] = slabEvent.directLightEps[i];
-            }
-            event.sharedDirectLightPositionW = slabEvent.sharedDirectLightPositionW;
-            event.sharedDirectLightAnchorNormalW = slabEvent.sharedDirectLightAnchorNormalW;
-            event.sharedDirectLightEps = slabEvent.sharedDirectLightEps;
-            event.sharedDirectLightVertexValid = slabEvent.sharedDirectLightVertexValid;
-            event.xPathThroughput = currentRayState.transmission * currentRayState.pathThroughput / qReflect;
-            event.pointLightPositionW = lightPositionW;
-            event.pointLightRadiantIntensity = light.flux * light.color * (1.0f / (4.0f * M_PIf));
-            event.pointLightPrimitiveIndex = light.primitiveIndex;
-            event.surfaceLightGeometryMask = surfaceLightGeometryMask;
-            appendEventAtomic(intermediates.countMeasurementTwoPointEvents, intermediates.measurementTwoPointEvents,
-                              intermediates.maxMeasurementTwoPointEventCount, event);
         }
     }
 
@@ -685,19 +683,17 @@ namespace Pale {
                                                                currentRayState.traversalIndex * 1315423911u + lightIndex
                                                                * 9781u + shadowRaySample + 0x7f4a7c15u);
                 rng::Xorshift128 directLightSampleRng(lightSampleSeed);
-                const AreaLightSample lightSample = sampleMeshAreaLightByIndex(scene, lightIndex, directLightSampleRng);
+                const AreaLightSample lightSample = sampleAreaLightByIndex(scene, settings, lightIndex, directLightSampleRng);
                 if (!lightSample.valid || lightSample.pdfArea <= 1.0e-12f) { continue; }
                 const uint32_t lightPrimitiveIndex = lightSample.surface.primitiveIndex;
                 if (lightPrimitiveIndex == kInvalidIndex) { continue; }
-                const Point &lightSurfel = scene.points[lightPrimitiveIndex];
-                const ReconstructedSurfelState lightState = reconstructSurfelState(lightSurfel, lightSample.surface);
-                const float3 lightVector = lightState.position - startState.position;
+                const float3 lightVector = lightSample.positionW - startState.position;
                 const float lightDistanceSquared = dot(lightVector, lightVector);
                 if (lightDistanceSquared <= 1.0e-12f) { continue; }
                 const float lightDistance = sycl::sqrt(lightDistanceSquared);
                 const float3 lightDirection = lightVector / lightDistance;
                 const float cosineAtStart = sycl::fmax(0.0f, dot(lightDirection, startState.orientedNormal));
-                if (cosineAtStart <= 1.0e-8f) { continue; }
+                if (cosineAtStart <= 1.0e-8f || dot(lightSample.normalW, -lightDirection) <= 0) continue;
                 Ray shadowRay{};
                 shadowRay.origin = startState.position + lightDirection * RayEpsilon;
                 shadowRay.direction = lightDirection;
@@ -716,7 +712,7 @@ namespace Pale {
                         (1.0f / lightSample.pdfArea) * invQReflect * invSamplesPerLight;
                 materialDirectLightEdgeEvent.segmentTransmittance = shadowTransmission;
                 materialDirectLightEdgeEvent.directLightRadiance =
-                        lightSample.flux / (M_PIf * lightSample.totalAreaWorld);
+                        lightSample.radianceOverPdf * lightSample.pdfArea;
                 materialDirectLightEdgeEvent.isDirectLightSample = true;
                 materialDirectLightEdgeEvent.writeOcclusionGradients = true;
                 materialDirectLightEdgeEvent.pathId = currentRayState.pathId;
@@ -944,7 +940,8 @@ namespace Pale {
         const float *alphaEff,
         const SurfelBrdfMaterialDerivatives *slabMaterial,
         const float3 *slabDirectRadiance,
-        const SlabWeightNormalization &slabWeightNormalization) {
+        const SlabWeightNormalization &slabWeightNormalization,
+        const spectrum::Response* emissionOnly = nullptr) {
         const uint32_t slabCount = eventRecord.surfelSlabCount;
         const PointCloudSurfaceRecord &xSurface = eventRecord.xSurface[parameterIndex];
         const uint32_t primitiveIndex = xSurface.primitiveIndex;
@@ -956,7 +953,13 @@ namespace Pale {
             alphaEff, slabCount, parameterIndex, slabWeightNormalization, weightDerivatives);
         float3 dSlabRadianceDAlphaK{0.0f};
         for (uint32_t contributionIndex = 0u; contributionIndex < slabCount; ++contributionIndex) {
-            dSlabRadianceDAlphaK += slabDirectRadiance[contributionIndex] * weightDerivatives[contributionIndex];
+            auto radiance = slabDirectRadiance[contributionIndex];
+            if (emissionOnly) {
+                const auto& hit = eventRecord.xSurface[contributionIndex];
+                radiance = hit.emitterFrontFacing ? projectEmission(*emissionOnly, scene.points[hit.primitiveIndex].emission)
+                                                  : float3{0.f};
+            }
+            dSlabRadianceDAlphaK += radiance * weightDerivatives[contributionIndex];
         }
 
         const float dLossDAlphaK = dot(pathWeightAtTarget, dSlabRadianceDAlphaK) * invSpp;
@@ -989,7 +992,7 @@ namespace Pale {
         }
 
         const auto &material = slabMaterial[parameterIndex];
-        const float albedoScale = eventRecord.layerWeights[parameterIndex] * invSpp;
+        const float albedoScale = emissionOnly ? 0.f : eventRecord.layerWeights[parameterIndex] * invSpp;
         SurfelGradientRecord gradientRecord = makeZeroSurfelGradientRecord(primitiveIndex);
         gradientRecord.sampleMultiplicity = eventRecord.sampleMultiplicity;
         gradientRecord.gradPositionX = gradPosition.x();
@@ -1020,6 +1023,12 @@ namespace Pale {
         return gradientRecord;
     }
 
+    inline bool slabHasVisibleEmitter(const MeasurementGradientEvent& event) {
+        for (uint32_t i = 0; i < event.surfelSlabCount; ++i)
+            if (event.xSurface[i].emitterFrontFacing) return true;
+        return false;
+    }
+
     template<typename SceneType, typename SettingsType>
     SYCL_EXTERNAL inline void appendFusedFirstBounceMeasurementGradientRecords(
         const SceneType &scene,
@@ -1038,9 +1047,9 @@ namespace Pale {
             return;
         }
         // In shared direct-light mode the per-light XY event owns every
-        // point-light derivative and reuses its single shadow traversal.
-        if (settings.rendererDebugShareLocalLayerDirectLighting &&
-            adjointPointLightEventsEnabled(settings)) {
+        // area-light derivative and reuses its single shadow traversal.
+        const bool sharedEvents = settings.rendererDebugShareLocalLayerDirectLighting && adjointAreaLightEventsEnabled(settings);
+        if (sharedEvents && !slabHasVisibleEmitter(eventRecord)) {
             return;
         }
 
@@ -1070,7 +1079,7 @@ namespace Pale {
 
             const SurfelGradientRecord gradientRecord = makeMeasurementTargetGradientRecord(
                 scene, sensor, eventRecord, parameterIndex, invSpp,
-                alphaEff, slabMaterial, slabDirectRadiance, slabWeightNormalization);
+                alphaEff, slabMaterial, slabDirectRadiance, slabWeightNormalization, sharedEvents ? &settings.emitterResponse : nullptr);
             appendGradientRecordBounded(
                 gradientRecordCounter,
                 gradientRecords,
@@ -1151,7 +1160,8 @@ namespace Pale {
     template<bool ProfileCounters>
     static void launchAdjointIntersectKernelImpl(RenderPackage &pkg, uint32_t spp, uint32_t activeRayCount, uint32_t cameraIndex) {
         auto &queue = pkg.queue;
-        auto &settings = pkg.settings;
+        const auto& settings = pkg.settings;
+        auto* gradEmission = pkg.gradients.gradEmission;
         auto &intermediates = pkg.intermediates;
         const auto sceneCapture = pkg.scene;
         auto &sensor = pkg.sensors[cameraIndex];
@@ -1160,7 +1170,7 @@ namespace Pale {
         const uint32_t gradientRecordCapacity = intermediates.maxGradientRecordCount;
         const uint32_t pointCount = static_cast<uint32_t>(pkg.gradients.numPoints);
         const uint64_t renderSeed = settings.random.seed;
-        const bool usePrimarySlabCache = settings.adjointPrimarySlabCache &&
+        const bool usePrimarySlabCache = settings.numGatherPasses <= 1u && settings.adjointPrimarySlabCache &&
             settings.maxAdjointBounces == 1u && settings.adjointSamplesPerPixel > 1u &&
             pkg.singlePointCloudInstance && rendererDebugPointHitBatchSize(settings) > 1u &&
             intermediates.adjointPrimarySlabCache != nullptr &&
@@ -1320,7 +1330,7 @@ namespace Pale {
                         }
                         if (scene.profileCounters) ++profileReflects;
                         // With one bounce, identical primary reflection samples
-                        // have identical deterministic point-light derivatives.
+                        // have identical deterministic area-light derivatives.
                         // Evaluate those derivatives once, then replay every
                         // original accumulation, including densification counts.
                         // Null samples still trace their original paths. Predict
@@ -1370,6 +1380,12 @@ namespace Pale {
                             if (localHitIndex == 0) slabNormal = orientedNormal;
                             const PointCloudSurfaceRecord currentSurface = makePointCloudSurfaceRecord(
                                 localHit, currentRayState, scene);
+                            if (localHit.emitterFrontFacing) {
+                                const float weight = currentRayState.transmission * layerWeight * measurementEvent.sampleMultiplicity /
+                                    (settings.adjointSamplesPerPixel * qReflect);
+                                accumulateEmissionGradient(gradEmission, localHit.primitiveIndex, settings.emitterResponse,
+                                                           currentRayState.pathThroughput * weight);
+                            }
                             float uniformHemispherePdf = 1.0f / (2.0f * M_PIf);
                             sampleUniformHemisphereAroundNormal(rng, orientedNormal, sampledOutgoingDirectionWorld,
                                                                 uniformHemispherePdf);
@@ -1481,7 +1497,7 @@ namespace Pale {
                                     intermediates.maxMeasurementEventCount,
                                     measurementEvent);
                             }
-                            appendAdjointMeasurementDirectPointLightSlabEvents(
+                            appendAdjointMeasurementAreaLightEvents(
                                 settings, scene, intermediates, measurementEvent, currentRayState, qReflect);
                         }
                         nextRayState.ray.origin = worldHit.hitPositionW + slabNormal * RayEpsilon;
@@ -1580,9 +1596,9 @@ namespace Pale {
                 alphaEff,
                 slabMaterial,
                 slabDirectRadiance);
-            // Shared XY events already own the target's point-light terms.
-            if (!(settings.rendererDebugShareLocalLayerDirectLighting &&
-                  adjointPointLightEventsEnabled(settings))) {
+            // Shared XY events already own the target's area-light terms.
+            const bool sharedEvents = settings.rendererDebugShareLocalLayerDirectLighting && adjointAreaLightEventsEnabled(settings);
+            if (!sharedEvents || slabHasVisibleEmitter(eventRecord)) {
                 const SlabWeightNormalization slabWeightNormalization =
                     computeSlabWeightNormalization(alphaEff, slabCount);
                 for (uint32_t parameterIndex = 0u; parameterIndex < slabCount; ++parameterIndex) {
@@ -1590,7 +1606,7 @@ namespace Pale {
                     if (surface.primitiveIndex == kInvalidIndex || surface.primitiveIndex >= pointCount) continue;
                     const SurfelGradientRecord gradientRecord = makeMeasurementTargetGradientRecord(
                         scene, sensor, eventRecord, parameterIndex, invSpp,
-                        alphaEff, slabMaterial, slabDirectRadiance, slabWeightNormalization);
+                        alphaEff, slabMaterial, slabDirectRadiance, slabWeightNormalization, sharedEvents ? &settings.emitterResponse : nullptr);
                     if (accumulateSurfelGradientRecordDirect(gradients, gradientRecord, cameraSlot, cameraSlotCount)) {
                         accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
                                                           settings.surfelIndexForDebugImages, surface.pathId,
@@ -1865,7 +1881,7 @@ namespace Pale {
         // One work item owns one slab/light event. It traverses the shared
         // x_Q-to-light segment once and distributes the result over all slab
         // members. x_Q, the anchor normal, and the launch offset are detached.
-        const AdjointKernelDispatch dispatch("Point-light gradients");
+        const AdjointKernelDispatch dispatch("Area-light gradients");
         sycl::event kernelEvent = queue.parallel_for(
             sycl::range<1>(eventCount),
             [=](sycl::id<1> globalId) {
@@ -1878,14 +1894,16 @@ namespace Pale {
                         reconstructSharedSlabDirectLightVertex(eventRecord, scene, pointCount);
                 if (sharedVertex.valid == 0u) return;
 
-                const float3 lightPositionW = eventRecord.pointLightPositionW;
-                const float3 pointLightIntensity = eventRecord.pointLightRadiantIntensity;
+                const float3 lightPositionW = eventRecord.emitterPositionW;
                 const float3 pathWeight = eventRecord.xPathThroughput;
                 const float3 segmentVector = lightPositionW - sharedVertex.positionW;
                 const float targetDistanceSquared = dot(segmentVector, segmentVector);
                 if (targetDistanceSquared <= 1.0e-12f) return;
                 const float targetDistance = sycl::sqrt(targetDistanceSquared);
                 const float3 rayDirection = segmentVector / targetDistance;
+                const float emitterCosine = dot(eventRecord.emitterNormalW, -rayDirection);
+                if (emitterCosine <= 0) return;
+                const float3 weightedEmission = eventRecord.emitterRadianceOverPdf * emitterCosine;
                 const float inverseDistanceSquared = 1.0f / targetDistanceSquared;
 
                 float alphaEff[kMaxLocalSurfelHits]{};
@@ -1916,7 +1934,7 @@ namespace Pale {
                     const float layerWeight = eventRecord.layerWeights[localIndex];
                     if (layerWeight <= 0.0f) continue;
                     const float3 transportWithoutTauAndGeometric =
-                            pointLightIntensity * layerWeight * brdf;
+                            weightedEmission * layerWeight * brdf;
                     const float memberScalar = dot(pathWeight, transportWithoutTauAndGeometric);
                     memberScalarWithoutTauAndGeometric[localIndex] = memberScalar;
                     visibilityScalarWithoutTau += memberScalar * surfaceCosine * inverseDistanceSquared;
@@ -1924,9 +1942,9 @@ namespace Pale {
                 if (!hasActiveMember) return;
 
                 Ray ray{};
-                ray.direction = rayDirection;
-                ray.origin = sharedVertex.positionW + sharedVertex.anchorNormalW *
-                             sharedVertex.directLightEpsilon;
+                if (makeEmitterShadowRay(sharedVertex.positionW, sharedVertex.anchorNormalW, lightPositionW,
+                                         sharedVertex.directLightEpsilon, ray) == 0.f) return;
+                const auto shadowDirection = ray.direction;
 
                 SharedShadowOccluderDerivative occluderDerivatives[occluderCapacity];
                 uint32_t storedOccluderCount = 0u;
@@ -1943,7 +1961,7 @@ namespace Pale {
                     float3 occluderNormal{0.0f};
                     if (normalValid) {
                         occluderNormal = normalRaw / sycl::sqrt(normalLengthSquared);
-                        if (dot(occluderNormal, -rayDirection) < 0.0f) occluderNormal = -occluderNormal;
+                        if (dot(occluderNormal, -shadowDirection) < 0.0f) occluderNormal = -occluderNormal;
                     }
 
                     const float alphaGeom = localHit.alphaGeom;
@@ -1968,16 +1986,16 @@ namespace Pale {
                         gradBeta = betaScale * sycl::log(oneMinusR2) * alphaEffective;
                         const float dAlphaGeomDu = -2.0f * betaScale * u * alphaGeom / oneMinusR2;
                         const float dAlphaGeomDv = -2.0f * betaScale * v * alphaGeom / oneMinusR2;
-                        const float nDotD = dot(occluderNormal, rayDirection);
+                        const float nDotD = dot(occluderNormal, shadowDirection);
                         if (normalValid && sycl::fabs(nDotD) > 1.0e-8f &&
                             scaleU > 1.0e-12f && scaleV > 1.0e-12f) {
                             const float3 dUdP =
                                     occluderNormal *
-                                    (dot(rayDirection, occluderSurfel.tanU) / (scaleU * nDotD)) -
+                                    (dot(shadowDirection, occluderSurfel.tanU) / (scaleU * nDotD)) -
                                     occluderSurfel.tanU / scaleU;
                             const float3 dVdP =
                                     occluderNormal *
-                                    (dot(rayDirection, occluderSurfel.tanV) / (scaleV * nDotD)) -
+                                    (dot(shadowDirection, occluderSurfel.tanV) / (scaleV * nDotD)) -
                                     occluderSurfel.tanV / scaleV;
                             gradPosition = occluderSurfel.opacity *
                                            (dAlphaGeomDu * dUdP + dAlphaGeomDv * dVdP);
@@ -1993,13 +2011,13 @@ namespace Pale {
                             const float invNDotD = 1.0f / nDotD;
                             const float3 q =
                                     (cross(occluderNormal, a) * nDotD -
-                                     nDotA * cross(occluderNormal, rayDirection)) *
+                                     nDotA * cross(occluderNormal, shadowDirection)) *
                                     (invNDotD * invNDotD);
                             const float3 dUdRotation =
-                                    q * (dot(rayDirection, occluderSurfel.tanU) / scaleU) +
+                                    q * (dot(shadowDirection, occluderSurfel.tanU) / scaleU) +
                                     cross(occluderSurfel.tanU, hitMinusP) / scaleU;
                             const float3 dVdRotation =
-                                    q * (dot(rayDirection, occluderSurfel.tanV) / scaleV) +
+                                    q * (dot(shadowDirection, occluderSurfel.tanV) / scaleV) +
                                     cross(occluderSurfel.tanV, hitMinusP) / scaleV;
                             gradWorldRotation = occluderSurfel.opacity *
                                                 (dAlphaGeomDu * dUdRotation +
@@ -2063,7 +2081,9 @@ namespace Pale {
                             const LocalSurfelLayerHit &pointHit = pointHits[batchIndex];
                             if (pointHit.tWorld >= remainingTargetDistance - eps) break;
                             furthestConsumedT = sycl::fmax(furthestConsumedT, pointHit.tWorld);
-                            accumulateOccludingHit(pointHit);
+                            if (pointHit.primitiveIndex != eventRecord.emitterPrimitiveIndex ||
+                                scene.instances[pointInstanceIndex].transformIndex != eventRecord.emitterTransform)
+                                accumulateOccludingHit(pointHit);
                             ++hitIndex;
                             if (segmentTransmittance <= 1.0e-6f) break;
                         }
@@ -2126,7 +2146,8 @@ namespace Pale {
                             const LocalSurfelLayerHit &localHit = localHits[localHitIndex];
                             if (localHit.tWorld >= remainingTargetDistance - eps) continue;
                             furthestLayerT = sycl::fmax(furthestLayerT, localHit.tWorld);
-                            accumulateOccludingHit(localHit);
+                            if (localHit.primitiveIndex != eventRecord.emitterPrimitiveIndex ||
+                                instance.transformIndex != eventRecord.emitterTransform) accumulateOccludingHit(localHit);
                         }
 
                         if (segmentTransmittance <= 1.0e-6f) break;
@@ -2135,6 +2156,12 @@ namespace Pale {
                 }
 
                 if (blockedByOpaqueGeometry) return;
+                float3 rgbAdjoint{0.f};
+                for (uint32_t i = 0; i < slabCount; ++i)
+                    rgbAdjoint += eventRecord.layerWeights[i] * memberBrdf[i] * memberSurfaceCosine[i];
+                accumulateEmissionGradient(gradients.gradEmission, eventRecord.emitterPrimitiveIndex, settings.emitterResponse,
+                    rgbAdjoint * pathWeight * (segmentTransmittance * inverseDistanceSquared * emitterCosine *
+                    eventRecord.emitterOpacityOverPdf * invSpp * eventRecord.sampleMultiplicity));
 
                 float suffixTransmittance = unrecordedSuffixTransmittance;
                 for (uint32_t reverseIndex = storedOccluderCount; reverseIndex > 0u; --reverseIndex) {
@@ -2191,7 +2218,7 @@ namespace Pale {
                          contributionIndex < slabCount;
                          ++contributionIndex) {
                         const float3 contributionDirectRadiance =
-                                pointLightIntensity * segmentTransmittance * inverseDistanceSquared *
+                                weightedEmission * segmentTransmittance * inverseDistanceSquared *
                                 memberSurfaceCosine[contributionIndex] * memberBrdf[contributionIndex];
                         const float dWeightDAlphaK = normalizedWeightDerivatives[contributionIndex];
                         dSlabRadianceDAlphaK += contributionDirectRadiance * dWeightDAlphaK;
@@ -2221,7 +2248,7 @@ namespace Pale {
                                 segmentTransmittance *
                                 cross(state.orientedNormal, normalGradient) * invSpp;
                         if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx) {
-                            const float3 brdfAdjoint = pathWeight * pointLightIntensity *
+                            const float3 brdfAdjoint = pathWeight * weightedEmission *
                                 (eventRecord.layerWeights[parameterIndex] * segmentTransmittance *
                                  inverseDistanceSquared * memberSurfaceCosine[parameterIndex] * invSpp);
                             const auto gradient = differentiateSurfelGgxDirections(
@@ -2246,7 +2273,7 @@ namespace Pale {
                     }
 
                     const float3 incidentIrradiance =
-                            pointLightIntensity * segmentTransmittance * inverseDistanceSquared *
+                            weightedEmission * segmentTransmittance * inverseDistanceSquared *
                             memberSurfaceCosine[parameterIndex];
                     SurfelBrdfMaterialDerivatives material{.baseColor = float3{surfel.alpha_r * M_1_PIf}};
                     if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx) {
@@ -2329,7 +2356,7 @@ namespace Pale {
         // slabs are sparse; reserving a work item (and traversal private state)
         // for every possible member leaves most lanes inactive. Each member
         // still reconstructs and differentiates its own light connection.
-        const AdjointKernelDispatch dispatch("Point-light gradients");
+        const AdjointKernelDispatch dispatch("Area-light gradients");
         sycl::event kernelEvent4 = queue.parallel_for(sycl::range<1>(eventCount), [=](sycl::id<1> globalId) {
             GPUSceneBuffers scene = sceneCapture;
             if constexpr (!ProfileCounters) scene.profileCounters = nullptr;
@@ -2337,8 +2364,8 @@ namespace Pale {
             const MeasurementGradientEventXY eventRecord = measurementEvents[eventIndex];
             const uint32_t slabCount = eventRecord.surfelSlabCount;
             if (slabCount == 0u || slabCount > kMaxLocalSurfelHits) return;
-            const float3 lightPositionW = eventRecord.pointLightPositionW;
-            const float3 pointLightIntensity = eventRecord.pointLightRadiantIntensity;
+            const float3 lightPositionW = eventRecord.emitterPositionW;
+            const float3 weightedEmission = eventRecord.emitterRadianceOverPdf;
             const float3 pathWeight = eventRecord.xPathThroughput;
             for (uint32_t localIndex = 0u; localIndex < sycl::min(slabCount, maxLocalSurfelHits); ++localIndex) {
                 if ((eventRecord.surfaceLightGeometryMask & (1u << localIndex)) == 0u) continue;
@@ -2349,8 +2376,8 @@ namespace Pale {
                 if (layerWeight <= 0.0f) continue;
                 const Point &surfelX = scene.points[xPrimitiveIndex];
                 const ReconstructedSurfelState xState = reconstructSurfelState(surfelX, xSurface);
-                PointLightGeometry lightGeometry{};
-                if (!computePointLightGeometry(xState.position, xState.orientedNormal, lightPositionW, lightGeometry))
+                AreaLightGeometry lightGeometry{};
+                if (!computeAreaLightGeometry(xState.position, xState.orientedNormal, lightPositionW, eventRecord.emitterNormalW, lightGeometry))
                     continue;
                 const float3 segmentVector = lightPositionW - xState.position;
                 const float targetDistanceSquared = dot(segmentVector, segmentVector);
@@ -2360,18 +2387,17 @@ namespace Pale {
                 const float3 outgoing = -xSurface.incomingDirection;
                 const float3 brdfX = evaluateSurfelBrdf(
                     settings.stableGgx, settings.surfelBrdfKind, surfelX, xState.orientedNormal, rayDirection, outgoing);
-                const float3 transportWithoutTauAndGeometric = pointLightIntensity * layerWeight * brdfX;
+                const float3 transportWithoutTauAndGeometric = weightedEmission * layerWeight * brdfX;
                 const float scalarWeightWithoutTauAndGeometric = dot(pathWeight, transportWithoutTauAndGeometric);
                 const bool ggx = settings.surfelBrdfKind == SurfelBrdfKind::Ggx;
-                if (!ggx && scalarWeightWithoutTauAndGeometric == 0.0f) continue;
+
                 const float eps = eventRecord.directLightEps[localIndex];
                 Ray ray{};
-                ray.direction = rayDirection;
-                // Match traceShadowTransmissionToPoint exactly: the primal
-                // launches from the surface-normal offset, not along the
-                // point-light direction.
-                const float3 shadowSegmentOrigin = xState.position + xState.orientedNormal * eps;
-                ray.origin = shadowSegmentOrigin;
+                const float shadowDistance = makeEmitterShadowRay(xState.position, xState.orientedNormal,
+                                                                  lightPositionW, eps, ray);
+                if (shadowDistance == 0.f) continue;
+                const auto shadowDirection = ray.direction;
+                const auto shadowSegmentOrigin = ray.origin;
                 ShadowOccluderDerivative occluderDerivatives[occluderCapacity];
                 uint32_t storedOccluderCount = 0u;
                 float segmentTransmittance = 1.0f;
@@ -2387,7 +2413,7 @@ namespace Pale {
                     float3 occluderNormal{0.0f};
                     if (normalValid) {
                         occluderNormal = normalRaw / sycl::sqrt(normalLengthSquared);
-                        if (dot(occluderNormal, -rayDirection) < 0.0f) occluderNormal = -occluderNormal;
+                        if (dot(occluderNormal, -shadowDirection) < 0.0f) occluderNormal = -occluderNormal;
                     }
 
                     const float alphaGeom = localHit.alphaGeom;
@@ -2412,16 +2438,16 @@ namespace Pale {
                         gradBeta = betaScale * sycl::log(oneMinusR2) * alphaEffective;
                         const float dAlphaGeomDu = -2.0f * betaScale * u * alphaGeom / oneMinusR2;
                         const float dAlphaGeomDv = -2.0f * betaScale * v * alphaGeom / oneMinusR2;
-                        const float nDotD = dot(occluderNormal, rayDirection);
+                        const float nDotD = dot(occluderNormal, shadowDirection);
                         if (normalValid && sycl::fabs(nDotD) > 1.0e-8f &&
                             scaleU > 1.0e-12f && scaleV > 1.0e-12f) {
                             const float3 dUdP =
                                     occluderNormal *
-                                    (dot(rayDirection, occluderSurfel.tanU) / (scaleU * nDotD)) -
+                                    (dot(shadowDirection, occluderSurfel.tanU) / (scaleU * nDotD)) -
                                     occluderSurfel.tanU / scaleU;
                             const float3 dVdP =
                                     occluderNormal *
-                                    (dot(rayDirection, occluderSurfel.tanV) / (scaleV * nDotD)) -
+                                    (dot(shadowDirection, occluderSurfel.tanV) / (scaleV * nDotD)) -
                                     occluderSurfel.tanV / scaleV;
                             gradPosition = occluderSurfel.opacity *
                                            (dAlphaGeomDu * dUdP + dAlphaGeomDv * dVdP);
@@ -2435,13 +2461,13 @@ namespace Pale {
                             const float invNDotD = 1.0f / nDotD;
                             const float3 q =
                                     (cross(occluderNormal, a) * nDotD -
-                                     nDotA * cross(occluderNormal, rayDirection)) *
+                                     nDotA * cross(occluderNormal, shadowDirection)) *
                                     (invNDotD * invNDotD);
                             const float3 dUdRotation =
-                                    q * (dot(rayDirection, occluderSurfel.tanU) / scaleU) +
+                                    q * (dot(shadowDirection, occluderSurfel.tanU) / scaleU) +
                                     cross(occluderSurfel.tanU, hitMinusP) / scaleU;
                             const float3 dVdRotation =
-                                    q * (dot(rayDirection, occluderSurfel.tanV) / scaleV) +
+                                    q * (dot(shadowDirection, occluderSurfel.tanV) / scaleV) +
                                     cross(occluderSurfel.tanV, hitMinusP) / scaleV;
                             gradWorldRotation = occluderSurfel.opacity *
                                                 (dAlphaGeomDu * dUdRotation +
@@ -2467,7 +2493,7 @@ namespace Pale {
                         // dy/dx = (1-t/r) (I-d n^T/(n.d)), measured from the original
                         // offset origin, not the origin advanced by traversal.
                         const float hitFraction = dot(
-                            localHit.hitPositionW - shadowSegmentOrigin, rayDirection) / targetDistance;
+                            localHit.hitPositionW - shadowSegmentOrigin, shadowDirection) / shadowDistance;
                         record.gradAlphaWrtSegmentStart = -(1.0f - hitFraction) * gradPosition;
                         record.prefixTransmittance = segmentTransmittance;
                         record.oneMinusAlpha = oneMinusAlpha;
@@ -2509,7 +2535,9 @@ namespace Pale {
                             const LocalSurfelLayerHit &pointHit = pointHits[batchIndex];
                             if (pointHit.tWorld >= remainingTargetDistance - eps) break;
                             furthestConsumedT = sycl::fmax(furthestConsumedT, pointHit.tWorld);
-                            accumulateOccludingHit(pointHit);
+                            if (pointHit.primitiveIndex != eventRecord.emitterPrimitiveIndex ||
+                                scene.instances[pointInstanceIndex].transformIndex != eventRecord.emitterTransform)
+                                accumulateOccludingHit(pointHit);
                             ++hitIndex;
                             if (segmentTransmittance <= 1.0e-6f) break;
                         }
@@ -2572,7 +2600,8 @@ namespace Pale {
                             const LocalSurfelLayerHit &localHit = localHits[localHitIndex];
                             if (localHit.tWorld >= remainingTargetDistance - eps) continue;
                             furthestLayerT = sycl::fmax(furthestLayerT, localHit.tWorld);
-                            accumulateOccludingHit(localHit);
+                            if (localHit.primitiveIndex != eventRecord.emitterPrimitiveIndex ||
+                                instance.transformIndex != eventRecord.emitterTransform) accumulateOccludingHit(localHit);
                         }
 
                         if (segmentTransmittance <= 1.0e-6f) break;
@@ -2581,6 +2610,9 @@ namespace Pale {
                 }
 
                 if (blockedByOpaqueGeometry) continue;
+                accumulateEmissionGradient(gradients.gradEmission, eventRecord.emitterPrimitiveIndex, settings.emitterResponse,
+                    pathWeight * brdfX * (layerWeight * segmentTransmittance * lightGeometry.geometricTerm *
+                    eventRecord.emitterOpacityOverPdf * invSpp * eventRecord.sampleMultiplicity));
 
                 float suffixTransmittance = unrecordedSuffixTransmittance;
                 float3 gradTauWrtSegmentStart{0.0f};
@@ -2589,8 +2621,8 @@ namespace Pale {
                     const ShadowOccluderDerivative &occluder = occluderDerivatives[reverseIndex - 1u];
                     const float dTauDAlpha = -occluder.prefixTransmittance * suffixTransmittance;
                     gradTauWrtSegmentStart += dTauDAlpha * occluder.gradAlphaWrtSegmentStart;
-                    // s = x + eps*N, so dy/dN = eps (I-d n^T/(n.d)).
-                    gradTauWrtLaunchNormal -= dTauDAlpha * eps * occluder.gradPosition;
+                    // Moving the launch normal moves the shadow segment start by eps*dN.
+                    gradTauWrtLaunchNormal += dTauDAlpha * eps * occluder.gradAlphaWrtSegmentStart;
                     const float visibilityScale =
                             dTauDAlpha * lightGeometry.geometricTerm * scalarWeightWithoutTauAndGeometric * invSpp;
                     SurfelGradientRecord gradientRecord = makeZeroSurfelGradientRecord(occluder.primitiveIndex);
@@ -2622,7 +2654,7 @@ namespace Pale {
                             geometricTerm * gradTauWrtSegmentStart) * invSpp;
                 float3 gradBrdfWrtNormal{0.0f};
                 if (ggx) {
-                    const float3 brdfAdjoint = pathWeight * pointLightIntensity *
+                    const float3 brdfAdjoint = pathWeight * weightedEmission *
                         (layerWeight * segmentTransmittance * lightGeometry.geometricTerm * invSpp);
                     const auto gradient = differentiateSurfelGgxDirections(
                         settings.stableGgx, surfelX, xState.orientedNormal, rayDirection, outgoing, brdfAdjoint);
@@ -2999,6 +3031,69 @@ namespace Pale {
         return gradient;
     }
 
+    // Differentiate the local plane fit separately from the ordered stream:
+    // members behind an opaque winner can still belong to its physical slab.
+    inline bool propagateSelectedLayerDepth(
+        const GPUSceneBuffers &scene, const PathTracerSettings &settings, const CameraGPU &camera,
+        const Ray &ray, uint32_t owner, float ownerDepth, float barDepth, const PointGradients &gradients,
+        const DebugImages &debugImage, uint32_t pixel) {
+        return visitSelectedDepthLayer(scene, settings, camera, ray, owner, ownerDepth,
+            [&](const PointCloudLocalLayer &layer, const Transform &transform, const SelectedLayerFit &fit) {
+                const auto toLocal = linearPart(transform.worldToObject);
+                const auto localDepthDirection = transpose(linearPart(transform.objectToWorld)) * camera.forward;
+                const auto localRay = toObjectSpace(ray, transform);
+                for (uint32_t i = 0; i < layer.hitCount; ++i) {
+                    const auto &member = layer.hits[i];
+                    const uint32_t id = member.primitiveIndex;
+                    const Point &surfel = scene.points[id];
+                    const auto normalLocal = normalize(cross(surfel.tanU, surfel.tanV));
+                    const auto normalRaw = selectedDepthNormal(surfel, transform);
+                    const float normalLength = sycl::sqrt(dot(normalRaw, normalRaw));
+                    if (!(normalLength > 0.0f)) continue;
+                    const auto n = normalRaw / normalLength;
+                    const float c = dot(n, ray.direction);
+                    const float z = dot(member.hitPositionW - camera.pos, camera.forward);
+                    const float delta = (z - ownerDepth) - fit.offset;
+                    const float barWeight = barDepth * delta / fit.weight;
+                    const float alpha = layer.alphaEff[i];
+                    const float barZ = barDepth * alpha * c * c / fit.weight;
+                    const float rawAlpha = surfel.opacity * member.alphaGeom;
+                    const float barAlpha = rawAlpha >= 0.0f && rawAlpha <= 1.0f ? barWeight * c * c : 0.0f;
+                    const auto barN = (2.0f * barWeight * alpha * c) * ray.direction;
+                    const auto barLocalN = toLocal * ((barN - n * dot(barN, n)) / normalLength);
+                    const float sign = dot(normalLocal, -localRay.direction) < 0.0f ? -1.0f : 1.0f;
+                    SurfaceRegularizerHitRecord hit{};
+                    hit.hitPositionW = transformPoint(transform.worldToObject, member.hitPositionW);
+                    hit.uv = phiInverse(hit.hitPositionW, surfel);
+                    hit.alphaGeom = member.alphaGeom;
+                    const auto g = differentiateSurfaceRegularizerConstituent(surfel, hit, localRay.direction,
+                        localDepthDirection, camera, barAlpha, barZ, sign * barLocalN);
+                    const auto rotation = computeLocalRotationGradientFromTangentGradients(
+                        surfel.tanU, surfel.tanV, g.tangentU, g.tangentV);
+                    atomicAddFloat3(gradients.gradPosition[id], g.position);
+                    atomicAddFloat3(gradients.gradRotation[id], rotation);
+                    atomicAddFloat2(gradients.gradScale[id], float2{g.scaleU, g.scaleV});
+                    atomicAddFloat(gradients.gradOpacity[id], g.opacity);
+                    atomicAddFloat(gradients.gradBeta[id], g.beta);
+                    if (settings.renderDebugGradientImages && debugImage.numPixels > pixel) {
+                        SurfelGradientRecord record{};
+                        record.primitiveIndex = id;
+                        record.gradPositionX = g.position.x();
+                        record.gradPositionY = g.position.y();
+                        record.gradPositionZ = g.position.z();
+                        record.gradRotationX = rotation.x();
+                        record.gradRotationY = rotation.y();
+                        record.gradRotationZ = rotation.z();
+                        record.gradScaleU = g.scaleU;
+                        record.gradScaleV = g.scaleV;
+                        record.gradEta = g.opacity;
+                        record.gradBeta = g.beta;
+                        accumulateDebugGradientIfSelected(debugImage, true, settings.surfelIndexForDebugImages, pixel, record);
+                    }
+                }
+            });
+    }
+
     void launchCameraCoverageBackwardKernel(RenderPackage &pkg, uint32_t cameraIndex) {
         const auto sensor = pkg.sensors[cameraIndex];
         if (!sensor.alphaAdjointEnabled) return;
@@ -3113,6 +3208,7 @@ namespace Pale {
         const bool enableIntraSlabDepthRegularizer =
                 settings.intraSlabDepthRegularizerWeight != 0.0f;
         const bool normalFromDepthUseMeanDepth = settings.normalFromDepthUseMeanDepth;
+        const bool legacyGather = settings.cameraGatherKernelKind == CameraGatherKernelKind::CameraGatherKernel;
         const uint32_t maxSurfaceHits = rendererDebugMaxSplatEventsPerRay(settings);
         const uint32_t maxLocalSurfelHits = rendererDebugMaxLocalSurfelHits(settings);
         const uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
@@ -3142,6 +3238,7 @@ namespace Pale {
                 const bool useSelectedDepth = selectedDepthAdjoint != 0.0f;
                 const bool useNormalConsistency =
                         enableNormalConsistencyRegularizer && (useVisibleNormal || useSelectedDepth);
+                const bool useLegacyNormalStream = legacyGather && useNormalConsistency;
                 const bool useIntraSlabDepth = enableIntraSlabDepthRegularizer &&
                         intraSlabDepthAdjoint != 0.0f;
                 if (!useDepthDistortion && !useNormalConsistency &&
@@ -3163,6 +3260,8 @@ namespace Pale {
                 float transmittance = 1.0f;
                 float accumulatedWeight = 0.0f;
                 float accumulatedWeightedDepth = 0.0f;
+                float terminalMeshDepth = 0.0f;
+                float terminalMeshNormalSeed = 0.0f;
                 Ray regularizerRay = originalRay;
                 uint32_t directPointInstanceIndex = kInvalidIndex;
                 const bool canUsePointHitBatches =
@@ -3178,12 +3277,11 @@ namespace Pale {
                     const Point &surfel = scene.points[primitiveIndex];
                     const float2 uv = surfaceHit.uv;
                     const float alphaGeom = surfaceHit.alphaGeom;
-                    if (alphaGeom <= kAlphaEpsilon) {
+                    if (alphaGeom <= (useLegacyNormalStream ? 0.0f : kAlphaEpsilon)) {
                         return true;
                     }
                     const float alphaEffective = alphaGeom * surfel.opacity;
-                    if (alphaEffective <= kAlphaEpsilon &&
-                        !useIntraSlabDepth) {
+                    if (alphaEffective <= kAlphaEpsilon && !useIntraSlabDepth && !useLegacyNormalStream) {
                         return true;
                     }
                     const float depth = dot(surfaceHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
@@ -3215,14 +3313,17 @@ namespace Pale {
                     // ---------------------------------------------------------
                     // Other regularizers may retain zero-opacity records;
                     // those cannot become the forward depth fallback.
-                    if (alphaEffective > kAlphaEpsilon && accumulatedWeight < settings.medianDepthThreshold) {
+                    const bool positiveMedianCandidate = useLegacyNormalStream ? compositeWeight > 0.0f :
+                        alphaEffective > kAlphaEpsilon;
+                    if (positiveMedianCandidate &&
+                        (medianHitIndex == kInvalidIndex || accumulatedWeight < settings.medianDepthThreshold)) {
                         medianHitIndex = hitCount;
                     }
                     accumulatedWeight += compositeWeight;
                     accumulatedWeightedDepth += compositeWeight * depth;
                     ++hitCount;
                     transmittance *= 1.0f - alphaEffective;
-                    return transmittance > kAlphaEpsilon;
+                    return useLegacyNormalStream || transmittance > kAlphaEpsilon;
                 };
 
                 if (canUsePointHitBatches) {
@@ -3282,8 +3383,20 @@ namespace Pale {
                         if (!worldHit.hit) { break; }
                         buildIntersectionNormal(scene, worldHit);
                         const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
-                        // Meshes terminate the surfel stream but are not regularized.
-                        if (instance.geometryType != GeometryType::PointCloud) { break; }
+                        if (instance.geometryType != GeometryType::PointCloud) {
+                            if (useLegacyNormalStream && instance.geometryType == GeometryType::Mesh) {
+                                // The legacy gather composites the static mesh with all remaining transmittance.
+                                terminalMeshDepth = dot(worldHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
+                                const float3 meshNormal = dot(rayDirection, worldHit.geometricNormalW) > 0.0f
+                                    ? -worldHit.geometricNormalW : worldHit.geometricNormalW;
+                                terminalMeshNormalSeed = dot(visibleNormalAdjoint, meshNormal);
+                                if (accumulatedWeight < settings.medianDepthThreshold)
+                                    medianHitIndex = kInvalidIndex;
+                                accumulatedWeightedDepth += transmittance * terminalMeshDepth;
+                                accumulatedWeight += transmittance;
+                            }
+                            break;
+                        }
 
                         LocalSurfelLayerHit surfaceHit{};
                         surfaceHit.tWorld = worldHit.t;
@@ -3298,6 +3411,11 @@ namespace Pale {
                     }
                 }
                 if (hitCount == 0u && !useIntraSlabDepth) { return; }
+                const bool usedConsensus = useNormalConsistency && useSelectedDepth && !normalFromDepthUseMeanDepth
+                        && settings.surfaceDepthUseSlabConsensus && medianHitIndex != kInvalidIndex
+                        && propagateSelectedLayerDepth(scene, settings, sensor.camera, originalRay,
+                            hits[medianHitIndex].primitiveIndex, hits[medianHitIndex].depth,
+                            selectedDepthAdjoint, normalGradients, debugImage, pixelIndex);
                 const float selectedMeanDepth = accumulatedWeight > kAlphaEpsilon
                                                     ? accumulatedWeightedDepth / accumulatedWeight
                                                     : 0.0f;
@@ -3322,7 +3440,10 @@ namespace Pale {
                 //   dL/dn_i = w_i barN
                 // =============================================================
                 float barNextTransmittanceDepth = 0.0f;
-                float barNextTransmittanceNormal = 0.0f;
+                float barNextTransmittanceNormal = terminalMeshNormalSeed;
+                if (terminalMeshDepth > 0.0f && normalFromDepthUseMeanDepth && useSelectedDepth)
+                    barNextTransmittanceNormal += (terminalMeshDepth - selectedMeanDepth) *
+                        selectedDepthAdjoint / accumulatedWeight;
                 for (int32_t reverseIndex = static_cast<int32_t>(hitCount) - 1; reverseIndex >= 0; --reverseIndex) {
                     const uint32_t hitIndex = static_cast<uint32_t>(reverseIndex);
                     const SurfaceRegularizerHitRecord &hit = hits[hitIndex];
@@ -3387,7 +3508,7 @@ namespace Pale {
                             barWeightNormal += (hit.depth - selectedMeanDepth) * invAccumulatedWeight *
                                     selectedDepthAdjoint;
                         }
-                        if (useSelectedDepth && !normalFromDepthUseMeanDepth && hitIndex == medianHitIndex) {
+                        if (useSelectedDepth && !normalFromDepthUseMeanDepth && !usedConsensus && hitIndex == medianHitIndex) {
                             barDepthNormal += selectedDepthAdjoint;
                         }
                     }
@@ -3413,9 +3534,8 @@ namespace Pale {
                                 hit.alphaEffective * barWeightDepth + (1.0f - hit.alphaEffective) *
                                 barNextTransmittanceDepth;
                     }
-                    constexpr bool kDetachNormalConsistencyWeights = true;
                     float barAlphaNormal = 0.0f;
-                    if (useNormalConsistency && !kDetachNormalConsistencyWeights) {
+                    if (useNormalConsistency) {
                         barAlphaNormal = hit.transmittanceBefore * (barWeightNormal - barNextTransmittanceNormal);
                         barNextTransmittanceNormal =
                                 hit.alphaEffective * barWeightNormal + (1.0f - hit.alphaEffective) *
@@ -3744,7 +3864,7 @@ namespace Pale {
                 measurementGradientEvent<false>(pkg, cameraIndex, safeMeasurementEventCount);
         }
         // -------------------------------------------------------------------------
-        // Surface -> point-light events accumulate directly for both lighting
+        // Surface -> area-light events accumulate directly for both lighting
         // modes. Keep each member's lighting/shadow derivative, without sizing
         // batches for the worst-case number of scratch records per member.
         // -------------------------------------------------------------------------

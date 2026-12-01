@@ -8,6 +8,7 @@ module;
 #include <limits>
 #include <stdexcept>
 #include "Kernels/SyclBridge.h"
+#include "Kernels/ForwardPathTracing.h"
 #include "AdjointKernelProgress.h"
 #include "Core/ScopedTimer.h"
 
@@ -50,6 +51,7 @@ namespace Pale {
 
     PathTracer::~PathTracer() {
         m_queue.wait();
+        freeForwardPaths(m_queue, m_forwardPaths);
         freeIntermediates();
         freePhotonMap();
         freePhotonGridBuffers();
@@ -87,13 +89,13 @@ namespace Pale {
     }
 
     void PathTracer::ensureMeasurementTwoPointEventCapacity(uint32_t cameraRayCount) {
-        // Every selected camera slab enumerates all lights. The shadow-sample
-        // setting is not the number of events produced by this direct-light path.
-        const uint64_t required = static_cast<uint64_t>(cameraRayCount) * m_sceneGPU.lightCount;
+        if (!m_settings.enableAdjointDirectLight || m_settings.numShadowRays == 0) return;
+        const uint64_t slabsAndLights = uint64_t(cameraRayCount) * m_sceneGPU.lightCount;
+        const uint32_t samples = m_settings.numAdjointPathShadowRays;
+        if (samples && slabsAndLights > std::numeric_limits<uint32_t>::max() / samples)
+            throw std::runtime_error("Too many area-light samples for the adjoint event counter");
+        const auto required = slabsAndLights * samples;
         if (required <= m_intermediates.maxMeasurementTwoPointEventCount) return;
-        if (required > std::numeric_limits<uint32_t>::max()) {
-            throw std::runtime_error("Too many camera slab/light events for the adjoint event counter");
-        }
         auto *events = sycl::malloc_device<MeasurementGradientEventXY>(
             static_cast<std::size_t>(required), m_queue);
         if (events == nullptr) {
@@ -235,7 +237,7 @@ namespace Pale {
         m_intermediates.maxMeasurementEventCount = m_rayQueueCapacity;;
 
         // First-bounce target records use this scratch buffer. Camera and
-        // point-light event kernels accumulate their gradients directly.
+        // area-light event kernels accumulate their gradients directly.
         const uint64_t requiredGradientRecords = std::max<uint64_t>(
             static_cast<uint64_t>(m_rayQueueCapacity) * 10u,
             kMaxLocalSurfelHits * (1u + kMaxSplatEventsPerRay * kMaxLocalSurfelHits));
@@ -606,6 +608,9 @@ namespace Pale {
         Log::PA_INFO("Rendering {} point(s)", renderPackage.scene.pointCount);
 
         switch (m_settings.integratorKind) {
+            case IntegratorKind::pathTracing:
+                submitForwardPaths(renderPackage, m_forwardPaths);
+                break;
             case IntegratorKind::lightTracing:
             {
                 ScopedTimer timer("Forward submit: light tracing", spdlog::level::debug);
@@ -635,6 +640,8 @@ namespace Pale {
     void PathTracer::renderBackward(std::vector<SensorGPU> &sensors, PointGradients &gradients,
                                     DebugImages *debugImages, bool waitForCompletion,
                                     bool computeCloneStatistics) {
+        if (m_settings.integratorKind == IntegratorKind::pathTracing)
+            throw std::runtime_error("Path tracing is a forward-only integrator");
         const AdjointKernelProgressScope kernelProgress(m_queue);
         uint32_t maximumCameraRayCount = 0u;
         for (const auto &sensor: sensors) {

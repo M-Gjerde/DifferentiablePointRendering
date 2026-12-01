@@ -311,6 +311,7 @@ export namespace Pale {
             out.gradPosition = sycl::malloc_device<float3>(numPoints, queue);
             out.gradRotation = sycl::malloc_device<float3>(numPoints, queue);
             out.gradScale = sycl::malloc_device<float2>(numPoints, queue);
+            out.gradEmission = sycl::malloc_device<float3>(numPoints, queue);
             out.gradAlbedo = sycl::malloc_device<float3>(numPoints, queue);
             out.gradOpacity = sycl::malloc_device<float>(numPoints, queue);
             out.gradBeta = sycl::malloc_device<float>(numPoints, queue);
@@ -358,7 +359,7 @@ export namespace Pale {
                                          !out.cloneSignalPerPrimitivePerCamera || !out.cloneImageSignalPerPrimitivePerCamera ||
                                          !out.cloneSignalRecordCountPerPrimitivePerCamera)));
             if (!out.gradPosition || !out.gradRotation || !out.gradScale ||
-                !out.gradAlbedo || !out.gradOpacity || !out.gradBeta || !out.gradShape ||
+                !out.gradEmission || !out.gradAlbedo || !out.gradOpacity || !out.gradBeta || !out.gradShape ||
                 !out.gradRoughness || !out.gradMetalness || missingStatistics) {
                 throw std::runtime_error("makeGradientsForScene: failed to allocate one or more gradient buffers");
             }
@@ -366,6 +367,7 @@ export namespace Pale {
             queue.fill(out.gradPosition, float3{0.0f, 0.0f, 0.0f}, numPoints);
             queue.fill(out.gradRotation, float3{0.0f, 0.0f, 0.0f}, numPoints);
             queue.fill(out.gradScale, float2{0.0f, 0.0f}, numPoints);
+            queue.fill(out.gradEmission, float3{0.0f}, numPoints);
             queue.fill(out.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, numPoints);
             queue.fill(out.gradOpacity, 0.0f, numPoints);
             queue.fill(out.gradBeta, 0.0f, numPoints);
@@ -711,6 +713,7 @@ export namespace Pale {
         freeDevicePtr(gradients.gradRotation);
         freeDevicePtr(gradients.gradScale);
         freeDevicePtr(gradients.gradAlbedo);
+        freeDevicePtr(gradients.gradEmission);
         freeDevicePtr(gradients.gradOpacity);
         freeDevicePtr(gradients.gradBeta);
         freeDevicePtr(gradients.gradShape);

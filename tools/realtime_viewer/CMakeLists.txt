@@ -33,6 +33,20 @@ find_package(OpenEXR REQUIRED)
 find_package(OpenGL REQUIRED)
 
 include(FetchContent)
+option(REALTIME_VIEWER_OIDN "Enable GPU viewport denoising with Open Image Denoise" ON)
+if(REALTIME_VIEWER_OIDN)
+    find_package(OpenImageDenoise 2.3 CONFIG QUIET)
+    if(NOT OpenImageDenoise_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        FetchContent_Declare(oidn_sdk
+            URL https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz
+            URL_HASH SHA256=743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6)
+        FetchContent_MakeAvailable(oidn_sdk)
+        find_package(OpenImageDenoise 2.3 CONFIG REQUIRED PATHS "${oidn_sdk_SOURCE_DIR}" NO_DEFAULT_PATH)
+    elseif(NOT OpenImageDenoise_FOUND)
+        message(FATAL_ERROR "Set OpenImageDenoise_DIR to an OIDN 2.3+ SDK, or set REALTIME_VIEWER_OIDN=OFF.")
+    endif()
+endif()
 # Show download progress and avoid update checks on subsequent runs to reduce stalls
 set(FETCHCONTENT_QUIET OFF)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
@@ -185,6 +199,7 @@ set(KERNEL_SOURCES
         "${PALE_ROOT}/Pale/Renderer/Kernels/SyclBridge.cpp"
         "${PALE_ROOT}/Pale/Renderer/Kernels/AdjointKernels.cpp"
         "${PALE_ROOT}/Pale/Renderer/Kernels/PrimalKernels.cpp"
+        "${PALE_ROOT}/Pale/Renderer/Kernels/ForwardPathTracing.cpp"
         "${PALE_ROOT}/Pale/Renderer/Kernels/PostprocessKernel.cpp")
 
 set(ENGINE_SOURCES
@@ -266,7 +281,11 @@ target_include_directories(PaleLibRealtime
         "${PALE_ROOT}/vendor/tinyply/source")
 add_sycl_to_target(TARGET PaleLibRealtime)
 
-add_executable(PaleRealtimeViewer main.cpp)
+add_executable(PaleRealtimeViewer main.cpp ViewportPathFilm.cpp)
+if(REALTIME_VIEWER_OIDN)
+    target_compile_definitions(PaleRealtimeViewer PRIVATE PALE_VIEWER_OIDN=1)
+    target_link_libraries(PaleRealtimeViewer PRIVATE OpenImageDenoise)
+endif()
 
 # Keep the Python optimizer's native module current when building the viewer.
 set(PALE_TRAINING_BUILD_DIR "" CACHE PATH "Override for the pale training build directory")

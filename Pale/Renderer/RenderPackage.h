@@ -4,6 +4,10 @@
 
 namespace Pale {
 
+    struct DenoiseGuides {
+        float4 albedo{0.f};
+        float4 normal{0.f};
+    };
 
     struct SensorGPU {
         CameraGPU camera; // camera parameters
@@ -49,6 +53,8 @@ namespace Pale {
         float * medianDepthAdjointBuffer;
         float4 * visibleNormalAdjointBuffer;
         float4 * normalFromDepthAdjointBuffer;
+        // Optional viewer output from the deterministic camera coverage pass.
+        DenoiseGuides* denoiseGuides = nullptr;
     };
 
     // GPU Struct
@@ -59,6 +65,7 @@ namespace Pale {
         float3 *gradRotation = nullptr;
         float2 *gradScale = nullptr;
         float3 *gradAlbedo = nullptr;
+        float3 *gradEmission = nullptr;
         float *gradOpacity = nullptr;
         float *gradBeta = nullptr;
         float *gradShape = nullptr;
@@ -87,7 +94,7 @@ namespace Pale {
     // Deterministic forward-transport liveness used by topology pruning.
     // These counts and scores are structural statistics, not adjoints. They are reset
     // before each forward render and accumulated atomically by camera/slab and
-    // point-light shadow traversal.
+    // area-light shadow traversal.
     struct PrimalActivityStats {
         uint32_t *cameraSurfaceHitCount = nullptr;
         uint32_t *shadowOccluderHitCount = nullptr;

@@ -319,6 +319,7 @@ def apply_point_parameters(
         betas: torch.Tensor,
         powers: torch.Tensor,
         *,
+        emitter_amplitudes: torch.Tensor | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> None:
@@ -346,6 +347,10 @@ def apply_point_parameters(
         "beta": betas_np,
         "power": powers_np,
     }
+    if emitter_amplitudes is not None:
+        emission = np.zeros_like(arrays_to_check["albedo"])
+        emission[arrays_to_check["power"].reshape(-1) > 0] = emitter_amplitudes.detach().cpu().numpy()
+        arrays_to_check["emission"] = emission
     for name, parameter in (("roughness", roughness), ("metalness", metalness)):
         if parameter is not None:
             arrays_to_check[name] = _as_flat_float32(parameter.detach().cpu().numpy(), name)

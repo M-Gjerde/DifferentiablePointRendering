@@ -139,7 +139,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
                 const auto b = data.transform.objectToWorld * float4{p.tanV, 0.0f};
                 normal = normalize(cross(float3{a.x(), a.y(), a.z()}, float3{b.x(), b.y(), b.z()}));
                 albedo = p.alpha_r * p.albedo;
-                emission = p.isEmissive() ? min(p.flux * p.albedo, float3{1.0f}) : float3{0.0f};
+                emission = p.isEmissive() && dot(normal,-ray.direction) > 0 ? projectEmission(settings.emitterResponse, p.emission) : float3{0.0f};
             }
             if (!found) break;
             const float3 position = ray.origin + closest * ray.direction;
@@ -151,16 +151,16 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
                 // Geometry-only forward experiment: no old-plane photon lookup
                 // or shadow query, which would reintroduce the removed surfaces.
                 for (uint32_t lightIndex = 0; lightIndex < scene.lightCount; ++lightIndex) {
-                    const auto &light = scene.lights[lightIndex];
-                    if (light.lightType != LightType::Surfel) continue;
-                    const auto lightPosition = transformPoint(data.transform.objectToWorld,
-                        scene.points[light.primitiveIndex].position);
-                    const auto toLight = lightPosition - position;
-                    const float distance2 = dot(toLight, toLight);
-                    if (distance2 <= 1.0e-12f) continue;
-                    const float cosine = sycl::fmax(0.0f, dot(normal, toLight / sycl::sqrt(distance2)));
-                    outgoing += albedo * light.flux * light.color *
-                        (cosine / (4.0f * M_PIf * M_PIf * distance2));
+                    for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
+                        const auto sample = sampleDirectEmitter(scene, settings, pixel, lightIndex, j);
+                        if (!sample.valid) continue;
+                        const auto delta = sample.positionW - position;
+                        const float d2 = dot(delta, delta);
+                        if (d2 <= 1.0e-12f) continue;
+                        const auto wi = delta / sycl::sqrt(d2);
+                        const float g = sycl::fmax(0.f,dot(normal,wi)) * sycl::fmax(0.f,dot(sample.normalW,-wi));
+                        outgoing += albedo * sample.radianceOverPdf * (g / (M_PIf * d2 * settings.numShadowRays));
+                    }
                 }
             }
             const float weight = transmission * alpha;
@@ -177,7 +177,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
             transmission *= 1.0f - alpha;
             tMin = closest + sycl::fmax(RayEpsilon, 2.0e-6f * sceneExtent);
         }
-        sensor.framebuffer[pixel] = float4{rgb, sycl::clamp(weightSum, 0.0f, 1.0f)};
+        storeGatherSample(sensor.framebuffer[pixel], float4{rgb, sycl::clamp(weightSum, 0.0f, 1.0f)}, settings.emitterSamplePass);
         sensor.meanDepthBuffer[pixel] = weightSum > 0.0f ? weightedDepth / weightSum : 0.0f;
         if (!medianFound && !settings.medianDepthRetainLastHit) {
             medianDepth = 0.0f;

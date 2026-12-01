@@ -3,6 +3,7 @@
 //
 #include "PrimalKernels.h"
 #include "IntersectionKernels.h"
+#include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
 #include "SharedHeightForward.h"
 #include "Core/ScopedTimer.h"
@@ -36,9 +37,9 @@ namespace Pale {
                 const uint64_t seed = rng::makeSeed(renderSeed, pathId, 0u, rng::kStreamRayGen, 0u);
                 rng::Xorshift128 rng128(seed);
                 if (scene.lightCount == 0) { return; }
-                AreaLightSample ls = sampleMeshAreaLight(scene, rng128);
+                AreaLightSample ls = sampleEmitterPhoton(scene, settings, rng128);
                 if (!ls.valid) { return; }
-                const float3 initialThroughput = ls.flux * scene.lightCount * invEmittedCount;
+                const float3 initialThroughput = ls.radianceOverPdf * (M_PIf * invEmittedCount / ls.pdfSelectLight);
                 RayState ray{};
                 ray.ray.origin = ls.positionW + ls.normalW * 1e-5f;
                 ray.ray.direction = ls.direction;
@@ -228,6 +229,7 @@ namespace Pale {
             const SensorGPU &sensor;
             const DeviceSurfacePhotonMapGrid &photonMap;
             const PrimalActivityStats &primalActivityStats;
+            uint32_t pixelIndex;
 
             float localLayerDepthEpsilon = rendererDebugLocalLayerDepthEpsilon(settings);
             uint32_t maxSplatEventsPerRay = rendererDebugMaxSplatEventsPerRay(settings);
@@ -284,6 +286,7 @@ namespace Pale {
             CameraRadianceAccumulation rendering;
             CameraSurfaceDiagnostics surface;
             CameraGatherProfile profile;
+            DenoiseGuides guides;
         };
 
         // Surface diagnostics composite individual surfel hits in front-to-back order.
@@ -474,20 +477,16 @@ namespace Pale {
                 const float3 indirectIrradiance = gatherDiffuseIrradianceAtPoint(
                     localHit.hitPositionW, normalW, photonMap);
                 const float3 indirectRadiance = indirectIrradiance * (surfel.alpha_r * surfel.albedo * M_1_PIf);
-                const float surfelArea = M_PIf * surfel.scale.x() * surfel.scale.y();
-                float3 emittedRadiance{0.0f};
-                if (surfelArea > 1.0e-12f && sycl::isfinite(surfelArea)) {
-                    emittedRadiance = surfel.albedo * (surfel.flux / (M_PIf * surfelArea));
-                }
+                const auto emittedRadiance = localHit.emitterFrontFacing
+                    ? projectEmission(settings.emitterResponse, surfel.emission) : float3{0.0f};
                 float3 directRadiance{0.0f};
                 if constexpr (!SharedLighting) {
                     if constexpr (ProfileCounters) {
                         profile.directLightCalls += 1u;
                         profile.directLightLightVisits += scene.lightCount;
                     }
-                    directRadiance = estimateDirectSurfelPointLights(
-                        scene,
-                        settings,
+                    directRadiance = estimateDirectSurfelAreaLights(
+                        scene, settings, inputs.pixelIndex,
                         localHit.hitPositionW,
                         normalW,
                         surfel, -layerRay.direction,
@@ -528,89 +527,91 @@ namespace Pale {
             }
             const float sharedDirectLightEpsilon = localLayer.directLightEpsilon[0];
             for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
-                const GPULightRecord &light = scene.lights[lightIndex];
-                if (light.lightType != LightType::Surfel) {
-                    continue;
-                }
-
-                const Point &lightSurfel = scene.points[light.primitiveIndex];
-                const float3 lightPositionW = lightSurfel.position;
-                const float3 toLight = lightPositionW - sharedSlabPositionW;
-                const float distanceSquared = dot(toLight, toLight);
-                if (distanceSquared <= 1.0e-12f) {
-                    continue;
-                }
-
-                const float distance = sycl::sqrt(distanceSquared);
-                const float3 lightDirection = toLight / distance;
-                float surfaceCosines[kMaxLocalSurfelHits]{};
-                bool hasLightFacingMember = false;
-                float shadowReceiverWeight = 0.0f;
-                for (uint32_t localHitIndex = 0u; localHitIndex < localLayer.hitCount; ++localHitIndex) {
-                    if (localLayer.weight[localHitIndex] <= 0.0f) continue;
-                    const Point &surfel = scene.points[localLayer.hits[localHitIndex].primitiveIndex];
-                    float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
-                    if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
-                    const float surfaceCosine = sycl::fmax(0.0f, dot(normalW, lightDirection));
-                    surfaceCosines[localHitIndex] = surfaceCosine;
-                    hasLightFacingMember |= surfaceCosine > 0.0f;
-                    if (surfaceCosine > 0.0f) {
-                        shadowReceiverWeight += rendering.transmittance * localLayer.weight[localHitIndex];
-                    }
-                }
-                // Members can have different normals; reject only if none can receive this light.
-                if (!hasLightFacingMember) {
-                    continue;
-                }
-                const float shadowTransmission =
-                        traceShadowTransmissionToPoint(
-                            scene,
-                            settings,
-                            sharedSlabPositionW,
-                            anchorNormalW,
-                            lightPositionW,
-                            sharedDirectLightEpsilon,
-                            primalActivityStats.shadowOccluderHitCount,
-                            primalActivityStats.numPoints,
-                            primalActivityStats.shadowOccluderScore,
-                            shadowReceiverWeight);
-                if (shadowTransmission <= 0.0f) {
-                    continue;
-                }
-
-                const float3 radiantIntensity =
-                        light.flux * light.color * (1.0f / (4.0f * M_PIf));
-                const float3 sharedIncident =
-                        radiantIntensity * shadowTransmission * (1.0f / distanceSquared);
-
-                for (uint32_t localHitIndex = 0u; localHitIndex < localLayer.hitCount; ++localHitIndex) {
-                    const float layerWeight = localLayer.weight[localHitIndex];
-                    if (layerWeight <= 0.0f) continue;
-                    const LocalSurfelLayerHit &localHit = localLayer.hits[localHitIndex];
-                    const Point &surfel = scene.points[localHit.primitiveIndex];
-                    const float surfaceCosine = surfaceCosines[localHitIndex];
-                    if (surfaceCosine <= 0.0f) {
+                for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
+                    const auto sample = sampleDirectEmitter(scene, settings, inputs.pixelIndex, lightIndex, j);
+                    if (!sample.valid) continue;
+                    const auto lightPositionW = sample.positionW;
+                    const float3 toLight = lightPositionW - sharedSlabPositionW;
+                    const float distanceSquared = dot(toLight, toLight);
+                    if (distanceSquared <= 1.0e-12f) {
                         continue;
                     }
-                    float3 brdf = surfel.alpha_r * surfel.albedo * M_1_PIf;
-                    if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx) {
+
+                    const float distance = sycl::sqrt(distanceSquared);
+                    const float3 lightDirection = toLight / distance;
+                    const float emitterCosine = dot(sample.normalW, -lightDirection);
+                    if (emitterCosine <= 0) continue;
+                    float surfaceCosines[kMaxLocalSurfelHits]{};
+                    bool hasLightFacingMember = false;
+                    float shadowReceiverWeight = 0.0f;
+                    for (uint32_t localHitIndex = 0u; localHitIndex < localLayer.hitCount; ++localHitIndex) {
+                        if (localLayer.weight[localHitIndex] <= 0.0f) continue;
+                        const Point &surfel = scene.points[localLayer.hits[localHitIndex].primitiveIndex];
                         float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
                         if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
-                        brdf = evaluateSurfelBrdf(
-                            settings.stableGgx, settings.surfelBrdfKind, surfel, normalW, lightDirection, -layerRay.direction);
+                        const float surfaceCosine = sycl::fmax(0.0f, dot(normalW, lightDirection));
+                        surfaceCosines[localHitIndex] = surfaceCosine;
+                        hasLightFacingMember |= surfaceCosine > 0.0f;
+                        if (surfaceCosine > 0.0f) {
+                            shadowReceiverWeight += rendering.transmittance * localLayer.weight[localHitIndex];
+                        }
                     }
-                    const float compositeWeight = rendering.transmittance * layerWeight;
-                    rendering.radiance +=
-                            compositeWeight * brdf * sharedIncident * surfaceCosine;
+                    // Members can have different normals; reject only if none can receive this light.
+                    if (!hasLightFacingMember) {
+                        continue;
+                    }
+                    const float shadowTransmission =
+                            traceShadowTransmissionToPoint(
+                                scene,
+                                settings,
+                                sharedSlabPositionW,
+                                anchorNormalW,
+                                lightPositionW,
+                                sharedDirectLightEpsilon,
+                                primalActivityStats.shadowOccluderHitCount,
+                                primalActivityStats.numPoints,
+                                primalActivityStats.shadowOccluderScore,
+                                shadowReceiverWeight / settings.numShadowRays, sample.surface.primitiveIndex,
+                                scene.lights[lightIndex].transformIndex);
+                    if (shadowTransmission <= 0.0f) {
+                        continue;
+                    }
+
+                    const float3 radiantIntensity =
+                            sample.radianceOverPdf * (emitterCosine / settings.numShadowRays);
+                    const float3 sharedIncident =
+                            radiantIntensity * shadowTransmission * (1.0f / distanceSquared);
+
+                    for (uint32_t localHitIndex = 0u; localHitIndex < localLayer.hitCount; ++localHitIndex) {
+                        const float layerWeight = localLayer.weight[localHitIndex];
+                        if (layerWeight <= 0.0f) continue;
+                        const LocalSurfelLayerHit &localHit = localLayer.hits[localHitIndex];
+                        const Point &surfel = scene.points[localHit.primitiveIndex];
+                        const float surfaceCosine = surfaceCosines[localHitIndex];
+                        if (surfaceCosine <= 0.0f) {
+                            continue;
+                        }
+                        float3 brdf = surfel.alpha_r * surfel.albedo * M_1_PIf;
+                        if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx) {
+                            float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
+                            if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
+                            brdf = evaluateSurfelBrdf(
+                                settings.stableGgx, settings.surfelBrdfKind, surfel, normalW, lightDirection, -layerRay.direction);
+                        }
+                        const float compositeWeight = rendering.transmittance * layerWeight;
+                        rendering.radiance +=
+                                compositeWeight * brdf * sharedIncident * surfaceCosine;
+                    }
                 }
             }
         }
 
-        template<bool SharedLighting, bool ProfileCounters>
+        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
         inline void renderPointLocalLayer(
             const CameraGatherInputs &inputs,
             const PointCloudLocalLayer &localLayer,
             const Ray &layerRay,
+            uint32_t instanceIndex,
             CameraGatherPixel &pixel) {
             if constexpr (ProfileCounters) {
                 pixel.profile.localLayers += 1u;
@@ -635,21 +636,40 @@ namespace Pale {
                 accumulateSlabDepthDiagnostics(inputs, localLayer, slabConsensus, pixel);
             }
 
-            accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, pixel);
-            if constexpr (SharedLighting) {
+            if constexpr (WriteGuides) {
+                // This variant supplies the coverage pass of the path tracer. Path radiance
+                // is evaluated separately. Average the attributes of all possible primary hits.
+                const auto& scene = inputs.scene;
+                const auto& transform = scene.transforms[scene.instances[instanceIndex].transformIndex].objectToWorld;
+                for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
+                    const auto& point = scene.points[localLayer.hits[i].primitiveIndex];
+                    const float weight = rendering.transmittance * localLayer.weight[i];
+                    auto normal = normalize(cross(transformDisplacement(transform, point.tanU),
+                                                  transformDisplacement(transform, point.tanV)));
+                    if (dot(normal, layerRay.direction) > 0.f) normal = -normal;
+                    const auto base = point.albedo * (1.f - point.alpha_t) + float3{point.alpha_t};
+                    const float3 albedo = point.isEmissive() ? float3{1.f} : float3{sycl::clamp(base.v, 0.f, 1.f)};
+                    pixel.guides.albedo += float4{albedo, 0.f} * weight;
+                    pixel.guides.normal += float4{normal, 0.f} * weight;
+                }
+            } else {
+                accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, pixel);
+            }
+            if constexpr (SharedLighting && !WriteGuides) {
                 const float3 sharedSlabPositionW =
                         slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].hitPositionW;
                 accumulateSharedSlabDirectLighting<ProfileCounters>(
                     inputs, localLayer, layerRay, sharedSlabPositionW, pixel);
             }
 
-            if (SharedLighting || localLayer.opacity > kAlphaEpsilon) {
+            if (SharedLighting || (WriteGuides && inputs.settings.rendererDebugShareLocalLayerDirectLighting) ||
+                localLayer.opacity > kAlphaEpsilon) {
                 rendering.weight += rendering.transmittance * localLayer.opacity;
             }
             rendering.transmittance *= localLayer.transmission;
         }
 
-        template<bool SharedLighting, bool ProfileCounters>
+        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
         inline void traceBatchedCameraSlabs(const CameraGatherInputs &inputs, CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -702,7 +722,8 @@ namespace Pale {
                         inputs.localLayerNormalCosineThreshold,
                         settings.rendererDebugLocalLayerDepthMode);
 
-                    renderPointLocalLayer<SharedLighting, ProfileCounters>(inputs, localLayer, renderingRay, pixel);
+                    renderPointLocalLayer<SharedLighting, ProfileCounters, WriteGuides>(
+                        inputs, localLayer, renderingRay, pointInstanceIndex, pixel);
                     ++traversalIndex;
                     furthestConsumedT = sycl::fmax(furthestConsumedT, localLayer.furthestT);
 
@@ -776,8 +797,8 @@ namespace Pale {
             const float3 normalW = isBackfaceHit ? -worldHit.geometricNormalW : worldHit.geometricNormalW;
             rendering.weight += rendering.transmittance;
             if (material.isEmissive()) {
-                const float3 emittedRadiance = material.power * material.baseColor;
-                rendering.radiance += rendering.transmittance * min(emittedRadiance, 1.0f);
+                if (!isBackfaceHit)
+                    rendering.radiance += rendering.transmittance * meshEmitterRadiance(scene, instance);
             } else {
                 if constexpr (ProfileCounters) {
                     profile.photonGatherCalls += 1u;
@@ -787,8 +808,8 @@ namespace Pale {
                 const float3 indirectIrradiance = gatherDiffuseIrradianceAtPoint(
                     worldHit.hitPositionW, normalW, photonMap);
                 const float3 indirectRadiance = (material.baseColor * M_1_PIf) * indirectIrradiance;
-                const float3 directRadiance = estimateDirectPointSampledPointLights(
-                    scene, settings, worldHit.hitPositionW, normalW, material.baseColor,
+                const float3 directRadiance = estimateDirectAreaLights(
+                    scene, settings, inputs.pixelIndex, worldHit.hitPositionW, normalW, material.baseColor,
                     inputs.localLayerDepthEpsilon);
                 rendering.radiance += rendering.transmittance * (indirectRadiance + directRadiance);
             }
@@ -798,7 +819,7 @@ namespace Pale {
             }
         }
 
-        template<bool SharedLighting, bool ProfileCounters>
+        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
         inline void traceCameraScene(const CameraGatherInputs &inputs, CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -847,7 +868,8 @@ namespace Pale {
                             }
                         }
                     }
-                    renderPointLocalLayer<SharedLighting, ProfileCounters>(inputs, localLayer, renderingRay, pixel);
+                    renderPointLocalLayer<SharedLighting, ProfileCounters, WriteGuides>(
+                        inputs, localLayer, renderingRay, worldHit.instanceIndex, pixel);
                     advanceRayPast(renderingRay, localLayer.furthestT, RayEpsilon);
                     // Match batched traversal: later slabs cannot contribute
                     // after opacity termination, including through their shadow
@@ -861,7 +883,19 @@ namespace Pale {
                     continue;
                 }
                 if (instance.geometryType == GeometryType::Mesh) {
-                    renderCameraMeshHit<ProfileCounters>(inputs, worldHit, instance, renderingRay, pixel);
+                    if constexpr (WriteGuides) {
+                        const auto& material = scene.materials[instance.materialIndex];
+                        const float3 albedo = material.isEmissive() ? float3{1.f} :
+                            float3{sycl::clamp(material.baseColor.v, 0.f, 1.f)};
+                        auto normal = worldHit.geometricNormalW;
+                        if (dot(normal, renderingRay.direction) > 0.f) normal = -normal;
+                        pixel.guides.albedo += float4{albedo, 0.f} * rendering.transmittance;
+                        pixel.guides.normal += float4{normal, 0.f} * rendering.transmittance;
+                        rendering.weight += rendering.transmittance;
+                        rendering.transmittance = 0.f;
+                    } else {
+                        renderCameraMeshHit<ProfileCounters>(inputs, worldHit, instance, renderingRay, pixel);
+                    }
                     break;
                 }
             }
@@ -874,10 +908,11 @@ namespace Pale {
             const auto &rendering = pixel.rendering;
             const auto &surface = pixel.surface;
 
-            sensor.framebuffer[pixelIndex] = float4{
+            const float4 value{
                 rendering.radiance.x(), rendering.radiance.y(), rendering.radiance.z(),
                 sycl::clamp(rendering.weight, 0.0f, 1.0f)
             };
+            storeGatherSample(sensor.framebuffer[pixelIndex], value, settings.emitterSamplePass);
 
             // Every forward output is overwritten by its producing kernel. Reset
             // only the adjoint inputs here, avoiding 15 separate blocking clears.
@@ -909,11 +944,12 @@ namespace Pale {
                         surfaceDepthValid ? surface.medianPrimitiveIndex : kInvalidIndex;
             }
             if (surfaceDepthValid) {
-                sensor.medianDepthBuffer[pixelIndex] = surface.medianDepth;
-                sensor.medianWorldPositionBuffer[pixelIndex] = float4{
-                    surface.medianWorldPosition.x(), surface.medianWorldPosition.y(),
-                    surface.medianWorldPosition.z(), 1.0f
-                };
+                float depth = surface.medianDepth;
+                float3 position = surface.medianWorldPosition;
+                refineSelectedSurfaceDepth(inputs.scene, settings, sensor.camera, pixel.originalRay,
+                                           surface.medianPrimitiveIndex, depth, position);
+                sensor.medianDepthBuffer[pixelIndex] = depth;
+                sensor.medianWorldPositionBuffer[pixelIndex] = float4{position, 1.0f};
             } else {
                 sensor.medianDepthBuffer[pixelIndex] = 0.0f;
                 sensor.medianWorldPositionBuffer[pixelIndex] = float4{0.0f};
@@ -952,7 +988,7 @@ namespace Pale {
             addRenderProfileCounter(&counters->forwardGatherMaxSplatTerminations, reachedSplatLimit);
         }
 
-        template<bool SharedLighting, bool ProfileCounters>
+        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
         inline void renderCameraGatherPixel(
             const GPUSceneBuffers &sceneCapture,
             const PathTracerSettings &settings,
@@ -964,7 +1000,7 @@ namespace Pale {
             if constexpr (!ProfileCounters) {
                 scene.profileCounters = nullptr;
             }
-            const CameraGatherInputs inputs{scene, settings, sensor, photonMap, primalActivityStats};
+            const CameraGatherInputs inputs{scene, settings, sensor, photonMap, primalActivityStats, pixelIndex};
 
             const uint32_t pixelX = pixelIndex % sensor.camera.width;
             const uint32_t pixelY = pixelIndex / sensor.camera.width;
@@ -975,9 +1011,13 @@ namespace Pale {
 
             uint32_t pointInstanceIndex = kInvalidIndex;
             if (inputs.pointHitBatchSize > 1u && tryGetSinglePointCloudInstance(scene, pointInstanceIndex)) {
-                traceBatchedCameraSlabs<SharedLighting, ProfileCounters>(inputs, pixel);
+                traceBatchedCameraSlabs<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
             } else {
-                traceCameraScene<SharedLighting, ProfileCounters>(inputs, pixel);
+                traceCameraScene<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
+            }
+            if constexpr (WriteGuides) {
+                sensor.denoiseGuides[pixelIndex] = pixel.guides;
+                if (!sensor.framebuffer) return; // Refresh guides for an already accumulated image.
             }
             storeCameraGatherOutputs(inputs, pixelIndex, pixel);
 
@@ -989,7 +1029,7 @@ namespace Pale {
 
     // Host-selected variants remove unused lighting branches and profiling state
     // from each work item without changing samples, hit limits, or transport.
-    template<bool SharedLighting, bool ProfileCounters>
+    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides = false>
     struct CameraRgbGatherKernel {
         GPUSceneBuffers scene;
         PathTracerSettings settings;
@@ -998,10 +1038,28 @@ namespace Pale {
         PrimalActivityStats primalActivityStats;
 
         void operator()(sycl::id<1> tid) const {
-            renderCameraGatherPixel<SharedLighting, ProfileCounters>(
+            renderCameraGatherPixel<SharedLighting, ProfileCounters, WriteGuides>(
                 scene, settings, sensor, photonMap, primalActivityStats, static_cast<uint32_t>(tid[0]));
         }
     };
+
+    static void submitGuidedCoverage(sycl::queue& queue, const GPUSceneBuffers& scene,
+                                     const PathTracerSettings& settings, const SensorGPU& sensor) {
+        using Kernel = CameraRgbGatherKernel<false, false, true>;
+        queue.parallel_for<Kernel>(sycl::range<1>(size_t(sensor.width) * sensor.height),
+                                   Kernel{scene, settings, sensor, {}, {}});
+    }
+
+    void submitCameraDenoiseGuides(sycl::queue& queue, const GPUSceneBuffers& scene,
+                                   PathTracerSettings settings, CameraGPU camera, DenoiseGuides* output) {
+        SensorGPU sensor{};
+        sensor.camera = camera;
+        sensor.width = camera.width;
+        sensor.height = camera.height;
+        sensor.denoiseGuides = output;
+        settings.computeSurfaceDiagnostics = false;
+        submitGuidedCoverage(queue, scene, settings, sensor);
+    }
 
     template<bool SharedLighting, bool ProfileCounters>
     static void launchCameraRgbGatherKernel(RenderPackage &pkg, uint32_t cameraIndex) {
@@ -1016,6 +1074,18 @@ namespace Pale {
             });
         waitForForwardKernelTiming(event);
         gatherTimer.stop();
+    }
+
+    void launchContributionEmitterVisibleKernel(RenderPackage &pkg, uint32_t cameraIndex) {
+        // The camera-to-emitter path has no scattering vertex and is independent
+        // of the number of photon launches. Use the same footprint and compositing.
+        auto settings = pkg.settings;
+        settings.numShadowRays = 0;
+        settings.emitterSamplePass = 0;
+        const auto &sensor = pkg.sensors[cameraIndex];
+        using Kernel = CameraRgbGatherKernel<false, false>;
+        pkg.queue.parallel_for<Kernel>(sycl::range<1>(sensor.camera.width * sensor.camera.height),
+            Kernel{pkg.scene, settings, sensor, {}, {}});
     }
 
     static void launchCameraRgbGather(RenderPackage &pkg, uint32_t cameraIndex) {
@@ -1203,14 +1273,19 @@ namespace Pale {
         timer.stop();
     }
 
-    void launchCameraGatherKernel2(RenderPackage &pkg, uint32_t cameraIndex, uint32_t /*gatherPass*/) {
+    void launchCameraGatherKernel2(RenderPackage &pkg, uint32_t cameraIndex, uint32_t gatherPass) {
         const auto &settings = pkg.settings;
         if (settings.sharedHeightEnabled) {
             launchSharedHeightForward(pkg, cameraIndex);
             return;
         }
 
-        launchCameraRgbGather(pkg, cameraIndex);
+        const auto& sensor = pkg.sensors[cameraIndex];
+        if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::pathTracing) {
+            submitGuidedCoverage(pkg.queue, pkg.scene, settings, sensor);
+        } else {
+            launchCameraRgbGather(pkg, cameraIndex);
+        }
 
         if (settings.computeDepthNormalDiagnostics || settings.normalConsistencyWeight != 0.0f) {
             ScopedTimer timer("Forward camera: normals from depth", spdlog::level::debug);
@@ -1240,10 +1315,11 @@ namespace Pale {
 
             float weightedDepth = 0.0f;
             float depthWeight = 0.0f;
+            float3 weightedNormal{0.0f};
             bool medianFound = false;
             float medianDepth = 0.0f;
             float3 medianWorldPosition{0.0f};
-            float3 medianNormal{0.0f};
+            uint32_t medianPrimitiveIndex = kInvalidIndex;
 
             float depthDistortionWeights[kMaxSplatEventsPerRay];
             float depthDistortionCoordinates[kMaxSplatEventsPerRay];
@@ -1253,7 +1329,7 @@ namespace Pale {
 
         inline void accumulatePointHit(
             const LegacyCameraGatherInputs &inputs,
-            const Ray &primaryRay,
+            const Ray &primaryRay, uint32_t pixelIndex,
             const LocalSurfelLayerHit &pointHit,
             LegacyCameraGatherAccumulation &accumulated) {
             const auto &scene = inputs.scene;
@@ -1274,16 +1350,10 @@ namespace Pale {
             const float3 indirectRadiance =
                     indirectIrradiance * (surfel.alpha_r * surfel.albedo * M_1_PIf) * alpha;
 
-            const float surfelArea = M_PIf * surfel.scale.x() * surfel.scale.y();
-            float3 emittedRadiance{0.0f};
-            if (surfelArea > 1.0e-12f && sycl::isfinite(surfelArea)) {
-                emittedRadiance = surfel.albedo * (surfel.flux / (M_PIf * surfelArea)) * alpha;
-            }
-            const float3 directRadiance = estimateDirectSurfelPointLights(
-                                              scene, settings, pointHit.hitPositionW, normalW,
-                                              surfel, -primaryRay.direction,
-                                              RayEpsilon) * alpha;
-
+            const auto emittedRadiance = pointHit.emitterFrontFacing
+                ? projectEmission(settings.emitterResponse, surfel.emission) * alpha : float3{0.0f};
+            const float3 directRadiance = estimateDirectSurfelAreaLights(
+                scene, settings, pixelIndex, pointHit.hitPositionW, normalW, surfel, -primaryRay.direction) * alpha;
             const float3 outgoingRadiance = emittedRadiance + indirectRadiance + directRadiance;
             accumulated.radiance += accumulated.transmittance * outgoingRadiance;
             const float compositeWeight = accumulated.transmittance * alpha;
@@ -1295,10 +1365,11 @@ namespace Pale {
             const float depth = dot(pointHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
             accumulated.depthWeight += compositeWeight;
             accumulated.weightedDepth += compositeWeight * depth;
+            accumulated.weightedNormal += compositeWeight * normalW;
             if (!accumulated.medianFound && compositeWeight > 0.0f && depth > 0.0f) {
                 accumulated.medianDepth = depth;
                 accumulated.medianWorldPosition = pointHit.hitPositionW;
-                accumulated.medianNormal = normalW;
+                accumulated.medianPrimitiveIndex = pointHit.primitiveIndex;
                 accumulated.medianFound = accumulated.compositeWeight >= settings.medianDepthThreshold;
             }
             if (depthDistortionDepthAccepted(depth, settings.depthDistortionWorldSpace)) {
@@ -1332,6 +1403,7 @@ namespace Pale {
             Ray primaryRay = makePrimaryRayFromPixelJitteredFov(
                 sensor.camera, static_cast<float>(pixelX), static_cast<float>(pixelY), 0.0f, 0.0f);
 
+            const Ray originalRay = primaryRay;
             LegacyCameraGatherAccumulation accumulated;
             const uint32_t maxSplatEventsPerRay = rendererDebugMaxSplatEventsPerRay(settings);
             const uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
@@ -1361,7 +1433,7 @@ namespace Pale {
                     for (uint32_t batchIndex = 0u; batchIndex < hitCount; ++batchIndex) {
                         const LocalSurfelLayerHit &pointHit = pointHits[batchIndex];
                         furthestConsumedT = sycl::fmax(furthestConsumedT, pointHit.tWorld);
-                        accumulatePointHit(inputs, primaryRay, pointHit, accumulated);
+                        accumulatePointHit(inputs, primaryRay, pixelIndex, pointHit, accumulated);
                         ++traversalIndex;
                     }
 
@@ -1385,7 +1457,7 @@ namespace Pale {
                         pointHit.alphaGeom = worldHit.alphaGeom;
                         pointHit.hitPositionW = worldHit.hitPositionW;
                         pointHit.uv = phiInverse(worldHit.hitPositionW, scene.points[worldHit.primitiveIndex]);
-                        accumulatePointHit(inputs, primaryRay, pointHit, accumulated);
+                        accumulatePointHit(inputs, primaryRay, pixelIndex, pointHit, accumulated);
                         advanceRayPast(primaryRay, worldHit.t);
                         continue;
                     }
@@ -1401,23 +1473,23 @@ namespace Pale {
                             const float depth = dot(worldHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
                             accumulated.depthWeight += compositeWeight;
                             accumulated.weightedDepth += compositeWeight * depth;
+                            accumulated.weightedNormal += compositeWeight * normalW;
                             if (!accumulated.medianFound && accumulated.compositeWeight >= settings.
                                 medianDepthThreshold) {
                                 accumulated.medianFound = true;
                                 accumulated.medianDepth = depth;
                                 accumulated.medianWorldPosition = worldHit.hitPositionW;
-                                accumulated.medianNormal = normalW;
+                                accumulated.medianPrimitiveIndex = kInvalidIndex;
                             }
                         }
                         if (material.isEmissive()) {
-                            const float3 emittedRadiance = material.power * material.baseColor;
-                            accumulated.radiance += accumulated.transmittance * min(emittedRadiance, 1.0f);
+                            if (!isBackfaceHit)
+                                accumulated.radiance += accumulated.transmittance * meshEmitterRadiance(scene, instance);
                         } else {
                             const float3 indirectIrradiance =
                                     gatherDiffuseIrradianceAtPoint(worldHit.hitPositionW, normalW, photonMap);
                             const float3 indirectRadiance = (material.baseColor * M_1_PIf) * indirectIrradiance;
-                            const float3 directRadiance = estimateDirectPointSampledPointLights(
-                                scene, settings, worldHit.hitPositionW, normalW, material.baseColor, RayEpsilon);
+                            const float3 directRadiance = estimateDirectAreaLights(scene, settings, pixelIndex, worldHit.hitPositionW, normalW, material.baseColor, RayEpsilon);
                             const float3 outgoingRadiance = indirectRadiance + directRadiance;
                             accumulated.radiance += accumulated.transmittance * outgoingRadiance;
                         }
@@ -1430,7 +1502,7 @@ namespace Pale {
             const float4 currentValue{
                 accumulated.radiance.x(), accumulated.radiance.y(), accumulated.radiance.z(), alpha
             };
-            sensor.framebuffer[pixelIndex] += currentValue;
+            storeGatherSample(sensor.framebuffer[pixelIndex], currentValue, settings.emitterSamplePass);
             sensor.depthDistortionBuffer[pixelIndex] = accumulated.distortion;
             if (accumulated.depthWeight > 1.0e-6f) {
                 sensor.meanDepthBuffer[pixelIndex] = accumulated.weightedDepth / accumulated.depthWeight;
@@ -1440,15 +1512,21 @@ namespace Pale {
             const bool keepLastDepth =
                     settings.medianDepthRetainLastHit || accumulated.pointHitCount >= maxSplatEventsPerRay;
             const bool surfaceDepthValid = accumulated.medianFound || (keepLastDepth && accumulated.medianDepth > 0.0f);
+            if (sensor.medianPrimitiveIndexBuffer) {
+                sensor.medianPrimitiveIndexBuffer[pixelIndex] =
+                    surfaceDepthValid ? accumulated.medianPrimitiveIndex : kInvalidIndex;
+            }
             if (surfaceDepthValid) {
+                refineSelectedSurfaceDepth(scene, settings, sensor.camera, originalRay, accumulated.medianPrimitiveIndex,
+                                           accumulated.medianDepth, accumulated.medianWorldPosition);
                 sensor.medianDepthBuffer[pixelIndex] = accumulated.medianDepth;
                 sensor.medianWorldPositionBuffer[pixelIndex] = float4{
                     accumulated.medianWorldPosition.x(), accumulated.medianWorldPosition.y(),
                     accumulated.medianWorldPosition.z(), 1.0f
                 };
                 sensor.visibleNormalBuffer[pixelIndex] = float4{
-                    accumulated.medianNormal.x(), accumulated.medianNormal.y(),
-                    accumulated.medianNormal.z(), accumulated.depthWeight
+                    accumulated.weightedNormal.x(), accumulated.weightedNormal.y(),
+                    accumulated.weightedNormal.z(), accumulated.depthWeight
                 };
             } else {
                 sensor.medianDepthBuffer[pixelIndex] = 0.0f;
@@ -1487,13 +1565,13 @@ namespace Pale {
         }
     };
 
-    void launchCameraGatherKernel(RenderPackage &pkg, uint32_t cameraIndex, uint32_t /*gatherPassIdx*/) {
+    void launchCameraGatherKernel(RenderPackage &pkg, uint32_t cameraIndex, uint32_t gatherPass) {
         auto &queue = pkg.queue;
         const auto &settings = pkg.settings;
         const auto &sensor = pkg.sensors[cameraIndex];
         const uint32_t pixelCount = sensor.camera.width * sensor.camera.height;
 
-        clearLegacyCameraGatherOutputs(queue, sensor, pixelCount);
+        if (gatherPass == 0) clearLegacyCameraGatherOutputs(queue, sensor, pixelCount);
         queue.parallel_for<CameraGatherKernel>(sycl::range<1>(pixelCount), CameraGatherKernel{
                                                    .scene = pkg.scene, .settings = settings,
                                                    .photonMap = pkg.intermediates.map, .sensor = sensor

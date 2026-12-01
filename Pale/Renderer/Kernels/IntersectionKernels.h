@@ -429,10 +429,10 @@ namespace Pale {
                     float tHitLocal = 0.0f;
                     float alphaGeom = 0.0f;
 
-                    if (profileEnabled && !surfel.isEmissive()) {
+                    if (profileEnabled) {
                         ++profilePlaneTests;
                     }
-                    if (surfel.isEmissive() || !intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
                                                                 RayEpsilon2)) {
                         continue;
                     }
@@ -559,10 +559,10 @@ namespace Pale {
                     float tHitLocal = 0.0f;
                     float alphaGeom = 0.0f;
 
-                    if (profileEnabled && !surfel.isEmissive()) {
+                    if (profileEnabled) {
                         ++profilePlaneTests;
                     }
-                    if (surfel.isEmissive() || !intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
                                                                 RayEpsilon2)) {
                         continue;
                     }
@@ -710,10 +710,10 @@ namespace Pale {
                 float tHitLocal = 0.0f;
                 float alphaGeom = 0.0f;
 
-                if (profileEnabled && !surfel.isEmissive()) {
+                if (profileEnabled) {
                     ++profilePlaneTests;
                 }
-                if (surfel.isEmissive() || !intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
+                if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
                                                             RayEpsilon2))
                     continue;
 
@@ -819,9 +819,6 @@ namespace Pale {
                     const uint32_t primitiveIndex = surfel.primitiveIndex;
                     if (profileEnabled) ++profilePrimitiveTests;
 
-                    if (surfel.isEmissive()) {
-                        continue;
-                    }
 
                     float tHitObject = 0.0f;
                     if (profileEnabled) ++profilePlaneTests;
@@ -856,6 +853,7 @@ namespace Pale {
                     candidateHit.alphaGeom = alphaGeom;
                     candidateHit.hitPositionW = hitPositionW;
                     candidateHit.uv = uv;
+                    candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                     if (profileEnabled) ++profileAcceptedHits;
                     insertLocalSurfelLayerHit(
                         localHits,
@@ -961,9 +959,6 @@ namespace Pale {
                     const uint32_t primitiveIndex = surfel.primitiveIndex;
                     if (profileEnabled) ++profilePrimitiveTests;
 
-                    if (surfel.isEmissive()) {
-                        continue;
-                    }
 
                     float tHitObject = 0.0f;
                     if (profileEnabled) ++profilePlaneTests;
@@ -998,6 +993,7 @@ namespace Pale {
                     candidateHit.alphaGeom = alphaGeom;
                     candidateHit.hitPositionW = hitPositionW;
                     candidateHit.uv = uv;
+                    candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                     if (profileEnabled) ++profileAcceptedHits;
                     insertLocalSurfelLayerHit(
                         localHits,
@@ -1128,9 +1124,6 @@ namespace Pale {
                 const uint32_t primitiveIndex = surfel.primitiveIndex;
                 if (profileEnabled) ++profilePrimitiveTests;
                 // Preserve your current FirstHit behavior.
-                if (surfel.isEmissive()) {
-                    continue;
-                }
                 float tHitObject = 0.0f;
                 float3 hitPositionObject(0.0f);
                 if (profileEnabled) ++profilePlaneTests;
@@ -1164,6 +1157,7 @@ namespace Pale {
                 candidateHit.alphaGeom = alphaGeom;
                 candidateHit.hitPositionW = hitPositionW;
                 candidateHit.uv = uv;
+                candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                 if (profileEnabled) ++profileAcceptedHits;
                 insertLocalSurfelLayerHit(
                     localHits,
@@ -1530,7 +1524,8 @@ namespace Pale {
         firstLocalHit.primitiveIndex = firstHit.primitiveIndex;
         firstLocalHit.alphaGeom = firstHit.alphaGeom;
         firstLocalHit.hitPositionW = firstHit.hitPositionW;
-        firstLocalHit.uv = phiInverse(firstHit.hitPositionW, referenceSurfel);
+        firstLocalHit.uv = phiInverse(transformPoint(transform.worldToObject, firstHit.hitPositionW), referenceSurfel);
+        firstLocalHit.emitterFrontFacing = emitterFacesRay(referenceSurfel, transform, rayWorld);
 
         return buildPointCloudLocalLayerFromHits(
             rayWorld,
@@ -1944,7 +1939,7 @@ namespace Pale {
         TraversalEntryStack<64> traversalStack;
         float rootTEntry = 0.0f;
         if (profileEnabled) ++profileNodeTests;
-        if (slabIntersectAABB(rayWorld, tlasNodes[0], inverseDirectionWorld, bestWorldTHit, rootTEntry)) {
+        if (scene.tlasNodeCount && slabIntersectAABB(rayWorld, tlasNodes[0], inverseDirectionWorld, bestWorldTHit, rootTEntry)) {
             if (profileEnabled) ++profileNodeHits;
             traversalStack.push(0u, rootTEntry);
         }
@@ -2054,6 +2049,16 @@ namespace Pale {
         return foundAnySurfaceHit;
     }
 
+    inline float makeEmitterShadowRay(const float3& position, const float3& normal,
+                                      const float3& endpoint, float eps, Ray& ray) {
+        ray.origin = position + normal * eps;
+        const auto segment = endpoint - ray.origin;
+        const float distance = length(segment);
+        if (distance <= 1.0e-6f) return 0.f;
+        ray.direction = segment / distance;
+        return distance;
+    }
+
     SYCL_EXTERNAL inline float traceShadowTransmissionToPoint(
         const GPUSceneBuffers &scene,
         const PathTracerSettings &settings,
@@ -2064,24 +2069,15 @@ namespace Pale {
         uint32_t *shadowOccluderHitCount = nullptr,
         size_t shadowActivityPointCount = 0u,
         float *shadowOccluderScore = nullptr,
-        float shadowReceiverWeight = 1.0f) {
+        float shadowReceiverWeight = 1.0f, uint32_t emitterIndex = kInvalidIndex,
+        uint32_t emitterTransform = kInvalidIndex) {
         const uint32_t maxSplatEventsPerRay =
                 rendererDebugMaxSplatEventsPerRay(settings);
         const uint32_t maxLocalSurfelHits =
                 rendererDebugMaxLocalSurfelHits(settings);
-        const float3 lightVector = lightPositionW - shadingPositionW;
-        const float lightDistanceSquared = dot(lightVector, lightVector);
-
-        if (lightDistanceSquared <= 1.0e-12f) {
-            return 0.0f;
-        }
-
-        const float lightDistance = sycl::sqrt(lightDistanceSquared);
-        const float3 lightDirection = lightVector / lightDistance;
-
         Ray shadowRay{};
-        shadowRay.origin = shadingPositionW + shadingNormalW * eps;
-        shadowRay.direction = lightDirection;
+        if (makeEmitterShadowRay(shadingPositionW, shadingNormalW, lightPositionW, eps, shadowRay) == 0.f)
+            return 0.f;
 
         float shadowTransmission = 1.0f;
         const uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
@@ -2124,6 +2120,8 @@ namespace Pale {
                     }
 
                     furthestConsumedT = sycl::fmax(furthestConsumedT, pointHit.tWorld);
+                    if (pointHit.primitiveIndex == emitterIndex &&
+                        scene.instances[pointInstanceIndex].transformIndex == emitterTransform) continue;
                     if (shadowOccluderHitCount != nullptr &&
                         pointHit.primitiveIndex < shadowActivityPointCount) {
                         incrementPrimalActivityCounter(
@@ -2249,6 +2247,7 @@ namespace Pale {
                  ++localHitIndex) {
                 const LocalSurfelLayerHit &localHit =
                         localHits[localHitIndex];
+                if (localHit.primitiveIndex == emitterIndex && hitInstance.transformIndex == emitterTransform) continue;
 
                 // Never let hits at or behind the light sample block it.
                 if (localHit.tWorld >= remainingLightDistance - eps) {
@@ -2376,268 +2375,53 @@ namespace Pale {
     }
     */
 
-    SYCL_EXTERNAL inline float3 estimateDirectPointSampledPointLights(
-        const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings,
-        const float3 &surfacePositionW,
-        const float3 &surfaceNormalW,
-        const float3 &diffuseAlbedo,
-        const float eps = RayEpsilon,
-        uint32_t *shadowOccluderHitCount = nullptr,
-        size_t shadowActivityPointCount = 0u,
-        float *shadowOccluderScore = nullptr,
-        float shadowReceiverWeight = 1.0f,
-        const Point *surfel = nullptr,
-        const float3 &outgoing = float3{0.0f},
-        SurfelBrdfMaterialDerivatives *material = nullptr) {
-        float3 accumulatedRadiance(0.0f);
+    inline float3 estimateDirectAreaLights(
+        const GPUSceneBuffers& scene, const PathTracerSettings& settings, uint32_t pixel,
+        const float3& position, const float3& normal, const float3& diffuseAlbedo,
+        float eps = RayEpsilon, uint32_t* occluderHits = nullptr, size_t pointCount = 0,
+        float* occluderScore = nullptr, float receiverWeight = 1.0f,
+        const Point* surfel = nullptr, const float3& outgoing = float3{0.0f},
+        SurfelBrdfMaterialDerivatives* material = nullptr) {
+        float3 radiance{0.0f};
         if (material) *material = {};
-
-        const float3 diffuseBrdf = diffuseAlbedo * M_1_PIf;
-
-        for (uint32_t lightIndex = 0u;
-             lightIndex < scene.lightCount;
-             ++lightIndex) {
-            const GPULightRecord &light = scene.lights[lightIndex];
-
-            // Your current light records appear to use emissive surfels as
-            // light-position carriers. We interpret each as an isotropic point light.
-            if (light.lightType != LightType::Surfel) {
-                continue;
-            }
-
-            const Point &lightSurfel = scene.points[light.primitiveIndex];
-            const float3 lightPositionW = lightSurfel.position;
-
-            const float3 toLight = lightPositionW - surfacePositionW;
-            const float distanceSquared = dot(toLight, toLight);
-
-            if (distanceSquared <= 1.0e-12f) {
-                continue;
-            }
-
-            const float distance = sycl::sqrt(distanceSquared);
-            const float3 lightDirection = toLight / distance;
-
-            const float surfaceCosine =
-                    sycl::fmax(0.0f, dot(surfaceNormalW, lightDirection));
-
-            if (surfaceCosine <= 0.0f) {
-                continue;
-            }
-
-            const float shadowTransmission =
-                    traceShadowTransmissionToPoint(
-                        scene,
-                        settings,
-                        surfacePositionW,
-                        surfaceNormalW,
-                        lightPositionW,
-                        eps,
-                        shadowOccluderHitCount,
-                        shadowActivityPointCount,
-                        shadowOccluderScore,
-                        shadowReceiverWeight);
-
-
-            if (shadowTransmission <= 0.0f) {
-                continue;
-            }
-
-            // Treat light.flux as total radiant flux Phi [W].
-            // An isotropic point light has radiant intensity I = Phi / (4 pi).
-            const float3 radiantIntensity =
-                    light.flux * light.color * (1.0f / (4.0f * M_PIf));
-
-            SurfelBrdfMaterialDerivatives localMaterial;
-            const float3 brdf = surfel
-                ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind, *surfel, surfaceNormalW, lightDirection, outgoing,
-                    material ? &localMaterial : nullptr)
-                : diffuseBrdf;
-            accumulatedRadiance +=
-                    brdf *
-                    radiantIntensity *
-                    shadowTransmission *
-                    (surfaceCosine / distanceSquared);
-            if (material) {
-                const float3 incident = radiantIntensity *
-                    shadowTransmission * (surfaceCosine / distanceSquared);
-                material->baseColor += localMaterial.baseColor * incident;
-                material->roughness += localMaterial.roughness * incident;
-                material->metalness += localMaterial.metalness * incident;
+        for (uint32_t l = 0; l < scene.lightCount; ++l) {
+            for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
+                const auto sample = sampleDirectEmitter(scene, settings, pixel, l, j);
+                if (!sample.valid) continue;
+                const auto delta = sample.positionW - position;
+                const float d2 = dot(delta, delta);
+                if (d2 <= 1.0e-12f) continue;
+                const auto wi = delta / sycl::sqrt(d2);
+                const float cosX = dot(normal, wi), cosY = dot(sample.normalW, -wi);
+                if (cosX <= 0 || cosY <= 0) continue;
+                const float tau = traceShadowTransmissionToPoint(scene, settings, position, normal, sample.positionW,
+                    eps, occluderHits, pointCount, occluderScore, receiverWeight / settings.numShadowRays,
+                    sample.surface.primitiveIndex, scene.lights[l].transformIndex);
+                const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * settings.numShadowRays));
+                SurfelBrdfMaterialDerivatives derivatives{};
+                const auto brdf = surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind,
+                    *surfel, normal, wi, outgoing, material ? &derivatives : nullptr) : diffuseAlbedo * M_1_PIf;
+                radiance += incident * brdf;
+                if (material) {
+                    material->baseColor += derivatives.baseColor * incident;
+                    material->roughness += derivatives.roughness * incident;
+                    material->metalness += derivatives.metalness * incident;
+                }
             }
         }
-
-        return accumulatedRadiance;
+        return radiance;
     }
 
-    SYCL_EXTERNAL inline float3 estimateDirectSurfelPointLights(
-        const GPUSceneBuffers &scene, const PathTracerSettings &settings,
-        const float3 &position, const float3 &normal, const Point &surfel, const float3 &outgoing,
-        float eps = RayEpsilon, uint32_t *shadowOccluderHitCount = nullptr,
-        size_t shadowActivityPointCount = 0u, float *shadowOccluderScore = nullptr,
-        float shadowReceiverWeight = 1.0f, SurfelBrdfMaterialDerivatives *material = nullptr) {
-        return estimateDirectPointSampledPointLights(
-            scene, settings, position, normal, surfel.alpha_r * surfel.albedo, eps, shadowOccluderHitCount,
-            shadowActivityPointCount, shadowOccluderScore, shadowReceiverWeight, &surfel, outgoing, material);
-    }
-
-    SYCL_EXTERNAL inline float3 computeIncidentRadianceFromPointLights(
-        const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings,
-        const float3 &surfacePositionW,
-        const float3 &surfaceNormalW,
-        const float eps = RayEpsilon) {
-        float3 accumulatedRadiance(0.0f);
-
-        for (uint32_t lightIndex = 0u;
-             lightIndex < scene.lightCount;
-             ++lightIndex) {
-            const GPULightRecord &light = scene.lights[lightIndex];
-
-            // Your current light records appear to use emissive surfels as
-            // light-position carriers. We interpret each as an isotropic point light.
-            if (light.lightType != LightType::Surfel) {
-                continue;
-            }
-
-            const Point &lightSurfel = scene.points[light.primitiveIndex];
-            const float3 lightPositionW = lightSurfel.position;
-
-            const float3 toLight = lightPositionW - surfacePositionW;
-            const float distanceSquared = dot(toLight, toLight);
-
-            if (distanceSquared <= 1.0e-12f) {
-                continue;
-            }
-
-            const float distance = sycl::sqrt(distanceSquared);
-            const float3 lightDirection = toLight / distance;
-
-            const float surfaceCosine =
-                    sycl::fmax(0.0f, dot(surfaceNormalW, lightDirection));
-
-            if (surfaceCosine <= 0.0f) {
-                continue;
-            }
-
-            const float shadowTransmission =
-                    traceShadowTransmissionToPoint(
-                        scene,
-                        settings,
-                        surfacePositionW,
-                        surfaceNormalW,
-                        lightPositionW, eps);
-
-
-            if (shadowTransmission <= 0.0f) {
-                continue;
-            }
-
-            // Treat light.flux as total radiant flux Phi [W].
-            // An isotropic point light has radiant intensity I = Phi / (4 pi).
-            const float3 radiantIntensity =
-                    light.flux * light.color * (1.0f / (4.0f * M_PIf));
-
-            accumulatedRadiance +=
-                    radiantIntensity *
-                    shadowTransmission *
-                    (surfaceCosine / distanceSquared);
-        }
-
-        return accumulatedRadiance;
+    inline float3 estimateDirectSurfelAreaLights(
+        const GPUSceneBuffers& scene, const PathTracerSettings& settings, uint32_t pixel,
+        const float3& position, const float3& normal, const Point& surfel, const float3& outgoing,
+        float eps = RayEpsilon, uint32_t* occluderHits = nullptr, size_t pointCount = 0,
+        float* occluderScore = nullptr, float receiverWeight = 1.0f, SurfelBrdfMaterialDerivatives* material = nullptr) {
+        return estimateDirectAreaLights(scene, settings, pixel, position, normal, surfel.albedo, eps, occluderHits,
+            pointCount, occluderScore, receiverWeight, &surfel, outgoing, material);
     }
 
     /*
-    SYCL_EXTERNAL inline float3 estimateDirectAreaLightAtDiffuseSurface(
-        const GPUSceneBuffers& scene,
-        const float3& shadingPositionW,
-        const float3& shadingNormalW,
-        const float3& diffuseAlbedo,
-        const PathTracerSettings& settings,
-        rng::Xorshift128& rng128) {
-        const uint32_t samplesPerLight = settings.numShadowRays;
-        if (samplesPerLight == 0u) {
-            return float3(0.0f);
-        }
-        float3 accumulatedDirectRadiance(0.0f);
-        const float invSamplesPerLight = 1.0f / static_cast<float>(samplesPerLight);
-
-        for (uint32_t lightIndex = 0u;
-             lightIndex < scene.lightCount;
-             ++lightIndex) {
-            const GPULightRecord light = scene.lights[lightIndex];
-            // Keep only finite area/surfel emitters.
-            if (light.lightType != LightType::Surfel) {
-                continue;
-            }
-            for (uint32_t shadowSampleIndex = 0u;
-                 shadowSampleIndex < samplesPerLight;
-                 ++shadowSampleIndex) {
-                // Important:
-                // This function should sample a point on the already-selected light.
-                // It must NOT randomly choose another light internally.
-                const AreaLightSample lightSample =
-                    sampleMeshAreaLightByIndex(scene, lightIndex, rng128);
-                if (!lightSample.valid) {
-                    continue;
-                }
-                // Deterministic loop over lights:
-                // no p_L(k), only area pdf p_A(y | k).
-                const float pdfArea = lightSample.pdfArea;
-                if (pdfArea <= 0.0f) {
-                    continue;
-                }
-
-                const float3 lightVector =
-                    lightSample.positionW - shadingPositionW;
-
-                const float lightDistanceSquared =
-                    dot(lightVector, lightVector);
-
-                if (lightDistanceSquared <= 1.0e-12f) {
-                    continue;
-                }
-                const float lightDistance = sycl::sqrt(lightDistanceSquared);
-                const float3 lightDirection = lightVector / lightDistance;
-
-                // Incoming direction at the shading point: x -> y.
-                const float shadingCosine = sycl::fmax(0.0f, dot(shadingNormalW, lightDirection));
-                if (shadingCosine <= 0.0f) {
-                    continue;
-                }
-                // One-sided emitter cosine at y.
-                const float lightCosine = sycl::fmax(0.0f, dot(lightSample.normalW, -lightDirection));
-                if (lightCosine <= 0.0f) {
-                    continue;
-                }
-                // Accumulated transmittance to sampled emitter point.
-                const float shadowTransmission =
-                    traceShadowTransmissionToPoint(
-                        scene,
-                        settings,
-                        shadingPositionW,
-                        shadingNormalW,
-                        lightSample.positionW);
-
-                if (shadowTransmission <= 0.0f) {
-                    continue;
-                }
-                const float geometricTerm = (shadingCosine * lightCosine) / (lightDistanceSquared + 1.0e-8f);
-                const float3 diffuseBrdf = diffuseAlbedo * M_1_PIf;
-                // For one-sided Lambertian area emitter:
-                // L_e = Phi / (pi A).
-                const float3 emittedRadiance = lightSample.flux / (M_PIf * lightSample.totalAreaWorld);
-                const float3 sampleContribution = diffuseBrdf * emittedRadiance * shadowTransmission * geometricTerm * (
-                    1.0f / pdfArea) * invSamplesPerLight;
-                accumulatedDirectRadiance += sampleContribution;
-            }
-        }
-
-        return accumulatedDirectRadiance;
-    }
-
-
     struct PointSampledSceneHit {
         bool hit = false;
         bool isEmissive = false;
@@ -2883,6 +2667,7 @@ namespace Pale {
         const Ray &rayWorld, const GPUSceneBuffers &scene,
         const PathTracerSettings &settings, PointSampledSceneHit &outHit) {
         outHit = PointSampledSceneHit{};
+        if (scene.tlasNodeCount == 0) return false;
 
         const TLASNode *tlasNodes = scene.tlasNodes;
         const float3 inverseDirectionWorld = safeInvDir(rayWorld.direction);

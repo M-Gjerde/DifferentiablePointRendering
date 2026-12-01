@@ -6,7 +6,7 @@ r"""Sample opaque Principled mesh surfaces in the active camera's frustum for PA
 The unlit PLY stores linear base color, unsquared roughness and metalness for GGX.
 Sampling uses world-space area and retains occluded surfaces inside the frame.
 Disc orientations follow the mesh's split normals. The PBdR DatasetGeneration
-helpers provide the camera XML and approximate finite lights as point emitters.
+helpers provide the camera XML and light records. Lamps are exported as finite beta ellipses.
 For scenes outside the PBdR datasets folder, pass --dataset-tools with the path
 to DatasetGeneration. Run in a background Blender process.
 """
@@ -344,7 +344,7 @@ def write_group(file, group, count, rng, radius_factor, beta, planes):
             ix = slice(start, min(start + 100_000, count))
             tri, b = faces[ix], weights[ix]
             local = interp(surface.triangles, tri, b)
-            data = np.zeros((len(b), 18), dtype='<f4')
+            data = np.zeros((len(b), 21), dtype='<f4')
             data[:, :3] = local @ surface.matrix[:3, :3].T + surface.matrix[:3, 3]
             if np.min(data[:, :3] @ planes[:, :3].T + planes[:, 3]) < -1e-6:
                 raise ValueError(f"{surface.name}: stored center outside the camera frustum")
@@ -376,6 +376,37 @@ def write_group(file, group, count, rng, radius_factor, beta, planes):
                 normal_input_linked=bool(shader.inputs['Normal'].is_linked))
 
 
+def beta_emitter_row(light, beta, material_defaults):
+    """Encode Blender's total energy as integrated flux of a finite Lambertian ellipse."""
+    rotation = light['surfel_rotation_wxyz']
+    if light['type'] == 'AREA':
+        shape = light['shape']
+        width = light['size']
+        height = light['size_y'] if shape in ('RECTANGLE', 'ELLIPSE') else width
+        # Match the area of rectangles and squares. Keep Blender's local -Z front.
+        half = .5 if shape in ('DISK', 'ELLIPSE') else 1 / math.sqrt(math.pi)
+        linear = np.asarray(light['matrix_world'])[:3, :3]
+        axes = linear[:, :2] * [width * half, height * half]
+        directions, radii, _ = np.linalg.svd(axes, full_matrices=False)
+        u, v = directions.T
+        normal = np.cross(u, v)
+        if np.dot(normal, -linear[:, 2]) < 0:
+            v, normal = -v, -normal
+        rotation = list(Matrix(np.column_stack((u, v, normal)).tolist()).to_quaternion())
+    else:
+        radii = np.repeat(light['shadow_soft_size'], 2)
+    if not np.all(np.isfinite(radii) & (radii > 0)):
+        raise ValueError(f"{light['name']}: set a positive light size or soft radius for area export")
+    color = np.asarray(light['color'])
+    fractions = color / color.sum() if color.sum() > 0 else np.zeros(3)
+    amplitudes = fractions * light['energy'] * (1 + 4*math.exp(beta)) / (math.pi**2 * radii.prod())
+    light.update(surfel_rotation_wxyz=list(rotation), surfel_scale=radii.tolist(),
+                 emission_amplitudes=amplitudes.tolist(), beta=beta,
+                 surfel_approximation="One-sided Lambertian beta ellipse with RGB-basis flux fractions")
+    return [*light['position'], *rotation, *radii, 0, 0, 0, 1, beta, 0, 1,
+            *material_defaults.values(), *amplitudes]
+
+
 def main(args):
     scene = bpy.context.scene
     source = Path(bpy.data.filepath).resolve()
@@ -389,6 +420,7 @@ def main(args):
     expected = 'x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta shape power roughness metalness'.split()
     if tuple(expected) != tuple(SURFEL_PLY_FIELDS):
         raise ValueError("PBdR's dataset schema differs from this PALE binary layout")
+    expected += ['emission_r', 'emission_g', 'emission_b']
     if not scene.camera or scene.render.use_border:
         raise ValueError("Choose an active perspective camera with a full render frame")
     rd = scene.render
@@ -430,7 +462,7 @@ def main(args):
         staging.mkdir()
         reports = []
         with (staging / 'points.ply').open('wb') as output:
-            header = ['ply', 'format binary_little_endian 1.0', 'comment PBdR GGX surface samples, then fixed point emitters',
+            header = ['ply', 'format binary_little_endian 1.0', 'comment PBdR GGX surface samples and beta area emitters',
                       f'element vertex {args.count + len(lights)}', *[f'property float {field}' for field in expected],
                       'end_header', '']
             output.write('\n'.join(header).encode('ascii'))
@@ -438,8 +470,7 @@ def main(args):
                 print(f"{group.surface.name} / {group.material.name}: {count:,} surfels", flush=True)
                 reports.append(write_group(output, group, int(count), rng, args.radius_factor, args.beta, planes))
             for light in lights:
-                row = [*light['position'], *light['surfel_rotation_wxyz'], *light['surfel_scale'], *light['color'],
-                       1, -1000, 0, light['energy'], *SURFEL_MATERIAL_DEFAULTS.values()]
+                row = beta_emitter_row(light, args.beta, SURFEL_MATERIAL_DEFAULTS)
                 output.write(np.asarray(row, dtype='<f4').tobytes())
         write_scene_xml(staging / 'scene.xml', frames)
         report = dict(source=str(source), source_sha256=source_hash, blender=bpy.app.version_string,

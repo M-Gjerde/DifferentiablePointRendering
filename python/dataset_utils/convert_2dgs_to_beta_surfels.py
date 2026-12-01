@@ -308,7 +308,7 @@ def convert_2dgs_to_volume_layout(
 
 def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSurfelVolumeLayout) -> None:
     """
-    EXACTLY matches generate_volume_ply layout:
+    Write the legacy tangent-frame volume layout.
 
     Header:
       x y z
@@ -380,7 +380,7 @@ def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSur
 # ======================================================================================
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Convert 2DGS point_cloud.ply to beta surfels in the generate_volume_ply ASCII layout."
+        description="Convert 2DGS point_cloud.ply to beta surfels in the legacy tangent-frame ASCII layout."
     )
     parser.add_argument("--input", type=Path, required=True, help="2DGS run directory OR direct point_cloud.ply")
     parser.add_argument("--output", type=Path, required=True, help="Output ASCII PLY path")

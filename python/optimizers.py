@@ -349,6 +349,7 @@ def create_learning_rate_schedules(config: OptimizationConfig, position_scene_sc
         "rotation": get_required_learning_rate(config, "learning_rate_rotation"),
         "scale": get_required_learning_rate(config, "learning_rate_scale"),
         "albedo": get_required_learning_rate(config, "learning_rate_albedo"),
+        "emission": float(getattr(config, "learning_rate_emission", 0.0)),
         "opacity": get_required_learning_rate(config, "learning_rate_opacity"),
         "beta": get_required_learning_rate(config, "learning_rate_beta"),
         "power": 0.0,
@@ -410,6 +411,7 @@ def update_optimizer_learning_rates(
     global_lr_scale = float(global_lr_scale_func(iteration))
     active_learning_rates: dict[str, float] = {
         "global_lr_scale": global_lr_scale,
+        "emission": base_learning_rates.get("emission", 0.0) * global_lr_scale,
     }
 
     for parameter_group in optimizer.param_groups:

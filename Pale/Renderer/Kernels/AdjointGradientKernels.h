@@ -30,6 +30,15 @@ namespace Pale {
         atomicAddFloat(destination.z(), valueToAdd.z());
     }
 
+    inline void accumulateEmissionGradient(float3* gradients, uint32_t primitive, const spectrum::Response& response,
+                                           const float3& rgbAdjoint) {
+        if (primitive == kInvalidIndex || !gradients) return;
+        float3 v;
+        for (int k = 0; k < 3; ++k)
+            v[k] = response[0][k]*rgbAdjoint[0] + response[1][k]*rgbAdjoint[1] + response[2][k]*rgbAdjoint[2];
+        atomicAddFloat3(gradients[primitive], v);
+    }
+
     inline void atomicAddFloat2(float2 &destination, const float2 &valueToAdd) {
         atomicAddFloat(destination.x(), valueToAdd.x());
         atomicAddFloat(destination.y(), valueToAdd.y());
@@ -190,17 +199,17 @@ namespace Pale {
     }
 
 
-    struct PointLightGeometry {
+    struct AreaLightGeometry {
         float geometricTerm = 0.0f;
         float3 gradientWrtSurfacePosition{0.0f, 0.0f, 0.0f};
         float3 gradientWrtSurfaceNormal{0.0f, 0.0f, 0.0f};
     };
 
-    SYCL_EXTERNAL inline bool computePointLightGeometry(
+    SYCL_EXTERNAL inline bool computeAreaLightGeometry(
         const float3 &surfacePositionW,
         const float3 &surfaceNormalW,
-        const float3 &lightPositionW,
-        PointLightGeometry &result) {
+        const float3 &lightPositionW, const float3 &lightNormalW,
+        AreaLightGeometry &result) {
         const float3 vectorToLight = lightPositionW - surfacePositionW;
         const float distanceSquared = dot(vectorToLight, vectorToLight);
         if (distanceSquared <= 1.0e-12f) {
@@ -209,19 +218,12 @@ namespace Pale {
         const float inverseDistance = 1.0f / sycl::sqrt(distanceSquared);
         const float3 lightDirection = vectorToLight * inverseDistance;
         const float cosineAtSurface = dot(surfaceNormalW, lightDirection);
-        // Same piecewise convention as max(0, n dot omega).
-        if (cosineAtSurface <= 0.0f) {
-            return false;
-        }
-        result.geometricTerm = cosineAtSurface / distanceSquared;
-        // d/dX [ (n dot omega) / ||L - X||^2 ]
-        result.gradientWrtSurfacePosition =
-                (-surfaceNormalW + 3.0f * cosineAtSurface * lightDirection) *
-                (inverseDistance / distanceSquared);
-        // d/dn [ (n dot omega) / ||L - X||^2 ]
-        result.gradientWrtSurfaceNormal =
-                lightDirection / distanceSquared;
-
+        const float cosineAtEmitter = dot(lightNormalW, -lightDirection);
+        if (cosineAtSurface <= 0.0f || cosineAtEmitter <= 0.0f) return false;
+        result.geometricTerm = cosineAtSurface * cosineAtEmitter / distanceSquared;
+        result.gradientWrtSurfacePosition = (cosineAtSurface * lightNormalW - cosineAtEmitter * surfaceNormalW +
+            4.0f * cosineAtSurface * cosineAtEmitter * lightDirection) * (inverseDistance / distanceSquared);
+        result.gradientWrtSurfaceNormal = cosineAtEmitter * lightDirection / distanceSquared;
         return true;
     }
 

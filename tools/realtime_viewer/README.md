@@ -57,6 +57,11 @@ cmake -S tools/realtime_viewer -B build-realtime \
   -DGLFW_SOURCE_DIR=/path/to/glfw
 ```
 
+## Open the starter scene
+
+Launching the viewer opens **The Clearing** in free orbit with two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its path-traced hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
+
+
 ## Start a reconstruction
 
 Open **Reconstruction → Training setup** or the sliders icon in Properties. The
@@ -74,8 +79,9 @@ currently inspected scene and camera unchanged. **Load initialized point cloud**
 below the dropdown opens that dataset's starting scene and preserves the
 previous editing workspace on disk. **Open output folder** is disabled while
 viewing the initialized point cloud. **Start reconstruction** creates a new run
-for the selected dataset and follows its live scene. The last selected dataset
-opens on startup unless explicit scene/point-cloud CLI arguments are supplied.
+for the selected dataset and follows its live scene. The setup panel remembers
+the last selected dataset. Explicit scene, point-cloud and render-preset arguments
+continue to open the requested content.
 
 The equivalent command is now:
 
@@ -203,8 +209,10 @@ The viewport's scene-source dropdown offers these modes:
 - **Edit latest saved snapshot** copies the latest checkpoint into a private
   editable workspace. Geometry, material, and emitter edits do not pause or alter
   training. Switching to a training view preserves the edits; **Return to edits**
-  restores them. **File → Save editable snapshot** stores the working PLY and mesh
-  emitter transforms/colors/power under `output/viewer_snapshots`.
+  restores them. **File → Save editable snapshot** stores the working PLY, added
+  cameras, surfel BSDF, camera spectral response, and mesh emitter edits under
+  `output/viewer_snapshots`. Starting a reconstruction from that snapshot uses its
+  selected BSDF and spectral response.
 
 Selection controls and transform gizmos also work in read-only training views.
 The first actual property/gizmo change creates an independent editable copy of
@@ -316,39 +324,25 @@ linear light. Use `aa_grid: 2` for four rays or `aa_grid: 1` for one. Older
 presets with only `slab_aa_grid` retain their slab-only setting.
 
 **Scene Tree** groups surfel geometry, mesh materials, emitters and
-calibrated cameras. Search by name and click a row to select it. Clicking a
-camera also opens **Ground truth comparison**. Large surfel-emitter collections
+calibrated cameras. Search by name and click a row to select it. Selecting a
+camera respects the **Ground truth comparison** toggle. Large surfel-emitter collections
 show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
 
 The viewport reads the surfel shading model from `run_config.json` for live
 reconstructions, saved runs, and dropped checkpoints. Older configurations that
-omit the model use Lambertian. **Surfel properties → Surfel BSDF** shows the
-active model and lets you change it for inspection.
+omit the model use Lambertian. New scenes use GGX.
 
-The Properties icon rail has hover/focus tooltips:
+The Properties rail opens six tabs.
 
-- Cursor: selected geometry, material or emitter properties.
-- Sliders: reconstruction setup and hyperparameter tuning.
-- Layers: viewport display and the active diagnostic's settings.
-- Camera: free-view navigation and calibrated-camera selection.
-- Folder: standalone scene-file and checkpoint inspection.
+- **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
+- **Engine** contains **Render quality**, **Surfel traversal**, **Point BVH**, **Interaction preview**, **Renderer debug**, and profiling. Choose **Path tracing** to edit the bounce limit (1–12), samples per pixel, light samples per hit and roulette start. **Surfel layers per ray** sets the independent traversal limit. The viewport progressively accumulates toward the sample target. Moving previews use separate bounce and layer limits. **Direct lighting** exposes samples per light.
+- **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
+- **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
+- **Camera** contains orbit and calibrated camera settings and orbit video export.
+- **Files** provides scene and snapshot loading.
 
-**Advanced** is always available as the sixth inspector icon, exposing the existing
-research diagnostics. The viewport selector includes all 22 supported debug views. **Refresh
-preview** and **Auto preview** live in the application header; the viewport owns
-its inspection mode, source selection, transform tools and single **Gizmos &
-overlays** popover. Grid starts enabled. Local/world transform coordinates and
-emitter/surfel handles are configured in that popover.
-**Display** groups the view selector, context-sensitive **View options**, screenshot
-capture, and collapsed **Appearance** controls. Only options for the active view
-are shown; depth controls appear with the corresponding depth views.
-**Scene files**, **Lights**, and **Surfel editor** keep editing controls out of the
-way. Integrator selection and renderer experiments live in **Renderer debug**
-under **Advanced**.
-
-The **Profiling** panel starts closed. Open it from **Window → Profiling** or
-**Advanced tools → Scene statistics & profiling**.
+Open renderer profiling from **Window → Profiling** or **Engine → Scene statistics & profiling**.
 
 Controls:
 
@@ -358,8 +352,11 @@ Controls:
 - `Camera source`: switch between the orbit viewport camera and one selected `scene.xml` camera
 - Left-drag over the rendered image to orbit around the pivot. Horizontal motion rotates around world `Z`, and vertical motion tilts around the camera's right axis and can pass through vertical.
 - Click a gold light marker: select a mesh area light or emissive surfel and open/scroll to its editing controls. Markers remain visible through geometry, show names on hover, and highlight the selection. Dragging a marker does not orbit or select a surfel.
-- Selected mesh lights support move/rotate/scale; selected surfels support move/rotate in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
+- Selected mesh lights support move/rotate/scale; selected surfels support move, rotate and tangent-axis scale in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
 - Left-click elsewhere over the rendered image: select the surfel under that pixel for editing, including after resizing or using a scene camera
+- Right-click in the viewport for **Add surfel**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. New surfels face the displayed camera and land on the clicked surfel surface, or on the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
+- **Space** switches to the free camera and centers its orbit on world origin.
+- **Gizmos & overlays → Camera gizmos** displays selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
 - The ground grid starts enabled; toggle it under **Gizmos & overlays → Ground grid**
 - The viewport docking tab bar starts hidden; its docking menu can reveal it
 - Right-drag or middle-drag: pan target
@@ -367,7 +364,7 @@ Controls:
 - Calibrated scene-camera images are centered with their aspect ratio preserved. Wheel zooms the displayed image around the pointer; right/middle-drag pans it without changing camera calibration. **Fit camera image** restores the fitted view. Left-drag switches to orbit navigation.
 - **Window → Ground truth comparison** splits a calibrated camera view into the current render or diagnostic on the left and the matching dataset image on the right. The comparison follows the displayed camera as you cycle through views. Pan and zoom in either pane apply to both.
 - Ground truth is matched by camera name and native image dimensions in the dataset's `images/` folder. Reconstructions use the dataset path and target color space from `run_config.json` when available. The reference is displayed in sRGB at unity exposure.
-- `Space`: restore the initial orbit view and switch to the viewport camera
+- `Space`: center the free viewport camera on world origin
 - `\`: enter walk navigation from the current viewport or selected scene camera
 - In walk mode: mouse look, `W/A/S/D` move, `Q/E` down/up, `Shift` faster, `Alt` slower, wheel adjusts speed
 - `Enter`, left-click, or `\`: finish walking and keep the view; `Escape` or right-click: cancel and restore the previous view
@@ -447,27 +444,9 @@ changing primal RGB or geometry. Over black with the grid off, toggling it has
 no effect on rendered RGB. The primal is captured before any backward pass
 reuses its framebuffer. Raw-linear preview and training loss are unchanged.
 
-### Grid display cost
+### Ground grid
 
-The grid is a CPU background pass after the renderer, so its cost affects display
-latency and is excluded from **Last render** timing. Toggling it only recomposites
-the displayed image; it does not launch a renderer pass. Background pixels are
-cached by displayed camera, resolution, scene extent, grid visibility and background
-color. Projection uses the displayed renderer camera's full pose and pinhole
-intrinsics, including its focal lengths and principal point. Repeated renders
-at the same camera reuse the cache. A changed camera
-rebuilds independent rows on up to four CPU workers, using unnormalized plane
-intersections and precomputed camera constants. Colored axes use a three-pixel
-width with a one-pixel antialiasing footprint derived from the projected ground
-plane, so they remain readable at grazing angles. Grid lines fade smoothly with
-camera depth; unresolved fine lines fade before producing horizon moire. The fade
-scales with the orbit distance and scene bounds. Screenshot output excludes the grid.
-
-A release-mode CPU microbenchmark at 1280×720 measured about 9 ms for rebuilding
-the antialiased, distance-faded grid, versus 4.6 ms for the previous thinner grid.
-Cached frames reuse the background rather than rebuilding it (previously measured
-at about 0.06 ms for reuse/copy). These are isolated background timings, not total
-viewer frame times; they vary with hardware and load.
+The editor projects an antialiased ground grid at world Z = 0 for both orbit and calibrated cameras. The center-ray surface depth lets the guides appear on a floor at Z = 0 and lets geometry above it occlude them. Camera projection, image dimensions and scene extent determine the grid cache. Toggling the grid recomposites the displayed image. PNG and video exports use clean renderer output.
 
 ### Transparent screenshots
 
@@ -681,7 +660,7 @@ controls do not affect training or densification selection.
 In **Renderer debug**, enable **Shared surface experiment**. Leave the
 two indices at `-1` to join the first two non-emissive surfels, or select their
 GPU indices explicitly. Use **Display → Rendered** and the **Height shading**
-selector for unshadowed point lights, albedo, or reconstructed surface normals.
+selector for unshadowed area lights, albedo, or reconstructed surface normals.
 The pair shares one height field with no depth-slab membership threshold.
 
 This forward-only experiment requires one point-cloud instance and no meshes.

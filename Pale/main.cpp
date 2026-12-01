@@ -13,6 +13,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 #include "glm/gtx/string_cast.hpp"
 #include "Renderer/RenderPackage.h"
+#include "Renderer/Kernels/NormalConsistency.h"
 #include "spdlog/spdlog.h"
 
 import Pale.DeviceSelector;
@@ -336,95 +337,7 @@ static void uploadSurfaceRegularizerAdjoints(
         return;
     }
 
-    std::vector<float> visibleNormalHost =
-        Pale::downloadFloat4Buffer(
-            queue,
-            sensor.visibleNormalBuffer,
-            pixelCount);
-
-    std::vector<float> normalFromDepthHost =
-        Pale::downloadFloat4Buffer(
-            queue,
-            sensor.normalFromDepthBuffer,
-            pixelCount);
-
-    uint32_t validCount = 0u;
-
-    for (uint32_t pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex) {
-        const uint32_t baseIndex = 4u * pixelIndex;
-
-        const bool visibleValid = visibleNormalHost[baseIndex + 3u] > 0.0f;
-        const bool depthValid = normalFromDepthHost[baseIndex + 3u] > 0.0f;
-
-        const bool visibleFinite =
-            std::isfinite(visibleNormalHost[baseIndex + 0u]) &&
-            std::isfinite(visibleNormalHost[baseIndex + 1u]) &&
-            std::isfinite(visibleNormalHost[baseIndex + 2u]);
-
-        const bool depthFinite =
-            std::isfinite(normalFromDepthHost[baseIndex + 0u]) &&
-            std::isfinite(normalFromDepthHost[baseIndex + 1u]) &&
-            std::isfinite(normalFromDepthHost[baseIndex + 2u]);
-
-        if (visibleValid && depthValid && visibleFinite && depthFinite) {
-            ++validCount;
-        }
-    }
-
-    const float normalAdjointScale =
-        normalConsistencyWeight / static_cast<float>(std::max(validCount, 1u));
-
-    std::vector<float> visibleNormalAdjointHost(pixelCount * 4u, 0.0f);
-    std::vector<float> normalFromDepthAdjointHost(pixelCount * 4u, 0.0f);
-
-    for (uint32_t pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex) {
-        const uint32_t baseIndex = 4u * pixelIndex;
-
-        const bool visibleValid = visibleNormalHost[baseIndex + 3u] > 0.0f;
-        const bool depthValid = normalFromDepthHost[baseIndex + 3u] > 0.0f;
-
-        const bool visibleFinite =
-            std::isfinite(visibleNormalHost[baseIndex + 0u]) &&
-            std::isfinite(visibleNormalHost[baseIndex + 1u]) &&
-            std::isfinite(visibleNormalHost[baseIndex + 2u]);
-
-        const bool depthFinite =
-            std::isfinite(normalFromDepthHost[baseIndex + 0u]) &&
-            std::isfinite(normalFromDepthHost[baseIndex + 1u]) &&
-            std::isfinite(normalFromDepthHost[baseIndex + 2u]);
-
-        if (!(visibleValid && depthValid && visibleFinite && depthFinite)) {
-            continue;
-        }
-
-        const float visibleNormalX = visibleNormalHost[baseIndex + 0u];
-        const float visibleNormalY = visibleNormalHost[baseIndex + 1u];
-        const float visibleNormalZ = visibleNormalHost[baseIndex + 2u];
-
-        const float depthNormalX = normalFromDepthHost[baseIndex + 0u];
-        const float depthNormalY = normalFromDepthHost[baseIndex + 1u];
-        const float depthNormalZ = normalFromDepthHost[baseIndex + 2u];
-
-        visibleNormalAdjointHost[baseIndex + 0u] = -normalAdjointScale * depthNormalX;
-        visibleNormalAdjointHost[baseIndex + 1u] = -normalAdjointScale * depthNormalY;
-        visibleNormalAdjointHost[baseIndex + 2u] = -normalAdjointScale * depthNormalZ;
-        visibleNormalAdjointHost[baseIndex + 3u] = 0.0f;
-
-        normalFromDepthAdjointHost[baseIndex + 0u] = -normalAdjointScale * visibleNormalX;
-        normalFromDepthAdjointHost[baseIndex + 1u] = -normalAdjointScale * visibleNormalY;
-        normalFromDepthAdjointHost[baseIndex + 2u] = -normalAdjointScale * visibleNormalZ;
-        normalFromDepthAdjointHost[baseIndex + 3u] = 0.0f;
-    }
-
-    queue.memcpy(
-        sensor.visibleNormalAdjointBuffer,
-        visibleNormalAdjointHost.data(),
-        pixelCount * 4u * sizeof(float)).wait();
-
-    queue.memcpy(
-        sensor.normalFromDepthAdjointBuffer,
-        normalFromDepthAdjointHost.data(),
-        pixelCount * 4u * sizeof(float)).wait();
+    Pale::fillNormalConsistencyAdjoints(queue, sensor, normalConsistencyWeight);
 }
 
 static std::vector<Pale::SensorGPU> makeAdjointSensorSubset(

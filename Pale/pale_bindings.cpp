@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 
 #include "Renderer/RenderPackage.h"
+#include "Renderer/Kernels/NormalConsistency.h"
 #include "Renderer/AdjointKernelProgress.h"
 #include "Renderer/SurfaceOverlapScene.h"
 #include <chrono>
@@ -212,6 +213,7 @@ class PythonRenderer
         float learningRatePosition = 0.0f;
         float learningRateRotation = 0.0f;
         float learningRateScale = 0.0f;
+        float learningRateEmission = 0.0f;
         float learningRateAlbedo = 0.0f;
         float learningRateOpacity = 0.0f;
         float learningRateBeta = 0.0f;
@@ -265,7 +267,6 @@ public:
         int level = 2;
         if (!settingsDict.is_none())
         {
-            // use integer types consistent with your struct
             level = (get_i(settingsDict, "logging", 2));
         }
 
@@ -314,11 +315,38 @@ public:
         //   "adjoint_bounces": 1, "adjoint_passes": 6
         if (!settingsDict.is_none())
         {
+            if (settingsDict.contains("emitter_response_matrix")) {
+                auto matrix = settingsDict["emitter_response_matrix"].cast<Pale::spectrum::Response>();
+                for (const auto& channel : matrix)
+                    for (float v : channel)
+                        if (!std::isfinite(v) || v < 0.f) throw std::invalid_argument("Invalid emitter_response_matrix");
+                m_settings.emitterResponse = matrix;
+            }
             // use integer types consistent with your struct
             m_settings.photonsPerLaunch = get_u64(settingsDict, "photons", m_settings.photonsPerLaunch);
             m_settings.maxBounces = get_i(settingsDict, "bounces", m_settings.maxBounces);
+            if (settingsDict.contains("integrator")) {
+                const auto kind=settingsDict["integrator"].cast<std::string>();
+                if (kind=="path_tracing") m_settings.integratorKind=Pale::IntegratorKind::pathTracing;
+                else if (kind!="direct") throw std::invalid_argument("integrator must be direct or path_tracing");
+            }
+            const auto pathOption = [&](const char* key, uint32_t fallback, int low, int high) {
+                const int value=get_i(settingsDict,key,static_cast<int>(fallback));
+                if (value<low || value>high) throw std::invalid_argument(std::string("Invalid ")+key);
+                return static_cast<uint32_t>(value);
+            };
+            m_settings.pathBounces=pathOption("path_bounces",m_settings.pathBounces,1,12);
+            m_settings.pathSamples=pathOption("path_samples",m_settings.pathSamples,1,65536);
+            m_settings.pathLightSamples=pathOption("path_light_samples",m_settings.pathLightSamples,0,256);
+            m_settings.pathRouletteStart=pathOption("path_roulette_start",m_settings.pathRouletteStart,1,13);
+            m_settings.pathSampleOffset=pathOption("path_sample_offset",0,0,std::numeric_limits<int>::max());
             m_settings.numForwardPasses = get_i(settingsDict, "forward_passes", m_settings.numForwardPasses);
-            m_settings.numShadowRays = get_i(settingsDict, "primal_shadow_rays", m_settings.numShadowRays);
+            const int gatherPasses = get_i(settingsDict, "gather_passes", m_settings.numGatherPasses);
+            if (gatherPasses < 1) throw std::invalid_argument("gather_passes must be positive");
+            m_settings.numGatherPasses = gatherPasses;
+            const int primalShadowRays = get_i(settingsDict, "primal_shadow_rays", m_settings.numShadowRays);
+            if (primalShadowRays < 0) throw std::invalid_argument("primal_shadow_rays must be nonnegative");
+            m_settings.numShadowRays = primalShadowRays;
             m_settings.numAdjointShadowRays = get_i(settingsDict, "adjoint_shadow_rays",
                                                     m_settings.numAdjointShadowRays);
             m_settings.maxAdjointBounces = get_i(settingsDict, "adjoint_bounces", m_settings.maxAdjointBounces);
@@ -336,8 +364,9 @@ public:
                 : get_i(settingsDict, "debug_surfel_index", m_settings.surfelIndexForDebugImages);
             m_settings.enableAdjointDirectLight =
                 get_b(settingsDict, "enable_adjoint_shadow_rays", m_settings.enableAdjointDirectLight);
-            m_settings.numAdjointPathShadowRays =
-                get_i(settingsDict, "adjoint_shadow_path_rays", m_settings.numAdjointPathShadowRays);
+            const int adjointShadowRays = get_i(settingsDict, "adjoint_shadow_path_rays", m_settings.numAdjointPathShadowRays);
+            if (adjointShadowRays < 0) throw std::invalid_argument("adjoint_shadow_path_rays must be nonnegative");
+            m_settings.numAdjointPathShadowRays = adjointShadowRays;
             m_settings.sampling.qNull =
                 get_f(settingsDict, "adjoint_q_null", m_settings.sampling.qNull);
             m_settings.sampling.qReflect =
@@ -358,6 +387,7 @@ public:
                 get_b(settingsDict, "depth_distort_squared", m_settings.depthDistortionSquared);
             m_settings.normalConsistencyWeight =
                 get_f(settingsDict, "normal_consistency_weight", m_settings.normalConsistencyWeight);
+            m_settings.surfaceDepthUseSlabConsensus = get_b(settingsDict, "surface_depth_use_slab_consensus", false);
             m_settings.normalFromDepthUseMeanDepth =
                 get_b(settingsDict, "normal_from_depth_use_mean_depth", m_settings.normalFromDepthUseMeanDepth);
             m_settings.medianDepthThreshold =
@@ -379,11 +409,11 @@ public:
                       "share_local_layer_direct_lighting",
                       m_settings.rendererDebugShareLocalLayerDirectLighting);
             m_settings.stableGgx = get_b(settingsDict, "stable_ggx", false);
-            const std::string surfelBsdf = get_s(settingsDict, "surfel_bsdf", "lambertian");
-            if (surfelBsdf == "ggx") {
-                m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
-            } else if (surfelBsdf != "lambertian") {
-                throw std::invalid_argument("surfel_bsdf must be 'lambertian' or 'ggx'");
+            if (settingsDict.contains("surfel_bsdf")) {
+                const auto bsdf = settingsDict["surfel_bsdf"].cast<std::string>();
+                if (bsdf == "ggx") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
+                else if (bsdf == "lambertian") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Lambertian;
+                else throw std::invalid_argument("surfel_bsdf must be 'lambertian' or 'ggx'");
             }
             parallelBvhRefit = get_b(settingsDict, "parallel_bvh_refit", true);
 
@@ -608,6 +638,19 @@ public:
         settings.rendererDebugMaxSplatEventsPerRay = m_settings.rendererDebugMaxSplatEventsPerRay = events;
     }
 
+    void set_forward_path_sampling(uint32_t bounces, uint32_t samples, uint32_t sampleOffset)
+    {
+        if (m_settings.integratorKind != Pale::IntegratorKind::pathTracing)
+            throw std::invalid_argument("Forward path sampling requires the path_tracing integrator");
+        if (bounces < 1 || bounces > 12 || samples < 1 || samples > 65536 ||
+            sampleOffset > std::numeric_limits<uint32_t>::max() - (samples - 1))
+            throw std::invalid_argument("Require 1–12 bounces, 1–65536 samples and an in-range sample interval");
+        auto& settings = pathTracer->getSettings();
+        settings.pathBounces = m_settings.pathBounces = bounces;
+        settings.pathSamples = m_settings.pathSamples = samples;
+        settings.pathSampleOffset = m_settings.pathSampleOffset = sampleOffset;
+    }
+
     void set_profiling_enabled(bool timers = true, bool counters = false)
     {
         auto queue = deviceSelector->getQueue();
@@ -742,7 +785,7 @@ public:
             const size_t perPointBytes =
                 sizeof(Pale::float3) * (size_t(g.gradPosition != nullptr) +
                     size_t(g.gradRotation != nullptr) + size_t(g.gradAlbedo != nullptr) +
-                    size_t(g.cloneSignal != nullptr)) +
+                    size_t(g.gradEmission != nullptr) + size_t(g.cloneSignal != nullptr)) +
                 sizeof(Pale::float2) * size_t(g.gradScale != nullptr) +
                 sizeof(float) * (size_t(g.gradOpacity != nullptr) + size_t(g.gradBeta != nullptr) +
                     size_t(g.gradShape != nullptr) + size_t(g.gradRoughness != nullptr) +
@@ -819,6 +862,7 @@ public:
             std::string cameraName;
             std::uint32_t imageWidth;
             std::uint32_t imageHeight;
+            Pale::float3x3 worldToCameraRotation;
 
             std::vector<float> imageData;
             std::vector<float> imageDataRAW;
@@ -847,6 +891,7 @@ public:
 
             hostImage.imageWidth = sensor.width;
             hostImage.imageHeight = sensor.height;
+            hostImage.worldToCameraRotation = Pale::cameraNormalRotation(sensor);
 
             const std::size_t pixelCount =
                 static_cast<std::size_t>(hostImage.imageWidth) *
@@ -973,6 +1018,12 @@ public:
             };
 
             py::dict cameraResult;
+            py::array_t<float> rotation({3, 3});
+            auto rotationRows = rotation.mutable_unchecked<2>();
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    rotationRows(row, col) = hostImage.worldToCameraRotation.row[row][col];
+            cameraResult["world_to_camera_rotation"] = std::move(rotation);
             cameraResult[py::str("image")] = makeRGBAArray(hostImage.imageData);
             cameraResult[py::str("raw")] = makeRGBAArray(hostImage.imageDataRAW);
 
@@ -1507,23 +1558,23 @@ public:
         auto* sums = surfaceRegularizerScratch.sums;
         auto* counts = surfaceRegularizerScratch.counts;
         queue.fill(sums, 0.0f, 3u * capacity);
-        queue.fill(counts, 0u, 2u * capacity);
+        queue.fill(counts, 0u, capacity);
         for (std::size_t i = 0; i < sensors.size(); ++i)
         {
             launchSurfaceRegularizerLossAccumulationKernel(queue, sensors[i],
                 sums + i, sums + capacity + i, sums + 2u * capacity + i,
-                counts + i, counts + capacity + i, o.depth, o.normal, o.intra);
+                counts + i, o.depth, o.normal, o.intra);
             // In-order queue: the fill consumes the completed device counts.
             launchSurfaceRegularizerAdjointFillKernel(queue, sensors[i],
                 o.depthWeight, o.normalWeight, o.intraWeight,
-                counts + i, counts + capacity + i, o.depth, o.normal, o.intra);
+                counts + i, o.depth, o.normal, o.intra);
         }
     }
 
     void enqueueSurfaceRegularizerLogging(sycl::queue queue, SurfaceRegularizerHostValues& host)
     {
         host.sums.resize(3u * surfaceRegularizerScratch.cameraCapacity);
-        host.counts.resize(2u * surfaceRegularizerScratch.cameraCapacity);
+        host.counts.resize(surfaceRegularizerScratch.cameraCapacity);
         queue.memcpy(host.sums.data(), surfaceRegularizerScratch.sums, host.sums.size() * sizeof(float));
         queue.memcpy(host.counts.data(), surfaceRegularizerScratch.counts, host.counts.size() * sizeof(std::uint32_t));
     }
@@ -1542,9 +1593,10 @@ public:
         for (std::size_t i = 0; i < sensors.size(); ++i)
         {
             const auto& sensor = sensors[i];
-            const float depth = o.depth ? host.sums[i] / std::max(1.0f, float(sensor.width) * float(sensor.height)) : 0.0f;
-            const float normal = o.normal ? host.sums[capacity + i] / float(std::max(1u, host.counts[i])) : 0.0f;
-            const float intra = o.intra ? host.sums[2u * capacity + i] / float(std::max(1u, host.counts[capacity + i])) : 0.0f;
+            const float pixels = std::max(1.0f, float(sensor.width) * float(sensor.height));
+            const float depth = o.depth ? host.sums[i] / pixels : 0.0f;
+            const float normal = o.normal ? host.sums[capacity + i] / pixels : 0.0f;
+            const float intra = o.intra ? host.sums[2u * capacity + i] / float(std::max(1u, host.counts[i])) : 0.0f;
             auto values = makeZeroLossValuesDictionary();
             values["total_depth_distortion_loss_raw"] = depth;
             values["total_depth_distortion_loss_weighted"] = depth * o.depthWeight;
@@ -1738,6 +1790,7 @@ public:
         std::vector<Pale::float3> gradRotationHost(pointCount);
         std::vector<Pale::float2> gradScaleHost(pointCount);
         std::vector<Pale::float3> gradColorHost(pointCount);
+        std::vector<Pale::float3> gradEmissionHost(pointCount);
         std::vector<float> gradOpacityHost(pointCount);
         std::vector<float> gradBetaHost(pointCount);
         std::vector<float> gradShapeHost(pointCount);
@@ -1792,6 +1845,7 @@ public:
                     pointCount * sizeof(Pale::float2)
                 );
             }
+            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
             if (gradients.gradAlbedo)
             {
                 syclQueue.memcpy(
@@ -2151,6 +2205,7 @@ public:
         gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
         gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
         gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
+        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
         gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
         gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
         gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
@@ -2501,7 +2556,8 @@ public:
         std::vector<Pale::float3> gradPositionHost(pointCount);
         std::vector<Pale::float3> gradRotationHost(pointCount);
         std::vector<Pale::float2> gradScaleHost(pointCount);
-        std::vector<Pale::float3> gradColorHost(pointCount); // should remain zero
+        std::vector<Pale::float3> gradColorHost(pointCount);
+        std::vector<Pale::float3> gradEmissionHost(pointCount); // should remain zero
         std::vector<float> gradOpacityHost(pointCount);
         std::vector<float> gradBetaHost(pointCount);
         std::vector<float> gradShapeHost(pointCount); // should remain zero
@@ -2536,6 +2592,7 @@ public:
                     pointCount * sizeof(Pale::float2)
                 );
             }
+            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
             if (gradients.gradAlbedo)
             {
                 syclQueue.memcpy(
@@ -2659,6 +2716,7 @@ public:
         gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
         gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
         gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
+        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
         gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
         gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
         gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
@@ -2853,6 +2911,7 @@ public:
         std::vector<Pale::float3> gradRotationHost(pointCount);
         std::vector<Pale::float2> gradScaleHost(pointCount);
         std::vector<Pale::float3> gradColorHost(pointCount);
+        std::vector<Pale::float3> gradEmissionHost(pointCount);
         std::vector<float> gradOpacityHost(pointCount);
         std::vector<float> gradBetaHost(pointCount);
         std::vector<float> gradShapeHost(pointCount);
@@ -2884,6 +2943,7 @@ public:
                     gradients.gradScale,
                     pointCount * sizeof(Pale::float2));
             }
+            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
             if (gradients.gradAlbedo)
             {
                 syclQueue.memcpy(
@@ -3001,6 +3061,7 @@ public:
         gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
         gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
         gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
+        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
         gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
         gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
         gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
@@ -3021,6 +3082,7 @@ public:
         std::vector<Pale::float3> gradRotationHost(pointCount, Pale::float3{0.0f});
         std::vector<Pale::float2> gradScaleHost(pointCount, Pale::float2{0.0f});
         std::vector<Pale::float3> gradAlbedoHost(pointCount, Pale::float3{0.0f});
+        std::vector<Pale::float3> gradEmissionHost(pointCount);
         std::vector<float> gradOpacityHost(pointCount, 0.0f);
         std::vector<float> gradBetaHost(pointCount, 0.0f);
         std::vector<float> gradShapeHost(pointCount, 0.0f);
@@ -3049,6 +3111,7 @@ public:
             {
                 syclQueue.memcpy(gradScaleHost.data(), sourceGradients.gradScale, pointCount * sizeof(Pale::float2));
             }
+            if (sourceGradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), sourceGradients.gradEmission, pointCount * sizeof(Pale::float3));
             if (sourceGradients.gradAlbedo)
             {
                 syclQueue.memcpy(gradAlbedoHost.data(), sourceGradients.gradAlbedo, pointCount * sizeof(Pale::float3));
@@ -3148,6 +3211,7 @@ public:
         gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
         gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
         gradientDictionary["albedo"] = makeFloat3Array(gradAlbedoHost, pointCount);
+        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
         gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
         gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
         gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
@@ -3869,6 +3933,17 @@ public:
         return result;
     }
 
+    py::array_t<float> get_emitter_amplitudes() {
+        syncPointParametersFromGpuIfDirty();
+        const auto& points = buildProducts.points;
+        const auto count = std::count_if(points.begin(), points.end(), [](const auto& p) { return p.isEmissive(); });
+        py::array_t<float> amplitudes({py::ssize_t(count), py::ssize_t(3)});
+        auto* out = amplitudes.mutable_data();
+        for (const auto& p : points)
+            if (p.isEmissive()) for (int k = 0; k < 3; ++k) *out++ = p.emission[k];
+        return amplitudes;
+    }
+
     py::dict get_point_parameters()
     {
         syncPointParametersFromGpuIfDirty();
@@ -3890,12 +3965,18 @@ public:
         std::vector<Pale::float3> positionHost(pointCount);
         std::vector<float> rotationHost(pointCount * 4u);
         std::vector<Pale::float2> scaleHost(pointCount);
-        std::vector<Pale::float3> albedoHost(pointCount);
+        std::vector<Pale::float3> albedoHost(pointCount), emissionHost(pointCount);
         std::vector<float> opacityHost(pointCount);
         std::vector<float> betaHost(pointCount);
         std::vector<float> shapeHost(pointCount);
         std::vector<float> roughnessHost(pointCount, Pale::kDefaultSurfelRoughness);
         std::vector<float> metalnessHost(pointCount, Pale::kDefaultSurfelMetalness);
+        auto transmissionHost = pointGeometry.transmissions;
+        auto diffuseTransmissionHost = pointGeometry.diffuseTransmissions;
+        auto iorHost = pointGeometry.indicesOfRefraction;
+        transmissionHost.resize(pointCount, 0.f);
+        diffuseTransmissionHost.resize(pointCount, 0.f);
+        iorHost.resize(pointCount, 1.5f);
         std::vector<float> powerHost(pointCount);
         std::vector<float> densificationOriginHost(pointCount, 0.0f);
         const bool hasPrimitiveAgeMetadata =
@@ -3916,6 +3997,7 @@ public:
             scaleHost[pointIndex].x() = pointGeometry.scales[pointIndex].x;
             scaleHost[pointIndex].y() = pointGeometry.scales[pointIndex].y;
             albedoHost[pointIndex] = pointGeometry.albedos[pointIndex];
+            emissionHost[pointIndex] = pointGeometry.emission.at(pointIndex);
             opacityHost[pointIndex] = pointGeometry.opacities[pointIndex];
             betaHost[pointIndex] = pointGeometry.betas[pointIndex];
             shapeHost[pointIndex] = pointGeometry.shapes.size() == pointCount ? pointGeometry.shapes[pointIndex] : 0.0f;
@@ -3992,11 +4074,15 @@ public:
         parameterDictionary["rotation"] = makeFloat4Array(rotationHost, pointCount);
         parameterDictionary["scale"] = makeFloat2Array(scaleHost, pointCount);
         parameterDictionary["albedo"] = makeFloat3Array(albedoHost, pointCount);
+        parameterDictionary["emission"] = makeFloat3Array(emissionHost, pointCount);
         parameterDictionary["opacity"] = makeFloat1Array(opacityHost, pointCount);
         parameterDictionary["beta"] = makeFloat1Array(betaHost, pointCount);
         parameterDictionary["shape"] = makeFloat1Array(shapeHost, pointCount);
         parameterDictionary["roughness"] = makeFloat1Array(roughnessHost, pointCount);
         parameterDictionary["metalness"] = makeFloat1Array(metalnessHost, pointCount);
+        parameterDictionary["transmission"] = makeFloat1Array(transmissionHost, pointCount);
+        parameterDictionary["diffuse_transmission"] = makeFloat1Array(diffuseTransmissionHost, pointCount);
+        parameterDictionary["ior"] = makeFloat1Array(iorHost, pointCount);
         parameterDictionary["power"] = makeFloat1Array(powerHost, pointCount);
         parameterDictionary["densification_origin"] =
             makeFloat1Array(densificationOriginHost, pointCount);
@@ -4181,8 +4267,25 @@ public:
     }
 
 
+    static std::vector<glm::vec3> readEmission(const py::dict& parameters, std::size_t count) {
+        if (!parameters.contains("emission")) return {};
+        const auto array = parameters["emission"].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+        if (array.ndim() != 2 || array.shape(0) != ssize_t(count) || array.shape(1) != 3)
+            throw std::invalid_argument("emission must have shape (N,3)");
+        std::vector<glm::vec3> result(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                const float v = array.data()[3*i+k];
+                if (!std::isfinite(v) || v < 0) throw std::invalid_argument("Invalid emitter amplitude");
+                result[i][k] = v;
+            }
+        }
+        return result;
+    }
+
     static std::vector<float> readOptionalSurfelMaterial(
-        const py::dict& parameters, const char* key, std::size_t pointCount)
+        const py::dict& parameters, const char* key, std::size_t pointCount,
+        float minimum = 0.f, float maximum = 1.f)
     {
         if (!parameters.contains(key)) return {};
         const auto array = parameters[key].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
@@ -4193,11 +4296,11 @@ public:
             throw std::invalid_argument(std::string(key) + " must have shape (N,) or (N,1)");
         }
         const float* values = array.data();
-        if (!std::all_of(values, values + pointCount, [](float value) {
-                return std::isfinite(value) && value >= 0.0f && value <= 1.0f;
+        if (!std::all_of(values, values + pointCount, [=](float value) {
+                return std::isfinite(value) && value >= minimum && value <= maximum;
             }))
         {
-            throw std::invalid_argument(std::string(key) + " must be finite and in [0,1]");
+            throw std::invalid_argument(std::string(key) + " is outside its finite material range");
         }
         return {values, values + pointCount};
     }
@@ -4205,10 +4308,10 @@ public:
     void apply_point_optimization(const py::dict& parameterDictionary)
     {
         if (!parameterDictionary.contains("position")) return;
-        devicePointParametersDirty = false;
+        syncPointParametersFromGpuIfDirty();
         if (!parameterDictionary.contains("rotation")) throw std::runtime_error(
             "apply_point_optimization: expected key 'rotation' with shape (N,4)");
-        py::array positionArray = parameterDictionary["position"].cast<py::array>();
+        py::array positionArray = parameterDictionary["position"].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
         py::buffer_info positionInfo = positionArray.request();
         if (positionInfo.ndim != 2 || positionInfo.shape[1] != 3) throw std::runtime_error(
             "Expected 'position' to have shape (N,3)");
@@ -4231,7 +4334,7 @@ public:
         {
             if (!parameterDictionary.contains(key)) throw std::runtime_error(
                 "apply_point_optimization: missing key: " + std::string(key));
-            return parameterDictionary[key].cast<py::array>();
+            return parameterDictionary[key].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
         };
         auto checkMatrix = [&](const py::buffer_info& info, const char* key, std::size_t dim)
         {
@@ -4267,8 +4370,13 @@ public:
         checkVector(opacityInfo, "opacity");
         checkVector(betaInfo, "beta");
         checkVector(powerInfo, "power");
+        const auto emission = readEmission(parameterDictionary, pointCount);
+        bool emitterListChanged = false;
         auto roughnesses = readOptionalSurfelMaterial(parameterDictionary, "roughness", pointCount);
         auto metalnesses = readOptionalSurfelMaterial(parameterDictionary, "metalness", pointCount);
+        auto transmissions = readOptionalSurfelMaterial(parameterDictionary, "transmission", pointCount);
+        auto diffuseTransmissions = readOptionalSurfelMaterial(parameterDictionary, "diffuse_transmission", pointCount);
+        auto iors = readOptionalSurfelMaterial(parameterDictionary, "ior", pointCount, 1.f, 4.f);
         const float* positionData = static_cast<const float*>(positionInfo.ptr);
         const float* rotationData = static_cast<const float*>(rotationInfo.ptr);
         const float* scaleData = static_cast<const float*>(scaleInfo.ptr);
@@ -4291,9 +4399,18 @@ public:
             point.albedo = glm::vec3(albedoData[i3 + 0u], albedoData[i3 + 1u], albedoData[i3 + 2u]);
             point.opacity = opacityData[i];
             point.beta = betaData[i];
-            point.flux = powerData[i];
+            const bool wasEmitter = point.isEmissive();
+            if (!emission.empty()) point.emission = emission[i];
+            else if (!wasEmitter && powerData[i] > 0) {
+                point.emission = point.albedo * Pale::spectrum::legacyRadiance(powerData[i], point.scale.x(), point.scale.y(), point.beta);
+            } else if (powerData[i] <= 0) point.emission = Pale::float3{0.f};
+            point.emitter = powerData[i] > 0 || !(point.emission == Pale::float3{0.f});
+            emitterListChanged |= wasEmitter != point.isEmissive();
             if (!roughnesses.empty()) point.roughness = roughnesses[i];
             if (!metalnesses.empty()) point.metalness = metalnesses[i];
+            if (!transmissions.empty()) point.alpha_t = transmissions[i];
+            if (!diffuseTransmissions.empty()) point.diffuseTransmission = diffuseTransmissions[i];
+            if (!iors.empty()) point.ior = iors[i];
         }
         if (!assetManager)
         {
@@ -4319,6 +4436,9 @@ public:
                 }
                 if (!roughnesses.empty()) pointGeometry.roughnesses = std::move(roughnesses);
                 if (!metalnesses.empty()) pointGeometry.metalnesses = std::move(metalnesses);
+                if (!transmissions.empty()) pointGeometry.transmissions = std::move(transmissions);
+                if (!diffuseTransmissions.empty()) pointGeometry.diffuseTransmissions = std::move(diffuseTransmissions);
+                if (!iors.empty()) pointGeometry.indicesOfRefraction = std::move(iors);
                 for (std::size_t i = 0; i < pointCount; ++i)
                 {
                     const std::size_t i3 = i * 3u;
@@ -4332,9 +4452,16 @@ public:
                     pointGeometry.albedos[i] = glm::vec3(albedoData[i3 + 0u], albedoData[i3 + 1u], albedoData[i3 + 2u]);
                     pointGeometry.opacities[i] = opacityData[i];
                     pointGeometry.betas[i] = betaData[i];
-                    pointGeometry.powers[i] = powerData[i];
+                    pointGeometry.powers[i] = buildProducts.points[i].isEmissive();
+                    const auto& e = buildProducts.points[i].emission;
+                    pointGeometry.emission[i] = glm::vec3(e.x(), e.y(), e.z());
                 }
             }
+        }
+        if (emitterListChanged) {
+            devicePointParametersDirty = false;
+            rebuildSceneAcceleration(false);
+            return;
         }
         Pale::SceneUpload::upload(buildProducts, sceneGpu, deviceSelector->getQueue());
         sceneGpu.profileCounters = gpuCounterProfilingEnabled ? deviceProfilingCounters : nullptr;
@@ -4541,10 +4668,14 @@ public:
         pointGeometry.metalnesses.resize(currentPointCount, Pale::kDefaultSurfelMetalness);
         filterVectorInPlace(pointGeometry.roughnesses);
         filterVectorInPlace(pointGeometry.metalnesses);
+        if (!pointGeometry.transmissions.empty()) filterVectorInPlace(pointGeometry.transmissions);
+        if (!pointGeometry.diffuseTransmissions.empty()) filterVectorInPlace(pointGeometry.diffuseTransmissions);
+        if (!pointGeometry.indicesOfRefraction.empty()) filterVectorInPlace(pointGeometry.indicesOfRefraction);
         filterVectorInPlace(pointGeometry.opacities);
         filterVectorInPlace(pointGeometry.shapes);
         filterVectorInPlace(pointGeometry.betas);
         filterVectorInPlace(pointGeometry.powers);
+        filterVectorInPlace(pointGeometry.emission);
         if (pointGeometry.densificationOrigins.size() == currentPointCount)
         {
             filterVectorInPlace(pointGeometry.densificationOrigins);
@@ -4643,8 +4774,12 @@ public:
         checkMatrixShape(albedoInfo, newPointCount, 3, "albedo");
         checkVectorShape(opacityInfo, newPointCount, "opacity");
         checkVectorShape(betaInfo, newPointCount, "beta");
+        const auto emission = readEmission(newDict, newPointCount);
         auto roughnesses = readOptionalSurfelMaterial(newDict, "roughness", newPointCount);
         auto metalnesses = readOptionalSurfelMaterial(newDict, "metalness", newPointCount);
+        const auto transmissions = readOptionalSurfelMaterial(newDict, "transmission", newPointCount);
+        const auto diffuseTransmissions = readOptionalSurfelMaterial(newDict, "diffuse_transmission", newPointCount);
+        const auto iors = readOptionalSurfelMaterial(newDict, "ior", newPointCount, 1.f, 4.f);
         roughnesses.resize(newPointCount, Pale::kDefaultSurfelRoughness);
         metalnesses.resize(newPointCount, Pale::kDefaultSurfelMetalness);
         py::buffer_info powerInfo{};
@@ -4664,6 +4799,9 @@ public:
         const float* powerData = hasPower ? static_cast<const float*>(powerInfo.ptr) : nullptr;
         const std::size_t currentPointCount = pointGeometry.positions.size();
         const std::size_t newTotalPointCount = currentPointCount + newPointCount;
+        pointGeometry.transmissions.resize(currentPointCount, 0.f);
+        pointGeometry.diffuseTransmissions.resize(currentPointCount, 0.f);
+        pointGeometry.indicesOfRefraction.resize(currentPointCount, 1.5f);
         auto reserveAttribute = [newTotalPointCount](auto& vectorAttribute)
         {
             vectorAttribute.reserve(newTotalPointCount);
@@ -4678,6 +4816,7 @@ public:
         reserveAttribute(pointGeometry.shapes);
         reserveAttribute(pointGeometry.betas);
         reserveAttribute(pointGeometry.powers);
+        reserveAttribute(pointGeometry.emission);
         pointGeometry.roughnesses.resize(currentPointCount, Pale::kDefaultSurfelRoughness);
         pointGeometry.metalnesses.resize(currentPointCount, Pale::kDefaultSurfelMetalness);
         if (!pointGeometry.densificationOrigins.empty())
@@ -4701,9 +4840,17 @@ public:
             pointGeometry.albedos.push_back(glm::vec3(albedoData[i3 + 0u], albedoData[i3 + 1u], albedoData[i3 + 2u]));
             pointGeometry.roughnesses.push_back(roughnesses[pointIndex]);
             pointGeometry.metalnesses.push_back(metalnesses[pointIndex]);
+            pointGeometry.transmissions.push_back(transmissions.empty() ? 0.f : transmissions[pointIndex]);
+            pointGeometry.diffuseTransmissions.push_back(diffuseTransmissions.empty() ? 0.f : diffuseTransmissions[pointIndex]);
+            pointGeometry.indicesOfRefraction.push_back(iors.empty() ? 1.5f : iors[pointIndex]);
             pointGeometry.opacities.push_back(opacityData[pointIndex]);
             pointGeometry.betas.push_back(betaData[pointIndex]);
-            pointGeometry.powers.push_back(hasPower ? powerData[pointIndex] : 0.0f);
+            const float power = hasPower ? powerData[pointIndex] : 0.f;
+            const auto amplitudes = emission.empty()
+                ? pointGeometry.albedos.back() * Pale::spectrum::legacyRadiance(power, scaleData[i2], scaleData[i2+1], betaData[pointIndex])
+                : emission[pointIndex];
+            pointGeometry.emission.push_back(amplitudes);
+            pointGeometry.powers.push_back(power > 0 || amplitudes != glm::vec3(0.f) ? 1.f : 0.f);
             pointGeometry.shapes.push_back(0.0f);
             if (!pointGeometry.densificationOrigins.empty())
             {
@@ -5157,6 +5304,9 @@ private:
         options.learningRateScale =
             get_f(optionsDictionary, "learning_rate_scale", options.learningRateScale);
         options.useLogScale = get_b(optionsDictionary, "use_log_scale", options.useLogScale);
+        options.learningRateEmission = get_f(optionsDictionary, "learning_rate_emission", 0.f);
+        if (!std::isfinite(options.learningRateEmission) || options.learningRateEmission < 0)
+            throw std::invalid_argument("learning_rate_emission must be finite and nonnegative");
         options.learningRateAlbedo =
             get_f(optionsDictionary, "learning_rate_albedo", options.learningRateAlbedo);
         options.learningRateOpacity =
@@ -5640,6 +5790,7 @@ private:
                 lrRotation = options.learningRateRotation,
                 lrScale = options.learningRateScale,
                 lrAlbedo = options.learningRateAlbedo,
+                lrEmission = options.learningRateEmission, gradEmission = pointGradients.gradEmission,
                 lrOpacity = options.learningRateOpacity,
                 lrBeta = options.learningRateBeta,
                 lrRoughness = options.learningRateRoughness,
@@ -5650,10 +5801,6 @@ private:
                 const std::uint32_t primitiveIndex = static_cast<std::uint32_t>(itemId[0]);
                 Pale::Point& point = points[primitiveIndex];
 
-                if (point.isEmissive())
-                {
-                    return;
-                }
 
                 auto cleanGradient = [](float value) -> float
                 {
@@ -5703,6 +5850,18 @@ private:
                     const float update = learningRate * mHat / (sycl::sqrt(vHat) + epsilon);
                     return sycl::isfinite(update) ? update : 0.0f;
                 };
+                if (point.isEmissive()) {
+                    // Emitter material and geometry stay fixed. Their otherwise idle
+                    // RGB moment slots track the three spectral amplitudes.
+                    if (lrEmission > 0) {
+                        for (int k = 0; k < 3; ++k) {
+                            const float g = cleanGradient(gradEmission[primitiveIndex][k] * cameraBatchScale);
+                            const float update = adamUpdate(g, albedoM[primitiveIndex][k], albedoV[primitiveIndex][k], lrEmission);
+                            point.emission[k] = sycl::fmax(0.f, point.emission[k] - update);
+                        }
+                    }
+                    return;
+                }
                 auto dot3 = [](const Pale::float3& a, const Pale::float3& b) -> float
                 {
                     return a.x() * b.x() + a.y() * b.y() + a.z() * b.z();
@@ -6293,7 +6452,6 @@ private:
         float* depthDistortionSum,
         float* normalConsistencySum,
         float* intraSlabDepthSum,
-        std::uint32_t* normalConsistencyValidCount,
         std::uint32_t* intraSlabDepthActiveSlabCount,
         bool useDepthDistortion,
         bool useNormalConsistency,
@@ -6313,8 +6471,7 @@ private:
         if (useNormalConsistency &&
             (!sensor.visibleNormalBuffer ||
                 !sensor.normalFromDepthBuffer ||
-                !normalConsistencySum ||
-                !normalConsistencyValidCount))
+                !normalConsistencySum))
         {
             throw std::runtime_error(
                 "launchSurfaceRegularizerLossAccumulationKernel: missing normal consistency buffers");
@@ -6337,7 +6494,7 @@ private:
                 depthDistortionSum,
                 normalConsistencySum,
                 intraSlabDepthSum,
-                normalConsistencyValidCount,
+                normalRotation = Pale::cameraNormalRotation(sensor),
                 intraSlabDepthActiveSlabCount,
                 useDepthDistortion,
                 useNormalConsistency,
@@ -6383,35 +6540,14 @@ private:
 
                 if (useNormalConsistency)
                 {
-                    const Pale::float4 visibleNormal = visibleNormalBuffer[pixelIndex];
-                    const Pale::float4 depthNormal = normalFromDepthBuffer[pixelIndex];
-
-                    const float visibleW = clean(visibleNormal.w());
-                    const float depthW = clean(depthNormal.w());
-                    if (visibleW > 0.0f && depthW > 0.0f)
-                    {
-                        const float visibleX = clean(visibleNormal.x());
-                        const float visibleY = clean(visibleNormal.y());
-                        const float visibleZ = clean(visibleNormal.z());
-                        const float depthX = clean(depthNormal.x());
-                        const float depthY = clean(depthNormal.y());
-                        const float depthZ = clean(depthNormal.z());
-                        const float dotNormal =
-                            visibleX * depthX + visibleY * depthY + visibleZ * depthZ;
-
-                        auto normalAtomic = sycl::atomic_ref<
-                            float,
-                            sycl::memory_order::relaxed,
-                            sycl::memory_scope::device,
-                            sycl::access::address_space::global_space>(*normalConsistencySum);
-                        normalAtomic.fetch_add(1.0f - visibleW * dotNormal);
-
-                        auto countAtomic = sycl::atomic_ref<
-                            std::uint32_t,
-                            sycl::memory_order::relaxed,
-                            sycl::memory_scope::device,
-                            sycl::access::address_space::global_space>(*normalConsistencyValidCount);
-                        countAtomic.fetch_add(1u);
+                    float targetOpacity;
+                    const auto residual = Pale::cameraNormalResidual(normalRotation, visibleNormalBuffer[pixelIndex],
+                        normalFromDepthBuffer[pixelIndex], targetOpacity);
+                    const float loss = Pale::sum(sycl::fabs(residual.v));
+                    if (loss > 0.0f) {
+                        auto normalAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
+                            sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencySum);
+                        normalAtomic.fetch_add(loss);
                     }
                 }
             });
@@ -6423,7 +6559,6 @@ private:
         float depthDistortionWeight,
         float normalConsistencyWeight,
         float intraSlabDepthWeight,
-        const std::uint32_t* normalConsistencyValidCount,
         const std::uint32_t* intraSlabDepthActiveSlabCount,
         bool useDepthDistortion,
         bool useNormalConsistency,
@@ -6465,21 +6600,15 @@ private:
                 normalFromDepthAdjointBuffer = sensor.normalFromDepthAdjointBuffer,
                 medianDepthAdjointBuffer = sensor.medianDepthAdjointBuffer,
                 depthScale,
-                normalConsistencyWeight, normalConsistencyValidCount,
+                normalScale = normalConsistencyWeight / static_cast<float>(pixelCount),
+                normalRotation = Pale::cameraNormalRotation(sensor),
                 intraSlabDepthWeight, intraSlabDepthActiveSlabCount,
                 useIntraSlabDepth,
                 useNormalConsistency](sycl::id<1> pixelId)
             {
-                const float normalScale = useNormalConsistency
-                    ? normalConsistencyWeight / static_cast<float>(sycl::max(*normalConsistencyValidCount, 1u)) : 0.0f;
                 const float intraSlabDepthScale = useIntraSlabDepth
                     ? intraSlabDepthWeight / static_cast<float>(sycl::max(*intraSlabDepthActiveSlabCount, 1u)) : 0.0f;
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
-
-                auto clean = [](float value) -> float
-                {
-                    return sycl::isfinite(value) ? value : 0.0f;
-                };
 
                 depthDistortionAdjointBuffer[pixelIndex] = depthScale;
                 intraSlabDepthAdjointBuffer[pixelIndex] =
@@ -6493,36 +6622,8 @@ private:
 
                 if (useNormalConsistency)
                 {
-                    const Pale::float4 visibleNormal = visibleNormalBuffer[pixelIndex];
-                    const Pale::float4 depthNormal = normalFromDepthBuffer[pixelIndex];
-                    const float visibleW = clean(visibleNormal.w());
-                    const float depthW = clean(depthNormal.w());
-
-                    if (visibleW > 0.0f && depthW > 0.0f)
-                    {
-                        const float visibleX = clean(visibleNormal.x());
-                        const float visibleY = clean(visibleNormal.y());
-                        const float visibleZ = clean(visibleNormal.z());
-                        const float depthX = clean(depthNormal.x());
-                        const float depthY = clean(depthNormal.y());
-                        const float depthZ = clean(depthNormal.z());
-
-                        // Detached accumulated opacity: scale normal adjoints only.
-                        // No adjoint is emitted for visibleNormal.w().
-                        const float opacityWeightedScale = normalScale * visibleW;
-                        visibleAdjoint = Pale::float4{
-                            -opacityWeightedScale * depthX,
-                            -opacityWeightedScale * depthY,
-                            -opacityWeightedScale * depthZ,
-                            0.0f
-                        };
-                        depthAdjoint = Pale::float4{
-                            -opacityWeightedScale * visibleX,
-                            -opacityWeightedScale * visibleY,
-                            -opacityWeightedScale * visibleZ,
-                            0.0f
-                        };
-                    }
+                    Pale::normalConsistencyAdjoints(normalRotation, visibleNormalBuffer[pixelIndex],
+                        normalFromDepthBuffer[pixelIndex], normalScale, visibleAdjoint, depthAdjoint);
                 }
 
                 visibleNormalAdjointBuffer[pixelIndex] = visibleAdjoint;
@@ -6582,6 +6683,7 @@ private:
         pointGeometry.shapes.resize(pointCount);
         pointGeometry.betas.resize(pointCount);
         pointGeometry.powers.resize(pointCount);
+        pointGeometry.emission.resize(pointCount);
 
         for (std::size_t pointIndex = 0; pointIndex < pointCount; ++pointIndex)
         {
@@ -6597,7 +6699,8 @@ private:
             pointGeometry.metalnesses[pointIndex] = point.metalness;
             pointGeometry.shapes[pointIndex] = point.shape;
             pointGeometry.betas[pointIndex] = point.beta;
-            pointGeometry.powers[pointIndex] = point.flux;
+            pointGeometry.powers[pointIndex] = point.isEmissive();
+            pointGeometry.emission[pointIndex] = glm::vec3(point.emission.x(), point.emission.y(), point.emission.z());
         }
 
         devicePointParametersDirty = false;
@@ -6680,7 +6783,7 @@ private:
         try
         {
             sums = sycl::malloc_device<float>(3u * capacity, queue);
-            counts = sycl::malloc_device<std::uint32_t>(2u * capacity, queue);
+            counts = sycl::malloc_device<std::uint32_t>(capacity, queue);
             if (!sums || !counts)
             {
                 throw std::runtime_error("Failed to allocate surface regularizer loss buffers");
@@ -6879,6 +6982,9 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
     m.attr("GGX_MIN_ROUGHNESS") = Pale::kMinimumGgxRoughness;
+    m.def("emitter_spectral_basis", &Pale::spectrum::basis, py::arg("wavelength_nm"));
+    m.def("default_emitter_response", &Pale::spectrum::relativeResponse);
+    m.def("integrate_emitter_response", &Pale::spectrum::integrateResponse, py::arg("wavelengths_nm"), py::arg("rgb_sensitivity"));
     m.def("enable_adjoint_kernel_progress", &Pale::enableAdjointKernelProgress);
     m.def("adjoint_kernel_progress_message", &Pale::adjointKernelProgressMessage);
     py::class_<PythonRenderer>(m, "Renderer")
@@ -6908,9 +7014,12 @@ PYBIND11_MODULE(pale, m)
              "Reading does not reset the accumulated measurement window.")
         .def("get_backward_allocation_stats", &PythonRenderer::get_backward_allocation_stats,
              "Report allocated backward gradient bytes, sensor adjoint bytes, and ray scratch state.")
+        .def("set_forward_path_sampling", &PythonRenderer::set_forward_path_sampling,
+             py::arg("bounces"), py::arg("samples"), py::arg("sample_offset") = 0,
+             "Set the bounce limit and independent sample range for subsequent forward path renders.")
         .def("render_forward", &PythonRenderer::render_forward, py::arg("camera_name") = "",
              py::arg("depth_provenance") = false,
-             "Render; optional median_primitive_index identifies the exact depth hit in the standard photon-mapping surfel path. Unsupported paths return UINT32_MAX.")
+             "Optional median_primitive_index identifies the hard surfel that selects the surface or slab. Missing and mesh owners return UINT32_MAX.")
         .def("upload_training_targets",
              &PythonRenderer::upload_training_targets,
              py::arg("target_images"))
@@ -6952,6 +7061,7 @@ PYBIND11_MODULE(pale, m)
              &PythonRenderer::render_normal_consistency_backward,
              py::arg("visibleNormalGrad32f"),
              py::arg("normalFromDepthGrad32f"))
+        .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)
         .def("get_point_parameters", &PythonRenderer::get_point_parameters)
         .def("get_surface_overlap_stats", &PythonRenderer::get_surface_overlap_stats,
              py::arg("camera_names") = std::vector<std::string>{},

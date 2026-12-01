@@ -203,11 +203,12 @@ namespace Pale {
                          buildProducts);
         collectPointCloudGeometry(scene, assetAccess, buildProducts);
         collectPointCloudInstances(scene, buildProducts);
-        collectLights(scene, assetAccess, buildProducts);
         collectCameras(scene, buildProducts);
 
         buildBottomLevelBVHs(buildProducts, buildOptions);
         buildTopLevelBVH(buildProducts, buildOptions);
+        // Emissive triangle areas must correspond to the final BVH triangle ordering.
+        collectLights(scene, assetAccess, buildProducts);
 
         buildProducts.diffuseSurfaceArea = computeDiffuseSurfaceAreaWorld(buildProducts);
 
@@ -411,6 +412,9 @@ namespace Pale {
             const auto pointCloudAsset = assetAccess.getPointCloud(pointCloudID);
             // assuming one geometry block per asset for now
             const PointGeometry &pointGeometry = pointCloudAsset->points.front();
+            // An empty editable cloud has no BLAS or TLAS instance. The scene
+            // entity remains available for adding the next surfel.
+            if (pointGeometry.positions.empty()) continue;
 
             const uint32_t firstPointIndex = static_cast<uint32_t>(collectedPoints.size());
             collectedPoints.reserve(firstPointIndex + static_cast<uint32_t>(pointGeometry.positions.size()));
@@ -435,10 +439,12 @@ namespace Pale {
                 if (i < pointGeometry.metalnesses.size()) gpuPoint.metalness = pointGeometry.metalnesses[i];
                 gpuPoint.opacity = glm::clamp(pointGeometry.opacities[i], 0.0f, 1.0f);
                 gpuPoint.alpha_r = 1.0f;
-                gpuPoint.alpha_t = 0.0f;
+                if (i < pointGeometry.transmissions.size()) gpuPoint.alpha_t = pointGeometry.transmissions[i];
+                if (i < pointGeometry.diffuseTransmissions.size()) gpuPoint.diffuseTransmission = pointGeometry.diffuseTransmissions[i];
+                if (i < pointGeometry.indicesOfRefraction.size()) gpuPoint.ior = pointGeometry.indicesOfRefraction[i];
                 gpuPoint.beta = pointGeometry.betas[i];
                 gpuPoint.shape = glm::clamp(pointGeometry.shapes[i], -5.0f, 5.0f);
-                gpuPoint.flux = pointGeometry.powers[i];
+                gpuPoint.emitter = pointGeometry.powers[i] > 0;
                 gpuPoint.emission = pointGeometry.emission.at(i);
 
                 //Log::PA_INFO("Point [{}]: {}, {}, {}", i, gpuPoint.position.x(), gpuPoint.position.y(), gpuPoint.position.z());
@@ -494,7 +500,9 @@ namespace Pale {
         out.lights.clear();
         out.emissiveTriangles.clear();
 
-        for (const InstanceRecord &instanceRecord: out.instances) {
+        for (InstanceRecord &instanceRecord: out.instances) {
+            instanceRecord.firstLight = 0;
+            instanceRecord.lightCount = 0;
             if (instanceRecord.geometryType == GeometryType::PointCloud)
                 continue;
 
@@ -566,11 +574,14 @@ namespace Pale {
             // IMPORTANT: WORLD area, not object area.
             light.totalAreaWorld = totalAreaWorld;
 
+            instanceRecord.firstLight = static_cast<uint32_t>(out.lights.size());
+            instanceRecord.lightCount = 1;
             out.lights.push_back(light);
         }
 
-        for (const auto& instance : out.instances) {
+        for (auto& instance : out.instances) {
             if (instance.geometryType != GeometryType::PointCloud) continue;
+            instance.firstLight = static_cast<uint32_t>(out.lights.size());
             const auto range = out.pointCloudRanges.at(instance.geometryIndex);
             for (uint32_t i = range.firstPoint; i < range.firstPoint + range.pointCount; ++i) {
                 if (!out.points[i].isEmissive()) continue;
@@ -580,7 +591,31 @@ namespace Pale {
                 light.transformIndex = instance.transformIndex;
                 out.lights.push_back(light);
             }
+            instance.lightCount = static_cast<uint32_t>(out.lights.size()) - instance.firstLight;
         }
+        // Integrated emitted power in all three bands. A small uniform mixture
+        // preserves support when an editable lamp changes between scene builds.
+        double sum = 0.0;
+        for (auto& light : out.lights) {
+            double power = light.flux * (light.color.x() + light.color.y() + light.color.z());
+            if (light.lightType == LightType::Surfel) {
+                const auto& p = out.points[light.primitiveIndex];
+                const auto& transform = out.transforms[light.transformIndex].objectToWorld;
+                const auto u = transformDisplacement(transform, p.scale.x() * p.tanU);
+                const auto v = transformDisplacement(transform, p.scale.y() * p.tanV);
+                power = M_PI * M_PI * length(cross(u,v)) * p.opacity /
+                        (1.0 + 4.0 * std::exp(double(p.beta))) *
+                        (double(p.emission.x()) + p.emission.y() + p.emission.z());
+            }
+            sum += std::isfinite(power) ? std::max(0.0, power) : 0.0;
+            light.selectionCdf = sum;
+        }
+        for (size_t i = 0; i < out.lights.size(); ++i) {
+            double uniform = double(i + 1) / out.lights.size();
+            auto& cdf = out.lights[i].selectionCdf;
+            cdf = sum > 0.0 ? 0.95 * cdf / sum + 0.05 * uniform : uniform;
+        }
+        if (!out.lights.empty()) out.lights.back().selectionCdf = 1.0;
     }
 
 
@@ -611,6 +646,7 @@ namespace Pale {
             gpuCam.height = static_cast<uint32_t>(cameraComponent.camera.height);
 
             gpuCam.fovy = cameraComponent.fovy;
+            gpuCam.orthographic = cameraComponent.projectionType == CameraComponent::Type::Orthographic;
 
             // New: pinhole intrinsics
             if (cameraComponent.pinholeIntrinsics.isValid) {

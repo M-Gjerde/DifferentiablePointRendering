@@ -59,6 +59,11 @@ def extract_mesh_from_point_cloud(
         "--num-cluster",
         str(int(config.mesh_extraction_num_cluster)),
     ]
+    if config.mesh_tsdf_settings is not None:
+        command.extend(["--tsdf-settings", str(config.mesh_tsdf_settings)])
+    if config.mesh_extraction_use_slab_consensus is not None:
+        command.append("--surface-depth-use-slab-consensus" if config.mesh_extraction_use_slab_consensus
+                       else "--no-surface-depth-use-slab-consensus")
     command.append("--median-depth-retain-last-hit"
                    if config.mesh_extraction_median_depth_retain_last_hit
                    else "--no-median-depth-retain-last-hit")
@@ -477,6 +482,7 @@ def make_device_training_step_options(
             "beta",
             float(config.learning_rate_beta),
         ),
+        "learning_rate_emission": active_learning_rates.get("emission", config.learning_rate_emission),
         "learning_rate_roughness": active_learning_rates.get("roughness", config.learning_rate_roughness),
         "learning_rate_metalness": active_learning_rates.get("metalness", config.learning_rate_metalness),
         "camera_batch_scale": camera_batch_scale,
@@ -765,7 +771,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
 
     trainable_surfel_mask = helpers.make_trainable_surfel_mask_from_powers(powers)
     frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
-    print_status(f"Frozen emissive surfels: {frozen_surfel_count} / {int(trainable_surfel_mask.numel())}")
+    emitter_amplitudes = torch.nn.Parameter(torch.tensor(
+        initial_params["emission"][initial_params["power"].reshape(-1) > 0], device=device))
+    print_status(f"Fixed emitter geometries: {frozen_surfel_count} / {int(trainable_surfel_mask.numel())}")
 
     helpers.verify_parameters_inplane(
         positions,
@@ -879,6 +887,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
         save_linear_raw=config.save_snapshot_linear_raw,
         alpha_loss_weighted=initial_alpha_loss,
         rgb_asinh_scale=rgb_asinh_scale,
+        emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         roughness=roughness,
         metalness=metalness,
     )
@@ -946,6 +955,20 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     if str(config.optimizer_type).lower() != "adam":
         device_training_disabled_reasons.append("device path currently matches Adam only")
     use_device_training_step = use_device_training_step and not device_training_disabled_reasons
+    emission_optimizer = None
+    if not use_device_training_step and emitter_amplitudes.numel():
+        if config.optimizer_type.lower() == "sgd":
+            emission_optimizer = torch.optim.SGD([emitter_amplitudes], lr=config.learning_rate_emission, momentum=0.8)
+        elif isinstance(optimizer, optimizers.MaskedAdam):
+            emission_optimizer = optimizers.MaskedAdam([{"params": [emitter_amplitudes], "lr": config.learning_rate_emission}])
+        else:
+            emission_optimizer = torch.optim.Adam([emitter_amplitudes], lr=config.learning_rate_emission)
+
+    def snapshot_emission():
+        if use_device_training_step:
+            return renderer.get_emitter_amplitudes()
+        return emitter_amplitudes.detach().cpu().numpy()
+
     if config.skip_zero_gradient_surfels:
         if not use_device_training_step:
             raise RuntimeError(
@@ -1109,7 +1132,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
             primitive_ages=primitive_ages_from_birth_iterations(
                 primitive_birth_iteration_np, global_iteration,
             ),
-            roughness=roughness, metalness=metalness,
+            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
         )
         if mesh_checkpoint_is_due:
             mesh_checkpoint_worker.submit(global_iteration, points_path)
@@ -1134,6 +1157,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
             if len(densification_origin_np)==len(values[0]) and len(primitive_birth_iteration_np)==len(values[0]):
                 metadata={"densification_origin":densification_origin_np,
                           "primitive_age":primitive_ages_from_birth_iterations(primitive_birth_iteration_np,global_step)}
+            metadata["emitter_amplitudes"] = snapshot_emission()
             viewer_session.publish(global_step, values, force=force,metadata=metadata)
 
     if viewer_session:
@@ -1768,7 +1792,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
-                            roughness=roughness, metalness=metalness,
+                            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
                         )
                         if save_checkpoint_mesh:
                             mesh_checkpoint_worker.submit(global_iteration, saved_points_path, export_gltf=True)
@@ -1891,7 +1915,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                     snapshot_densification_position_sample_count_np,
                                 densification_position_threshold=
                                     snapshot_densification_position_threshold,
-                                roughness=roughness, metalness=metalness,
+                                emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
                             )
                             if not save_checkpoint_mesh:
                                 mesh_checkpoint_worker.submit(
@@ -2058,6 +2082,17 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                         parameter.grad = torch.tensor(total_gradients[name], device=device, dtype=torch.float32)
                         parameter.grad.masked_fill_(~trainable_surfel_mask, 0.0)
                         active_material_parameters[name] = parameter
+                update_emission = emission_optimizer is not None and active_learning_rates["emission"] > 0
+                if update_emission:
+                    emission_optimizer.param_groups[0]["lr"] = active_learning_rates["emission"]
+                    emission_optimizer.zero_grad(set_to_none=True)
+                    emitter_amplitudes.grad = torch.as_tensor(total_gradients["emission"], device=device)[~trainable_surfel_mask]
+                    if isinstance(emission_optimizer, optimizers.MaskedAdam):
+                        emitter_amplitudes.surfelMask = emitter_amplitudes.grad.ne(0).any(dim=1)
+                        emitter_amplitudes.updateMask = emitter_amplitudes.surfelMask[:, None]
+                    emission_optimizer.step()
+                    with torch.no_grad():
+                        emitter_amplitudes.clamp_(min=0)
                 optimizer.step()
                 with torch.no_grad():
                     for name, parameter in active_material_parameters.items():
@@ -2091,6 +2126,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                           trainable_surfel_mask=trainable_surfel_mask)
                 render.apply_point_parameters(
                     renderer, positions, rotations, scales, albedos, opacities, betas, powers,
+                    emitter_amplitudes=emitter_amplitudes if update_emission else None,
                     **active_material_parameters,
                 )
 
@@ -2410,7 +2446,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                             snapshot_densification_position_sample_count_np,
                         densification_position_threshold=
                             snapshot_densification_position_threshold,
-                        roughness=roughness, metalness=metalness,
+                        emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
                     )
                     if save_checkpoint_mesh:
                         mesh_checkpoint_worker.submit(global_iteration, saved_points_path, export_gltf=True)
@@ -2527,7 +2563,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
-                            roughness=roughness, metalness=metalness,
+                            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
                         )
                         if not save_checkpoint_mesh:
                             mesh_checkpoint_worker.submit(
@@ -2635,8 +2671,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
             median_depth = render.get_forward_median_depth(final_images, camera_name)
             visible_normal = render.get_forward_visible_normal(final_images, camera_name)
             normal_from_depth = render.get_forward_normal_from_depth(final_images, camera_name)
-            normal_loss_cam_raw, _, _ = helpers.compute_normal_consistency_loss_and_adjoints(visible_normal, normal_from_depth,
-                                                                                     1.0)
+            normal_loss_cam_raw, _, _ = helpers.compute_normal_consistency_loss_and_adjoints(
+                visible_normal, normal_from_depth, 1.0, final_images[camera_name]["world_to_camera_rotation"])
             normal_loss_cam_weighted = final_normal_consistency_weight * normal_loss_cam_raw
 
             final_normal_loss_raw += normal_loss_cam_raw
@@ -2703,7 +2739,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                           densification_position_sample_counts=
                               snapshot_densification_position_sample_count_np,
                           densification_position_threshold=snapshot_densification_position_threshold,
-                          roughness=roughness, metalness=metalness)
+                          emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness)
 
     if viewer_session:
         completed_step = resume_iteration_offset + int(iteration)

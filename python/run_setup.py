@@ -51,6 +51,11 @@ def prepare_run(config: OptimizationConfig, renderer_settings: RendererSettingsC
     configure_paths_from_dataset_folder(config)
     config.assets_root = Path(config.assets_root).expanduser().resolve()
 
+    if config.mesh_tsdf_settings is not None:
+        config.mesh_tsdf_settings = Path(config.mesh_tsdf_settings).expanduser().resolve()
+        if not config.mesh_tsdf_settings.is_file():
+            raise FileNotFoundError(f"--mesh-tsdf-settings does not exist: {config.mesh_tsdf_settings}")
+
     if config.ground_truth is not None:
         config.ground_truth = config.ground_truth.expanduser().resolve()
         if not config.ground_truth.is_file():
@@ -71,6 +76,8 @@ def prepare_run(config: OptimizationConfig, renderer_settings: RendererSettingsC
 
     if config.viewer_session is not None and config.output_dir.exists() and any(config.output_dir.iterdir()):
         raise ValueError(f"Viewer launches require a fresh output directory: {config.output_dir}")
+    if config.mesh_tsdf_settings is not None and config.mesh_tsdf_settings.is_relative_to(config.output_dir.resolve()):
+        raise ValueError("--mesh-tsdf-settings must be outside the output directory cleared at startup")
     config.output_dir = _recreate_output_dir(config.output_dir)
     _copy_scene_xml(config.scene_xml, config.output_dir)
     save_run_config(config.output_dir, config, renderer_settings, run_name)
@@ -116,6 +123,7 @@ def print_run_configuration(
         ("depth_distort_world_space", config.depth_distort_world_space),
         ("depth_distort_squared", config.depth_distort_squared),
         ("median_depth_retain_last_hit", config.median_depth_retain_last_hit),
+        ("surface_depth_use_slab_consensus", config.surface_depth_use_slab_consensus),
         ("densification_interval", config.densification_interval),
         ("densification_relative_error", config.densification_relative_error),
         ("densification_radiance_floor", config.densification_radiance_floor),

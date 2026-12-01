@@ -1,12 +1,12 @@
 # Pale finite-difference tests
 
-The primary suite is `tests_direct.json`. It tests the direct point-light
+The primary suite is `tests_direct.json`. It tests the direct area-light
 adjoint in progressively more complicated scenes:
 
-1. one diffuse surfel and one point light;
+1. one diffuse surfel and one beta-surfel area light;
 2. two surfels in one selected depth slab;
 3. two separated visible slabs;
-4. a point-light shadow occluder;
+4. a surfel occluding an area light;
 5. a slab and shadow occluder together.
 
 Every case uses deterministic center rays and a central difference at two

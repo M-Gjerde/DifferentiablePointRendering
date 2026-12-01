@@ -30,7 +30,20 @@ namespace viewer::ui {
         draw->PathStroke(ImGui::GetColorU32(accent), 0, 2.f);
     }
     enum class Icon { Select, Tune, View, Camera, Folder, Light, Cube, Material, Tools, Grid, Move, Rotate, Scale, Refresh, Play, Save, Maximize };
-    enum class Inspector { Reconstruction, Selection, View, Camera, Files, Advanced };
+    enum class Inspector { Reconstruction, Selection, View, Camera, Files, Engine };
+    inline constexpr const char* inspectorName(Inspector page) {
+        constexpr std::array names{"Reconstruction", "Selection", "View", "Camera", "Files", "Engine"};
+        return names[static_cast<std::size_t>(page)];
+    }
+
+    // Use a full-width neutral disclosure for every property section.
+    inline bool section(const char* label, ImGuiTreeNodeFlags flags = 0) {
+        ImGui::PushStyleColor(ImGuiCol_Header, bar);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, surface);
+        const bool open = ImGui::CollapsingHeader(label, flags);
+        ImGui::PopStyleColor(2);
+        return open;
+    }
     inline void applyStyle() {
         ImGui::StyleColorsDark();
         auto& s = ImGui::GetStyle();
@@ -82,9 +95,10 @@ namespace viewer::ui {
         bool changed=false;
         ImGui::PushID(label);
         if(ImGui::BeginTable("##property",2,ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("Label",ImGuiTableColumnFlags_WidthStretch,.30f);
-            ImGui::TableSetupColumn("Value",ImGuiTableColumnFlags_WidthStretch,.70f);
-            ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("%s",label);
+            ImGui::TableSetupColumn("Label",ImGuiTableColumnFlags_WidthStretch,.44f);
+            ImGui::TableSetupColumn("Value",ImGuiTableColumnFlags_WidthStretch,.56f);
+            ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, muted); ImGui::TextWrapped("%s",label); ImGui::PopStyleColor();
             ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1); changed=draw();
             ImGui::EndTable();
         }
@@ -127,7 +141,13 @@ namespace viewer::ui {
             case Icon::Play: line(.28,.15,.85,.5);line(.85,.5,.28,.85);line(.28,.85,.28,.15);break;
             case Icon::Save: box(.15,.12,.85,.88);box(.32,.12,.67,.42);box(.32,.62,.68,.88);break;
             case Icon::Maximize: line(.12,.4,.12,.12);line(.12,.12,.4,.12);line(.6,.12,.88,.12);line(.88,.12,.88,.4);line(.12,.6,.12,.88);line(.12,.88,.4,.88);line(.6,.88,.88,.88);line(.88,.88,.88,.6);break;
-            case Icon::Tools: d->AddCircle(pt(.5,.5),size*.18f,color,10,1.2f);for(int i=0;i<6;++i){float a=i*3.141593f/3;line(.5f+.25f*std::cos(a),.5f+.25f*std::sin(a),.5f+.43f*std::cos(a),.5f+.43f*std::sin(a));}break;
+            case Icon::Tools:
+                box(.22f,.22f,.78f,.78f); box(.36f,.36f,.64f,.64f);
+                for (float v : {.32f,.5f,.68f}) {
+                    line(v,.08f,v,.22f); line(v,.78f,v,.92f);
+                    line(.08f,v,.22f,v); line(.78f,v,.92f,v);
+                }
+                break;
         }
     }
     inline bool iconButton(const char* label, Icon kind, bool selected = false, ImVec2 size = ImVec2(30,30)) {
@@ -140,15 +160,14 @@ namespace viewer::ui {
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort|ImGuiHoveredFlags_AllowWhenDisabled)||ImGui::IsItemFocused()) ImGui::SetTooltip("%s",label);
         ImGui::PopStyleColor(); ImGui::PopID(); return clicked;
     }
-    inline void inspectorRail(Inspector& selected, bool advanced) {
+    inline void inspectorRail(Inspector& selected) {
         for (const auto& [page, symbol, label] : std::array<std::tuple<Inspector,Icon,const char*>,6>{{
             {Inspector::Selection,Icon::Select,"Selection properties"},
+            {Inspector::Engine,Icon::Tools,"Engine · render quality, traversal and debugging"},
             {Inspector::Reconstruction,Icon::Tune,"Reconstruction setup & hyperparameters"},
             {Inspector::View,Icon::View,"Viewport appearance & diagnostics"},
             {Inspector::Camera,Icon::Camera,"Viewport & calibrated cameras"},
-            {Inspector::Files,Icon::Folder,"Scene files & saved snapshots"},
-            {Inspector::Advanced,Icon::Tools,"Advanced renderer diagnostics"}}}) {
-            if(page==Inspector::Advanced&&!advanced)continue;
+            {Inspector::Files,Icon::Folder,"Scene files & saved snapshots"}}}) {
             if(iconButton(label,symbol,selected==page)) selected=page;
         }
     }
@@ -156,7 +175,7 @@ namespace viewer::ui {
         ImGui::DockBuilderRemoveNode(id); ImGui::DockBuilderAddNode(id,ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodePos(id,viewport->WorkPos); ImGui::DockBuilderSetNodeSize(id,viewport->WorkSize);
         ImGuiID right=0, main=0, tree=0, inspector=0, monitor=0;
-        const float rightFraction=std::clamp(344.f/viewport->WorkSize.x,.20f,.30f);
+        const float rightFraction=std::clamp(374.f/viewport->WorkSize.x,.20f,.30f);
         ImGui::DockBuilderSplitNode(id,ImGuiDir_Right,rightFraction,&right,&main);
         ImGui::DockBuilderSplitNode(right,ImGuiDir_Up,.30f,&tree,&inspector);
         const float monitorFraction=std::clamp(280.f/viewport->WorkSize.y,.20f,.33f);

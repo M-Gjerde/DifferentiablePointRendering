@@ -1,0 +1,126 @@
+#pragma once
+#include "KernelHelpers.h"
+
+namespace Pale::forward_path {
+    inline float peak(float3 c) { return sycl::fmax(c.x(), sycl::fmax(c.y(), c.z())); }
+    inline float square(float x) { return x * x; }
+
+    struct Material {
+        Point point;
+        SurfelBrdfKind kind;
+        float3 n, wo;
+        float eta;  // transmitted / incident index of refraction
+        float opaque, thin, glass, opaqueSpec, alpha;
+
+        Material(const Point& p, SurfelBrdfKind model, float3 normal, float3 outgoing, float etaRatio)
+            : point(p), kind(model), n(normal), wo(outgoing), eta(etaRatio) {
+            const float transmission = p.alpha_t * (1.f - p.metalness);
+            opaque = 1.f - transmission;
+            thin = transmission * p.diffuseTransmission;
+            glass = transmission - thin;
+            const float diffuseWeight = (1.f - p.metalness) * peak(p.albedo);
+            const float specWeight = .04f * (1.f - p.metalness) + p.metalness * peak(p.albedo);
+            opaqueSpec = model == SurfelBrdfKind::Ggx
+                ? specWeight / sycl::fmax(1.e-10f, diffuseWeight + specWeight) : 0.f;
+            alpha = square(sycl::fmax(p.roughness, kMinimumGgxRoughness));
+        }
+        bool smoothGlass() const { return point.roughness <= .001f || sycl::fabs(eta - 1.f) < 1.e-6f; }
+    };
+
+    inline float fresnel(float cosI, float eta, float& cosT) {
+        const float sinT2 = sycl::fmax(0.f, 1.f - square(cosI)) / square(eta);
+        if (sinT2 >= 1.f) { cosT = 0.f; return 1.f; }
+        cosT = sycl::sqrt(1.f - sinT2);
+        const float parallel = (eta*cosI - cosT) / (eta*cosI + cosT);
+        const float perpendicular = (cosI - eta*cosT) / (cosI + eta*cosT);
+        return .5f * (square(parallel) + square(perpendicular));
+    }
+
+    inline float g1(float cosine, float alpha) {
+        return 2.f*cosine / (cosine + sycl::sqrt(square(alpha) + (1.f-square(alpha))*square(cosine)));
+    }
+
+    // Sample the projected visible GGX normal distribution (Heitz, JCGT 2018).
+    inline float3 visibleNormal(const Material& m, rng::Xorshift128& rng) {
+        const float3 axis = sycl::fabs(m.n.z()) < .99f ? float3{0,0,1} : float3{0,1,0};
+        const float3 x = normalize(cross(axis, m.n)), y = cross(m.n,x);
+        const float3 v = normalize(float3{m.alpha*dot(m.wo,x), m.alpha*dot(m.wo,y), dot(m.wo,m.n)});
+        const float3 tx = v.z() < .99999f ? normalize(cross(float3{0,0,1},v)) : float3{1,0,0};
+        const float r = sycl::sqrt(rng.nextFloat()), phi = 2.f*M_PIf*rng.nextFloat();
+        const float a = r*sycl::cos(phi), blend = .5f*(1.f + v.z());
+        const float b = (1.f-blend)*sycl::sqrt(sycl::fmax(0.f,1.f-a*a)) + blend*r*sycl::sin(phi);
+        const float3 h = a*tx + b*cross(v,tx) + sycl::sqrt(sycl::fmax(0.f,1.f-a*a-b*b))*v;
+        return normalize(m.alpha*h.x()*x + m.alpha*h.y()*y + sycl::fmax(0.f,h.z())*m.n);
+    }
+
+    struct Density { float3 f{0.f}; float pdf = 0.f; };
+    inline Density evaluate(const Material& m, float3 wi) {
+        Density result;
+        const float ci = dot(m.n,wi), co = dot(m.n,m.wo), absI = sycl::fabs(ci);
+        if (absI < 1.e-7f || co < 1.e-7f) return result;
+        const bool reflection = ci > 0.f;
+        if (reflection) {
+            result.f = m.opaque * evaluateSurfelBrdf(true,m.kind,m.point,m.n,wi,m.wo);
+            result.pdf = m.opaque * (1.f-m.opaqueSpec)*ci*M_1_PIf;
+        } else {
+            result.f = m.thin * m.point.albedo * M_1_PIf;
+            result.pdf = m.thin * absI * M_1_PIf;
+        }
+        if ((!reflection || m.opaqueSpec == 0.f) && (m.glass == 0.f || m.smoothGlass())) return result;
+        const auto halfSum = m.wo + (reflection ? 1.f : m.eta)*wi;
+        if (dot(halfSum,halfSum) < 1.e-16f) return result;
+        auto h = normalize(halfSum);
+        if (dot(h,m.n)<0.f) h = -h;
+        const float oh=dot(m.wo,h), ih=dot(wi,h), nh=dot(m.n,h);
+        if (oh <= 0.f || (reflection ? ih <= 0.f : ih >= 0.f)) return result;
+        const auto sine = cross(m.n,h);
+        const float D = square(m.alpha)*M_1_PIf / square(dot(sine,sine) + square(m.alpha*nh));
+        const float Gout = g1(co,m.alpha), normalPdf = D*Gout*oh/co;
+        float cosT = 0.f;
+        const float F = fresnel(oh,m.eta,cosT);
+        const float dielectric = m.smoothGlass() ? 0.f : m.glass;
+        if (reflection) {
+            result.pdf += (m.opaque*m.opaqueSpec + dielectric*F)*normalPdf/(4.f*oh);
+            result.f += float3{dielectric*F*D*Gout*g1(absI,m.alpha)/(4.f*co*absI)};
+        } else {
+            const float denom = square(ih + oh/m.eta);
+            if (denom < 1.e-18f) return result;
+            const float jacobian = sycl::fabs(ih)/denom;
+            result.pdf += dielectric*(1.f-F)*normalPdf*jacobian;
+            result.f += m.point.albedo * (dielectric*(1.f-F)*D*Gout*g1(absI,m.alpha)*
+                         oh*jacobian/(co*absI*square(m.eta)));
+        }
+        return result;
+    }
+
+    struct Scatter { float3 wi{0.f}, weight{0.f}; float pdf=0.f; bool refracted=false; };
+    inline Scatter sample(const Material& m, rng::Xorshift128& rng) {
+        Scatter s;
+        const float choice=rng.nextFloat();
+        if (choice < m.opaque) {
+            if (choice < m.opaque*m.opaqueSpec) {
+                const auto h=visibleNormal(m,rng);
+                s.wi=2.f*dot(m.wo,h)*h-m.wo;
+                if (dot(s.wi,m.n)<=0.f) return {};
+            } else sampleCosineHemisphere(rng,m.n,s.wi,s.pdf);
+        } else if (choice < m.opaque+m.thin) {
+            sampleCosineHemisphere(rng,-m.n,s.wi,s.pdf);
+        } else {
+            const auto h=m.smoothGlass() ? m.n : visibleNormal(m,rng);
+            const float oh=sycl::clamp(dot(m.wo,h),0.f,1.f);
+            float cosT;
+            const float F=fresnel(oh,m.eta,cosT);
+            s.refracted = rng.nextFloat() >= F;
+            s.wi = s.refracted ? (-m.wo/m.eta + (oh/m.eta-cosT)*h) : (2.f*oh*h-m.wo);
+            if ((dot(s.wi,m.n)<0.f) != s.refracted) return {};
+            if (m.smoothGlass()) {
+                s.weight=s.refracted ? m.point.albedo/square(m.eta) : float3{1.f};
+                return s;  // Discrete event, with its Fresnel probability already cancelled.
+            }
+        }
+        const auto bsdf=evaluate(m,s.wi);
+        s.pdf=bsdf.pdf;
+        if (s.pdf>0.f) s.weight=bsdf.f*(sycl::fabs(dot(m.n,s.wi))/s.pdf);
+        return s;
+    }
+}

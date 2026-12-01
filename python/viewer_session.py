@@ -14,7 +14,7 @@ from typing import Any
 PROTOCOL_VERSION = 1
 TUNABLE_FIELDS = (
     "learning_rate_position", "learning_rate_rotation", "learning_rate_scale",
-    "learning_rate_albedo", "learning_rate_opacity", "learning_rate_beta",
+    "learning_rate_albedo", "learning_rate_opacity", "learning_rate_beta", "learning_rate_emission",
     "alpha_loss_weight", "depth_distort_weight", "normal_consistency_weight",
     "intra_slab_depth_weight",
 )
@@ -55,7 +55,8 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     metadata=metadata or {}
     has_age="primitive_age" in metadata
     material_names = ("roughness", "metalness") if materials else ()
-    origin_column = 16 + len(material_names)
+    emission_names = ("emission_r", "emission_g", "emission_b") if "emitter_amplitudes" in metadata else ()
+    origin_column = 16 + len(material_names) + len(emission_names)
     data = np.empty((count, origin_column + 1 + has_age), dtype="<f4")
     data[:, :3] = positions
     # Training quaternions use w,x,y,z; the loader reads these names explicitly.
@@ -67,12 +68,16 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     data[:, 14] = 0.0  # shape
     for column, values in enumerate(materials, start=16):
         data[:, column] = np.asarray(values).reshape(-1)
+    if emission_names:
+        values = data[:, origin_column-3:origin_column]
+        values.fill(0)
+        values[np.asarray(power).reshape(-1) > 0] = metadata["emitter_amplitudes"]
     data[:, origin_column] = metadata.get("densification_origin", 0)
     if has_age:
         data[:, origin_column + 1] = metadata["primitive_age"]
     names = ("x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv",
              "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "shape", "power",
-             *material_names, "densification_origin")
+             *material_names, *emission_names, "densification_origin")
     if has_age:
         names+=("primitive_age",)
     # Match the canonical PLY names (scale/albedo names are intentionally explicit).

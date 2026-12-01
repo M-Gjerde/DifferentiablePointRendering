@@ -334,7 +334,7 @@ def validate_quaternion_surfel_ply(points_path: Path) -> None:
         "rot_w", "rot_x", "rot_y", "rot_z",
         "su", "sv",
         "albedo_r", "albedo_g", "albedo_b",
-        "opacity", "beta", "shape", "power",
+        "opacity", "beta", "shape",
     }
 
     current_element = None
@@ -376,16 +376,31 @@ def validate_quaternion_surfel_ply(points_path: Path) -> None:
         )
 
     available = set(vertex_property_names)
+    emission = {"emission_r", "emission_g", "emission_b"}
+    if available & emission:
+        required_vertex_properties |= emission
+    elif "power" not in available:
+        required_vertex_properties.add("power")
     missing = sorted(required_vertex_properties - available)
     if missing:
         raise ValueError(
             f"{points_path} is not in the quaternion surfel format. Missing vertex properties: "
             + ", ".join(missing)
-            + ". Expected x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta shape power."
+            + "."
         )
 
 
-def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_hit: bool = False):
+def resolve_extraction_consensus(run_config: dict, override: bool | None) -> bool:
+    if override is not None:
+        return override
+    mesh_setting = run_config.get("optimization_config", {}).get("mesh_extraction_use_slab_consensus")
+    if mesh_setting is not None:
+        return mesh_setting
+    return run_config["renderer_settings"].get("surface_depth_use_slab_consensus", False)
+
+
+def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_hit: bool = False,
+                  surface_depth_use_slab_consensus: bool | None = None):
     import pale
     config_path = run_dir / "run_config.json"
     if not config_path.is_file():
@@ -397,8 +412,12 @@ def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_
     assets_root = Path(run_config["assets_root"]).resolve()
     scene_xml = run_config["scene_xml"]
     renderer_settings = dict(run_config["renderer_settings"])
+    # Saved runs predating material selection used diffuse surfels.
+    renderer_settings.setdefault("surfel_bsdf", "lambertian")
     # Extraction has its own policy; keep saved training/normal-map settings intact.
     renderer_settings["median_depth_retain_last_hit"] = median_depth_retain_last_hit
+    renderer_settings["surface_depth_use_slab_consensus"] = resolve_extraction_consensus(
+        run_config, surface_depth_use_slab_consensus)
     pointcloud_path = path_relative_to_assets(points_path, assets_root)
 
     return pale.Renderer(
@@ -651,7 +670,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--export-gltf", action=argparse.BooleanOptionalAction, default=True,
                         help="Export reconstruction.glb with a UV albedo texture.")
     parser.add_argument("--export-lights", action=argparse.BooleanOptionalAction, default=True,
-                        help="Include point lights in reconstruction.glb.")
+                        help="Include beta-surfel area lights in reconstruction.glb.")
     parser.add_argument("--texture-size", default=1024, type=int,
                         help="Width and height of the reconstructed albedo texture in pixels.")
     parser.add_argument("--uv-partitions", default=30, type=int,
@@ -661,13 +680,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--export-cameras", action=argparse.BooleanOptionalAction, default=False,
                         help="Include scene cameras in reconstruction.glb.")
     parser.add_argument("--meters-per-unit", default=1.0, type=float,
-                        help="Convert PALE coordinates to meters; scales light power to preserve illumination.")
+                        help="Scale positions and emitter radii into meters for GLB export.")
     parser.add_argument("--reuse-mesh", type=Path, default=None,
                         help="Bake/export an existing mesh instead of rerunning TSDF extraction.")
 
     parser.add_argument("--depth-key", type=str, default="median_depth", choices=["median_depth", "mean_depth"])
     parser.add_argument('--save-depth-provenance', action='store_true',
-                        help='Save exact surfel row IDs for median-depth pixels (requires a provenance-capable renderer).')
+                        help='Save the row ID of the surfel selecting each median-depth layer.')
+    parser.add_argument("--surface-depth-use-slab-consensus", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override the run's surface depth estimator for this extraction.")
     parser.add_argument("--median-depth-retain-last-hit", action=argparse.BooleanOptionalAction, default=True,
                         help="Retain the last valid hit when opacity never reaches the median depth threshold.")
     parser.add_argument(
@@ -744,6 +765,7 @@ if __name__ == "__main__":
                 o3d.io.read_triangle_mesh(str(reuse_path)),
                 load_surfel_parameters(points_path),
                 mesh_dir / f"reconstruction{mesh_name_suffix}.glb",
+                emitter_response_matrix=saved_config.get("renderer_settings", {}).get("emitter_response_matrix"),
                 surfel_bsdf=saved_config.get("renderer_settings", {}).get("surfel_bsdf", "lambertian"),
                 cameras=export_cameras, texture_size=args.texture_size,
                 uv_partitions=args.uv_partitions, uv_threads=args.uv_threads,
@@ -752,7 +774,8 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     renderer, run_config = load_renderer(
-        run_dir, points_path, median_depth_retain_last_hit=args.median_depth_retain_last_hit)
+        run_dir, points_path, median_depth_retain_last_hit=args.median_depth_retain_last_hit,
+        surface_depth_use_slab_consensus=args.surface_depth_use_slab_consensus)
 
     cameras_path = infer_cameras_xml(args, run_config)
     cameras = load_scene_xml_cameras(cameras_path)
@@ -804,6 +827,8 @@ if __name__ == "__main__":
         print(f"mesh post processed saved at {mesh_post_path}")
         metadata = {'renderer': 'pale', 'points': str(points_path.resolve()), 'depth_key': args.depth_key,
                     'depth_provenance': args.save_depth_provenance,
+                    'surface_depth_use_slab_consensus': resolve_extraction_consensus(
+                        run_config, args.surface_depth_use_slab_consensus),
                     'median_depth_retain_last_hit': args.median_depth_retain_last_hit,
                     'tsdf': tsdf, 'num_cluster': args.num_cluster,
                     'min_cluster_triangles': args.min_cluster_triangles,
@@ -818,6 +843,7 @@ if __name__ == "__main__":
             mesh_post,
             renderer.get_point_parameters(),
             mesh_dir / f"reconstruction{mesh_name_suffix}.glb",
+            emitter_response_matrix=run_config["renderer_settings"].get("emitter_response_matrix"),
             surfel_bsdf=run_config["renderer_settings"].get("surfel_bsdf", "lambertian"),
             cameras=[cameras[name] for name in camera_names if name in cameras] if args.export_cameras else (),
             texture_size=args.texture_size,

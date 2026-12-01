@@ -663,36 +663,31 @@ def compute_normal_consistency_loss_and_adjoints(
         visible_normal_rgba: np.ndarray,
         depth_normal_rgba: np.ndarray,
         weight: float,
+        world_to_camera_rotation: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
+    """Unweighted PGSR normal loss. Inputs without a rotation are in camera axes."""
     vis_rgba = np.asarray(visible_normal_rgba, dtype=np.float32, order="C")
     dep_rgba = np.asarray(depth_normal_rgba, dtype=np.float32, order="C")
-
     vis = vis_rgba[..., :3]
     dep = dep_rgba[..., :3]
-
-    vis_valid = vis_rgba[..., 3] > 0.0
-    dep_valid = dep_rgba[..., 3] > 0.0
-    vis_finite = np.isfinite(vis).all(axis=-1)
-    dep_finite = np.isfinite(dep).all(axis=-1)
-
-    mask = vis_valid & dep_valid & vis_finite & dep_finite
-    valid_count = max(int(mask.sum()), 1)
-    scale = float(weight) / float(valid_count)
-
-    # W carries accumulated opacity. Treat it as a detached confidence factor:
-    # differentiate only the two normal vectors, not this multiplier.
     opacity = vis_rgba[..., 3]
-    dot_nd = np.sum(vis * dep, axis=-1)
-    loss_map = np.zeros_like(dot_nd, dtype=np.float32)
-    loss_map[mask] = scale * (1.0 - opacity[mask] * dot_nd[mask])
-    loss = float(loss_map.sum())
-
-    dL_dvis = np.zeros_like(vis, dtype=np.float32)
-    dL_ddep = np.zeros_like(dep, dtype=np.float32)
-    dL_dvis[mask] = -scale * opacity[mask, None] * dep[mask]
-    dL_ddep[mask] = -scale * opacity[mask, None] * vis[mask]
-
-    return loss, dL_dvis, dL_ddep
+    valid = (opacity > 0) & np.isfinite(opacity) & np.isfinite(vis).all(axis=-1)
+    has_target = valid & (dep_rgba[..., 3] > 0) & np.isfinite(dep).all(axis=-1)
+    # Missing depth stencils have zero target. The visible normal still receives
+    # a gradient there. Opacity scales the target with its gradient stopped.
+    residual = np.where(valid[..., None], vis, 0)
+    residual[has_target] -= opacity[has_target, None] * dep[has_target]
+    if world_to_camera_rotation is not None:
+        rotation = np.asarray(world_to_camera_rotation, dtype=np.float32)
+        residual = residual @ rotation.T
+    scale = float(weight) / max(opacity.size, 1)
+    loss = float(np.abs(residual).sum(dtype=np.float64) * scale)
+    visible_adjoint = np.sign(residual) * scale
+    if world_to_camera_rotation is not None:
+        visible_adjoint = visible_adjoint @ rotation
+    depth_adjoint = np.zeros_like(dep)
+    depth_adjoint[has_target] = -opacity[has_target, None] * visible_adjoint[has_target]
+    return loss, visible_adjoint, depth_adjoint
 
 
 def refetch_parameters_as_torch(
@@ -831,6 +826,7 @@ def save_manual_snapshot(
         densification_position_sample_counts: np.ndarray | None = None,
         densification_position_threshold: float | np.ndarray | None = None,
         *,
+        emitter_amplitudes: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> Path:
@@ -887,6 +883,7 @@ def save_manual_snapshot(
         betas,
         powers,
         shape_default=0.0,
+        emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
         densification_origins=densification_origins,
@@ -957,6 +954,7 @@ def save_iteration_point_cloud_snapshot(
         densification_position_sample_counts: np.ndarray | None = None,
         densification_position_threshold: float | np.ndarray | None = None,
         *,
+        emitter_amplitudes: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> Path:
@@ -973,6 +971,7 @@ def save_iteration_point_cloud_snapshot(
         betas,
         powers,
         shape_default=0.0,
+        emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
         densification_origins=densification_origins,
@@ -1020,7 +1019,7 @@ def load_target_images(
     training_camera_ids = render.get_training_camera_names(renderer)
     all_camera_ids = render.get_all_camera_names(renderer)
     target_images: dict[str, np.ndarray] = {}
-    images_path = target_path / "images"
+    images_path = io_utils.dataset_image_directory(target_path)
     if not images_path.is_dir():
         raise RuntimeError(f"Target dataset is missing images directory: {images_path}")
 
@@ -1103,6 +1102,7 @@ def compute_initial_losses_and_save_outputs(
         alpha_loss_weighted: float = 0.0,
         *,
         rgb_asinh_scale: float = 0.0,
+        emitter_amplitudes: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> tuple[float, ...]:
@@ -1117,6 +1117,7 @@ def compute_initial_losses_and_save_outputs(
         betas,
         powers,
         shape_default=0.0,
+        emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
     )
@@ -1162,6 +1163,7 @@ def compute_initial_losses_and_save_outputs(
                 visible_normal,
                 normal_from_depth,
                 1.0,
+                initial_images[camera_name]["world_to_camera_rotation"],
             )
             initial_normal_loss_raw += raw_normal_loss_value
 
@@ -1275,6 +1277,7 @@ def compute_surface_regularizer_losses_and_adjoints(
                     visible_normal,
                     normal_from_depth,
                     1.0,
+                    forward_out[camera_name]["world_to_camera_rotation"],
                 )
             )
 

@@ -426,10 +426,13 @@ namespace Pale {
         return float3{result.x() * invW, result.y() * invW, result.z() * invW};
     }
 
+    SYCL_EXTERNAL inline float3 transformDisplacement(const float4x4& tf, const float3& delta) {
+        const auto v = tf * float4{delta, 0.f};
+        return {v.x(), v.y(), v.z()};
+    }
+
     SYCL_EXTERNAL inline float3 transformDirection(const float4x4 &tf, const float3 &dir) {
-        const float4 v = {dir, 0.f};
-        float4 r = tf * v;
-        return normalize(float3{r.x(), r.y(), r.z()});
+        return normalize(transformDisplacement(tf, dir));
     }
 
     SYCL_EXTERNAL inline float3 toWorldPoint(const float3 &pO, const Transform &xf) {
@@ -990,6 +993,7 @@ namespace Pale {
         const GPUSceneBuffers &scene) {
         PointCloudSurfaceRecord surfaceRecord{};
         surfaceRecord.primitiveIndex = localHit.primitiveIndex;
+        surfaceRecord.emitterFrontFacing = localHit.emitterFrontFacing;
         surfaceRecord.alphaGeom = localHit.alphaGeom;
         surfaceRecord.hitPositionW = localHit.hitPositionW;
         surfaceRecord.pathId = rayState.pathId;
@@ -1252,23 +1256,39 @@ namespace Pale {
         return hemispherePdf * cosineAtTo / distanceSquared;
     }
 
-    SYCL_EXTERNAL inline AreaLightSample sampleMeshAreaLight(
-        const GPUSceneBuffers &scene,
-        rng::Xorshift128 &rng128) {
+    inline void storeGatherSample(float4& pixel, const float4& value, uint32_t pass) {
+        if (pass == 0) pixel = value;
+        else pixel.v += (value.v - pixel.v) / float(pass + 1);
+    }
+
+    inline float3 projectEmission(const spectrum::Response& response, const float3& amplitudes) {
+        float3 rgb;
+        for (int c = 0; c < 3; ++c)
+            rgb[c] = response[c][0]*amplitudes[0] + response[c][1]*amplitudes[1] + response[c][2]*amplitudes[2];
+        return rgb;
+    }
+
+    inline bool emitterFacesRay(const Point& p, const Transform& transform, const Ray& ray) {
+        if (!p.isEmissive()) return false;
+        const auto u = transformDisplacement(transform.objectToWorld, p.tanU);
+        const auto v = transformDisplacement(transform.objectToWorld, p.tanV);
+        return dot(cross(u,v), -ray.direction) > 0;
+    }
+
+    inline float3 meshEmitterRadiance(const GPUSceneBuffers& scene, const InstanceRecord& instance) {
+        if (!instance.lightCount) return float3{0.f};
+        const auto& light = scene.lights[instance.firstLight];
+        return light.color * (light.flux / (M_PIf * light.totalAreaWorld));
+    }
+
+    // Conditional sample on a specified light. All PDFs are per unit world area.
+    inline AreaLightSample sampleAreaLightByIndex(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                                 uint32_t lightIndex, rng::Xorshift128& rng128,
+                                                 uint32_t stratum = 0, uint32_t strata = 1) {
         AreaLightSample sample{};
-        sample.valid = false;
-
-        if (scene.lightCount == 0)
-            return sample;
-
-        // 1) Pick a light (keep uniform for now; later you can switch to flux-weighted)
-        const float u_light = rng128.nextFloat();
-        const uint32_t light_index =
-                sycl::min(static_cast<uint32_t>(u_light * scene.lightCount), scene.lightCount - 1u);
-
-        const GPULightRecord light = scene.lights[light_index];
-        sample.pdfSelectLight = 1.0f / static_cast<float>(scene.lightCount);
-
+        const auto& light = scene.lights[lightIndex];
+        sample.lightIndex = lightIndex;
+        sample.pdfSelectLight = 1.0f;
         if (light.lightType == LightType::Mesh) {
             if (light.triangleCount == 0u || light.totalAreaWorld <= 0.0f)
                 return sample;
@@ -1335,204 +1355,72 @@ namespace Pale {
             if (normal_length <= 0.0f)
                 return sample;
             normalWorld = normalWorld / normal_length;
-            // Emissive Direction
-            float pdfDir = 0.0f;
-            float3 sampledDirectionW;
-            sampleCosineHemisphere(rng128, normalWorld, sampledDirectionW, pdfDir);
-            // 5) Fill sample
             sample.positionW = toWorldPoint(x_obj, transform);
             sample.normalW = normalWorld;
-            sample.direction = sampledDirectionW;
-            // Set as Radiant Flux (WATT)
-            sample.flux = light.flux * light.color;
-            // Because we sampled proportional to triangle area, then uniformly on that triangle:
-            // pdfArea is uniform over the whole emitter area.
             sample.pdfArea = 1.0f / light.totalAreaWorld;
-            sample.totalAreaWorld = light.totalAreaWorld;
-            sample.pdfDir = pdfDir;
-            sample.valid = true;
-            sample.lightIndex = light_index;
-        } else if (light.lightType == LightType::Surfel) {
-            const auto &surfel = scene.points[light.primitiveIndex];
+            sample.radianceOverPdf = light.flux * light.color * M_1_PIf;
+        } else {
+            const Point& p = scene.points[light.primitiveIndex];
+            const Transform& transform = scene.transforms[light.transformIndex];
+            const auto u = transformDisplacement(transform.objectToWorld, p.scale.x() * p.tanU);
+            const auto v = transformDisplacement(transform.objectToWorld, p.scale.y() * p.tanV);
+            const auto areaVector = cross(u, v);
+            const float jacobian = length(areaVector);
+            const float k = 4.0f * sycl::exp(p.beta);
+            if (!(p.scale.x() > 0 && p.scale.y() > 0 && jacobian > 0 && p.opacity > 0) ||
+                !sycl::isfinite(jacobian) || !sycl::isfinite(k)) return sample;
 
-            float xi1 = rng128.nextFloat();
-            float xi2 = rng128.nextFloat();
-
-            float radius = std::sqrt(xi1);
-            float angle = 2.0f * M_PIf * xi2;
-
-            float localU = radius * std::cos(angle);
-            float localV = radius * std::sin(angle);
-
-            float3 tangentUWorld = surfel.scale.x() * surfel.tanU;
-            float3 tangentVWorld = surfel.scale.y() * surfel.tanV;
-
-            float3 positionWorld =
-                    surfel.position +
-                    localU * tangentUWorld +
-                    localV * tangentVWorld;
-
-            float totalAreaWorld = M_PIf * surfel.scale.x() * surfel.scale.y();
-            float pdfArea = 1.0f / totalAreaWorld;
-
-            const float3 normalWorld = normalize(cross(surfel.tanU, surfel.tanV));
-
-            float pdfDir = 0.0f;
-            float3 sampledDirectionW;
-            sampleCosineHemisphere(rng128, normalWorld, sampledDirectionW, pdfDir);
-            // 5) Fill sample
-            sample.normalW = normalWorld;
-            sample.direction = sampledDirectionW;
-            sample.positionW = positionWorld;
-            sample.pdfLocalCoordsSample = M_1_PIf; // (u,v) is sampled uniformly on the unit disk, so
-            sample.lightJacobian = surfel.scale.x() * surfel.scale.y();;
-
-            // Set as Radiant Flux (WATT)
-            float alphaGeom = 1.0f;
-            opacityBeta(localU, localV, surfel, &alphaGeom);
-            sample.flux = light.flux * light.color * alphaGeom * surfel.opacity;
-            // Because we sampled proportional to triangle area, then uniformly on that triangle:
-            // pdfArea is uniform over the whole emitter area.
-            sample.pdfArea = pdfArea;
-            sample.totalAreaWorld = totalAreaWorld;
-            sample.pdfDir = pdfDir;
-            sample.valid = true;
-            sample.lightIndex = light_index;
+            // F(r) = 1 - (1-r²)^(k+1). log1p/expm1 retain precision for narrow lobes.
+            const float radialSample = sycl::fmin((stratum + rng128.nextFloat()) / strata, 0x1.fffffep-1f);
+            float angularSample = rng128.nextFloat();
+            // Randomly shifted Hammersley points in the radial CDF and azimuth.
+            // Each direct-light batch shares the shifts. A photon uses one independent sample.
+            float digitWeight = 0.5f;
+            for (uint32_t bits = stratum; bits; bits >>= 1u) {
+                angularSample += (bits & 1u) * digitWeight;
+                digitWeight *= 0.5f;
+            }
+            const float logTail = sycl::log1p(-radialSample) / (k + 1);
+            const float radius = sycl::sqrt(-sycl::expm1(logTail));
+            const float angle = 2.0f * M_PIf * (angularSample - sycl::floor(angularSample));
+            const float x = radius * sycl::cos(angle), y = radius * sycl::sin(angle);
+            const float profile = sycl::exp(k * logTail);
+            const float effectiveArea = M_PIf * jacobian / (k + 1);
+            sample.positionW = toWorldPoint(p.position, transform) + x*u + y*v;
+            sample.normalW = areaVector / jacobian;
+            sample.pdfArea = profile / effectiveArea;
+            sample.opacityOverPdf = sycl::clamp(p.opacity, 0.0f, 1.0f) * effectiveArea;
+            sample.radianceOverPdf = projectEmission(settings.emitterResponse, p.emission) * sample.opacityOverPdf;
             sample.surface.primitiveIndex = light.primitiveIndex;
-            sample.surface.alphaGeom = alphaGeom;
-            sample.surface.uv = {localU, localV};
-            sample.surface.hitPositionW = positionWorld;
+            sample.surface.alphaGeom = profile;
+            sample.surface.uv = {x, y};
+            sample.surface.hitPositionW = sample.positionW;
         }
-        return sample;
-    }
-
-    SYCL_EXTERNAL inline AreaLightSample sampleMeshAreaLightByIndex(
-        const GPUSceneBuffers &scene,
-        uint32_t lightIndex,
-        rng::Xorshift128 &rng128) {
-        AreaLightSample sample{};
-        sample.valid = false;
-
-        if (lightIndex >= scene.lightCount) {
-            return sample;
-        }
-
-        const GPULightRecord light = scene.lights[lightIndex];
-
-        if (light.lightType != LightType::Surfel) {
-            return sample;
-        }
-
-        if (light.primitiveIndex == kInvalidIndex) {
-            return sample;
-        }
-
-        const Point &surfel = scene.points[light.primitiveIndex];
-
-        const float xi1 = rng128.nextFloat();
-        const float xi2 = rng128.nextFloat();
-
-        const float radius = sycl::sqrt(xi1);
-        const float angle = 2.0f * M_PIf * xi2;
-
-        const float localU = radius * sycl::cos(angle);
-        const float localV = radius * sycl::sin(angle);
-
-        const float3 tangentUWorld = surfel.scale.x() * surfel.tanU;
-        const float3 tangentVWorld = surfel.scale.y() * surfel.tanV;
-
-        const float3 positionWorld =
-                surfel.position +
-                localU * tangentUWorld +
-                localV * tangentVWorld;
-
-        const float areaWorld =
-                M_PIf * surfel.scale.x() * surfel.scale.y();
-
-        if (areaWorld <= 1.0e-12f) {
-            return sample;
-        }
-
-        const float3 normalWorld =
-                normalize(cross(surfel.tanU, surfel.tanV));
-
-        float alphaGeom = 1.0f;
-        opacityBeta(localU, localV, surfel, &alphaGeom);
-
         sample.valid = true;
-        sample.lightIndex = lightIndex;
-
-        sample.positionW = positionWorld;
-        sample.normalW = normalWorld;
-
-        // Deterministic light loop: no discrete light-selection PDF.
-        sample.pdfSelectLight = 1.0f;
-
-        // Uniform over this emitter's surface area.
-        sample.pdfArea = 1.0f / areaWorld;
-        sample.totalAreaWorld = areaWorld;
-
-        // Total radiant flux of this light, not per-sample photon power.
-        sample.flux =
-                light.flux * light.color * alphaGeom * surfel.opacity;
-
-        sample.surface.primitiveIndex = light.primitiveIndex;
-        sample.surface.alphaGeom = alphaGeom;
-        sample.surface.uv = {localU, localV};
-        sample.surface.hitPositionW = positionWorld;
-
         return sample;
     }
 
+    inline AreaLightSample sampleDirectEmitter(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                               uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex) {
+        const bool betaSurfel = scene.lights[lightIndex].lightType != LightType::Mesh;
+        const uint32_t pass = betaSurfel ? settings.emitterSamplePass
+            : sampleIndex + settings.emitterSamplePass * settings.numShadowRays;
+        rng::Xorshift128 rng(rng::makeSeed(settings.random.seed, pixel, lightIndex, rng::kStreamDirectLight, pass));
+        return sampleAreaLightByIndex(scene, settings, lightIndex, rng,
+                                      betaSurfel ? sampleIndex : 0u, betaSurfel ? settings.numShadowRays : 1u);
+    }
 
-    /*
-    struct PointLightPhotonSample {
-        bool valid;
-        uint32_t lightIndex;
-        float3 positionW;
-        float3 direction;
-        float3 flux;     // photon power, W
-    };
-
-    SYCL_EXTERNAL inline PointLightPhotonSample samplePointLightPhotonDeterministic(
-        const GPUSceneBuffers &scene,
-        uint32_t lightIndex,
-        uint32_t photonIndexForThisLight,
-        uint32_t photonCountForThisLight)
-    {
-        PointLightPhotonSample sample{};
-        sample.valid = false;
-
-        if (lightIndex >= scene.lightCount ||
-            photonCountForThisLight == 0u)
-        {
-            return sample;
+    inline AreaLightSample sampleEmitterPhoton(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                              rng::Xorshift128& rng) {
+        const uint32_t index = sycl::min(uint32_t(rng.nextFloat()*scene.lightCount), scene.lightCount-1);
+        auto sample = sampleAreaLightByIndex(scene, settings, index, rng);
+        if (sample.valid) {
+            float pdfDir;
+            sampleCosineHemisphere(rng, sample.normalW, sample.direction, pdfDir);
+            sample.pdfSelectLight = 1.0f / scene.lightCount;
         }
-
-        const GPULightRecord light = scene.lights[lightIndex];
-
-        if (light.lightType != LightType::Point) {
-            return sample;
-        }
-
-        sample.valid = true;
-        sample.lightIndex = lightIndex;
-        sample.positionW = light.positionW; // adapt field name
-
-        sample.direction =
-            fibonacciSphereDirection(
-                photonIndexForThisLight,
-                photonCountForThisLight);
-
-        // light.flux is total radiant flux Phi_k [W].
-        sample.flux =
-            light.flux *
-            light.color *
-            (1.0f / static_cast<float>(photonCountForThisLight));
-
         return sample;
     }
-    */
 
     SYCL_EXTERNAL inline GradientRecordRanges makeGradientRecordRanges(
     uint32_t measurementEventCount,

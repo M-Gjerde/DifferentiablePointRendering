@@ -5,6 +5,7 @@ module;
 
 #include <sycl/sycl.hpp>
 #include "Kernels/SyclBridge.h"
+#include "Kernels/ForwardPathTracing.h"
 #include <filesystem>
 export module Pale.Render.PathTracer;
 
@@ -82,6 +83,7 @@ export namespace Pale {
         GPUSceneBuffers m_sceneGPU{};
         bool m_singlePointCloudInstance = false;
         RenderIntermediatesGPU m_intermediates{};
+        ForwardPathWorkspace m_forwardPaths{};
         PathTracerSettings m_settings{};
         PrimalActivityStats *m_primalActivityStats = nullptr;
         uint32_t m_rayQueueCapacity = 0;

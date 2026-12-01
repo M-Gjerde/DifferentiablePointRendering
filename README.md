@@ -2,6 +2,8 @@
 
 This project is a **SYCL 2020 compliant** physically based differentiable renderer. It must be compiled with a **SYCL 2020 compliant compiler toolchain**. The setup below uses **LLVM/Clang 20** together with **AdaptiveCpp (ACPP)** on **Ubuntu 24.04**.
 
+The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
+
 To render the included test scene, the required steps are:
 
 1.  Install the base system dependencies
@@ -177,13 +179,55 @@ cmake -S . -B build \
 cmake --build build -j"$(nproc)"
 ```
 
+### Run a geometry trial
+
+The matched geometry trial uses 10,000 iterations, four adjoint samples per pixel
+and fully Lambertian surfels. It uses PGSR's single-view L1 normal loss with
+uniform pixel weights (weight `0.001` from iteration 3,000) and absolute
+world-space depth distortion (weight `0.0005` from iteration 2,000).
+
+Run from the repository root with the rebuilt `pale` module on `PYTHONPATH`.
+Set `dataset` to a folder containing `scene.xml`, the target images and the
+initial `points.ply`. To start from a different cloud, pass `--ply /path/to/points.ply`.
+
+```bash
+mkdir -p output
+ACPP_VISIBILITY_MASK=cuda python python/main.py --assets-root "$PWD/Assets" \
+  -s "$dataset" -o "$(mktemp -d "$PWD/output/geometry-trial.XXXXXX")" \
+  --surfel-bsdf lambertian --lr-roughness 0 --lr-metalness 0 \
+  --mesh-extraction-interval 10000 --no-save-final-mesh --geometry-samples 160000 --no-metrics
+```
+
+Each invocation creates its own output directory. With a `gt.ply` in the
+dataset, the trainer writes the mesh CD to `geometry_metrics.csv`.
+Append `--depth-distort-weight 0` for the distortion-off arm. Add
+`--mesh-extraction-use-slab-consensus` to that command to train with hard
+depth and fit a consensus depth for its mesh exports.
+`--surface-depth-use-slab-consensus` enables the optional depth estimate for
+training normals and median-depth mesh extraction. It defaults off.
+
+For a comparison with the study, set `study="$PWD/output/pgsr_normal_trials_20261201"`
+and `scene=teapot` (or `horse` or `dragon`). Use the same eight views and append
+`--ply "$study/inputs/$scene/points.ply"` and
+`--mesh-tsdf-settings "$study/runs/${scene}_old_on/mesh_checkpoints/iter_10000/extraction.json"`
+to the command above. Every mesh export then uses the control's voxel size,
+truncation band and depth cutoff. Compare the 10,000-step Chamfer distance in
+`geometry_metrics.csv` with the study's fixed-grid results. Both use 160,000
+samples per surface. Independent sample draws can give slightly different
+distances on the same mesh.
+
+### Fit a beta-surfel area light
+
+Area emitters have three spectral amplitudes and an oriented elliptical footprint. Use
+`--lr-emission` to fit lamp strengths from linear RGB images. The [area-light guide](docs/beta_surfel_emitters.md)
+covers the PLY fields, camera calibration matrix, and sampling settings.
+
 ### Export a relightable reconstruction to Blender
 
 Final mesh extraction also creates `mesh/reconstruction.glb` with a UV texture
-baked directly from reconstructed surfel albedo, editable point lights, and
-cameras. Pressing **S** during training also exports a GLB for that snapshot;
-scheduled mesh intervals remain PLY-only. See [glTF export](docs/gltf_export.md) for texture resolution, exporting
-existing meshes, and Blender import settings.
+baked directly from reconstructed surfel albedo, emissive area meshes, and
+cameras when requested. Pressing **S** during training also exports a GLB for that snapshot.
+See the [mesh extraction guide](python/MESH_EXTRACTION.md) for export options.
 
 ### Inspect raw linear predictions
 

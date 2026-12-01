@@ -19,7 +19,7 @@ import trimesh
 
 
 FIELDS = ('x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b '
-          'opacity beta shape power').split()
+          'opacity beta shape power emission_r emission_g emission_b').split()
 
 
 def srgb_to_linear(value):
@@ -315,9 +315,11 @@ def overhead_lights(meshes, power):
     positions = center + offsets
     normals = -offsets / np.linalg.norm(offsets, axis=1)[:, None]
     radius = 0.25 * extent
-    return np.column_stack((positions, quaternions(normals),
-                            np.full((3, 2), radius), np.ones((3, 4)),
-                            np.full(3, -8.), np.zeros(3), np.full(3, power)))
+    beta = -8.
+    amplitude = power * (1 + 4*np.exp(beta)) / (3*np.pi**2 * radius**2)
+    return np.column_stack((positions, quaternions(normals), np.full((3, 2), radius),
+                            np.zeros((3, 3)), np.ones(3), np.full(3, beta), np.zeros(3),
+                            np.ones(3), np.full((3, 3), amplitude)))
 
 
 def convert(args):
@@ -347,7 +349,7 @@ def convert(args):
                                args.multiply_texture_kd)
         data = np.column_stack((points, quaternions(normals), radii, radii, colors,
                                 np.ones(count), np.full(count, args.beta),
-                                np.zeros(count), np.zeros(count)))
+                                np.zeros(count), np.zeros(count), np.zeros((count, 3))))
         if not np.isfinite(data).all() or not np.isfinite(data.astype(np.float32)).all():
             raise ValueError('Output exceeds finite float32 range; rescale the mesh or adjust parameters.')
         rows.append(data)
@@ -402,7 +404,7 @@ def parse_args(argv=None):
     parser.add_argument('output', type=Path)
     parser.add_argument('--count', '-n', type=int, required=True, help='Exact model surfel count (plus three lights by default)')
     parser.add_argument('--no-light', action='store_true', help='Omit all three default overhead disc lights')
-    parser.add_argument('--light-power', type=float, default=100, help='Power per overhead light (default: 200 each)')
+    parser.add_argument('--light-power', type=float, default=100, help='Total flux per overhead emitter (default: 100)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--normal-noise-deg', type=float, default=0.5,
                         help='Maximum random model-normal tilt in degrees (default: 0.5; 0 disables)')

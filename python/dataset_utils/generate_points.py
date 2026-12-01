@@ -16,6 +16,15 @@ def normalize3(x: float, y: float, z: float) -> tuple[float, float, float]:
     return x * inv, y * inv, z * inv
 
 
+def noisy_quaternion(tangent_noise_deg):
+    if tangent_noise_deg <= 0:
+        return (1., 0., 0., 0.)
+    angle = random.gauss(0., math.radians(tangent_noise_deg))
+    axis = normalize3(*(random.gauss(0., 1.) for _ in range(3)))
+    sine = math.sin(angle / 2)
+    return (math.cos(angle / 2), *(sine * component for component in axis))
+
+
 def orthonormalize_tangents(
     tu: tuple[float, float, float],
     tv: tuple[float, float, float],
@@ -32,45 +41,11 @@ def orthonormalize_tangents(
 def rotate_tangent_frame_with_noise(
     tangentNoiseStd: float,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    tu = (1.0, 0.0, 0.0)
-    tv = (0.0, 1.0, 0.0)
+    w, x, y, z = noisy_quaternion(tangentNoiseStd)
+    tu = (1 - 2*(y*y + z*z), 2*(x*y + w*z), 2*(x*z - w*y))
+    tv = (2*(x*y - w*z), 1 - 2*(x*x + z*z), 2*(y*z + w*x))
+    return tu, tv
 
-    if tangentNoiseStd <= 0.0:
-        return tu, tv
-
-    tangentNoiseStdRadians = math.radians(tangentNoiseStd)
-
-    angle = random.gauss(0.0, tangentNoiseStdRadians)
-    axis_x = random.gauss(0.0, 1.0)
-    axis_y = random.gauss(0.0, 1.0)
-    axis_z = random.gauss(0.0, 1.0)
-    axis_x, axis_y, axis_z = normalize3(axis_x, axis_y, axis_z)
-
-    cos_a = math.cos(angle)
-    sin_a = math.sin(angle)
-
-    def rotate(v):
-        vx, vy, vz = v
-        rx = (
-            vx * cos_a
-            + (axis_y * vz - axis_z * vy) * sin_a
-            + axis_x * (axis_x * vx + axis_y * vy + axis_z * vz) * (1.0 - cos_a)
-        )
-        ry = (
-            vy * cos_a
-            + (axis_z * vx - axis_x * vz) * sin_a
-            + axis_y * (axis_x * vx + axis_y * vy + axis_z * vz) * (1.0 - cos_a)
-        )
-        rz = (
-            vz * cos_a
-            + (axis_x * vy - axis_y * vx) * sin_a
-            + axis_z * (axis_x * vx + axis_y * vy + axis_z * vz) * (1.0 - cos_a)
-        )
-        return rx, ry, rz
-
-    tu_rot = rotate(tu)
-    tv_rot = rotate(tv)
-    return orthonormalize_tangents(tu_rot, tv_rot)
 
 def normalize_vector(vector):
     x, y, z = vector
@@ -176,7 +151,10 @@ def generate_volume_ply(
     tangentNoiseStd: float,
     opacity: float,
     seed: int | None,
+    emitter_radius: float = .25,
 ) -> None:
+    if not math.isfinite(emitter_radius) or emitter_radius <= 0:
+        raise ValueError("Emitter radius must be positive and finite")
     if seed is not None:
         random.seed(seed)
 
@@ -192,8 +170,8 @@ def generate_volume_ply(
         pointCount, extentX, extentY, extentZ
     )
     generatedPointCount = gridX * gridY * gridZ
-    lightPointCount = 2
-    totalPointCount = generatedPointCount + lightPointCount
+    lamps = [(3., -.8, 2.2, 400.), (-3., .8, 2.2, 300.)]
+    totalPointCount = generatedPointCount + len(lamps)
 
     stepX = extentX / (gridX - 1) if gridX > 1 else 0.0
     stepY = extentY / (gridY - 1) if gridY > 1 else 0.0
@@ -211,17 +189,15 @@ def generate_volume_ply(
             "ply",
             "format ascii 1.0",
             "comment Volume-initialized Gaussian surfels",
-            "comment Includes one emissive point at (0, 0, 2.2)",
+            "comment Includes downward-facing beta area emitters",
             f"element vertex {totalPointCount}",
             "property float x",
             "property float y",
             "property float z",
-            "property float tu_x",
-            "property float tu_y",
-            "property float tu_z",
-            "property float tv_x",
-            "property float tv_y",
-            "property float tv_z",
+            "property float rot_w",
+            "property float rot_x",
+            "property float rot_y",
+            "property float rot_z",
             "property float su",
             "property float sv",
             "property float albedo_r",
@@ -231,6 +207,9 @@ def generate_volume_ply(
             "property float beta",
             "property float shape",
             "property float power",
+            "property float emission_r",
+            "property float emission_g",
+            "property float emission_b",
             "end_header",
         ]
     )
@@ -246,9 +225,7 @@ def generate_volume_ply(
                 y = y0 + random.gauss(0.0, positionNoiseStd)
                 z = z0 + random.gauss(0.0, positionNoiseStd)
 
-                (tu_x, tu_y, tu_z), (tv_x, tv_y, tv_z) = rotate_tangent_frame_with_noise(
-                    tangentNoiseStd
-                )
+                qw, qx, qy, qz = noisy_quaternion(tangentNoiseStd)
 
                 r = defaultRGB[0] + random.gauss(0.0, color_noise)
                 g = defaultRGB[1] + random.gauss(0.0, color_noise)
@@ -258,102 +235,29 @@ def generate_volume_ply(
 
                 lines.append(
                     f"{x:.6f} {y:.6f} {z:.6f} "
-                    f"{tu_x:.6f} {tu_y:.6f} {tu_z:.6f} "
-                    f"{tv_x:.6f} {tv_y:.6f} {tv_z:.6f} "
+                    f"{qw:.6f} {qx:.6f} {qy:.6f} {qz:.6f} "
                     f"{scaleValue:.6f} {scaleValue:.6f} "
                     f"{r:.6f} {g:.6f} {b:.6f} "
                     f"{defaultOpacity:.6f} {defaultBeta:.6f} {defaultShape:.6f} "
-                    f"{defaultPower:.6f}"
+                    f"{defaultPower:.6f} 0 0 0"
                 )
 
 
-    light_1_power = 400.0
-
-    light_nx = 0.0
-    light_ny = 0.0
-    light_nz = -1.0
-
-    light_tu_x, light_tu_y, light_tu_z, light_tv_x, light_tv_y, light_tv_z = (
-        compute_tangent_basis_from_normal(light_nx, light_ny, light_nz)
-    )
-
-    light_x = 3
-    light_y = -0.8
-    light_z = 2.2
-    light_su = 0.001
-    light_sv = 0.001
-    light_albedo_r = 1.0
-    light_albedo_g = 1.0
-    light_albedo_b = 1.0
-    light_opacity = 1.0
-    light_beta = -1000.0
-    light_shape = 0.0
-
-    light_line = (
-        f"{light_x:.7f} {light_y:.7f} {light_z:.7f} "
-        f"{light_tu_x:.7f} {light_tu_y:.7f} {light_tu_z:.7f} "
-        f"{light_tv_x:.7f} {light_tv_y:.7f} {light_tv_z:.7f} "
-        f"{light_su:.7f} {light_sv:.7f} "
-        f"{light_albedo_r:.7f} {light_albedo_g:.7f} {light_albedo_b:.7f} "
-        f"{light_opacity:.7f} {light_beta:.7f} {light_shape:.7f} {light_1_power:.7f}"
-    )
-    lines.append(light_line)
-
-    light_x = -3
-    light_y = 0.8
-    light_z = 2.2
-    light_albedo_r = 1.0
-    light_albedo_g = 1.0
-    light_albedo_b = 1.0
-    light_opacity = 1.0
-    light_beta = -100.0
-    light_shape = 0.0
-    light_2_power = 300.0
-
-    light_line = (
-        f"{light_x:.7f} {light_y:.7f} {light_z:.7f} "
-        f"{light_tu_x:.7f} {light_tu_y:.7f} {light_tu_z:.7f} "
-        f"{light_tv_x:.7f} {light_tv_y:.7f} {light_tv_z:.7f} "
-        f"{light_su:.7f} {light_sv:.7f} "
-        f"{light_albedo_r:.7f} {light_albedo_g:.7f} {light_albedo_b:.7f} "
-        f"{light_opacity:.7f} {light_beta:.7f} {light_shape:.7f} {light_2_power:.7f}"
-    )
-    lines.append(light_line)
-    light_x = 0.0
-    light_y = 0.0
-    light_z = 3.0
-    light_albedo_r = 1.0
-    light_albedo_g = 1.0
-    light_albedo_b = 1.0
-    light_opacity = 1.0
-    light_beta = -1000.0
-    light_shape = 0.0
-    light_3_power = 200
-
-    light_tu_x, light_tu_y, light_tu_z, light_tv_x, light_tv_y, light_tv_z = (
-        compute_tangent_basis_from_normal(light_nx, light_ny, light_nz)
-    )
-
-    light_line = (
-        f"{light_x:.7f} {light_y:.7f} {light_z:.7f} "
-        f"{light_tu_x:.7f} {light_tu_y:.7f} {light_tu_z:.7f} "
-        f"{light_tv_x:.7f} {light_tv_y:.7f} {light_tv_z:.7f} "
-        f"{light_su:.7f} {light_sv:.7f} "
-        f"{light_albedo_r:.7f} {light_albedo_g:.7f} {light_albedo_b:.7f} "
-        f"{light_opacity:.7f} {light_beta:.7f} {light_shape:.7f} {light_3_power:.7f}"
-    )
-    lines.append(light_line)
-
+    # beta=0 gives k=4. Divide total flux equally between the three bands.
+    for x, y, z, flux in lamps:
+        amplitude = flux * 5 / (3 * math.pi**2 * emitter_radius**2)
+        row = (x, y, z, 0, 1, 0, 0, emitter_radius, emitter_radius, 0, 0, 0,
+               1, 0, 0, 1, amplitude, amplitude, amplitude)
+        lines.append(" ".join(f"{value:.9g}" for value in row))
 
     outputPath.parent.mkdir(parents=True, exist_ok=True)
     outputPath.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print(
         f"Written {totalPointCount} points "
-        f"({generatedPointCount} grid points + 1 light point, requested {pointCount} grid points)\n"
+        f"({generatedPointCount} grid points + {len(lamps)} area emitters, requested {pointCount} grid points)\n"
         f"Grid: {gridX} x {gridY} x {gridZ}\n"
         f"AABB: x[{minX}, {maxX}] y[{minY}, {maxY}] z[{minZ}, {maxZ}]\n"
-        f"Light point: position=(0.0, 0.0, 2.2), power"
     )
 
 
@@ -441,6 +345,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-z", type=float)
 
     parser.add_argument("--scale", type=float, default=0.1)
+    parser.add_argument("--emitter-radius", type=float, default=.25, help="Radius of each area lamp in scene units")
     parser.add_argument("--opacity", type=float, default=1.0)
     parser.add_argument("--position-noise-std", type=float)
     parser.add_argument("--tangent-noise-std", type=float)
@@ -476,6 +381,7 @@ def main() -> None:
         tangentNoiseStd=args.tangent_noise_std,
         opacity=args.opacity,
         seed=args.seed,
+        emitter_radius=args.emitter_radius,
     )
 
 

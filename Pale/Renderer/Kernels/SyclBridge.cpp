@@ -25,6 +25,8 @@ namespace Pale {
     void submitLightTracingKernel(RenderPackage& pkg) {
         {
             ScopedTimer forwardTimer("Forward Pass Total", spdlog::level::debug);
+            for (uint32_t camera = 0; camera < pkg.numSensors; ++camera)
+                launchContributionEmitterVisibleKernel(pkg, camera);
             for (uint32_t forwardPass = 0; forwardPass < pkg.settings.numForwardPasses; forwardPass++) {
                 {
                     ScopedTimer timer("Forward light tracing: reset primary count", spdlog::level::debug);
@@ -42,16 +44,6 @@ namespace Pale {
                 }
                 {
                     ScopedTimer forwardTimer("Traced forward pass", spdlog::level::debug);
-
-                    {
-                        ScopedTimer timer(
-                            "Forward light tracing: emitter visible contributions launch+wait",
-                            spdlog::level::debug);
-                        for (size_t cameraIndex = 0; cameraIndex < pkg.numSensors; ++cameraIndex) {
-                            launchContributionEmitterVisibleKernel(pkg, activeCount, cameraIndex);
-                        }
-                        waitForProfiling(pkg.queue);
-                    }
 
                     for (uint32_t bounce = 0; bounce < pkg.settings.maxBounces && activeCount > 0; ++bounce) {
                         ScopedTimer bounceTimer("Bounce: " + std::to_string(bounce));
@@ -136,6 +128,7 @@ namespace Pale {
                 spdlog::level::debug);
 
             for (size_t gatherPass = 0; gatherPass < pkg.settings.numGatherPasses; ++gatherPass) {
+                pkg.settings.emitterSamplePass = gatherPass;
                 ScopedTimer passTimer(
                     "Forward photon mapping: gather pass launch+wait",
                     spdlog::level::debug);
@@ -186,6 +179,7 @@ namespace Pale {
         queue.fill(gradients.gradRotation, float3{0.0f, 0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradScale, float2{0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, pointCount);
+        queue.fill(gradients.gradEmission, float3{0.0f, 0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradOpacity, 0.0f, pointCount);
         queue.fill(gradients.gradBeta, 0.0f, pointCount);
         queue.fill(gradients.gradShape, 0.0f, pointCount);
@@ -249,6 +243,7 @@ namespace Pale {
             const uint32_t samplesPerPixel = pkg.settings.adjointSamplesPerPixel;
 
             for (uint32_t spp = 0; spp < samplesPerPixel; ++spp) {
+                pkg.settings.emitterSamplePass = spp % std::max(pkg.settings.numGatherPasses, 1u);
                 ScopedTimer forwardTimer("Traced adjoint pass", spdlog::level::debug);
                 const uint32_t raysPerFrame = pkg.sensors[cameraIndex].width * pkg.sensors[cameraIndex].height;
                 {
@@ -393,6 +388,7 @@ namespace Pale {
         }
         if (gradients.gradAlbedo) {
             queue.fill(gradients.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, pointCount);
+            queue.fill(gradients.gradEmission, float3{0.0f, 0.0f, 0.0f}, pointCount);
         }
         if (gradients.gradOpacity) {
             queue.fill(gradients.gradOpacity, 0.0f, pointCount);
@@ -455,6 +451,7 @@ namespace Pale {
         pkg.queue.fill(pkg.gradients.gradRotation, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradScale, float2{0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
+        pkg.queue.fill(pkg.gradients.gradEmission, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradOpacity, 0.0f, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradBeta, 0.0f, pkg.gradients.numPoints);
         pkg.queue.wait();
@@ -469,6 +466,7 @@ namespace Pale {
         pkg.queue.fill(pkg.gradients.gradRotation, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradScale, float2{0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
+        pkg.queue.fill(pkg.gradients.gradEmission, float3{0.0f, 0.0f, 0.0f}, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradOpacity, 0.0f, pkg.gradients.numPoints);
         pkg.queue.fill(pkg.gradients.gradBeta, 0.0f, pkg.gradients.numPoints);
         pkg.queue.wait();

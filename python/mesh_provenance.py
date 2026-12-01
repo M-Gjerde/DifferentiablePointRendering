@@ -209,8 +209,12 @@ def main():
     metadata = json.loads((checkpoint/'extraction.json').read_text())
     if metadata['depth_key'] != 'median_depth':
         raise ValueError('Exact primitive identity requires median_depth extraction')
+    if metadata.get('surface_depth_use_slab_consensus', False):
+        raise ValueError('Exact per-surfel attribution requires a hard-median mesh. '
+                         'Use extract_mesh.py --no-surface-depth-use-slab-consensus for that extraction.')
     points_path = run/f'mesh_inputs/iter_{args.iteration:05d}_before_topology_update.ply'
-    settings = config['renderer_settings'] | {'median_depth_retain_last_hit': metadata['median_depth_retain_last_hit']}
+    settings = config['renderer_settings'] | {'median_depth_retain_last_hit': metadata['median_depth_retain_last_hit'],
+                                               'surface_depth_use_slab_consensus': False}
     assets = out/'renderer_assets'; assets.mkdir(exist_ok=True)
     os.chdir(out)
     renderer = pale.Renderer(str(assets), str(run/'scene.xml'), str(points_path), settings)

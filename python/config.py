@@ -20,7 +20,7 @@ class RendererSettingsConfig:
     primal_shadow_rays: int = 1  # Li
     adjoint_shadow_rays: int = 1  # Li
     gather_passes: int = 1
-    adjoint_passes: int = 8
+    adjoint_passes: int = 4
     adjoint_opacity_sampling: bool = True  # False restores fixed qNull/qReflect sampling.
     # qReflect = (1 - mix) * slab_opacity + mix/2; 0.2 keeps both branches >= 0.1.
     # 0 reproduces the pure-opacity experiment but loses derivative support at 0/1.
@@ -30,11 +30,16 @@ class RendererSettingsConfig:
     logging: int = 3
     local_layer_depth_mode: str = "symmetric_ray_depth"
 
-    def as_dict(self, config: "OptimizationConfig") -> dict[str, float | int | bool | str]:
+    def as_dict(self, config: "OptimizationConfig") -> dict:
         if not math.isfinite(self.adjoint_opacity_uniform_mix) or not 0.0 <= self.adjoint_opacity_uniform_mix <= 1.0:
             raise ValueError("adjoint_opacity_uniform_mix must be finite and in [0, 1]")
         config.validate_surfel_bsdf()
         settings = asdict(self)
+        if config.emitter_samples is not None:
+            if config.emitter_samples < 1:
+                raise ValueError("emitter_samples must be positive")
+            settings["primal_shadow_rays"] = config.emitter_samples
+            settings["adjoint_shadow_path_rays"] = config.emitter_samples
         settings.update({
             "surfel_bsdf": config.surfel_bsdf,
             "stable_ggx": config.stable_ggx,
@@ -44,6 +49,7 @@ class RendererSettingsConfig:
             "depth_distort_squared": config.depth_distort_squared,
             "normal_consistency_weight": config.normal_consistency_weight,
             "normal_from_depth_use_mean_depth": config.normal_from_depth_use_mean_depth,
+            "surface_depth_use_slab_consensus": config.surface_depth_use_slab_consensus,
             "median_depth_retain_last_hit": config.median_depth_retain_last_hit,
             "intra_slab_depth_weight": config.intra_slab_depth_weight,
             "share_local_layer_direct_lighting": config.share_local_layer_direct_lighting,
@@ -51,6 +57,12 @@ class RendererSettingsConfig:
                 config.prune_interval > 0 and config.inactive_transport_min_score > 0
             ),
         })
+        if config.emitter_response_matrix is not None:
+            matrix = config.emitter_response_matrix
+            if (len(matrix) != 3 or any(len(row) != 3 for row in matrix)
+                    or any(not math.isfinite(v) or v < 0 for row in matrix for v in row)):
+                raise ValueError("emitter_response_matrix requires three rows of three finite nonnegative sensitivities")
+            settings["emitter_response_matrix"] = config.emitter_response_matrix
         if config.local_layer_depth_epsilon is not None:
             settings["local_layer_depth_epsilon"] = config.local_layer_depth_epsilon
         return settings
@@ -62,6 +74,7 @@ class OptimizationConfig:
     scene_xml: str = "cbox_custom.xml"
     pointcloud_ply: str = "initial.ply"
     dataset_path: Path = Path("./Output/target")
+    emitter_response_matrix: list[list[float]] | None = None
     target_color_space: str = "linear"
     rgb_objective: str = "linear" # "linear" or "asinh" objective function
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
@@ -72,7 +85,7 @@ class OptimizationConfig:
 
     # Execution
     device: str = "cpu"
-    iterations: int = 30_000
+    iterations: int = 10_000
     optimizer_type: str = "adam"
     use_device_training_step: bool = True
     skip_zero_gradient_surfels: bool = False # Sparse-adam like implementation
@@ -86,6 +99,7 @@ class OptimizationConfig:
     use_position_lr_scene_scale: bool = True  # Multiply position LR by 1.1 * training-camera radius.
     learning_rate_rotation: float = 0.005
     learning_rate_scale: float = 0.004
+    learning_rate_emission: float = 0.0
     learning_rate_albedo: float = 0.001
     learning_rate_opacity: float = 0.003
     learning_rate_beta: float = 0.0005
@@ -110,10 +124,11 @@ class OptimizationConfig:
     depth_distort_weight: float = 0.0005
     depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
     depth_distort_squared: bool = False  # Use absolute world-space depth differences. NDC is always squared.
-    depth_distort_start_iteration: int = 2_000
-    normal_consistency_weight: float = 0.001
-    normal_consistency_start_iteration: int = 3_000
+    depth_distort_start_iteration: int = 3_000
+    normal_consistency_weight: float = 0.001  # PGSR single-view componentwise L1, with uniform pixel weights.
+    normal_consistency_start_iteration: int = 2_000
     normal_from_depth_use_mean_depth: bool = False
+    surface_depth_use_slab_consensus: bool = False  # Fit ray depth to surfel planes in the opacity-selected layer.
     median_depth_retain_last_hit: bool = False  # Training median depth and depth-derived normals: retain sub-threshold last hits.
     # Differentiates opacity and footprint geometry; zero disables this term.
     alpha_loss_weight: float = 0.0
@@ -124,11 +139,12 @@ class OptimizationConfig:
     intra_slab_depth_weight: float = 0.0e-5
 
     # Rendering model
-    surfel_bsdf: str = "ggx" # ggx or lambertian
+    surfel_bsdf: str = "ggx"
     minimum_roughness: float = 0.12  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
     renderer_seed: int = 137
     adjoint_spp: int | None = None  # None preserves RendererSettingsConfig defaults.
+    emitter_samples: int | None = None  # Per light and shading vertex in the forward and adjoint passes.
     local_layer_depth_epsilon: float | None = None  # None preserves the native h default.
     share_local_layer_direct_lighting: bool = False
 
@@ -183,7 +199,9 @@ class OptimizationConfig:
     rebuild_bvh_interval: int = densification_interval
     # Mesh extraction and evaluation
     mesh_extraction_interval: int = 1_000
+    mesh_tsdf_settings: Path | None = None
     mesh_extraction_depth_key: str = "median_depth"
+    mesh_extraction_use_slab_consensus: bool | None = None
     mesh_extraction_median_depth_retain_last_hit: bool = False
     mesh_extraction_mesh_res: int = 2048
     mesh_extraction_num_cluster: int = 0  # Keep all components with at least 50 triangles.
@@ -248,6 +266,7 @@ def resolve_learning_rates(config: OptimizationConfig) -> None:
         "learning_rate_rotation",
         "learning_rate_scale",
         "learning_rate_albedo",
+        "learning_rate_emission",
         "learning_rate_opacity",
         "learning_rate_beta",
         "learning_rate_roughness",
@@ -402,7 +421,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         if field_name == "densification_seed" and value is None:
             config.densification_seed = None  # Legacy runs used the ambient Torch generator.
         if value is not None:
-            if field_name == "ground_truth":
+            if field_name in ("ground_truth", "mesh_tsdf_settings"):
                 value = Path(value)
             # Saved per-parameter rates already include the old multiplier.
             if field_name.startswith("learning_rate_"):
@@ -438,6 +457,12 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
     if "resume_iteration_offset" not in cli_overrides:
         config.resume_iteration_offset = saved_iteration
     target_iteration = int(config.iterations)
+    if "iterations" not in cli_overrides:
+        # A shorter fresh-run default should still finish a saved longer schedule.
+        saved_steps = _checkpoint_config_value(run_config, "iterations")
+        if saved_steps is not None:
+            saved_offset = _checkpoint_config_value(run_config, "resume_iteration_offset") or 0
+            target_iteration = max(target_iteration, int(saved_offset) + int(saved_steps))
     if config.resume_iteration_offset < 0 or target_iteration <= config.resume_iteration_offset:
         raise ValueError(
             f"Target --iterations ({target_iteration}) must exceed checkpoint iteration "
@@ -514,7 +539,8 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         const=Path("__output__"),
         help=(
             "Resume the latest saved point cloud from a run directory (defaults to -o). "
-            f"Restores saved settings and continues to --iterations total (default {config_type.iterations}). "
+            "Restores saved settings and continues to --iterations total. The default target is "
+            f"the larger of {config_type.iterations} and the saved schedule's end. "
             "Use --ply and --resume-iteration-offset together to select a specific checkpoint. "
             "Optimizer moments restart; output defaults to a new sibling directory."
         ),
@@ -528,6 +554,8 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         ),
     )
     inputs.add_argument("--device", type=str)
+    inputs.add_argument("--emitter-response-matrix", type=json.loads,
+                        help="JSON 3 by 3 matrix mapping R/G/B emitter amplitudes to linear camera channels.")
 
     optimizer = parser.add_argument_group("optimizer and learning-rate schedule")
     optimizer.add_argument(
@@ -552,6 +580,7 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         ("rot", "rotation"),
         ("scale", "scale"),
         ("albedo", "albedo"),
+        ("emission", "emission"),
         ("opacity", "opacity"),
         ("beta", "beta"),
         ("roughness", "roughness"),
@@ -648,6 +677,10 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         objective, "--median-depth-retain-last-hit",
         help="Retain sub-threshold last-hit depths during training, including median-depth normal regularization.",
     )
+    _add_boolean_argument(
+        objective, "--surface-depth-use-slab-consensus",
+        help="Estimate surface depth from the planes in the opacity-selected layer for depth normals and mesh extraction.",
+    )
 
     rendering = parser.add_argument_group("rendering")
     rendering.add_argument("--minimum-roughness", type=float,
@@ -656,15 +689,16 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
     _add_boolean_argument(rendering, "--stable-ggx",
                           help="Evaluate the GGX lobe and its directional derivatives using cross products.")
     rendering.add_argument("--surfel-bsdf", choices=["lambertian", "ggx"],
-                           help="Direct-light surfel BSDF (default: ggx).")
+                           help=f"Direct-light surfel BSDF (default: {config_type.surfel_bsdf}).")
     rendering.add_argument("--adjoint-spp", type=int, help="Override adjoint samples per pixel.")
+    rendering.add_argument("--emitter-samples", type=int, help="Area samples per light and shading vertex.")
     rendering.add_argument("--local-layer-depth-epsilon", type=float,
                            help="Override slab depth h in scene units; must exceed 1e-6.")
     _add_boolean_argument(
         rendering,
         "--share-local-layer-direct-lighting",
         dest="share_local_layer_direct_lighting",
-        help="Share one point-light transport vertex and shadow connection across each local slab.",
+        help="Share one area-light transport vertex and shadow connection across each local slab.",
     )
 
     densification_schedule = parser.add_argument_group("densification: schedule")
@@ -825,6 +859,10 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         help="Save a mesh checkpoint every N iterations. Use 0 to disable intermediate mesh checkpoints.",
     )
     mesh.add_argument("--mesh-extraction-depth-key", type=str, choices=["median_depth", "mean_depth"])
+    _add_boolean_argument(mesh, "--mesh-extraction-use-slab-consensus",
+                          help="Use a fitted layer depth for median-depth mesh exports. Omit to inherit the training estimator.")
+    mesh.add_argument("--mesh-tsdf-settings", type=Path, metavar="EXTRACTION_JSON",
+                      help="Reuse a reference mesh's voxel size, SDF truncation and depth cutoff for all training mesh exports.")
     _add_boolean_argument(mesh, "--mesh-extraction-median-depth-retain-last-hit",
                           help="Keep last-hit depths below the opacity threshold during mesh extraction.")
     mesh.add_argument(
@@ -837,7 +875,7 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
                       "mesh_albedo_texture_size", "mesh_uv_partitions", "mesh_uv_threads")
     _add_boolean_argument(
         mesh, "--mesh-export-lights",
-        help="Include point lights in exported reconstruction GLBs.",
+        help="Include beta-surfel area lights in exported reconstruction GLBs.",
     )
     _add_boolean_argument(
         mesh, "--mesh-export-cameras",

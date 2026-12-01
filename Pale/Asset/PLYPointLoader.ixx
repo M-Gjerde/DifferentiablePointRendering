@@ -10,6 +10,7 @@ module;
 #include <fstream>
 #include <memory>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -158,6 +159,12 @@ export namespace Pale {
                 ? plyFile.request_properties_from_element("vertex", {"roughness"}) : nullptr;
             const auto metalnessData = vertexProps.contains("metalness")
                 ? plyFile.request_properties_from_element("vertex", {"metalness"}) : nullptr;
+            const auto optionalField = [&](const char* name) {
+                return vertexProps.contains(name) ? plyFile.request_properties_from_element("vertex", {name}) : nullptr;
+            };
+            const auto transmissionData = optionalField("transmission");
+            const auto diffuseTransmissionData = optionalField("diffuse_transmission");
+            const auto iorData = optionalField("ior");
             std::shared_ptr<tinyply::PlyData> densificationOriginData;
             std::shared_ptr<tinyply::PlyData> primitiveAgeData;
             std::shared_ptr<tinyply::PlyData> positionDensificationSignalData;
@@ -186,9 +193,10 @@ export namespace Pale {
             }
 
             const std::size_t vertexCount = posData ? posData->count : 0;
-            if (vertexCount == 0) {
-                Log::PA_ERROR("PLYPointLoader: zero vertices");
-                return {};
+            if (posData && vertexCount == 0) {
+                auto empty = std::make_shared<PointAsset>();
+                empty->points.emplace_back();
+                return empty;
             }
             auto sameCount = [&](const char *name, const std::shared_ptr<tinyply::PlyData> &data) -> bool {
                 if (!data || data->count != vertexCount) {
@@ -197,7 +205,7 @@ export namespace Pale {
                 }
                 return true;
             };
-            if (!(sameCount("rot_*", rotData) && sameCount("su,sv", scaleData) && sameCount("albedo_*", colorData) && sameCount("opacity", opacityData) && sameCount("beta", betaData) && sameCount("shape", shapeData) && sameCount("power", powerData))) return {};
+            if (!(sameCount("rot_*", rotData) && sameCount("su,sv", scaleData) && sameCount("albedo_*", colorData) && sameCount("opacity", opacityData) && sameCount("beta", betaData) && sameCount("shape", shapeData) && (!powerData || sameCount("power", powerData)))) return {};
             if (hasDensificationOrigin && !sameCount("densification_origin", densificationOriginData)) return {};
             if (hasPrimitiveAge && !sameCount("primitive_age", primitiveAgeData)) return {};
             if (hasPositionDensificationMetadata &&
@@ -256,9 +264,39 @@ export namespace Pale {
                 return {};
             }
 
+            // Some older point lights were position-only placeholders with zero
+            // radii, opacity and quaternion. Give only those a finite footprint.
+            glm::vec3 lower(std::numeric_limits<float>::max()), upper(-std::numeric_limits<float>::max());
+            bool hasReceiver = false;
+            if (!hasEmission) {
+                for (std::size_t i = 0; i < vertexCount; ++i) {
+                    if (powerFloats[i] > 0) continue;
+                    const glm::vec3 p(posFloats[3*i], posFloats[3*i+1], posFloats[3*i+2]);
+                    lower = glm::min(lower,p);
+                    upper = glm::max(upper,p);
+                    hasReceiver = true;
+                }
+            }
+            const glm::vec3 target = hasReceiver ? .5f*(lower+upper) : glm::vec3(0.f);
+            std::size_t inferredFootprints = 0;
             auto pointAsset = std::make_shared<PointAsset>();
             pointAsset->points.emplace_back();
             PointGeometry &geometry = pointAsset->points.back();
+            for (const auto& comment : plyFile.get_comments()) {
+                if (comment.starts_with("normalize_emitter_area ")) {
+                    std::istringstream input(comment.substr(sizeof("normalize_emitter_area ") - 1));
+                    std::size_t index;
+                    if (input >> index && index < vertexCount) geometry.areaNormalizedEmitters.insert(index);
+                    continue;
+                }
+                if (!comment.starts_with("group ")) continue;
+                std::istringstream input(comment.substr(6));
+                SurfelGroup group;
+                if (!(input >> group.first >> group.count) || group.count == 0 ||
+                    group.first > vertexCount || group.count > vertexCount - group.first) continue;
+                std::getline(input >> std::ws, group.name);
+                if (!group.name.empty()) geometry.groups.push_back(std::move(group));
+            }
             geometry.positions.resize(vertexCount);
             geometry.quat.resize(vertexCount);
             geometry.scales.resize(vertexCount);
@@ -267,6 +305,15 @@ export namespace Pale {
             geometry.roughnesses.resize(vertexCount, kDefaultSurfelRoughness);
             geometry.metalnesses = std::move(metalnessFloats);
             geometry.metalnesses.resize(vertexCount, kDefaultSurfelMetalness);
+            const auto loadMaterialField = [&](const auto& data, std::vector<float>& values, float lo, float hi, float fallback) {
+                if (!data) return true;
+                if (data->count != vertexCount || !ply_detail::copyScalarsToFloatVector(*data, values, 1)) return false;
+                for (auto& value : values) value = std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
+                return true;
+            };
+            if (!loadMaterialField(transmissionData, geometry.transmissions, 0.f, 1.f, 0.f) ||
+                !loadMaterialField(diffuseTransmissionData, geometry.diffuseTransmissions, 0.f, 1.f, 0.f) ||
+                !loadMaterialField(iorData, geometry.indicesOfRefraction, 1.f, 4.f, 1.5f)) return {};
             geometry.opacities.resize(vertexCount);
             geometry.betas.resize(vertexCount);
             geometry.shapes.resize(vertexCount);
@@ -297,8 +344,22 @@ export namespace Pale {
                 geometry.opacities[i] = opacityFloats[i];
                 geometry.betas[i] = betaFloats[i];
                 geometry.shapes[i] = shapeFloats[i];
+                if (!hasEmission && powerFloats[i] > 0 &&
+                    !(geometry.scales[i].x > 0 && geometry.scales[i].y > 0)) {
+                    const auto delta = target - geometry.positions[i];
+                    const float distance = glm::length(delta);
+                    const float radius = 0.01f * (distance > 0 ? distance : 1.f);
+                    geometry.scales[i] = glm::vec2(radius);
+                    geometry.opacities[i] = 1.f;
+                    if (glm::length2(glm::vec4(rotFloats[i4], rotFloats[i4+1], rotFloats[i4+2], rotFloats[i4+3])) < 1e-12f && distance > 0) {
+                        const glm::quat aim(glm::vec3(0,0,1), delta/distance);
+                        // Use the same representative as the tangent-frame round trip at 180 degrees.
+                        geometry.quat[i] = ply_detail::normalizeQuaternionOrIdentity(glm::quat_cast(glm::mat3_cast(aim)));
+                    }
+                    ++inferredFootprints;
+                }
                 const glm::vec3 emission = hasEmission ? glm::vec3(amplitudes[i3], amplitudes[i3+1], amplitudes[i3+2])
-                    : geometry.albedos[i] * spectrum::legacyRadiance(powerFloats[i], scaleFloats[i2], scaleFloats[i2+1], betaFloats[i]);
+                    : geometry.albedos[i] * spectrum::legacyRadiance(powerFloats[i], geometry.scales[i].x, geometry.scales[i].y, betaFloats[i]);
                 for (int k = 0; k < 3; ++k) {
                     if (!std::isfinite(emission[k]) || emission[k] < 0.0f) {
                         Log::PA_ERROR("Invalid emission amplitude at PLY vertex {}", i);
@@ -340,6 +401,8 @@ export namespace Pale {
                 }
             }
 
+            if (inferredFootprints)
+                Log::PA_WARN("Assigned finite beta discs to {} legacy lights with missing radii in {}", inferredFootprints, meta.path.string());
             Log::PA_INFO("PLYPointLoader: loaded {} quaternion surfels", vertexCount);
             return pointAsset;
         }

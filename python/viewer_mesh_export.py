@@ -108,8 +108,12 @@ def prepare_export(workspace: Path, destination: Path, source_config: Path | Non
     else:
         from config import OptimizationConfig, RendererSettingsConfig
         config = dict(renderer_settings=RendererSettingsConfig().as_dict(OptimizationConfig()))
-    if surfel_bsdf is not None:
-        config["renderer_settings"]["surfel_bsdf"] = surfel_bsdf
+    settings = config.setdefault("renderer_settings", {})
+    bsdf = surfel_bsdf or state.get("surfel_bsdf")
+    if bsdf is not None:
+        settings["surfel_bsdf"] = bsdf
+    if "emitter_response_matrix" in state:
+        settings["emitter_response_matrix"] = state["emitter_response_matrix"]
     config.update(assets_root=str(assets), scene_xml=str(scene), pointcloud_ply=str(points))
     (destination / "run_config.json").write_text(json.dumps(config, indent=2))
     return destination, points

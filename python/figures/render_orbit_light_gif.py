@@ -321,6 +321,7 @@ def fetch_parameters(renderer: pale.Renderer) -> dict[str, np.ndarray]:
         "rotation": normalize_quaternions_wxyz(np.asarray(params["rotation"], dtype=np.float32, order="C")),
         "scale": np.asarray(params["scale"], dtype=np.float32, order="C"),
         "albedo": np.asarray(params["albedo"], dtype=np.float32, order="C"),
+        "emission": np.asarray(params["emission"], dtype=np.float32, order="C"),
         "opacity": np.asarray(params["opacity"], dtype=np.float32, order="C"),
         "beta": np.asarray(params["beta"], dtype=np.float32, order="C"),
         "power": np.asarray(params["power"], dtype=np.float32, order="C"),
@@ -334,6 +335,7 @@ def apply_point_parameters(renderer: pale.Renderer, params: dict[str, np.ndarray
             "rotation": normalize_quaternions_wxyz(np.asarray(params["rotation"], dtype=np.float32, order="C")),
             "scale": np.asarray(params["scale"], dtype=np.float32, order="C"),
             "albedo": np.asarray(params["albedo"], dtype=np.float32, order="C"),
+            "emission": np.asarray(params["emission"], dtype=np.float32, order="C"),
             "opacity": np.asarray(params["opacity"], dtype=np.float32, order="C"),
             "beta": np.asarray(params["beta"], dtype=np.float32, order="C"),
             "power": np.asarray(params["power"], dtype=np.float32, order="C"),
@@ -341,7 +343,15 @@ def apply_point_parameters(renderer: pale.Renderer, params: dict[str, np.ndarray
     )
 
 
-def add_light_point(
+def flux_to_amplitudes(power, color, scale_u, scale_v, beta):
+    if scale_u <= 0 or scale_v <= 0 or power < 0:
+        raise ValueError("Emitter radii must be positive and flux nonnegative")
+    color = np.asarray(color, dtype=np.float32)
+    fractions = color / color.sum() if color.sum() > 0 else np.zeros(3)
+    return fractions * power * (1 + 4*np.exp(beta)) / (np.pi**2 * scale_u * scale_v)
+
+
+def add_area_light(
     renderer: pale.Renderer,
     *,
     scale_u: float,
@@ -364,10 +374,11 @@ def add_light_point(
                 "position": animated_position,
                 "rotation": animated_rotation,
                 "scale": np.array([[scale_u, scale_v]], dtype=np.float32),
-                "albedo": np.array([[1.0, 1.0, 1.0]], dtype=np.float32),
+                "albedo": np.zeros((1, 3), dtype=np.float32),
                 "opacity": np.array([opacity], dtype=np.float32),
                 "beta": np.array([beta], dtype=np.float32),
-                "power": np.array([0.0], dtype=np.float32),
+                "power": np.ones(1, dtype=np.float32),
+                "emission": np.zeros((1, 3), dtype=np.float32),
             }
         }
     )
@@ -378,10 +389,11 @@ def add_light_point(
                 "position": static_position,
                 "rotation": static_rotation,
                 "scale": np.array([[scale_u, scale_v]], dtype=np.float32),
-                "albedo": np.array([[1.0, 1.0, 1.0]], dtype=np.float32),
+                "albedo": np.zeros((1, 3), dtype=np.float32),
                 "opacity": np.array([opacity], dtype=np.float32),
                 "beta": np.array([beta], dtype=np.float32),
-                "power": np.array([100.0], dtype=np.float32),
+                "power": np.ones(1, dtype=np.float32),
+                "emission": flux_to_amplitudes(100., [1,1,1], scale_u, scale_v, beta).reshape(1, 3),
             }
         }
     )
@@ -394,12 +406,12 @@ def add_light_point(
 
 def zero_existing_lights(renderer: pale.Renderer) -> None:
     params = fetch_parameters(renderer)
-    params["power"][:] = 0.0
+    params["emission"][:] = 0.0
     apply_point_parameters(renderer, params)
     renderer.rebuild_bvh()
 
 
-def update_light_point_in_params(
+def update_area_light(
     params: dict[str, np.ndarray],
     light_index: int,
     position: np.ndarray,
@@ -417,10 +429,9 @@ def update_light_point_in_params(
     params["rotation"][light_index] = rotation.astype(np.float32)
     params["scale"][light_index, 0] = scale_u
     params["scale"][light_index, 1] = scale_v
-    params["albedo"][light_index] = color_rgb.astype(np.float32)
+    params["emission"][light_index] = flux_to_amplitudes(power, color_rgb, scale_u, scale_v, beta)
     params["opacity"][light_index] = opacity
     params["beta"][light_index] = beta
-    params["power"][light_index] = power
 
 
 def get_camera_output_paths(
@@ -719,7 +730,7 @@ def main() -> None:
 
     zero_existing_lights(renderer)
 
-    light_index = add_light_point(
+    light_index = add_area_light(
         renderer,
         scale_u=args.scale_u,
         scale_v=args.scale_v,
@@ -756,7 +767,7 @@ def main() -> None:
             value=args.color_value,
         )
 
-        update_light_point_in_params(
+        update_area_light(
             params=params,
             light_index=light_index,
             position=light_position,

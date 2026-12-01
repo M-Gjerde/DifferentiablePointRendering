@@ -20,7 +20,7 @@ pair. Changing a member's position, rotation, scale, opacity, or color rebuilds
 the height field on the next render. The original scene data is not rewritten.
 
 Use **Display → Rendered** and **Height shading → Surface normals** to inspect
-the reconstructed geometry, **Albedo** to see the color blend, or **Point lights
+the reconstructed geometry, **Albedo** to see the color blend, or **Area lights
 (unshadowed)** to see direct lighting. Disable the checkbox to return to the
 original renderer. The toggle overrides the legacy camera-kernel selector.
 
