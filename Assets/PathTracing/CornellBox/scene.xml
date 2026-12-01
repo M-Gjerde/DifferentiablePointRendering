@@ -1,0 +1,11 @@
+<scene version="3.0.0">
+  <sensor type="perspective" id="Cornell box">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="fx" value="668.273450"/><float name="fy" value="668.273450"/>
+    <float name="cx" value="270.0"/><float name="cy" value="270.0"/>
+    <float name="near_clip" value=".005"/><float name="far_clip" value="100"/>
+    <transform name="to_world"><lookat origin="0,-3.64,1.02" target="0,0.16,0.99" up="0,0,1"/></transform>
+    <film type="hdrfilm"><integer name="width" value="540"/><integer name="height" value="540"/>
+      <rfilter type="box"/></film>
+  </sensor>
+</scene>

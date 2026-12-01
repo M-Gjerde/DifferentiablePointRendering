@@ -1,0 +1,11 @@
+<scene version="3.0.0">
+  <sensor type="perspective" id="Fox in hematite">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="fx" value="833.628501"/><float name="fy" value="833.628501"/>
+    <float name="cx" value="320.0"/><float name="cy" value="210.0"/>
+    <float name="near_clip" value=".005"/><float name="far_clip" value="100"/>
+    <transform name="to_world"><lookat origin="-1.26605,-1.18772,0.7942" target="-1.41168,-0.46815,0.47636" up="0,0,1"/></transform>
+    <film type="hdrfilm"><integer name="width" value="640"/><integer name="height" value="420"/>
+      <rfilter type="box"/></film>
+  </sensor>
+</scene>

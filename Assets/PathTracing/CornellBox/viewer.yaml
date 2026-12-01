@@ -1,0 +1,20 @@
+name: Cornell box
+scene: scene.xml
+pointcloud: points.ply
+scene_camera: false
+frame_from_scene_camera: true
+orbit_target: [0,0.16,0.99]
+show_grid: false
+integrator: path_tracing
+surfel_bsdf: ggx
+path_bounces: 4
+path_samples: 32
+path_light_samples: 1
+path_roulette_start: 4
+max_splat_events_per_ray: 12
+max_local_surfel_hits: 6
+local_layer_depth_epsilon: 0.002
+point_hit_batch_size: 6
+point_hit_batch_lookahead: true
+aa_grid: 1
+seed: 137

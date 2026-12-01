@@ -1,0 +1,12 @@
+<scene version="3.0.0">
+  <sensor type="perspective" id="The Clearing">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="fx" value="1200"/><float name="fy" value="1200"/>
+    <float name="cx" value="432"/><float name="cy" value="270"/>
+    <float name="near_clip" value="0.03"/><float name="far_clip" value="100"/>
+    <transform name="to_world"><lookat origin="0,-8.2,3.55" target="0,0,1.14" up="0,0,1"/></transform>
+    <film type="hdrfilm"><integer name="width" value="864"/><integer name="height" value="540"/>
+      <rfilter type="box"/>
+    </film>
+  </sensor>
+</scene>
