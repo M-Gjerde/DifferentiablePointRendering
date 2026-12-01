@@ -81,15 +81,15 @@ namespace viewer {
             auto state = std::make_unique<OidnState>();
             const auto device = queue_.get_device();
             const int ordinal = device.AdaptiveCpp_device_id().get_id();
-            // AdaptiveCpp's in-order executor owns this native stream for the lifetime
-            // of our queue. With no dedicated executor we synchronize at the API boundary.
-            auto* executor = queue_.AdaptiveCpp_inorder_executor();
-            void* stream = executor ? executor->get_queue()->get_native_type() : nullptr;
             if (device.get_backend() == sycl::backend::cuda && oidn::isCUDADeviceSupported(ordinal)) {
-                state->device = oidn::newCUDADevice(ordinal, static_cast<cudaStream_t>(stream));
+                auto* executor = queue_.AdaptiveCpp_inorder_executor();
+                auto stream = executor ? static_cast<cudaStream_t>(executor->get_queue()->get_native_type()) : nullptr;
+                state->device = oidn::newCUDADevice(ordinal, stream);
                 state->backend = "CUDA";
             } else if (device.get_backend() == sycl::backend::hip && oidn::isHIPDeviceSupported(ordinal)) {
-                state->device = oidn::newHIPDevice(ordinal, static_cast<hipStream_t>(stream));
+                // OIDN 2.5.1 can corrupt output on AdaptiveCpp's nonblocking HIP stream.
+                // Use the default stream between the SYCL wait and blocking OIDN execution.
+                state->device = oidn::newHIPDevice(ordinal, nullptr);
                 state->backend = "HIP";
             } else {
                 throw std::runtime_error("OIDN GPU denoising is unavailable on " + device.get_info<sycl::info::device::name>());

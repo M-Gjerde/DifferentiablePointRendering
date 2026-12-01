@@ -66,6 +66,7 @@
 #include "ViewportScreenshot.h"
 #include "ViewportTexture.h"
 #include "ViewportPathFilm.h"
+#include "RenderQuality.h"
 #include "RawLinearImage.h"
 #include "LinearCompositing.h"
 #include "ViewportPicking.h"
@@ -2371,7 +2372,7 @@ namespace {
         settings.maxBounces = 0;
         settings.maxAdjointBounces = 0;
         settings.numForwardPasses = 0;
-        settings.numShadowRays = Pale::kDefaultHybridDirectSamplesPerLight;
+        viewer::kRenderQualityPresets.front().hybrid.apply(settings);
         settings.numAdjointShadowRays = 0;
         settings.adjointSamplesPerPixel = 0;
         settings.numGatherPasses = 1u;
@@ -2396,6 +2397,15 @@ namespace {
             else if (name == "path_tracing") settings.integratorKind = Pale::IntegratorKind::pathTracing;
             else if (name == "hybrid") settings.integratorKind = Pale::IntegratorKind::hybrid;
             else throw std::runtime_error("Unknown render integrator: "+name);
+        }
+        if (const auto option = preset["quality_preset"]; option && Pale::usesForwardPaths(settings.integratorKind)) {
+            const auto name = option.as<std::string>();
+            const auto& presets = viewer::kRenderQualityPresets;
+            const auto selected = std::find_if(presets.begin(), presets.end(), [&](const auto& quality) {
+                return quality.key == name;
+            });
+            if (selected == presets.end()) throw std::runtime_error("Unknown render quality preset: " + name);
+            selected->forIntegrator(settings.integratorKind).apply(settings);
         }
         settings.pathBounces=std::clamp(preset["path_bounces"].as<uint32_t>(settings.pathBounces),1u,12u);
         settings.pathSamples=std::clamp(preset["path_samples"].as<uint32_t>(settings.pathSamples),1u,65536u);
@@ -3235,6 +3245,7 @@ int main(int argc, char** argv) {
         std::string denoiseError;
         std::chrono::steady_clock::time_point lastDenoise{};
         viewer::ViewportPathFilm pathFilm(queue);
+        viewer::IntegratorRenderQuality integratorQuality;
         viewer::DisplayTransform displayedTransform;
         std::vector<uint8_t> pixels;
         viewer::ViewportBackgroundCache viewportBackgroundCache;
@@ -7395,6 +7406,7 @@ int main(int argc, char** argv) {
                     if (!replaceSceneAndPointCloud(starterScene, starterCloud, false, &defaults)) throw std::runtime_error(pointCloudStatus);
                     settings = makeDefaultSettings();
                     applyRenderPreset(settings, preset);
+                    integratorQuality = {};
                     initialOrbit = makeOrbitCameraFromSceneCamera(buildProducts.cameraGPUs.at(0), bounds,
                         makeInitialOrbitCamera(buildProducts, bounds));
                     orbit = initialOrbit;
@@ -8684,13 +8696,34 @@ int main(int argc, char** argv) {
                     const char* names[]{"Direct lighting", "Path tracing", "Hybrid lighting", "Light tracing", "Cylinder ray"};
                     int activeMode=static_cast<int>(std::find(std::begin(modes),std::end(modes),settings.integratorKind)-std::begin(modes));
                     if (viewer::ui::property("Integrator", [&] { return ImGui::Combo("##integrator",&activeMode,names,IM_ARRAYSIZE(names)); })) {
-                        settings.integratorKind=modes[activeMode];
+                        integratorQuality.switchIntegrator(settings, modes[activeMode]);
                         settings.sharedHeightEnabled=false;
                         tracerDirty=renderRequested=true;
                     }
                     const bool hybrid = settings.integratorKind == Pale::IntegratorKind::hybrid;
                     const bool pathTracing = Pale::usesForwardPaths(settings.integratorKind) && !settings.sharedHeightEnabled;
                     if (pathTracing) {
+                        const auto current = viewer::RenderQuality::from(settings);
+                        const auto& presets = viewer::kRenderQualityPresets;
+                        const auto active = std::find_if(presets.begin(), presets.end(), [&](const auto& quality) {
+                            return quality.forIntegrator(settings.integratorKind) == current;
+                        });
+                        if (viewer::ui::property("Quality preset", [&] {
+                            if (!ImGui::BeginCombo("##quality", active == presets.end() ? "Custom" : active->label)) return false;
+                            bool changed = false;
+                            for (auto option = presets.begin(); option != presets.end(); ++option) {
+                                const bool selected = option == active;
+                                if (ImGui::Selectable(option->label, selected) && !selected) {
+                                    option->forIntegrator(settings.integratorKind).apply(settings);
+                                    changed = true;
+                                }
+                                if (selected) ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                            return changed;
+                        })) {
+                            renderRequested = true;
+                        }
                         auto pathControl=[&](const char* label,uint32_t& setting,int lo,int hi) {
                             int value=static_cast<int>(setting);
                             if (viewer::ui::property(label,[&] { return ImGui::SliderInt("##value",&value,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp); })) {
@@ -8879,7 +8912,7 @@ int main(int argc, char** argv) {
                     const ScopedSectionIndent sectionIndent;
                     if (ImGui::Checkbox("Shared surface experiment", &settings.sharedHeightEnabled)) {
                         if (settings.sharedHeightEnabled) {
-                            settings.integratorKind = Pale::IntegratorKind::photonMapping;
+                            integratorQuality.switchIntegrator(settings, Pale::IntegratorKind::photonMapping);
                             settings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
                             viewImageMode = ViewImageMode::Rendered;
                         }

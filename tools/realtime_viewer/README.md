@@ -482,6 +482,17 @@ Fast preview temporarily limits viewport rendering to two splat events and uses
 shared local-layer direct lighting. After 180 ms without input, the viewer
 renders at the configured quality. Hover the viewport footer for preview timing.
 
+### Path tracing and hybrid quality
+
+Choose **Draft**, **Balanced**, or **Final** under **Engine → Render quality → Quality preset**.
+Both integrators start at Draft and remember their settings when you switch between them.
+Presets set the sample target, bounce limit, light samples per hit and roulette start.
+Hybrid presets also set direct samples per light. The selector shows **Custom** when the
+sampling settings differ from every preset.
+
+A scene YAML can set `quality_preset` to `draft`, `balanced`, or `final`.
+Explicit numeric settings in the same file override the preset.
+
 ### GPU viewport denoising
 
 Select **Path tracing** or **Hybrid lighting** under **Engine → Render quality → Integrator**. In the **Rendered** view,
