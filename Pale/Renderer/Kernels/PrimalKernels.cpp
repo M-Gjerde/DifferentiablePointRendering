@@ -481,6 +481,11 @@ namespace Pale {
                     ? projectEmission(settings.emitterResponse, surfel.emission) : float3{0.0f};
                 float3 directRadiance{0.0f};
                 if constexpr (!SharedLighting) {
+                    if (settings.integratorKind == IntegratorKind::hybrid &&
+                        traceHybridPrimaryLighting(settings, surfel, settings.surfelBrdfKind)) {
+                        rendering.radiance += compositeWeight * (emittedRadiance + indirectRadiance);
+                        continue;
+                    }
                     if constexpr (ProfileCounters) {
                         profile.directLightCalls += 1u;
                         profile.directLightLightVisits += scene.lightCount;
@@ -526,9 +531,10 @@ namespace Pale {
                 if (dot(anchorNormalW, -layerRay.direction) < 0.0f) anchorNormalW = -anchorNormalW;
             }
             const float sharedDirectLightEpsilon = localLayer.directLightEpsilon[0];
+            const CameraLightSamples samples(settings);
             for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
-                for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
-                    const auto sample = sampleDirectEmitter(scene, settings, inputs.pixelIndex, lightIndex, j);
+                for (uint32_t j = 0; j < samples.count; ++j) {
+                    const auto sample = samples.sample(scene, settings, inputs.pixelIndex, lightIndex, j);
                     if (!sample.valid) continue;
                     const auto lightPositionW = sample.positionW;
                     const float3 toLight = lightPositionW - sharedSlabPositionW;
@@ -547,6 +553,8 @@ namespace Pale {
                     for (uint32_t localHitIndex = 0u; localHitIndex < localLayer.hitCount; ++localHitIndex) {
                         if (localLayer.weight[localHitIndex] <= 0.0f) continue;
                         const Point &surfel = scene.points[localLayer.hits[localHitIndex].primitiveIndex];
+                        if (settings.integratorKind == IntegratorKind::hybrid &&
+                            traceHybridPrimaryLighting(settings, surfel, settings.surfelBrdfKind)) continue;
                         float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
                         if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
                         const float surfaceCosine = sycl::fmax(0.0f, dot(normalW, lightDirection));
@@ -571,14 +579,14 @@ namespace Pale {
                                 primalActivityStats.shadowOccluderHitCount,
                                 primalActivityStats.numPoints,
                                 primalActivityStats.shadowOccluderScore,
-                                shadowReceiverWeight / settings.numShadowRays, sample.surface.primitiveIndex,
+                                shadowReceiverWeight / samples.count, sample.surface.primitiveIndex,
                                 scene.lights[lightIndex].transformIndex);
                     if (shadowTransmission <= 0.0f) {
                         continue;
                     }
 
                     const float3 radiantIntensity =
-                            sample.radianceOverPdf * (emitterCosine / settings.numShadowRays);
+                            sample.radianceOverPdf * (emitterCosine / samples.count);
                     const float3 sharedIncident =
                             radiantIntensity * shadowTransmission * (1.0f / distanceSquared);
 
@@ -646,10 +654,12 @@ namespace Pale {
                     const float weight = rendering.transmittance * localLayer.weight[i];
                     auto normal = normalize(cross(transformDisplacement(transform, point.tanU),
                                                   transformDisplacement(transform, point.tanV)));
-                    if (dot(normal, layerRay.direction) > 0.f) normal = -normal;
+                    const float cosine = dot(normal, layerRay.direction);
+                    if (cosine > 0.f) normal = -normal;
                     const auto base = point.albedo * (1.f - point.alpha_t) + float3{point.alpha_t};
                     const float3 albedo = point.isEmissive() ? float3{1.f} : float3{sycl::clamp(base.v, 0.f, 1.f)};
-                    pixel.guides.albedo += float4{albedo, 0.f} * weight;
+                    const float emitter = point.isEmissive() && cosine < 0.f ? 1.f : 0.f;
+                    pixel.guides.albedo += float4{albedo, emitter} * weight;
                     pixel.guides.normal += float4{normal, 0.f} * weight;
                 }
             } else {
@@ -888,8 +898,10 @@ namespace Pale {
                         const float3 albedo = material.isEmissive() ? float3{1.f} :
                             float3{sycl::clamp(material.baseColor.v, 0.f, 1.f)};
                         auto normal = worldHit.geometricNormalW;
-                        if (dot(normal, renderingRay.direction) > 0.f) normal = -normal;
-                        pixel.guides.albedo += float4{albedo, 0.f} * rendering.transmittance;
+                        const float cosine = dot(normal, renderingRay.direction);
+                        if (cosine > 0.f) normal = -normal;
+                        const float emitter = material.isEmissive() && cosine < 0.f ? 1.f : 0.f;
+                        pixel.guides.albedo += float4{albedo, emitter} * rendering.transmittance;
                         pixel.guides.normal += float4{normal, 0.f} * rendering.transmittance;
                         rendering.weight += rendering.transmittance;
                         rendering.transmittance = 0.f;
@@ -1285,6 +1297,8 @@ namespace Pale {
             submitGuidedCoverage(pkg.queue, pkg.scene, settings, sensor);
         } else {
             launchCameraRgbGather(pkg, cameraIndex);
+            if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::hybrid)
+                submitCameraDenoiseGuides(pkg.queue, pkg.scene, settings, sensor.camera, sensor.denoiseGuides);
         }
 
         if (settings.computeDepthNormalDiagnostics || settings.normalConsistencyWeight != 0.0f) {

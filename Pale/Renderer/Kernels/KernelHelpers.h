@@ -1400,15 +1400,65 @@ namespace Pale {
         return sample;
     }
 
-    inline AreaLightSample sampleDirectEmitter(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                               uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex) {
+    inline AreaLightSample sampleDirectEmitterPass(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                                  uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex,
+                                                  uint32_t samplePass) {
         const bool betaSurfel = scene.lights[lightIndex].lightType != LightType::Mesh;
-        const uint32_t pass = betaSurfel ? settings.emitterSamplePass
-            : sampleIndex + settings.emitterSamplePass * settings.numShadowRays;
+        const uint32_t pass = betaSurfel ? samplePass : sampleIndex + samplePass * settings.numShadowRays;
         rng::Xorshift128 rng(rng::makeSeed(settings.random.seed, pixel, lightIndex, rng::kStreamDirectLight, pass));
         return sampleAreaLightByIndex(scene, settings, lightIndex, rng,
                                       betaSurfel ? sampleIndex : 0u, betaSurfel ? settings.numShadowRays : 1u);
     }
+
+    inline AreaLightSample sampleDirectEmitter(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                               uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex) {
+        return sampleDirectEmitterPass(scene, settings, pixel, lightIndex, sampleIndex,
+                                      settings.directSampleOffset + settings.emitterSamplePass);
+    }
+
+    // Narrow GGX highlights benefit from sampling the reflection direction. The camera
+    // gather also lacks a transmission BSDF. Give the entire primary light estimate
+    // on these materials to the path sampler, including its complementary emitter hits.
+    inline bool traceHybridPrimaryLighting(const PathTracerSettings& settings, const Point& point, SurfelBrdfKind kind) {
+        constexpr float glossyRoughness = 0.2f;
+        return !settings.numShadowRays || point.alpha_t * (1.f - point.metalness) > 0.f ||
+               (kind == SurfelBrdfKind::Ggx && point.roughness < glossyRoughness);
+    }
+
+    struct CameraLightSamples {
+        // Share one stratified direct-light estimate across four continuation samples.
+        // Address groups by absolute sample index so splitting a progressive batch
+        // gives the same radiance, including at the first and last partial groups.
+        static constexpr uint32_t pathsPerGroup = 4;
+        uint32_t count, firstGroup = 0, groups = 1;
+        static uint32_t groupCount(const PathTracerSettings& settings) {
+            const uint64_t leading = settings.pathSampleOffset % pathsPerGroup;
+            return uint32_t(1 + (leading + settings.pathSamples - 1) / pathsPerGroup);
+        }
+        explicit CameraLightSamples(const PathTracerSettings& settings) : count(settings.numShadowRays) {
+            if (settings.integratorKind == IntegratorKind::hybrid) {
+                firstGroup = settings.pathSampleOffset / pathsPerGroup;
+                groups = groupCount(settings);
+                count *= groups;
+            }
+        }
+
+        AreaLightSample sample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                               uint32_t pixel, uint32_t light, uint32_t index) const {
+            if (settings.integratorKind != IntegratorKind::hybrid)
+                return sampleDirectEmitter(scene, settings, pixel, light, index);
+            const uint32_t group = firstGroup + index / settings.numShadowRays;
+            auto value = sampleDirectEmitterPass(scene, settings, pixel, light, index % settings.numShadowRays,
+                                                 settings.directSampleOffset + group);
+            if (groups > 1) {
+                const uint64_t start = uint64_t(group) * pathsPerGroup;
+                const uint64_t first = settings.pathSampleOffset;
+                const auto overlap = sycl::min(start + pathsPerGroup, first + settings.pathSamples) - sycl::max(start, first);
+                value.radianceOverPdf *= float(overlap * groups) / float(settings.pathSamples);
+            }
+            return value;
+        }
+    };
 
     inline AreaLightSample sampleEmitterPhoton(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                               rng::Xorshift128& rng) {

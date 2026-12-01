@@ -9,6 +9,7 @@ module;
 #include <stdexcept>
 #include "Kernels/SyclBridge.h"
 #include "Kernels/ForwardPathTracing.h"
+#include "Kernels/KernelHelpers.h"
 #include "AdjointKernelProgress.h"
 #include "Core/ScopedTimer.h"
 
@@ -33,8 +34,73 @@ namespace Pale {
         m_sessionSeed(settings.random.seed) {
     }
 
+    static PlanarLightGuide makeReflectedLightGuide(const SceneBuild::BuildProducts& bp) {
+        PlanarLightGuide guide;
+        if (bp.lights.empty()) return guide;
+        // Rank finite reflectors by effective world area times their specular peak.
+        // This keeps the per-bounce cost independent of the number of scene surfels.
+        double best = 0.0;
+        for (const auto& instance : bp.instances) {
+            if (instance.geometryType != GeometryType::PointCloud) continue;
+            const auto& range = bp.pointCloudRanges[instance.geometryIndex];
+            const auto& tf = bp.transforms[instance.transformIndex];
+            for (uint32_t j = 0; j < range.pointCount; ++j) {
+                const auto& p = bp.points[range.firstPoint+j];
+                if (p.metalness <= 0.f || p.opacity <= 0.f || p.isEmissive()) continue;
+                const auto u = transformDisplacement(tf.objectToWorld, p.scale.x()*p.tanU);
+                const auto v = transformDisplacement(tf.objectToWorld, p.scale.y()*p.tanV);
+                const auto areaVector = cross(u,v);
+                const float area = length(areaVector);
+                const float exponent = 4.f*std::exp(p.beta);
+                const float rough = std::max(p.roughness, kMinimumGgxRoughness);
+                const float alpha = rough*rough;
+                const float color = std::max({p.albedo.x(), p.albedo.y(), p.albedo.z()});
+                const double score = double(area)*p.opacity*p.metalness*color*(1.f-alpha*alpha) /
+                                     ((1.0+exponent)*alpha*alpha);
+                if (!(score > best) || !std::isfinite(score)) continue;
+                best = score;
+                guide.center = toWorldPoint(p.position,tf);
+                guide.normal = areaVector/area;
+                guide.dualU = cross(v,guide.normal)/area;
+                guide.dualV = cross(guide.normal,u)/area;
+                guide.alpha = alpha;
+                guide.opacity = p.opacity;
+                guide.betaExponent = exponent;
+            }
+        }
+        if (best == 0.0) return guide;
+        for (const auto& light : bp.lights) {
+            if (light.lightType != LightType::Surfel) continue;
+            const auto& p = bp.points[light.primitiveIndex];
+            const auto& tf = bp.transforms[light.transformIndex];
+            const auto u = transformDisplacement(tf.objectToWorld, p.scale.x()*p.tanU);
+            const auto v = transformDisplacement(tf.objectToWorld, p.scale.y()*p.tanV);
+            const float area = length(cross(u,v));
+            const float k = 4.f*std::exp(p.beta);
+            const float power = area*p.opacity*(p.emission.x()+p.emission.y()+p.emission.z())/(1.f+k);
+            if (!(power > 0.f) || !std::isfinite(power)) continue;
+            uint32_t slot = guide.count;
+            if (slot == PlanarLightGuide::maxLamps) {
+                slot = 0;
+                for (uint32_t i = 1; i < guide.count; ++i)
+                    if (guide.lamps[i].power < guide.lamps[slot].power) slot = i;
+                if (power <= guide.lamps[slot].power) continue;
+            } else ++guide.count;
+            auto& lamp = guide.lamps[slot];
+            const auto center = toWorldPoint(p.position,tf);
+            lamp.height = dot(center-guide.center,guide.normal);
+            lamp.image = center-2.f*lamp.height*guide.normal;
+            const auto normal = cross(u,v)/area;
+            lamp.normal = normal-2.f*dot(normal,guide.normal)*guide.normal;
+            lamp.rmsRadius = std::sqrt((dot(u,u)+dot(v,v))/(2.f*(k+2.f)));
+            lamp.power = power;
+        }
+        return guide;
+    }
+
     void PathTracer::setScene(const GPUSceneBuffers &scene, const SceneBuild::BuildProducts &bp) {
         m_sceneGPU = scene;
+        m_reflectedLightGuide = makeReflectedLightGuide(bp);
         // Match tryGetSinglePointCloudInstance without reading device memory.
         m_singlePointCloudInstance = false;
         if (scene.triangleCount == 0u && scene.tlasNodeCount == 1u && bp.topLevelNodes.size() == 1u) {
@@ -608,8 +674,9 @@ namespace Pale {
         Log::PA_INFO("Rendering {} point(s)", renderPackage.scene.pointCount);
 
         switch (m_settings.integratorKind) {
+            case IntegratorKind::hybrid:
             case IntegratorKind::pathTracing:
-                submitForwardPaths(renderPackage, m_forwardPaths);
+                submitForwardPaths(renderPackage, m_forwardPaths, m_reflectedLightGuide);
                 break;
             case IntegratorKind::lightTracing:
             {
@@ -640,8 +707,8 @@ namespace Pale {
     void PathTracer::renderBackward(std::vector<SensorGPU> &sensors, PointGradients &gradients,
                                     DebugImages *debugImages, bool waitForCompletion,
                                     bool computeCloneStatistics) {
-        if (m_settings.integratorKind == IntegratorKind::pathTracing)
-            throw std::runtime_error("Path tracing is a forward-only integrator");
+        if (usesForwardPaths(m_settings.integratorKind))
+            throw std::runtime_error("Path tracing and hybrid lighting support forward rendering only");
         const AdjointKernelProgressScope kernelProgress(m_queue);
         uint32_t maximumCameraRayCount = 0u;
         for (const auto &sensor: sensors) {

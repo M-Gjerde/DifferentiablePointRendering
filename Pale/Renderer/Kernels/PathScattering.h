@@ -1,5 +1,6 @@
 #pragma once
 #include "KernelHelpers.h"
+#include "ReflectedLightSampling.h"
 
 namespace Pale::forward_path {
     inline float peak(float3 c) { return sycl::fmax(c.x(), sycl::fmax(c.y(), c.z())); }
@@ -53,15 +54,17 @@ namespace Pale::forward_path {
         return normalize(m.alpha*h.x()*x + m.alpha*h.y()*y + sycl::fmax(0.f,h.z())*m.n);
     }
 
-    struct Density { float3 f{0.f}; float pdf = 0.f; };
-    inline Density evaluate(const Material& m, float3 wi) {
+    struct Density { float3 f{0.f}; float pdf = 0.f, guidePdf = 0.f; };
+    inline Density evaluate(const Material& m, float3 wi, const DiffuseGuide& guide) {
         Density result;
         const float ci = dot(m.n,wi), co = dot(m.n,m.wo), absI = sycl::fabs(ci);
         if (absI < 1.e-7f || co < 1.e-7f) return result;
         const bool reflection = ci > 0.f;
         if (reflection) {
             result.f = m.opaque * evaluateSurfelBrdf(true,m.kind,m.point,m.n,wi,m.wo);
-            result.pdf = m.opaque * (1.f-m.opaqueSpec)*ci*M_1_PIf;
+            const float diffuse = m.opaque*(1.f-m.opaqueSpec);
+            result.guidePdf = guide.count ? diffuse*guide.fraction*guide.density(wi) : 0.f;
+            result.pdf = diffuse*(1.f-guide.fraction)*ci*M_1_PIf + result.guidePdf;
         } else {
             result.f = m.thin * m.point.albedo * M_1_PIf;
             result.pdf = m.thin * absI * M_1_PIf;
@@ -93,14 +96,17 @@ namespace Pale::forward_path {
         return result;
     }
 
-    struct Scatter { float3 wi{0.f}, weight{0.f}; float pdf=0.f; bool refracted=false; };
-    inline Scatter sample(const Material& m, rng::Xorshift128& rng) {
+    struct Scatter { float3 wi{0.f}, weight{0.f}; float pdf=0.f, guideShare=0.f; bool refracted=false; };
+    inline Scatter sample(const Material& m, rng::Xorshift128& rng, const DiffuseGuide& guide) {
         Scatter s;
         const float choice=rng.nextFloat();
         if (choice < m.opaque) {
             if (choice < m.opaque*m.opaqueSpec) {
                 const auto h=visibleNormal(m,rng);
                 s.wi=2.f*dot(m.wo,h)*h-m.wo;
+                if (dot(s.wi,m.n)<=0.f) return {};
+            } else if (guide.count && choice < m.opaque*(m.opaqueSpec+(1.f-m.opaqueSpec)*guide.fraction)) {
+                s.wi=guide.sample(rng);
                 if (dot(s.wi,m.n)<=0.f) return {};
             } else sampleCosineHemisphere(rng,m.n,s.wi,s.pdf);
         } else if (choice < m.opaque+m.thin) {
@@ -118,9 +124,12 @@ namespace Pale::forward_path {
                 return s;  // Discrete event, with its Fresnel probability already cancelled.
             }
         }
-        const auto bsdf=evaluate(m,s.wi);
+        const auto bsdf=evaluate(m,s.wi,guide);
         s.pdf=bsdf.pdf;
-        if (s.pdf>0.f) s.weight=bsdf.f*(sycl::fabs(dot(m.n,s.wi))/s.pdf);
+        if (s.pdf>0.f) {
+            s.weight=bsdf.f*(sycl::fabs(dot(m.n,s.wi))/s.pdf);
+            s.guideShare=bsdf.guidePdf/s.pdf;
+        }
         return s;
     }
 }

@@ -51,7 +51,11 @@ namespace viewer {
         // represents previousSpp paths at every subpixel of the same AA grid.
         const float weight = float(batchSpp) / (float(previousSpp) * subpixels + float(batchSpp) * (subpixel + 1));
         queue_.parallel_for(sycl::range<1>(size_t(width_) * height_), [=](sycl::id<1> i) {
+            // Coverage is deterministic across path batches. Use the same subpixel sum
+            // as a raw capture, including at the half-alpha PNG rounding boundary.
+            const float coverage = subpixel == 0 ? sample[i].w() : mean[i].w() + sample[i].w();
             mean[i].v = first ? sample[i].v : mean[i].v + weight * (sample[i].v - mean[i].v);
+            mean[i].w() = subpixel + 1 == subpixels ? coverage / subpixels : coverage;
         });
     }
 
@@ -62,6 +66,13 @@ namespace viewer {
     }
 
     std::vector<float> ViewportPathFilm::readRaw() { return download(mean_); }
+
+    void ViewportPathFilm::releaseDenoiser() {
+        if (oidn_) {
+            queue_.wait();
+            oidn_.reset();
+        }
+    }
 
     void ViewportPathFilm::prepareDenoiser(int subpixels) {
 #ifdef PALE_VIEWER_OIDN
@@ -143,13 +154,22 @@ namespace viewer {
         oidn_->filter.execute();
         oidn_->check();
         auto* pixels = static_cast<Pale::float4*>(oidn_->output.getData());
+        const auto* guides = guideTarget(1);
         const auto* raw = mean_;
         queue_.parallel_for(sycl::range<1>(size_t(width_) * height_), [=](sycl::id<1> i) {
             const auto source = raw[i];
             // Keep physical coverage. Convolution can spread radiance onto empty rays.
             if (source.w() == 0.f && source.x() == 0.f && source.y() == 0.f && source.z() == 0.f)
                 pixels[i] = Pale::float4{0.f};
-            else pixels[i].w() = source.w();
+            else {
+                // Retain the source radiance of directly visible lights, weighted at their edges.
+                const float emitter = sycl::clamp(guides[i].albedo.w(), 0.f, 1.f);
+                if (emitter > 0.f) {
+                    for (int c = 0; c < 3; ++c)
+                        pixels[i][c] = (1.f - emitter) * pixels[i][c] + emitter * source[c];
+                }
+                pixels[i].w() = source.w();
+            }
         });
         return download(pixels);
 #else

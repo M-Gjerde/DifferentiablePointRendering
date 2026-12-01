@@ -2,6 +2,20 @@
 #include "Renderer/RenderPackage.h"
 
 namespace Pale {
+    // Virtual images of beta area lights in the dominant planar metallic surfel.
+    // These are direction proposals. Only intersections with real geometry emit light.
+    struct PlanarLightGuide {
+        static constexpr uint32_t maxLamps = 4;
+        struct Lamp {
+            float3 image{}, normal{};
+            float height{}, rmsRadius{}, power{};
+        };
+        float3 center{}, normal{}, dualU{}, dualV{};
+        float alpha{}, opacity{}, betaExponent{};
+        uint32_t count{};
+        Lamp lamps[maxLamps]{};
+    };
+
     struct ForwardPathRay;
     struct ForwardPathWorkspace {
         ForwardPathRay* rays[2]{};
@@ -10,5 +24,5 @@ namespace Pale {
         uint32_t capacity = 0;
     };
     void freeForwardPaths(sycl::queue& queue, ForwardPathWorkspace& workspace);
-    void submitForwardPaths(RenderPackage& pkg, ForwardPathWorkspace& workspace);
+    void submitForwardPaths(RenderPackage& pkg, ForwardPathWorkspace& workspace, const PlanarLightGuide& guide);
 }

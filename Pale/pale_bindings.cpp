@@ -328,7 +328,8 @@ public:
             if (settingsDict.contains("integrator")) {
                 const auto kind=settingsDict["integrator"].cast<std::string>();
                 if (kind=="path_tracing") m_settings.integratorKind=Pale::IntegratorKind::pathTracing;
-                else if (kind!="direct") throw std::invalid_argument("integrator must be direct or path_tracing");
+                else if (kind=="hybrid") m_settings.integratorKind=Pale::IntegratorKind::hybrid;
+                else if (kind!="direct") throw std::invalid_argument("integrator must be direct, path_tracing or hybrid");
             }
             const auto pathOption = [&](const char* key, uint32_t fallback, int low, int high) {
                 const int value=get_i(settingsDict,key,static_cast<int>(fallback));
@@ -640,8 +641,8 @@ public:
 
     void set_forward_path_sampling(uint32_t bounces, uint32_t samples, uint32_t sampleOffset)
     {
-        if (m_settings.integratorKind != Pale::IntegratorKind::pathTracing)
-            throw std::invalid_argument("Forward path sampling requires the path_tracing integrator");
+        if (!Pale::usesForwardPaths(m_settings.integratorKind))
+            throw std::invalid_argument("Forward path sampling requires path tracing or hybrid lighting");
         if (bounces < 1 || bounces > 12 || samples < 1 || samples > 65536 ||
             sampleOffset > std::numeric_limits<uint32_t>::max() - (samples - 1))
             throw std::invalid_argument("Require 1–12 bounces, 1–65536 samples and an in-range sample interval");
@@ -649,6 +650,15 @@ public:
         settings.pathBounces = m_settings.pathBounces = bounces;
         settings.pathSamples = m_settings.pathSamples = samples;
         settings.pathSampleOffset = m_settings.pathSampleOffset = sampleOffset;
+    }
+
+    void set_direct_light_sampling(uint32_t samplesPerLight, uint32_t passOffset)
+    {
+        if (m_settings.integratorKind != Pale::IntegratorKind::photonMapping)
+            throw std::invalid_argument("Direct light sampling requires the direct integrator");
+        auto& settings = pathTracer->getSettings();
+        settings.numShadowRays = m_settings.numShadowRays = samplesPerLight;
+        settings.directSampleOffset = m_settings.directSampleOffset = passOffset;
     }
 
     void set_profiling_enabled(bool timers = true, bool counters = false)
@@ -7014,6 +7024,9 @@ PYBIND11_MODULE(pale, m)
              "Reading does not reset the accumulated measurement window.")
         .def("get_backward_allocation_stats", &PythonRenderer::get_backward_allocation_stats,
              "Report allocated backward gradient bytes, sensor adjoint bytes, and ray scratch state.")
+        .def("set_direct_light_sampling", &PythonRenderer::set_direct_light_sampling,
+             py::arg("samples_per_light"), py::arg("pass_offset") = 0,
+             "Set the samples per emitter and the first direct-light pass for a resident scene.")
         .def("set_forward_path_sampling", &PythonRenderer::set_forward_path_sampling,
              py::arg("bounces"), py::arg("samples"), py::arg("sample_offset") = 0,
              "Set the bounce limit and independent sample range for subsequent forward path renders.")

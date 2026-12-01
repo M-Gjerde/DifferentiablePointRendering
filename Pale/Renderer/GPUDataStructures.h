@@ -847,8 +847,13 @@ namespace Pale {
         lightTracing = 0x0001,
         lightTracingCylinderRay = 0x0002,
         photonMapping = 0x0004,
-        pathTracing = 0x0008
+        pathTracing = 0x0008,
+        hybrid = 0x0010
     };
+
+    inline constexpr bool usesForwardPaths(IntegratorKind kind) {
+        return kind == IntegratorKind::pathTracing || kind == IntegratorKind::hybrid;
+    }
 
     enum class CameraGatherKernelKind : uint32_t {
         CameraGatherKernel = 0u,
@@ -900,6 +905,7 @@ namespace Pale {
         spectrum::Response emitterResponse = spectrum::relativeResponse();
         uint32_t numShadowRays = 8;
         uint32_t emitterSamplePass = 0;
+        uint32_t directSampleOffset = 0;
         uint32_t numGatherPasses = 1;
         CameraGatherKernelKind cameraGatherKernelKind = CameraGatherKernelKind::CameraGatherKernel2;
         SurfelBrdfKind surfelBrdfKind = SurfelBrdfKind::Ggx;

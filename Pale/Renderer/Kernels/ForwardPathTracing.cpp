@@ -11,8 +11,9 @@ namespace Pale {
     struct ForwardPathRay {
         Ray ray{};
         float3 throughput{1.f}, previousVertex{0.f};
-        float previousPdf=0.f, rouletteEtaScale=1.f;
+        float previousPdf=0.f, rouletteEtaScale=1.f, nextScatterWeight=1.f;
         uint32_t sampleSlot=0, mediumCount=0;
+        bool includeHitEmission = true;
         float mediumIor[12]{}; // nested, oriented dielectric interfaces
     };
 }
@@ -147,7 +148,7 @@ namespace Pale::forward_path {
     }
 
     inline float3 direct(const GPUSceneBuffers& scene,const PathTracerSettings& settings,
-                         const Hit& hit,const Material& m,rng::Xorshift128& rng,float eps) {
+                         const Hit& hit,const Material& m,const DiffuseGuide& guide,rng::Xorshift128& rng,float eps) {
         float3 sum{0.f};
         if (!scene.lightCount || !settings.pathLightSamples) return sum;
         for (uint32_t s=0; s<settings.pathLightSamples; ++s) {
@@ -160,7 +161,7 @@ namespace Pale::forward_path {
             const auto wi=displacement/sycl::sqrt(distance2);
             const float emitterCos=dot(light.normalW,-wi);
             if (emitterCos<=0.f) continue;
-            const auto bsdf=evaluate(m,wi);
+            const auto bsdf=evaluate(m,wi,guide);
             if (peak(bsdf.f)<=0.f) continue;
             const float ci=dot(m.n,wi);
             const float visibility=traceShadowTransmissionToPoint(scene,settings,hit.position,ci>0.f?m.n:-m.n,
@@ -173,12 +174,18 @@ namespace Pale::forward_path {
         return sum/float(settings.pathLightSamples);
     }
 
-    inline bool bounce(const GPUSceneBuffers& scene,const PathTracerSettings& settings,uint32_t depth,
+    inline bool bounce(const GPUSceneBuffers& scene,const PathTracerSettings& settings,const PlanarLightGuide& lights,
+                       uint32_t depth,
                        ForwardPathRay& path,float3& radiance,rng::Xorshift128& rng) {
         Hit hit;
         if (!intersect(scene,settings,path.ray,rng,hit)) return false;
-        radiance+=path.throughput*emitted(scene,settings,hit,path);
-        if (depth>=settings.pathBounces) return false;
+        if (path.includeHitEmission)
+            radiance+=path.throughput*emitted(scene,settings,hit,path);
+        // The BSDF ray also samples direct emission for MIS. Integrate that term before
+        // roulette, which only thins the subsequent scattering contribution at this hit.
+        if (depth>=settings.pathBounces || path.nextScatterWeight==0.f) return false;
+        path.throughput*=path.nextScatterWeight;
+        path.nextScatterWeight=1.f;
         const auto& instance=scene.instances[hit.instance];
         Point point;
         if (hit.mesh) {
@@ -193,10 +200,21 @@ namespace Pale::forward_path {
         const float current=path.mediumCount ? path.mediumIor[path.mediumCount-1] : (front ? 1.f : point.ior);
         const float next=front ? point.ior : (path.mediumCount>1 ? path.mediumIor[path.mediumCount-2] : 1.f);
         Material material(point,hit.mesh?SurfelBrdfKind::Lambertian:settings.surfelBrdfKind,normal,wo,next/current);
+        const bool gatheredDirect = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
+                                    !traceHybridPrimaryLighting(settings, point, material.kind);
+        if (gatheredDirect && settings.pathBounces == 1) return false;
         const float eps=hit.mesh ? 2.f*RayEpsilon :
             sycl::fmax(2.f*RayEpsilon,rendererDebugLocalLayerDepthEpsilon(settings));
-        radiance+=path.throughput*direct(scene,settings,hit,material,rng,eps);
-        const auto scatter=sample(material,rng);
+        DiffuseGuide guide;
+        if (settings.surfelBrdfKind==SurfelBrdfKind::Ggx && settings.pathLightSamples &&
+            depth+1<settings.pathBounces && material.opaque*(1.f-material.opaqueSpec)>0.f)
+            guide=reflectedLightDirections(lights,hit.position,normal);
+        if (!gatheredDirect)
+            radiance+=path.throughput*direct(scene,settings,hit,material,guide,rng,eps);
+        // A scatter straight to a lamp is also direct light. Later scatters can
+        // still shade this same hit, even when the hit is itself emissive.
+        path.includeHitEmission = !gatheredDirect;
+        const auto scatter=sample(material,rng,guide);
         path.throughput*=scatter.weight;
         if (!(peak(path.throughput)>0.f) || !sycl::isfinite(path.throughput.x()) ||
             !sycl::isfinite(path.throughput.y()) || !sycl::isfinite(path.throughput.z())) return false;
@@ -206,9 +224,12 @@ namespace Pale::forward_path {
             path.rouletteEtaScale*=square(material.eta);
         }
         if (depth+1>=settings.pathRouletteStart && depth+1<settings.pathBounces) {
-            const float survival=sycl::clamp(peak(path.throughput)*path.rouletteEtaScale,.05f,.98f);
-            if (rng.nextFloat()>=survival) return false;
-            path.throughput=path.throughput/survival;
+            const float bsdfSurvival=sycl::clamp(peak(path.throughput)*path.rouletteEtaScale,.05f,.98f);
+            // Emitter-directed continuations are sampled to reach bright radiance. Their small
+            // inverse-PDF weight alone is a poor roulette criterion. Marginalize which proposal
+            // generated this direction, with survival one for the guide and ordinary BSDF roulette.
+            const float survival=scatter.guideShare+(1.f-scatter.guideShare)*bsdfSurvival;
+            path.nextScatterWeight=rng.nextFloat()<survival ? 1.f/survival : 0.f;
         }
         path.previousPdf=scatter.pdf;
         path.previousVertex=hit.position;
@@ -225,12 +246,19 @@ namespace Pale {
         w={};
     }
 
-    void submitForwardPaths(RenderPackage& pkg,ForwardPathWorkspace& w) {
+    void submitForwardPaths(RenderPackage& pkg,ForwardPathWorkspace& w,const PlanarLightGuide& guide) {
         const auto settings=pkg.settings;
         const auto scene=pkg.scene;
         auto& queue=pkg.queue;
         if (!settings.pathSamples || !settings.pathBounces || settings.pathBounces>12)
             throw std::invalid_argument("Path tracing requires 1–12 bounces and at least one sample");
+        const bool hybrid = settings.integratorKind == IntegratorKind::hybrid;
+        if (uint64_t(settings.pathSampleOffset) + settings.pathSamples - 1 > UINT32_MAX)
+            throw std::invalid_argument("Path sample interval exceeds the index range");
+        if (hybrid && settings.sharedHeightEnabled)
+            throw std::invalid_argument("Hybrid lighting requires the standard surfel traversal");
+        if (hybrid && uint64_t(CameraLightSamples::groupCount(settings)) * settings.numShadowRays > UINT32_MAX)
+            throw std::invalid_argument("Hybrid direct-light sample count exceeds the index range");
         for (const auto& sensor : pkg.sensors) {
             const uint32_t pixels=sensor.width*sensor.height;
             if (!pixels) continue;
@@ -253,7 +281,7 @@ namespace Pale {
             if (!pixels) continue;
             // Keep deterministic primary coverage and the existing depth/picking outputs.
             auto coverage=pkg;
-            coverage.settings.numShadowRays=0;
+            if (!hybrid) coverage.settings.numShadowRays=0;
             coverage.settings.emitterSamplePass=0;
             launchCameraGatherKernel2(coverage,cameraIndex,0);
             for (uint32_t first=0;first<pixels;) {
@@ -268,6 +296,7 @@ namespace Pale {
                         const uint32_t slot=id[0], pixel=first+slot%tile;
                         ForwardPathRay ray;
                         ray.sampleSlot=slot;
+                        ray.includeHitEmission = !hybrid;
                         ray.ray=makePrimaryRayFromPixelJitteredFov(sensor.camera,float(pixel%sensor.width),
                                                                   float(pixel/sensor.width),0.f,0.f);
                         initial[slot]=ray;
@@ -284,7 +313,7 @@ namespace Pale {
                             const uint32_t sample=settings.pathSampleOffset+base+ray.sampleSlot/tile;
                             rng::Xorshift128 rng(rng::makeSeed(settings.random.seed,pixel,d,rng::kStreamTraversal,sample));
                             auto color=samples[ray.sampleSlot];
-                            if (forward_path::bounce(scene,settings,d,ray,color,rng)) {
+                            if (forward_path::bounce(scene,settings,guide,d,ray,color,rng)) {
                                 sycl::atomic_ref<uint32_t,sycl::memory_order::relaxed,sycl::memory_scope::device,
                                     sycl::access::address_space::global_space> counter(*next);
                                 out[counter.fetch_add(1)]=ray;
@@ -295,8 +324,10 @@ namespace Pale {
                     queue.parallel_for(sycl::range<1>(tile),[=](sycl::id<1> id) {
                         const auto pixel=first+id[0];
                         auto value=sensor.framebuffer[pixel];
-                        float3 rgb=base ? float3{value.x(),value.y(),value.z()} : float3{0.f};
+                        const float3 previous{value.x(), value.y(), value.z()};
+                        float3 rgb = !hybrid && base ? previous : float3{0.f};
                         for (uint32_t s=0;s<batch;++s) rgb+=samples[id[0]+s*tile]/float(settings.pathSamples);
+                        if (hybrid) rgb += previous;
                         sensor.framebuffer[pixel]=float4{rgb,value.w()};
                     });
                     base+=batch;

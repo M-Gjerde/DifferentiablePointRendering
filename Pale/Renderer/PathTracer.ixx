@@ -84,6 +84,7 @@ export namespace Pale {
         bool m_singlePointCloudInstance = false;
         RenderIntermediatesGPU m_intermediates{};
         ForwardPathWorkspace m_forwardPaths{};
+        PlanarLightGuide m_reflectedLightGuide{};
         PathTracerSettings m_settings{};
         PrimalActivityStats *m_primalActivityStats = nullptr;
         uint32_t m_rayQueueCapacity = 0;

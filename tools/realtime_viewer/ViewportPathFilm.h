@@ -22,6 +22,7 @@ namespace viewer {
         std::vector<float> readRaw();
 
         void prepareDenoiser(int subpixels);
+        void releaseDenoiser();
         Pale::DenoiseGuides* guideTarget(int subpixels);
         void accumulateGuides(int subpixel, int subpixels);
         std::vector<float> denoise();

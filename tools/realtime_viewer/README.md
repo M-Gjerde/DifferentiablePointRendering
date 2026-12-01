@@ -35,6 +35,12 @@ Set `-DPALE_TRAINING_BUILD_DIR=/path/to/training-build` to reuse a build of this
 repository already configured with `BUILD_PYBIND=ON`. Clear the option to use the
 viewer-owned build. Explicit runtime choices take precedence.
 
+GPU viewport denoising is enabled by default. CMake uses an installed Open Image
+Denoise (OIDN) 2.3+ SDK, or downloads the pinned 2.5.1 SDK on x86-64 Linux. For
+an offline build, point `OpenImageDenoise_DIR` at the SDK directory containing
+`OpenImageDenoiseConfig.cmake`. Use `-DREALTIME_VIEWER_OIDN=OFF` for a viewer
+with raw rendering only.
+
 The AdaptiveCpp driver must use the same LLVM major version as the plugin it
 was built with. Verify this before configuring:
 
@@ -336,7 +342,8 @@ omit the model use Lambertian. New scenes use GGX.
 The Properties rail opens six tabs.
 
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
-- **Engine** contains **Render quality**, **Surfel traversal**, **Point BVH**, **Interaction preview**, **Renderer debug**, and profiling. Choose **Path tracing** to edit the bounce limit (1–12), samples per pixel, light samples per hit and roulette start. **Surfel layers per ray** sets the independent traversal limit. The viewport progressively accumulates toward the sample target. Moving previews use separate bounce and layer limits. **Direct lighting** exposes samples per light.
+- **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting** alongside the light-tracing modes. Hybrid composites camera-visible emission and ordinary direct reflection across the surfel layers. It traces continuations for reflected objects and color bleed. Transmitting surfels and GGX surfels below 0.2 roughness use path tracing for their lamp highlights as well.
+- In **Hybrid lighting**, **Direct samples per light** sets the samples per emitter for each group of four continuation samples. **Continuation samples per pixel** sets the path budget. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed. Both path modes support progressive accumulation, **Light samples per hit**, roulette and moving-preview limits. **Surfel layers per ray** controls traversal through overlapping footprints independently of the bounce limit.
 - **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera** contains orbit and calibrated camera settings and orbit video export.
@@ -353,7 +360,7 @@ Controls:
 - Left-drag over the rendered image to orbit around the pivot. Horizontal motion rotates around world `Z`, and vertical motion tilts around the camera's right axis and can pass through vertical.
 - Click a gold light marker: select a mesh area light or emissive surfel and open/scroll to its editing controls. Markers remain visible through geometry, show names on hover, and highlight the selection. Dragging a marker does not orbit or select a surfel.
 - Selected mesh lights support move/rotate/scale; selected surfels support move, rotate and tangent-axis scale in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
-- Left-click elsewhere over the rendered image: select the surfel under that pixel for editing, including after resizing or using a scene camera
+- Left-click the rendered image to select the surfel under the pointer. A yellow outline follows its footprint, including in the scene camera view and with transform handles hidden. Very small surfels appear as a small yellow ring.
 - Right-click in the viewport for **Add surfel**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. New surfels face the displayed camera and land on the clicked surfel surface, or on the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
 - **Space** switches to the free camera and centers its orbit on world origin.
 - **Gizmos & overlays → Camera gizmos** displays selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
@@ -432,7 +439,7 @@ environment with the built `pale` module on `PYTHONPATH`.
 
 ### Background compositing
 
-The Rendered view composites the saved raw linear primal RGB as `C + (1-A)*B`,
+The Rendered view composites the selected raw or denoised linear RGB as `C + (1-A)*B`,
 then applies display encoding. `C` already contains surfel attenuation; it is
 never multiplied by coverage again. Both viewport and scene cameras display an
 opaque composited texture, preventing a second blend in ImGui. Background/grid
@@ -474,6 +481,45 @@ fast previews are on by default. Surfel fast preview is off by default.
 Fast preview temporarily limits viewport rendering to two splat events and uses
 shared local-layer direct lighting. After 180 ms without input, the viewer
 renders at the configured quality. Hover the viewport footer for preview timing.
+
+### GPU viewport denoising
+
+Select **Engine → Render quality → Path tracing**. In the **Rendered** view,
+**Viewport denoise (GPU)** filters the accumulated linear HDR image using surfel
+and mesh albedo and normal guides. The first update normally appears at four
+samples per pixel. Adjust **Denoise start sample** to change that threshold.
+The final sample count always gets a filter pass, even below the threshold.
+Navigation uses the raw fast preview. Once the view settles, the inspector
+shows the active backend, filtered sample count and filter time.
+
+Toggle the checkbox to compare the denoised image with its raw input at the
+same exposure. Screenshots use the displayed image and preserve the original
+coverage alpha. Pixels fully covered by a front-facing emitter retain its raw
+radiance, with coverage-weighted blending at the silhouette. Raw linear RGB,
+EXR training snapshots and reconstruction losses use the renderer's original
+radiance. Presets accept `viewport_denoise` and `denoise_start_sample`.
+
+OIDN uses the renderer's NVIDIA GPU through CUDA or a supported AMD GPU through
+HIP. On AMD, use a HIP-enabled AdaptiveCpp installation. On a system with multiple
+backends, launch with `ACPP_VISIBILITY_MASK=hip` to select HIP. OIDN 2.5.1 supports
+RDNA 2, 3, 3.5 and 4 and requires Radeon Software for Linux 25.30.1 or newer.
+The viewer reports an unavailable backend in the inspector and continues progressive raw rendering.
+[OIDN hardware and driver requirements](https://github.com/RenderKit/oidn/blob/v2.5.1/README.md#system-requirements)
+
+For a denoised headless PNG, pass `--denoise` explicitly. Omit it for a raw
+capture using the same preset and seed.
+
+```bash
+build-realtime/PaleRealtimeViewer --render-preset Assets/PathTracing/CornellBox/viewer.yaml \
+  --render-png /tmp/cornell-denoised.png --denoise
+```
+
+Run the same GPU image checks on CUDA or HIP from the repository root.
+
+```bash
+PALE_DENOISE_VIEWER="$PWD/build-realtime/PaleRealtimeViewer" \
+  python -m unittest -v python.test.test_viewport_gpu_denoise
+```
 
 ### Slab distance modes
 

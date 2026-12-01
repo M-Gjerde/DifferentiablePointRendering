@@ -5,7 +5,7 @@
 namespace Pale {
 
     struct DenoiseGuides {
-        float4 albedo{0.f};
+        float4 albedo{0.f}; // RGB guides OIDN. W is camera-visible emitter coverage.
         float4 normal{0.f};
     };
 

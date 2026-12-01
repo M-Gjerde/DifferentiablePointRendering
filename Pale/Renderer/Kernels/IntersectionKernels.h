@@ -2384,9 +2384,10 @@ namespace Pale {
         SurfelBrdfMaterialDerivatives* material = nullptr) {
         float3 radiance{0.0f};
         if (material) *material = {};
+        const CameraLightSamples samples(settings);
         for (uint32_t l = 0; l < scene.lightCount; ++l) {
-            for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
-                const auto sample = sampleDirectEmitter(scene, settings, pixel, l, j);
+            for (uint32_t j = 0; j < samples.count; ++j) {
+                const auto sample = samples.sample(scene, settings, pixel, l, j);
                 if (!sample.valid) continue;
                 const auto delta = sample.positionW - position;
                 const float d2 = dot(delta, delta);
@@ -2395,9 +2396,9 @@ namespace Pale {
                 const float cosX = dot(normal, wi), cosY = dot(sample.normalW, -wi);
                 if (cosX <= 0 || cosY <= 0) continue;
                 const float tau = traceShadowTransmissionToPoint(scene, settings, position, normal, sample.positionW,
-                    eps, occluderHits, pointCount, occluderScore, receiverWeight / settings.numShadowRays,
+                    eps, occluderHits, pointCount, occluderScore, receiverWeight / samples.count,
                     sample.surface.primitiveIndex, scene.lights[l].transformIndex);
-                const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * settings.numShadowRays));
+                const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * samples.count));
                 SurfelBrdfMaterialDerivatives derivatives{};
                 const auto brdf = surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind,
                     *surfel, normal, wi, outgoing, material ? &derivatives : nullptr) : diffuseAlbedo * M_1_PIf;
