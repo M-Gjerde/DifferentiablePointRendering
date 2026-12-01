@@ -1,0 +1,191 @@
+# Image-space footprint translation for densification
+
+`densification_image_space = True` selects a loss derivative per normalized image
+coordinate of projected footprint translation for the cloning/splitting threshold.
+Each image axis spans `[-1, 1]`. Set it to `False` (or
+pass `--no-densification-image-space`) for the previous world-space tangent score.
+It requires `densification_full_position = False`.
+
+For each camera-visible footprint contribution, let `g` be its world-space
+translation derivative, `z_hit` its positive camera depth, and `r`/`d` the camera
+right/down unit axes. The image derivative is
+
+```
+g_image = (width / 2 * z_hit / fx * dot(g, r),
+           height / 2 * z_hit / fy * dot(g, d))
+```
+
+This differentiates a translation of the projected footprint with its projective
+shape fixed. It follows from sampling the fixed footprint at `pixel - shift`.
+Hit depth is essential for tilted planes; using the surfel center depth would
+only be an approximation. Focal lengths use pixels and follow the renderer's
+pinhole/fov camera conventions. The width/2 and height/2 factors convert pixel
+derivatives to normalized-coordinate derivatives before the per-camera reduction.
+
+The relative-error pixel weight, when enabled, multiplies both world and image
+signals before reduction. Signed image contributions are summed per surfel per
+camera; their 2D magnitudes are then averaged across contributing cameras and
+across the existing densification window. Optional normal-gradient downweighting
+still uses the original world-space signal. Split placement independently samples
+the parent's beta footprint in its current tangent plane. Optional clones copy their parent
+in place as described below. Photometric/regularizer optimizer
+gradients, including orientation gradients, are unaffected.
+
+Raw diagnostics expose `clone_image_signal_per_camera` as `(N, C, 3)` with zero
+third component; `clone_signal_per_camera` remains world-space. Window
+`position_sum` uses the selected scoring mode. Existing world-space norm and
+coherence diagnostics retain their original meaning.
+
+The threshold has different units from both world-space and the earlier pixel
+implementation. The implementation preserves the configured threshold; it does
+not claim that the same number as 2DGS selects equivalent surfels. It retains hit
+depth rather than 2DGS's center-depth construction, as well as this renderer's loss
+and relative-error weighting. At fixed field of view, resizing image dimensions
+and focal lengths together leaves the coordinate mapping unchanged. With the
+mean-normalized image loss, scores should therefore be approximately resolution
+independent; resampling, new detail, visibility and Monte Carlo noise can still
+change measured scores.
+
+Raw `clone_image_signal_per_camera` values now use normalized coordinates. The
+native module exports `IMAGE_SPACE_DENSIFICATION_COORDINATES = "ndc"`, checked at
+training startup so an older pixel-space binary cannot silently use these units.
+Already running processes retain their previously loaded module.
+
+For square images of side N, multiply an earlier pixel-space threshold by N/2
+to preserve selection. For rectangular images, scale each signed component by
+its own axis factor before taking the norm; there is no single conversion factor
+for arbitrary vector directions.
+
+Initial threshold calibration (2026-10-28): frozen work_3 plant, workbench and
+restaurant_19 checkpoints at 5K/10K, three training cameras, relative-error floor
+0.05, 4 samples plus a 16-sample repeat at 5K. These 500x500 images give an exact
+250x conversion of the earlier pixel-space scores. Thresholds matching candidate
+counts at the previous world-space threshold 0.0002 were:
+
+| Scene | Earlier pixel threshold range | Normalized threshold range | Suggested initial trial |
+| --- | --- | --- | --- |
+| Plant | 1.006e-6–1.041e-6 | 0.000252–0.000260 | 0.00025 |
+| Workbench | 1.800e-6–1.854e-6 | 0.000450–0.000463 | 0.00045 |
+| Restaurant | 1.744e-6–1.777e-6 | 0.000436–0.000444 | 0.00044 |
+
+At 5K/4 samples, matched candidate counts were 674, 2198 and 1701 respectively.
+The matched selections overlapped the world-space selections by approximately
+87%, 83% and 93%. These are count-matching probes, not training runs or evidence
+of improved Chamfer distance. At the time of these probes both configured
+thresholds were 0.0002; use both
+`densification_grad_abs_min` and `densification_grad_abs_min_final` to select a
+constant trial threshold. Historical pixel results remain under
+`output/image_clone_threshold_20261028/`.
+
+The normalized native implementation was also rerun at 5K/4 samples. It reproduced
+the converted scores within floating-point tolerance and exactly matched those
+candidate counts. With the configured normalized threshold 0.0002, the candidate
+counts instead become 827 (plant), 4554 (workbench) and 2120 (restaurant), so that
+setting is more aggressive than the count-matched values. Converted calibration
+and native verification are saved under `output/image_clone_threshold_ndc_20261028/`.
+
+Validation: `python/test/image_footprint_gradient_test.cpp` checks the production
+projection against finite differences of translated projective footprints and
+invariance to image resizing at fixed field of view.
+`python/test/test_image_space_densification.py` checks mode wiring, independent
+per-camera norms, native statistics, and isolation from optimizer gradients.
+
+## Independent beta-footprint splitting
+
+For each selected parent, both child centers independently sample the normalized
+rendering kernel `K(u,v) = (1-u*u-v*v)^b` inside the unit disk, where
+`b = 4*exp(beta)` matches the renderer. Including the polar area Jacobian gives
+`r*r ~ Beta(1, b+1)` and a uniform angle. Each child draws independent uniforms
+`U,V` in `[0,1)` and uses:
+
+```text
+r = sqrt(1 - (1-U)^(1/(b+1)))
+theta = 2*pi*V
+child_position = parent_position + su*r*cos(theta)*tu + sv*r*sin(theta)*tv
+```
+
+The implementation uses `log1p` and `expm1` for stable inverse-CDF evaluation.
+Sampling uses the parent's scales before shrinkage. Large or elongated parents
+therefore produce proportionally larger or elongated displacement distributions;
+sharper beta kernels concentrate the children closer to the center. Opacity is
+constant over each parent's density normalization and does not affect placement.
+Both centers stay within the parent footprint and plane, but need not lie on
+opposite sides or preserve its center of mass. The gradient selects parents and
+does not choose placement direction. Nonfinite beta parameters are ineligible.
+
+Both children still inherit the parent's material, rotation, opacity and beta,
+and divide both scales by `densification_split_scale_factor`. One sampled child
+updates the retained source row and the other is appended. The size floor,
+selection thresholds, new-point budget and optimizer-state migration are unchanged.
+
+Sampling uses the full beta kernel in the tangent plane. Logs and result metadata identify it as
+`split_sampling=beta_footprint`. Draws use PyTorch's RNG on the parameter device;
+setting its seed reproduces draws for the same ordered candidate set and device.
+
+`python/test/test_beta_split_sampling.py` checks radial CDFs and moments, angular
+isotropy, child independence, rotated anisotropic support, scale proportionality,
+and inherited properties for splitting and cloning. Training smoke tests verify
+sampled positions survive topology updates in both the host and native paths.
+
+## Optional cloning of small surfels
+
+Cloning is controlled by:
+
+```python
+densification_use_cloning: bool = True
+densification_clone_scale_fraction: float = 0.01
+```
+
+Disabling `densification_use_cloning` preserves the split-only behavior.
+CLI equivalents are `--densification-use-cloning`,
+`--no-densification-use-cloning`, and `--densification-clone-scale-fraction`.
+
+When enabled, candidates first pass the existing gradient and eligibility rules.
+The size boundary is `fraction * scene_extent`, where scene extent is
+`1.1 * max distance of training cameras from their mean`. It is calculated even
+when scene-scaled position learning rates are disabled. The resolved boundary is
+logged and saved in `densification_size_policy.json` for each run.
+
+- `max(su,sv) <= boundary`: keep the source unchanged and sample one clone position
+  from its beta footprint, using the same sampler as splitting. The clone retains
+  the parent's rotation, scales, opacity, albedo, beta and power. Displacement
+  scales with the parent's two radii and stays in its tangent plane; there is no
+  shrinkage or opacity redistribution.
+- `max(su,sv) > boundary`: use the independent beta-footprint split operation,
+  including its minimum child scale safety check. Thin surfels that cannot split
+  safely are skipped rather than reclassified as clones.
+
+This follows the size test of
+[2DGS cloning](https://github.com/hbb1/2d-gaussian-splatting/blob/main/scene/gaussian_model.py#L330-L342).
+Unlike its colocated copies, these clones sample a position to break the initial
+overlap. Sampling does not guarantee transport support: clones still need enough
+contribution over a camera cycle to pass the existing inactivity rule.
+Starting at global iteration 4,000, a clone candidate also needs support from
+two distinct cameras in the same densification window. Let `A1` and `A2` be the
+largest and second-largest accumulated camera contributions to its footprint
+score. The candidate qualifies when `A1 > 0` and `A2 >= 0.30 * A1`. The
+decision uses the whole window, including any samples before the start
+iteration. A deferred parent continues optimizing and can qualify in the next
+window. Large surfels follow the split policy above.
+
+Set `--densification-clone-second-view-ratio` to adjust the fraction or to
+zero to disable it. Use `--densification-clone-second-view-start-iteration`
+to choose the first eligible decision. In a one-camera dataset, a positive
+ratio defers every small-surfel clone once the requirement starts.
+
+The gradient score, pruning rules and total new-point budget apply to both
+branches. Clones and splits share that budget; offspring are ordered
+clones first for origin labels and parent lineage. New children start with zero
+Adam moments, while retained source moments remain intact. A source scheduled
+for opacity or area pruning in the same iteration is not cloned.
+
+With fraction 0.01, the work_3 camera extents give boundaries 0.074126 (plant),
+0.077580 (workbench), and 0.080558 (restaurant). These are this renderer's physical
+scale parameters; 2DGS's Gaussian standard deviations have a different footprint
+interpretation.
+
+`python/test/test_optional_cloning.py` covers sampled clones, mixed clone/split
+routing, equality at the boundary, the disabled policy, budgets, pruning,
+lineage, optimizer-state migration, and short training loops. A controlled native
+render also checks that sampled placement can expand coverage enough to cross
+the inactivity threshold; this is not a scene-wide quality or survival guarantee.
