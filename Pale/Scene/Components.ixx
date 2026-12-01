@@ -165,6 +165,7 @@ export namespace Pale {
 
         bool primary = true;
         bool useForAdjointPass = true;
+        float primaryNearClip = 0.0f;
 
         // Keep this for UI/debug; if intrinsics are present, fovy is derived from fy.
         float fovy = 60.0f;

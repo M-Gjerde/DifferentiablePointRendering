@@ -48,6 +48,8 @@ namespace viewer {
                 field(sensor,"float","near_clip",p[2][3]/p[2][2]);
                 field(sensor,"float","far_clip",p[2][3]/(1.f+p[2][2]));
             }
+            if (camera.primaryNearClip > 0.0f)
+                field(sensor,"boolean","clip_primary_rays",true);
             field(sensor,"boolean","adjoint_source",false);
             auto transform=sensor.append_child("transform");
             transform.append_attribute("name") = "to_world";

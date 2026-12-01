@@ -3,6 +3,7 @@
 This project is a **SYCL 2020 compliant** physically based differentiable renderer. It must be compiled with a **SYCL 2020 compliant compiler toolchain**. The setup below uses **LLVM/Clang 20** together with **AdaptiveCpp (ACPP)** on **Ubuntu 24.04**.
 
 The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
+Open **File → Path tracing examples → Modern home theater** for the [bundled architectural interior](Assets/PathTracing/HomeTheater/README.md).
 
 To render the included test scene, the required steps are:
 

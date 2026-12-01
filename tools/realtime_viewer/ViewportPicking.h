@@ -71,7 +71,7 @@ namespace viewer {
         const auto pixelY = static_cast<uint32_t>(uv.y * displayedCamera.height);
         const Pale::Ray ray = Pale::makePrimaryRayFromPixelJitteredFov(
             displayedCamera, static_cast<float>(pixelX), static_cast<float>(pixelY), 0.0f, 0.0f);
-        const PickRay result{Pale::sycl2glm(ray.origin), Pale::sycl2glm(ray.direction)};
+        const PickRay result{Pale::sycl2glm(ray.origin + ray.minimumT * ray.direction), Pale::sycl2glm(ray.direction)};
         for (int axis = 0; axis < 3; ++axis) {
             if (!std::isfinite(result.origin[axis]) || !std::isfinite(result.direction[axis])) return std::nullopt;
         }

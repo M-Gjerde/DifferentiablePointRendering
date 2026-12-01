@@ -153,6 +153,11 @@ namespace Pale {
             // frustum
             const float nearClip = sensor.find_child_by_attribute("float", "name", "near_clip").attribute("value").as_float(0.01f);
             const float farClip  = sensor.find_child_by_attribute("float", "name", "far_clip").attribute("value").as_float(1000.0f);
+            if (sensor.find_child_by_attribute("boolean", "name", "clip_primary_rays").attribute("value").as_bool()) {
+                if (!std::isfinite(nearClip) || !std::isfinite(farClip) || nearClip <= 0.0f || nearClip >= farClip)
+                    return false;
+                cameraComponent.primaryNearClip = nearClip;
+            }
 
             // Required explicit pinhole intrinsics (pixels) for perspective cameras.
             const std::optional<float> fxOpt = readFloatByName(sensor, "float", "name", "fx");
