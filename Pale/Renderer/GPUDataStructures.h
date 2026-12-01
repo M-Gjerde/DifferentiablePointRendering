@@ -855,6 +855,8 @@ namespace Pale {
         return kind == IntegratorKind::pathTracing || kind == IntegratorKind::hybrid;
     }
 
+    inline constexpr uint32_t kDefaultHybridDirectSamplesPerLight = 4;
+
     enum class CameraGatherKernelKind : uint32_t {
         CameraGatherKernel = 0u,
         CameraGatherKernel2 = 1u,
@@ -888,8 +890,8 @@ namespace Pale {
         uint32_t maxBounces = 6;
         uint32_t pathBounces = 4;
         uint32_t pathSamples = 8;
-        uint32_t pathLightSamples = 1;
-        uint32_t pathRouletteStart = 4;
+        uint32_t pathLightSamples = 2;
+        uint32_t pathRouletteStart = 2;
         uint32_t pathSampleOffset = 0;
         uint32_t numForwardPasses = 6;
         uint32_t maxAdjointBounces = 6;

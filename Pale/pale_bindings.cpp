@@ -328,7 +328,10 @@ public:
             if (settingsDict.contains("integrator")) {
                 const auto kind=settingsDict["integrator"].cast<std::string>();
                 if (kind=="path_tracing") m_settings.integratorKind=Pale::IntegratorKind::pathTracing;
-                else if (kind=="hybrid") m_settings.integratorKind=Pale::IntegratorKind::hybrid;
+                else if (kind=="hybrid") {
+                    m_settings.integratorKind=Pale::IntegratorKind::hybrid;
+                    m_settings.numShadowRays=Pale::kDefaultHybridDirectSamplesPerLight;
+                }
                 else if (kind!="direct") throw std::invalid_argument("integrator must be direct, path_tracing or hybrid");
             }
             const auto pathOption = [&](const char* key, uint32_t fallback, int low, int high) {

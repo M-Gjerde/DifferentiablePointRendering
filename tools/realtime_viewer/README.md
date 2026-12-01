@@ -65,7 +65,7 @@ cmake -S tools/realtime_viewer -B build-realtime \
 
 ## Open the starter scene
 
-Launching the viewer opens **The Clearing** in free orbit with two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its path-traced hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
+Launching the viewer opens **The Clearing** in free orbit with **Hybrid lighting** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
 
 ## Start a reconstruction
@@ -343,7 +343,7 @@ The Properties rail opens six tabs.
 
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
 - **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting** alongside the light-tracing modes. Hybrid composites camera-visible emission and ordinary direct reflection across the surfel layers. It traces continuations for reflected objects and color bleed. Transmitting surfels and GGX surfels below 0.2 roughness use path tracing for their lamp highlights as well.
-- In **Hybrid lighting**, **Direct samples per light** sets the samples per emitter for each group of four continuation samples. **Continuation samples per pixel** sets the path budget. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed. Both path modes support progressive accumulation, **Light samples per hit**, roulette and moving-preview limits. **Surfel layers per ray** controls traversal through overlapping footprints independently of the bounce limit.
+- Both path modes default to eight samples per pixel, two **Light samples per hit**, roulette from bounce two and up to 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera** contains orbit and calibrated camera settings and orbit video export.
@@ -484,10 +484,10 @@ renders at the configured quality. Hover the viewport footer for preview timing.
 
 ### GPU viewport denoising
 
-Select **Engine → Render quality → Path tracing**. In the **Rendered** view,
+Select **Path tracing** or **Hybrid lighting** under **Engine → Render quality → Integrator**. In the **Rendered** view,
 **Viewport denoise (GPU)** filters the accumulated linear HDR image using surfel
-and mesh albedo and normal guides. The first update normally appears at four
-samples per pixel. Adjust **Denoise start sample** to change that threshold.
+and mesh albedo and normal guides. By default, the first stationary sample is
+denoised. Adjust **Denoise start sample** to change that threshold.
 The final sample count always gets a filter pass, even below the threshold.
 Navigation uses the raw fast preview. Once the view settles, the inspector
 shows the active backend, filtered sample count and filter time.

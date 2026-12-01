@@ -6,14 +6,15 @@ frame_from_scene_camera: true
 orbit_target: [0, 0, 1.14]
 show_grid: true
 surfel_bsdf: ggx
-integrator: path_tracing
+integrator: hybrid
 path_bounces: 4
-path_samples: 32
-path_light_samples: 1
-path_roulette_start: 4
+path_samples: 8
+denoise_start_sample: 1
+path_light_samples: 2
+path_roulette_start: 2
 exposure: 1.0
-primal_shadow_rays: 8
-max_splat_events_per_ray: 4
+primal_shadow_rays: 4
+max_splat_events_per_ray: 12
 max_local_surfel_hits: 6
 share_local_layer_direct_lighting: true
 local_layer_depth_epsilon: 0.002

@@ -2365,13 +2365,13 @@ namespace {
 
     Pale::PathTracerSettings makeDefaultSettings() {
         Pale::PathTracerSettings settings{};
-        settings.integratorKind = Pale::IntegratorKind::photonMapping;
+        settings.integratorKind = Pale::IntegratorKind::hybrid;
         settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
         settings.photonsPerLaunch = 65536u;
         settings.maxBounces = 0;
         settings.maxAdjointBounces = 0;
         settings.numForwardPasses = 0;
-        settings.numShadowRays = 1u;
+        settings.numShadowRays = Pale::kDefaultHybridDirectSamplesPerLight;
         settings.numAdjointShadowRays = 0;
         settings.adjointSamplesPerPixel = 0;
         settings.numGatherPasses = 1u;
@@ -3229,7 +3229,7 @@ int main(int argc, char** argv) {
 #else
         bool viewportDenoise = false;
 #endif
-        int denoiseStartSample = std::clamp(preset["denoise_start_sample"].as<int>(4), 1, 512);
+        int denoiseStartSample = std::clamp(preset["denoise_start_sample"].as<int>(1), 1, 512);
         bool compareFilterInput = false, pathGuidesReady = false;
         uint64_t pathGeneration = 0, displayedPathGeneration = 0;
         std::string denoiseError;

@@ -8,9 +8,11 @@ show_grid: false
 integrator: path_tracing
 surfel_bsdf: ggx
 path_bounces: 4
-path_samples: 32
-path_light_samples: 1
-path_roulette_start: 4
+path_samples: 8
+denoise_start_sample: 1
+path_light_samples: 2
+path_roulette_start: 2
+primal_shadow_rays: 4
 max_splat_events_per_ray: 12
 max_local_surfel_hits: 6
 local_layer_depth_epsilon: 0.002
