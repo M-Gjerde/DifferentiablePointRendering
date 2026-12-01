@@ -1,0 +1,60 @@
+{
+  "width": 360,
+  "samples": 256,
+  "scenes": {
+    "FoxReflection": {
+      "interior_pixels": 55031,
+      "direct_max_difference": 0.0,
+      "mean_change_in_rgb": [
+        0.006726573221385479,
+        0.004582129418849945,
+        0.0018036358524113894
+      ],
+      "fraction_red_change_above_0_012": 0.15320455743126601
+    },
+    "ColorBleeding": {
+      "interior_pixels": 31021,
+      "direct_max_difference": 0.0,
+      "mean_change_in_rgb": [
+        0.02528621256351471,
+        -0.006526545155793428,
+        -0.007438129745423794
+      ],
+      "fraction_red_change_above_0_012": 0.7693820315270301
+    },
+    "CornellBox": {
+      "Small cube": {
+        "pixels": 9878,
+        "mean_added_rgb": [
+          0.024409707635641098,
+          0.019557368010282516,
+          0.012930873781442642
+        ]
+      },
+      "Large cube": {
+        "pixels": 12261,
+        "mean_added_rgb": [
+          0.03959670290350914,
+          0.053063735365867615,
+          0.030714770779013634
+        ]
+      },
+      "Floor": {
+        "pixels": 9295,
+        "mean_added_rgb": [
+          0.024822352454066277,
+          0.030585872009396553,
+          0.015008188784122467
+        ]
+      },
+      "Back wall": {
+        "pixels": 22397,
+        "mean_added_rgb": [
+          0.09377248585224152,
+          0.0782780796289444,
+          0.055720724165439606
+        ]
+      }
+    }
+  }
+}

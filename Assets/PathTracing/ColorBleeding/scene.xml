@@ -1,0 +1,11 @@
+<scene version="3.0.0">
+  <sensor type="perspective" id="Diffuse color bleeding">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="fx" value="761.594369"/><float name="fy" value="761.594369"/>
+    <float name="cx" value="300.0"/><float name="cy" value="200.0"/>
+    <float name="near_clip" value=".005"/><float name="far_clip" value="100"/>
+    <transform name="to_world"><lookat origin="1.32,-3.15,1.66" target="-0.32,0.08,0.54" up="0,0,1"/></transform>
+    <film type="hdrfilm"><integer name="width" value="600"/><integer name="height" value="400"/>
+      <rfilter type="box"/></film>
+  </sensor>
+</scene>

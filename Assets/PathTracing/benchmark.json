@@ -1,0 +1,228 @@
+{
+  "width": 192,
+  "budget_seconds": 1.5,
+  "repeats": 3,
+  "reference_spp": 8192,
+  "reference_bounces": 12,
+  "scenes": {
+    "FoxReflection": {
+      "height": 126,
+      "trials": {
+        "2": [
+          {
+            "spp": 1200,
+            "last_completed_seconds": 1.4738123169954633,
+            "rmse": 0.017205918876211954
+          },
+          {
+            "spp": 1248,
+            "last_completed_seconds": 1.495897981003509,
+            "rmse": 0.018446796880382355
+          },
+          {
+            "spp": 1248,
+            "last_completed_seconds": 1.4937665100005688,
+            "rmse": 0.01759025706112548
+          }
+        ],
+        "4": [
+          {
+            "spp": 884,
+            "last_completed_seconds": 1.4979365140025038,
+            "rmse": 0.0150754574402624
+          },
+          {
+            "spp": 850,
+            "last_completed_seconds": 1.48759687099664,
+            "rmse": 0.01637610882910754
+          },
+          {
+            "spp": 867,
+            "last_completed_seconds": 1.4962863229884533,
+            "rmse": 0.015306063924388776
+          }
+        ],
+        "8": [
+          {
+            "spp": 795,
+            "last_completed_seconds": 1.488597239003866,
+            "rmse": 0.016304430000003138
+          },
+          {
+            "spp": 795,
+            "last_completed_seconds": 1.4956436460051918,
+            "rmse": 0.016593971966976574
+          },
+          {
+            "spp": 795,
+            "last_completed_seconds": 1.476312497004983,
+            "rmse": 0.015574378618901572
+          }
+        ],
+        "12": [
+          {
+            "spp": 720,
+            "last_completed_seconds": 1.4983687500061933,
+            "rmse": 0.017112272298676654
+          },
+          {
+            "spp": 720,
+            "last_completed_seconds": 1.4803821889945539,
+            "rmse": 0.017327711518585937
+          },
+          {
+            "spp": 720,
+            "last_completed_seconds": 1.4828267130069435,
+            "rmse": 0.017581515245443467
+          }
+        ]
+      }
+    },
+    "ColorBleeding": {
+      "height": 128,
+      "trials": {
+        "2": [
+          {
+            "spp": 2624,
+            "last_completed_seconds": 1.488349767998443,
+            "rmse": 0.004986068196804951
+          },
+          {
+            "spp": 2624,
+            "last_completed_seconds": 1.4877140750031685,
+            "rmse": 0.004982191617121461
+          },
+          {
+            "spp": 2656,
+            "last_completed_seconds": 1.4945726720034145,
+            "rmse": 0.00498906549837118
+          }
+        ],
+        "4": [
+          {
+            "spp": 2176,
+            "last_completed_seconds": 1.482457948004594,
+            "rmse": 0.0010798722265828072
+          },
+          {
+            "spp": 2176,
+            "last_completed_seconds": 1.4841331049974542,
+            "rmse": 0.0010616000113204604
+          },
+          {
+            "spp": 2176,
+            "last_completed_seconds": 1.4963553470006445,
+            "rmse": 0.0010790223371425658
+          }
+        ],
+        "8": [
+          {
+            "spp": 1856,
+            "last_completed_seconds": 1.490012670008582,
+            "rmse": 0.001121735210334973
+          },
+          {
+            "spp": 1856,
+            "last_completed_seconds": 1.477570340008242,
+            "rmse": 0.0011018422150818725
+          },
+          {
+            "spp": 1888,
+            "last_completed_seconds": 1.4987898250110447,
+            "rmse": 0.0011043346052062649
+          }
+        ],
+        "12": [
+          {
+            "spp": 2010,
+            "last_completed_seconds": 1.499406838993309,
+            "rmse": 0.0010856655168264141
+          },
+          {
+            "spp": 2010,
+            "last_completed_seconds": 1.4950159980071476,
+            "rmse": 0.001066339549034631
+          },
+          {
+            "spp": 1980,
+            "last_completed_seconds": 1.4832628000003751,
+            "rmse": 0.0010820650829703826
+          }
+        ]
+      }
+    },
+    "CornellBox": {
+      "height": 192,
+      "trials": {
+        "2": [
+          {
+            "spp": 735,
+            "last_completed_seconds": 1.481600195998908,
+            "rmse": 0.03191956180400234
+          },
+          {
+            "spp": 750,
+            "last_completed_seconds": 1.4993239960022038,
+            "rmse": 0.03206599004337454
+          },
+          {
+            "spp": 750,
+            "last_completed_seconds": 1.4854239970009075,
+            "rmse": 0.03150294589393455
+          }
+        ],
+        "4": [
+          {
+            "spp": 517,
+            "last_completed_seconds": 1.473220155996387,
+            "rmse": 0.019215792556652067
+          },
+          {
+            "spp": 528,
+            "last_completed_seconds": 1.4941000629914925,
+            "rmse": 0.017842500066945915
+          },
+          {
+            "spp": 517,
+            "last_completed_seconds": 1.489922183987801,
+            "rmse": 0.01781657322643612
+          }
+        ],
+        "8": [
+          {
+            "spp": 392,
+            "last_completed_seconds": 1.4972862530121347,
+            "rmse": 0.01930626256875095
+          },
+          {
+            "spp": 384,
+            "last_completed_seconds": 1.483957652002573,
+            "rmse": 0.019234771612307477
+          },
+          {
+            "spp": 384,
+            "last_completed_seconds": 1.4940052530000685,
+            "rmse": 0.018918690140678672
+          }
+        ],
+        "12": [
+          {
+            "spp": 294,
+            "last_completed_seconds": 1.4941763449896825,
+            "rmse": 0.021868631332657838
+          },
+          {
+            "spp": 294,
+            "last_completed_seconds": 1.4766744369990192,
+            "rmse": 0.02106774128431318
+          },
+          {
+            "spp": 301,
+            "last_completed_seconds": 1.480028341000434,
+            "rmse": 0.023004696247372905
+          }
+        ]
+      }
+    }
+  }
+}
