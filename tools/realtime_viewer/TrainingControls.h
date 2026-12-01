@@ -356,7 +356,7 @@ namespace viewer {
         bool includeCheckpointMesh=false;
         DensificationControls densification;
         bool rollingMetrics=false,logMetrics=true;
-        int metricWindow=10'000;
+        int metricWindow=5'000;
         int requestedMonitorTab=-1;
         TrainingMetrics metrics,geometryMetrics,statusLossMetrics;
         std::filesystem::path objectiveRun;

@@ -19,6 +19,7 @@ module;
 #include <glm/gtx/norm.hpp>
 #include "tinyply.h"
 #include "Renderer/OptimizationConstraints.h"
+#include "Renderer/EmitterSpectrum.h"
 
 export module Pale.Assets:PLYPointLoader;
 
@@ -109,8 +110,14 @@ export namespace Pale {
 
             const auto vertexProps = ply_detail::collectVertexPropertyNames(plyFile);
             const bool looksQuaternionSurfel = ply_detail::hasAll(vertexProps, {
-                "x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv", "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "shape", "power"
+                "x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv", "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "shape"
             });
+            const bool hasEmission = ply_detail::hasAll(vertexProps, {"emission_r", "emission_g", "emission_b"});
+            if (!hasEmission && (vertexProps.contains("emission_r") || vertexProps.contains("emission_g") ||
+                                 vertexProps.contains("emission_b") || !vertexProps.contains("power"))) {
+                Log::PA_ERROR("Expected emission_r/g/b or legacy power in surfel PLY");
+                return {};
+            }
             const bool hasDensificationOrigin =
                 vertexProps.contains("densification_origin");
             const bool hasPrimitiveAge = vertexProps.contains("primitive_age");
@@ -144,7 +151,9 @@ export namespace Pale {
             std::shared_ptr<tinyply::PlyData> opacityData = plyFile.request_properties_from_element("vertex", {"opacity"});
             std::shared_ptr<tinyply::PlyData> betaData = plyFile.request_properties_from_element("vertex", {"beta"});
             std::shared_ptr<tinyply::PlyData> shapeData = plyFile.request_properties_from_element("vertex", {"shape"});
-            std::shared_ptr<tinyply::PlyData> powerData = plyFile.request_properties_from_element("vertex", {"power"});
+            std::shared_ptr<tinyply::PlyData> powerData = vertexProps.contains("power")
+                ? plyFile.request_properties_from_element("vertex", {"power"}) : nullptr;
+            const auto emissionData = hasEmission ? plyFile.request_properties_from_element("vertex", {"emission_r", "emission_g", "emission_b"}) : nullptr;
             const auto roughnessData = vertexProps.contains("roughness")
                 ? plyFile.request_properties_from_element("vertex", {"roughness"}) : nullptr;
             const auto metalnessData = vertexProps.contains("metalness")
@@ -217,7 +226,11 @@ export namespace Pale {
             ok &= ply_detail::copyScalarsToFloatVector(*opacityData, opacityFloats, 1);
             ok &= ply_detail::copyScalarsToFloatVector(*betaData, betaFloats, 1);
             ok &= ply_detail::copyScalarsToFloatVector(*shapeData, shapeFloats, 1);
-            ok &= ply_detail::copyScalarsToFloatVector(*powerData, powerFloats, 1);
+            powerFloats.assign(vertexCount, 0.0f);
+            if (powerData) ok &= ply_detail::copyScalarsToFloatVector(*powerData, powerFloats, 1);
+            std::vector<float> amplitudes;
+            if (emissionData) ok &= sameCount("emission", emissionData) &&
+                ply_detail::copyScalarsToFloatVector(*emissionData, amplitudes, 3);
             if (hasDensificationOrigin) {
                 ok &= ply_detail::copyScalarsToFloatVector(
                     *densificationOriginData, densificationOriginFloats, 1);
@@ -258,6 +271,7 @@ export namespace Pale {
             geometry.betas.resize(vertexCount);
             geometry.shapes.resize(vertexCount);
             geometry.powers.resize(vertexCount);
+            geometry.emission.resize(vertexCount);
             geometry.densificationOrigins.resize(vertexCount, 0u);
             if (hasPrimitiveAge) {
                 geometry.primitiveAges.resize(vertexCount, 0u);
@@ -283,7 +297,16 @@ export namespace Pale {
                 geometry.opacities[i] = opacityFloats[i];
                 geometry.betas[i] = betaFloats[i];
                 geometry.shapes[i] = shapeFloats[i];
-                geometry.powers[i] = powerFloats[i];
+                const glm::vec3 emission = hasEmission ? glm::vec3(amplitudes[i3], amplitudes[i3+1], amplitudes[i3+2])
+                    : geometry.albedos[i] * spectrum::legacyRadiance(powerFloats[i], scaleFloats[i2], scaleFloats[i2+1], betaFloats[i]);
+                for (int k = 0; k < 3; ++k) {
+                    if (!std::isfinite(emission[k]) || emission[k] < 0.0f) {
+                        Log::PA_ERROR("Invalid emission amplitude at PLY vertex {}", i);
+                        return {};
+                    }
+                }
+                geometry.emission[i] = emission;
+                geometry.powers[i] = (powerFloats[i] > 0 || glm::any(glm::greaterThan(emission, glm::vec3(0)))) ? 1.f : 0.f;
                 if (hasDensificationOrigin &&
                     std::isfinite(densificationOriginFloats[i])) {
                     geometry.densificationOrigins[i] = static_cast<std::uint8_t>(

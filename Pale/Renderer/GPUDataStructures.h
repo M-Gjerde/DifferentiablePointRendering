@@ -6,6 +6,7 @@
 
 #include "entt/entity/entity.hpp"
 #include "Renderer/OptimizationConstraints.h"
+#include "Renderer/EmitterSpectrum.h"
 #include "Renderer/GPUDataTypes.h"
 #include "Renderer/LocalLayerMembership.h"
 
@@ -51,7 +52,8 @@ namespace Pale {
         float opacity{0.0f};
         float beta{0.0f};
         float shape{0.0f};
-        float flux{0.0f};
+        float flux{0.0f}; // positive tags an emitter, including one with zero amplitudes
+        float3 emission{0.0f}; // integrated spectral radiance in the three fixed RBFs
 
         uint64_t pointId{0};
 
@@ -535,31 +537,13 @@ namespace Pale {
         float3 positionW;
         float3 normalW; // unit
         float3 direction;
-        float3 flux;
-        uint32_t lightIndex;
-        float pdfSelectLight; // 1 / lightCount
-        float pdfDir;
-        float pdfLocalCoordsSample;
-        float pdfArea; // 1 / (triangleCount * triArea)
-        float totalAreaWorld;
+        float3 radianceOverPdf; // L_e(y) / p_A(y), evaluated after cancelling the beta profile
+        float opacityOverPdf;   // alpha(y) / p_A(y), for amplitude derivatives
+        float pdfArea;
+        float pdfSelectLight;
         bool valid;
-
-        PointCloudSurfaceRecord surface;
-        float lightJacobian;
-    };
-
-    struct PointLightSample {
-        float3 positionW;
-        float3 normalW; // unit
-        float3 direction;
-        float3 flux;
         uint32_t lightIndex;
-        float pdfSelectLight; // 1 / lightCount
-        float pdfDir;
-        bool valid;
-
         PointCloudSurfaceRecord surface;
-        float lightJacobian;
     };
 
     CHECK_16(AreaLightSample);
@@ -695,10 +679,12 @@ namespace Pale {
         uint32_t surfelSlabCount = 0u;
 
         float3 xPathThroughput{0.0f};
-        float3 pointLightPositionW{0.0f};
-        float3 pointLightRadiantIntensity{0.0f};
+        float3 emitterPositionW{0.0f};
+        float3 emitterRadianceOverPdf{0.0f};
 
-        uint32_t pointLightPrimitiveIndex = kInvalidIndex;
+        float3 emitterNormalW{0.0f};
+        float emitterOpacityOverPdf = 0.0f;
+        uint32_t emitterPrimitiveIndex = kInvalidIndex;
         uint32_t surfaceLightGeometryMask = 0u;
     };
 
@@ -898,6 +884,7 @@ namespace Pale {
         // Mix with uniform sampling to keep both derivative branches supported.
         float adjointOpacityUniformMix = 0.2f;
         uint32_t russianRouletteStart = 12; // Which bounce to start RR
+        spectrum::Response emitterResponse = spectrum::relativeResponse();
         uint32_t numShadowRays = 8;
         uint32_t numGatherPasses = 1;
         CameraGatherKernelKind cameraGatherKernelKind = CameraGatherKernelKind::CameraGatherKernel2;

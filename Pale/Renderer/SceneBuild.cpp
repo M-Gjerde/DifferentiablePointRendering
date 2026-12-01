@@ -439,6 +439,7 @@ namespace Pale {
                 gpuPoint.beta = pointGeometry.betas[i];
                 gpuPoint.shape = glm::clamp(pointGeometry.shapes[i], -5.0f, 5.0f);
                 gpuPoint.flux = pointGeometry.powers[i];
+                gpuPoint.emission = pointGeometry.emission.at(i);
 
                 //Log::PA_INFO("Point [{}]: {}, {}, {}", i, gpuPoint.position.x(), gpuPoint.position.y(), gpuPoint.position.z());
                 collectedPoints.push_back(gpuPoint);
@@ -568,45 +569,16 @@ namespace Pale {
             out.lights.push_back(light);
         }
 
-        // Loop over points and find emissive gaussians
-        std::vector<Point> collectedPoints;
-        std::vector<UUID> uniquePointCloudIds; {
-            // de-dup assets
-            std::unordered_set<UUID> seen;
-            for (auto [e, pc]: scene->getAllEntitiesWith<PointCloudComponent>().each()) {
-                if (seen.insert(pc.pointCloudID).second)
-                    uniquePointCloudIds.push_back(pc.pointCloudID);
-            }
-        }
-
-        for (const UUID &pointCloudID: uniquePointCloudIds) {
-            const auto pointCloudAsset = assetAccess.getPointCloud(pointCloudID);
-            // assuming one geometry block per asset for now
-            const PointGeometry &pointGeometry = pointCloudAsset->points.front();
-
-            const uint32_t firstPointIndex = static_cast<uint32_t>(collectedPoints.size());
-            collectedPoints.reserve(firstPointIndex + static_cast<uint32_t>(pointGeometry.positions.size()));
-
-            for (size_t i = 0; i < pointGeometry.positions.size(); ++i) {
-                if (pointGeometry.powers[i] > 0.0f) {
-                    GPULightRecord light{};
-                    light.lightType = LightType::Surfel; // mesh area
-                    light.primitiveIndex = firstPointIndex  + i;
-                    light.flux = pointGeometry.powers[i];
-                    light.color = pointGeometry.albedos[i];
-
-                    glm::vec3 tangentU;
-                    glm::vec3 tangentV;
-                    surfelFrameFromQuaternion(pointGeometry.quat[i], tangentU, tangentV);
-
-                    glm::vec3 tangentUWorld = pointGeometry.scales[i].x * tangentU;
-                    glm::vec3 tangentVWorld = pointGeometry.scales[i].y * tangentV;
-
-                    float totalAreaWorld =
-                        M_PIf * glm::length(glm::cross(tangentUWorld, tangentVWorld));
-                    light.totalAreaWorld = totalAreaWorld;
-                    out.lights.push_back(light);
-                }
+        for (const auto& instance : out.instances) {
+            if (instance.geometryType != GeometryType::PointCloud) continue;
+            const auto range = out.pointCloudRanges.at(instance.geometryIndex);
+            for (uint32_t i = range.firstPoint; i < range.firstPoint + range.pointCount; ++i) {
+                if (!out.points[i].isEmissive()) continue;
+                GPULightRecord light{};
+                light.lightType = LightType::Surfel;
+                light.primitiveIndex = i;
+                light.transformIndex = instance.transformIndex;
+                out.lights.push_back(light);
             }
         }
     }

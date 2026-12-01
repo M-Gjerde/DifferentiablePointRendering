@@ -18,6 +18,7 @@ class RendererSettingsConfig(BaseRendererSettingsConfig):
 
 @dataclass
 class OptimizationConfig(BaseOptimizationConfig):
+    iterations: int = 30_000
     learning_rate_position: float = 0.0005
     learning_rate_scale: float = 0.0035
     position_lr_scale_init: float = 6.0

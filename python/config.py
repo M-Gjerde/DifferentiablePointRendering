@@ -20,7 +20,7 @@ class RendererSettingsConfig:
     primal_shadow_rays: int = 1  # Li
     adjoint_shadow_rays: int = 1  # Li
     gather_passes: int = 1
-    adjoint_passes: int = 4
+    adjoint_passes: int = 8
     adjoint_opacity_sampling: bool = True  # False restores fixed qNull/qReflect sampling.
     # qReflect = (1 - mix) * slab_opacity + mix/2; 0.2 keeps both branches >= 0.1.
     # 0 reproduces the pure-opacity experiment but loses derivative support at 0/1.
@@ -63,8 +63,7 @@ class OptimizationConfig:
     pointcloud_ply: str = "initial.ply"
     dataset_path: Path = Path("./Output/target")
     target_color_space: str = "linear"
-    # Compare linear HDR radiance in asinh space to reduce gradient spikes from bright highlights.
-    rgb_objective: str = "asinh"
+    rgb_objective: str = "linear" # "linear" or "asinh" objective function
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
     # across the training images. The run records it as "resolved_asinh_scale" in rgb_objective.json.
     rgb_asinh_scale: float | None = None
@@ -73,7 +72,7 @@ class OptimizationConfig:
 
     # Execution
     device: str = "cpu"
-    iterations: int = 30000
+    iterations: int = 30_000
     optimizer_type: str = "adam"
     use_device_training_step: bool = True
     skip_zero_gradient_surfels: bool = False # Sparse-adam like implementation
@@ -85,14 +84,14 @@ class OptimizationConfig:
     learning_rate: float = 1.0
     learning_rate_position: float = 0.00016
     use_position_lr_scene_scale: bool = True  # Multiply position LR by 1.1 * training-camera radius.
-    learning_rate_rotation: float = 0.002
-    learning_rate_scale: float = 0.005
+    learning_rate_rotation: float = 0.005
+    learning_rate_scale: float = 0.004
     learning_rate_albedo: float = 0.001
     learning_rate_opacity: float = 0.003
     learning_rate_beta: float = 0.0005
     # Positive material rates require surfel_bsdf="ggx".
-    learning_rate_roughness: float = 0.00
-    learning_rate_metalness: float = 0.00
+    learning_rate_roughness: float = 0.001
+    learning_rate_metalness: float = 0.001
 
     # Optimizer: learning-rate schedules
     # All parameter groups receive the optional exponential global scale;
@@ -108,13 +107,13 @@ class OptimizationConfig:
     # Decay duration independent of training length; hold final scales afterward.
     lr_decay_max_steps: int = 30_000
 
-    depth_distort_weight: float = 0.008 # weight of 500 NDC is roughly 0.01 for world squared and 0.0004 for world absolute
-    depth_distort_world_space: bool = True  # False: 2DGS squared NDC differences; True: absolute camera-forward differences in scene units.
-    depth_distort_squared: bool = True  # World-space only: True uses squared depth di21fferences, False absolute; NDC always uses squared differences.
-    depth_distort_start_iteration: int = 0
-    normal_consistency_weight: float = 0.002
-    normal_consistency_start_iteration: int = 0
-    normal_from_depth_use_mean_depth: bool = True
+    depth_distort_weight: float = 0.0005
+    depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
+    depth_distort_squared: bool = False  # Use absolute world-space depth differences. NDC is always squared.
+    depth_distort_start_iteration: int = 2_000
+    normal_consistency_weight: float = 0.001
+    normal_consistency_start_iteration: int = 3_000
+    normal_from_depth_use_mean_depth: bool = False
     median_depth_retain_last_hit: bool = False  # Training median depth and depth-derived normals: retain sub-threshold last hits.
     # Differentiates opacity and footprint geometry; zero disables this term.
     alpha_loss_weight: float = 0.0
@@ -125,7 +124,7 @@ class OptimizationConfig:
     intra_slab_depth_weight: float = 0.0e-5
 
     # Rendering model
-    surfel_bsdf: str = "lambertian" # ggx or lambertian
+    surfel_bsdf: str = "ggx" # ggx or lambertian
     minimum_roughness: float = 0.12  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
     renderer_seed: int = 137
@@ -141,13 +140,13 @@ class OptimizationConfig:
 
     # Pruning and topology maintenance
     min_surfel_area: float = math.pi * 1.0e-4
-    min_surfel_opacity: float = 0.05  # Strict opacity < threshold; 0 disables opacity pruning.
+    min_surfel_opacity: float = 0.2  # Strict opacity < threshold; 0 disables opacity pruning.
     topology_freeze_last_iterations: int = 0  # 0 disables the final densification/pruning freeze.
     # Pruning and topology maintenance
     prune_interval: int = 100
     prune_after: int = 0
     # Mean support per camera pass over the pruning interval; 0 disables transport pruning.
-    inactive_transport_min_score: float = 4.0
+    inactive_transport_min_score: float = 10.0
 
     # Densification: schedule
     densification_seed: int | None = 42  # Torch seed for placing split and clone children.
@@ -515,7 +514,7 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         const=Path("__output__"),
         help=(
             "Resume the latest saved point cloud from a run directory (defaults to -o). "
-            "Restores saved settings and continues to --iterations total (default 30000). "
+            f"Restores saved settings and continues to --iterations total (default {config_type.iterations}). "
             "Use --ply and --resume-iteration-offset together to select a specific checkpoint. "
             "Optimizer moments restart; output defaults to a new sibling directory."
         ),
@@ -531,7 +530,10 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
     inputs.add_argument("--device", type=str)
 
     optimizer = parser.add_argument_group("optimizer and learning-rate schedule")
-    optimizer.add_argument("--iterations", type=int, help="Total target iteration, including checkpoint iterations (default: 30000).")
+    optimizer.add_argument(
+        "--iterations", type=int,
+        help=f"Total target iteration, including checkpoint iterations (default: {config_type.iterations}).",
+    )
     optimizer.add_argument(
         "--optimizer",
         dest="optimizer_type",
