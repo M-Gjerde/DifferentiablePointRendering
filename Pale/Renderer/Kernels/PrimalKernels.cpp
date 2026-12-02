@@ -2,7 +2,7 @@
 // Created by magnus on 9/12/25.
 //
 #include "PrimalKernels.h"
-#include "IntersectionKernels.h"
+#include "CameraDirectLighting.h"
 #include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
 #include "SharedHeightForward.h"
@@ -237,6 +237,8 @@ namespace Pale {
             uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
             uint32_t pointHitBatchLookaheadCapacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
             float localLayerNormalCosineThreshold = rendererDebugLocalLayerNormalCosineThreshold(settings);
+            // Even a faint positive transmission can reveal a bright HDR source.
+            float radianceCutoff = usesForwardPaths(settings.integratorKind) ? 0.f : kCameraTransmittanceCutoff;
         };
 
         struct CameraRadianceAccumulation {
@@ -455,6 +457,7 @@ namespace Pale {
             const CameraGatherInputs &inputs,
             const PointCloudLocalLayer &localLayer,
             const Ray &layerRay,
+            const Transform* chartTransform,
             CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -468,7 +471,7 @@ namespace Pale {
                 if (layerWeight <= 0.0f) continue;
                 const LocalSurfelLayerHit &localHit = localLayer.hits[localHitIndex];
                 const Point &surfel = scene.points[localHit.primitiveIndex];
-                float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
+                float3 normalW = normalize(surfelChartNormal(surfel, chartTransform));
                 if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
                 const float compositeWeight = rendering.transmittance * layerWeight;
                 if constexpr (ProfileCounters) {
@@ -511,6 +514,7 @@ namespace Pale {
             const PointCloudLocalLayer &localLayer,
             const Ray &layerRay,
             const float3 &sharedSlabPositionW,
+            const Transform* chartTransform,
             CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -527,7 +531,7 @@ namespace Pale {
             float3 anchorNormalW = localLayer.referenceNormalW;
             if (dot(anchorNormalW, anchorNormalW) <= 1.0e-16f) {
                 const Point &anchorSurfel = scene.points[anchorHit.primitiveIndex];
-                anchorNormalW = normalize(cross(anchorSurfel.tanU, anchorSurfel.tanV));
+                anchorNormalW = normalize(surfelChartNormal(anchorSurfel, chartTransform));
                 if (dot(anchorNormalW, -layerRay.direction) < 0.0f) anchorNormalW = -anchorNormalW;
             }
             const float sharedDirectLightEpsilon = localLayer.directLightEpsilon[0];
@@ -555,7 +559,7 @@ namespace Pale {
                         const Point &surfel = scene.points[localLayer.hits[localHitIndex].primitiveIndex];
                         if (settings.integratorKind == IntegratorKind::hybrid &&
                             traceHybridPrimaryLighting(settings, surfel, settings.surfelBrdfKind)) continue;
-                        float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
+                        float3 normalW = normalize(surfelChartNormal(surfel, chartTransform));
                         if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
                         const float surfaceCosine = sycl::fmax(0.0f, dot(normalW, lightDirection));
                         surfaceCosines[localHitIndex] = surfaceCosine;
@@ -569,18 +573,10 @@ namespace Pale {
                         continue;
                     }
                     const float shadowTransmission =
-                            traceShadowTransmissionToPoint(
-                                scene,
-                                settings,
-                                sharedSlabPositionW,
-                                anchorNormalW,
-                                lightPositionW,
-                                sharedDirectLightEpsilon,
-                                primalActivityStats.shadowOccluderHitCount,
-                                primalActivityStats.numPoints,
-                                primalActivityStats.shadowOccluderScore,
-                                shadowReceiverWeight / samples.count, sample.surface.primitiveIndex,
-                                scene.lights[lightIndex].transformIndex);
+                            cameraLightPropagation(scene, settings, sharedSlabPositionW, anchorNormalW,
+                                lightIndex, sample, sharedDirectLightEpsilon, primalActivityStats.shadowOccluderHitCount,
+                                primalActivityStats.numPoints, primalActivityStats.shadowOccluderScore,
+                                shadowReceiverWeight / samples.count);
                     if (shadowTransmission <= 0.0f) {
                         continue;
                     }
@@ -601,7 +597,7 @@ namespace Pale {
                         }
                         float3 brdf = surfel.alpha_r * surfel.albedo * M_1_PIf;
                         if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx) {
-                            float3 normalW = normalize(cross(surfel.tanU, surfel.tanV));
+                            float3 normalW = normalize(surfelChartNormal(surfel, chartTransform));
                             if (dot(normalW, -layerRay.direction) < 0.0f) normalW = -normalW;
                             brdf = evaluateSurfelBrdf(
                                 settings.stableGgx, settings.surfelBrdfKind, surfel, normalW, lightDirection, -layerRay.direction);
@@ -637,11 +633,15 @@ namespace Pale {
             PointCloudLocalLayerConsensus slabConsensus{};
             const bool computeSlabDepthDiagnostics =
                     inputs.settings.computeSurfaceDiagnostics && localLayer.hitCount > 1u;
-            if (SharedLighting || computeSlabDepthDiagnostics) {
-                slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
-            }
+            const Transform* chartTransform = usesForwardPaths(inputs.settings.integratorKind) ?
+                &inputs.scene.transforms[inputs.scene.instances[instanceIndex].transformIndex] : nullptr;
             if (computeSlabDepthDiagnostics) {
+                slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
                 accumulateSlabDepthDiagnostics(inputs, localLayer, slabConsensus, pixel);
+            }
+            if constexpr (SharedLighting && !WriteGuides) {
+                if (chartTransform || !computeSlabDepthDiagnostics)
+                    slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene, chartTransform);
             }
 
             if constexpr (WriteGuides) {
@@ -663,16 +663,17 @@ namespace Pale {
                     pixel.guides.normal += float4{normal, 0.f} * weight;
                 }
             } else {
-                accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, pixel);
+                accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, chartTransform, pixel);
             }
             if constexpr (SharedLighting && !WriteGuides) {
                 const float3 sharedSlabPositionW =
                         slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].hitPositionW;
                 accumulateSharedSlabDirectLighting<ProfileCounters>(
-                    inputs, localLayer, layerRay, sharedSlabPositionW, pixel);
+                    inputs, localLayer, layerRay, sharedSlabPositionW, chartTransform, pixel);
             }
 
-            if (SharedLighting || (WriteGuides && inputs.settings.rendererDebugShareLocalLayerDirectLighting) ||
+            if (SharedLighting || usesForwardPaths(inputs.settings.integratorKind) ||
+                (WriteGuides && inputs.settings.rendererDebugShareLocalLayerDirectLighting) ||
                 localLayer.opacity > kAlphaEpsilon) {
                 rendering.weight += rendering.transmittance * localLayer.opacity;
             }
@@ -730,7 +731,8 @@ namespace Pale {
                         inputs.localLayerDepthEpsilon,
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
-                        settings.rendererDebugLocalLayerDepthMode);
+                        settings.rendererDebugLocalLayerDepthMode, usesForwardPaths(settings.integratorKind) ?
+                            &scene.transforms[scene.instances[pointInstanceIndex].transformIndex] : nullptr);
 
                     renderPointLocalLayer<SharedLighting, ProfileCounters, WriteGuides>(
                         inputs, localLayer, renderingRay, pointInstanceIndex, pixel);
@@ -743,7 +745,7 @@ namespace Pale {
                     if (hitCursor == oldHitCursor) {
                         ++hitCursor;
                     }
-                    if (rendering.transmittance <= kCameraTransmittanceCutoff) {
+                    if (rendering.transmittance <= inputs.radianceCutoff) {
                         if constexpr (ProfileCounters) {
                             profile.stoppedByOpacity = true;
                         }
@@ -774,12 +776,12 @@ namespace Pale {
                 }
 
                 advanceRayPast(renderingRay, furthestConsumedT, RayEpsilon);
-                if (rendering.transmittance <= kCameraTransmittanceCutoff) {
+                if (rendering.transmittance <= inputs.radianceCutoff) {
                     break;
                 }
                 if (consumedAllFetchedHits && hitCount < pointHitBatchLookaheadCapacity) {
                     if constexpr (ProfileCounters) {
-                        profile.stoppedByNoHit = rendering.transmittance > kCameraTransmittanceCutoff;
+                        profile.stoppedByNoHit = rendering.transmittance > inputs.radianceCutoff;
                     }
                     break;
                 }
@@ -862,7 +864,7 @@ namespace Pale {
                         inputs.localLayerDepthEpsilon,
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
-                        settings.rendererDebugLocalLayerDepthMode);
+                        settings.rendererDebugLocalLayerDepthMode, usesForwardPaths(settings.integratorKind));
                     if constexpr (ProfileCounters) {
                         profile.pointHitCandidates += localLayer.hitCount;
                     }
@@ -884,7 +886,7 @@ namespace Pale {
                     // Match batched traversal: later slabs cannot contribute
                     // after opacity termination, including through their shadow
                     // connections. Do not mark them as live for pruning.
-                    if (rendering.transmittance <= kCameraTransmittanceCutoff) {
+                    if (rendering.transmittance <= inputs.radianceCutoff) {
                         if constexpr (ProfileCounters) {
                             profile.stoppedByOpacity = true;
                         }
@@ -978,11 +980,11 @@ namespace Pale {
         }
 
         inline void flushCameraGatherProfile(
-            RenderProfilingCounters *counters, const CameraGatherPixel &pixel) {
+            RenderProfilingCounters *counters, const CameraGatherPixel &pixel, float radianceCutoff) {
             const auto &profile = pixel.profile;
             const bool reachedSplatLimit =
                     !profile.stoppedByNoHit && !profile.stoppedByOpacity &&
-                    pixel.rendering.transmittance > kCameraTransmittanceCutoff;
+                    pixel.rendering.transmittance > radianceCutoff;
             addRenderProfileCounter(&counters->forwardGatherPixels, 1u);
             addRenderProfileCounter(&counters->forwardGatherPointHitQueries, profile.pointHitQueries);
             addRenderProfileCounter(&counters->forwardGatherPointHitCandidates, profile.pointHitCandidates);
@@ -1034,7 +1036,7 @@ namespace Pale {
             storeCameraGatherOutputs(inputs, pixelIndex, pixel);
 
             if constexpr (ProfileCounters) {
-                flushCameraGatherProfile(scene.profileCounters, pixel);
+                flushCameraGatherProfile(scene.profileCounters, pixel, inputs.radianceCutoff);
             }
         }
     } // namespace

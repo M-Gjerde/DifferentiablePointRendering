@@ -549,6 +549,7 @@ namespace Pale {
         float pdfSelectLight;
         bool valid;
         uint32_t lightIndex;
+        uint32_t meshTriangleIndex = UINT32_MAX;
         PointCloudSurfaceRecord surface;
     };
 
@@ -891,6 +892,7 @@ namespace Pale {
         uint32_t pathBounces = 4;
         uint32_t pathSamples = 8;
         uint32_t pathLightSamples = 2;
+        uint32_t adjointShadowFootprintSamples = 1;
         uint32_t pathRouletteStart = 2;
         uint32_t pathSampleOffset = 0;
         uint32_t numForwardPasses = 6;
@@ -914,6 +916,7 @@ namespace Pale {
         bool stableGgx = false;
         uint32_t numAdjointShadowRays = 8;
         bool renderDebugGradientImages = false;
+        uint32_t lastSurfelIndexForDebugImages = 0; // inclusive end; a smaller end selects one surfel
         uint32_t surfelIndexForDebugImages = 1; // or kDebugGradientAllSurfels
         float depthDistortionWeight = 0.0f;
         // Absolute pairwise camera-forward depth differences in scene units.

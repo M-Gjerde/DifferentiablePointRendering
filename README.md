@@ -222,6 +222,21 @@ Area emitters have three spectral amplitudes and an oriented elliptical footprin
 `--lr-emission` to fit lamp strengths from linear RGB images. The [area-light guide](docs/beta_surfel_emitters.md)
 covers the PLY fields, camera calibration matrix, and sampling settings.
 
+### Differentiate reflected and indirect light
+
+Use `--integrator hybrid --path-bounces 4 --path-samples 2 --adjoint-spp 2`
+to train with the camera's direct-light gather and path-traced indirect illumination.
+The backward pass replays incident radiance with detached sampling densities and
+differentiates the interior of the four-bounce transport model. To compare shorter
+adjoints on the same forward image, set `--adjoint-bounces 1`, `2`, or `3`.
+Source amplitudes use `--lr-emission`. The optional `--optimize-emitter-geometry`
+also fits the centers, frames and radii of the existing emitters.
+For Blender scene-linear RGB, use `--target-color-space linear --rgb-objective linear`
+and `--emitter-response-matrix '[[1,0,0],[0,1,0],[0,0,1]]'` to fit lamp amplitudes
+in the capture's RGB coordinates.
+The derivation, Blender comparisons and signed hidden-object gradient images are
+in the [interior-gradient guide](docs/path_replay_interior.md).
+
 ### Export a relightable reconstruction to Blender
 
 Final mesh extraction also creates `mesh/reconstruction.glb` with a UV texture

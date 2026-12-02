@@ -11,7 +11,9 @@ namespace Pale {
     void submitPhotonMappingKernel(RenderPackage& renderPackage);
     void submitLightTracingKernel(RenderPackage& renderPackage);
     void submitLightTracingKernelCylinderRay(RenderPackage& renderPackage);
-    void submitAdjointKernel(RenderPackage& renderPackage, bool computeCloneStatistics = true);
+    struct PlanarLightGuide;
+    void submitAdjointKernel(RenderPackage& renderPackage, bool computeCloneStatistics = true,
+                             const PlanarLightGuide* replayGuide = nullptr);
     void submitDepthDistortionKernel(RenderPackage& renderPackage);
     void submitNormalConsistencyKernel(RenderPackage& renderPackage);
     void submitSurfaceRegularizersKernel(RenderPackage &pkg);

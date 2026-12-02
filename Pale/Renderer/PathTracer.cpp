@@ -707,17 +707,18 @@ namespace Pale {
     void PathTracer::renderBackward(std::vector<SensorGPU> &sensors, PointGradients &gradients,
                                     DebugImages *debugImages, bool waitForCompletion,
                                     bool computeCloneStatistics) {
-        if (usesForwardPaths(m_settings.integratorKind))
-            throw std::runtime_error("Path tracing and hybrid lighting support forward rendering only");
+        const bool replay = usesForwardPaths(m_settings.integratorKind);
         const AdjointKernelProgressScope kernelProgress(m_queue);
-        uint32_t maximumCameraRayCount = 0u;
-        for (const auto &sensor: sensors) {
-            const uint32_t requiredRayCapacity = sensor.width * sensor.height;
-            maximumCameraRayCount = std::max(maximumCameraRayCount, requiredRayCapacity);
+        if (!replay) {
+            uint32_t maximumCameraRayCount = 0u;
+            for (const auto &sensor: sensors) {
+                const uint32_t requiredRayCapacity = sensor.width * sensor.height;
+                maximumCameraRayCount = std::max(maximumCameraRayCount, requiredRayCapacity);
+            }
+            ensureRayCapacity(maximumCameraRayCount, true);
+            ensureMeasurementTwoPointEventCapacity(maximumCameraRayCount);
+            ensureAdjointPrimarySlabCacheCapacity(maximumCameraRayCount);
         }
-        ensureRayCapacity(maximumCameraRayCount, true);
-        ensureMeasurementTwoPointEventCapacity(maximumCameraRayCount);
-        ensureAdjointPrimarySlabCacheCapacity(maximumCameraRayCount);
 
         m_settings.rayGenMode = RayGenMode::Adjoint;
         Log::PA_DEBUG("Submitting Adjoint rendering pass");
@@ -735,7 +736,7 @@ namespace Pale {
             .numSensors = static_cast<uint32_t>(sensors.size()),
         };
         renderPackage.singlePointCloudInstance = m_singlePointCloudInstance;
-        submitAdjointKernel(renderPackage, computeCloneStatistics);
+        submitAdjointKernel(renderPackage, computeCloneStatistics, replay ? &m_reflectedLightGuide : nullptr);
         if (waitForCompletion) m_queue.wait();
     }
 

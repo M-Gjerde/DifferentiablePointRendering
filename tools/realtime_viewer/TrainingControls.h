@@ -339,6 +339,117 @@ namespace viewer {
         }
     };
 
+    // These apply to new runs. The Engine panel controls the viewport.
+    struct ReconstructionLighting {
+        enum { Inherit, Direct, Hybrid, PathTracing };
+        enum { DefaultMaterial, Lambertian, Ggx };
+        enum { DefaultObjective, Linear, Asinh };
+        enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
+        enum { DefaultSwitch, Off, On };
+        int integrator = Inherit, bsdf = DefaultMaterial;
+        int forwardBounces = 2, adjointBounces = 0; // Zero follows the forward limit.
+        int forwardSamples = 1, replaySamples = 4;
+        int objective = DefaultObjective;
+        int denoise = DefaultSwitch, snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
+        std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
+
+        bool replay() const { return integrator == Hybrid || integrator == PathTracing; }
+
+        void appendArguments(std::vector<std::string>& args, const std::string& snapshotBsdf) const {
+            constexpr std::array names{"", "direct", "hybrid", "path_tracing"};
+            if (integrator != Inherit) args.insert(args.end(), {"--integrator", names.at(integrator)});
+            if (replay()) {
+                const int depth = adjointBounces ? std::min(adjointBounces, forwardBounces) : forwardBounces;
+                args.insert(args.end(), {"--path-bounces", std::to_string(forwardBounces),
+                    "--adjoint-bounces", std::to_string(depth), "--path-samples", std::to_string(forwardSamples),
+                    "--adjoint-spp", std::to_string(replaySamples)});
+            } else if (integrator == Direct) {
+                args.insert(args.end(), {"--adjoint-bounces", "1"});
+            }
+            std::string material = snapshotBsdf;
+            if (bsdf == Lambertian) material = "lambertian";
+            if (bsdf == Ggx) material = "ggx";
+            if (!material.empty()) args.insert(args.end(), {"--surfel-bsdf", material});
+            if (material == "lambertian")
+                args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
+            if (objective != DefaultObjective)
+                args.insert(args.end(), {"--rgb-objective", objective == Linear ? "linear" : "asinh"});
+            if (denoise != DefaultSwitch)
+                args.push_back(denoise == On ? "--denoise-forward" : "--no-denoise-forward");
+            if (snapshots != DefaultSnapshots) {
+                args.push_back(snapshots == Both || snapshots == Rendered
+                    ? "--save-snapshot-rgb" : "--no-save-snapshot-rgb");
+                args.push_back(snapshots == Both || snapshots == Denoised
+                    ? "--save-snapshot-rgb-denoised" : "--no-save-snapshot-rgb-denoised");
+            }
+            if (linearExr != DefaultSwitch)
+                args.push_back(linearExr == On ? "--save-snapshot-linear-raw" : "--no-save-snapshot-linear-raw");
+            if (imageInterval[0]) {
+                const std::string interval(imageInterval.data());
+                if (interval.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::runtime_error("Image interval must be a nonnegative whole number.");
+                args.insert(args.end(), {"--save-interval", interval});
+            }
+        }
+
+        void draw(bool fromSnapshot) {
+            const auto choices = [](const char* label, int& index, const char* items, const char* help) {
+                ui::property(label, [&] {
+                    const bool changed = ImGui::Combo("##choice", &index, items);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
+                    return changed;
+                });
+            };
+            choices("Integrator", integrator, "Python default\0Direct lighting\0Hybrid (PRB)\0Path tracing (PRB)\0",
+                    "Choose a PRB mode to set training depths. Hybrid gathers direct light and traces continuations.");
+            choices("Surfel BSDF", bsdf, fromSnapshot ? "Snapshot\0Lambertian\0GGX\0" : "Python default\0Lambertian\0GGX\0",
+                    "Lambertian uses diffuse reflection and freezes roughness and metalness.");
+            if (replay()) {
+                ui::property("Forward bounces", [&] {
+                    return ImGui::SliderInt("##depth", &forwardBounces, 1, 12, "%d", ImGuiSliderFlags_AlwaysClamp);
+                });
+                adjointBounces = std::min(adjointBounces, forwardBounces);
+                const auto full = "Full (" + std::to_string(forwardBounces) + ")";
+                const auto current = adjointBounces ? std::to_string(adjointBounces) : full;
+                ui::property("Adjoint bounces", [&] {
+                    if (ImGui::BeginCombo("##depth", current.c_str())) {
+                        if (ImGui::Selectable(full.c_str(), adjointBounces == 0)) adjointBounces = 0;
+                        for (int n = 1; n <= forwardBounces; ++n)
+                            if (ImGui::Selectable(std::to_string(n).c_str(), adjointBounces == n)) adjointBounces = n;
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Full follows the forward depth. A smaller cap omits later derivatives.");
+                    return false;
+                });
+                const auto samples = [](const char* label, int& count) {
+                    ui::property(label, [&] {
+                        const bool changed = ImGui::DragInt("##count", &count, .2f, 1, 65536, "%d", ImGuiSliderFlags_AlwaysClamp);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Paths per pixel per optimizer step.");
+                        return changed;
+                    });
+                };
+                samples("Forward SPP", forwardSamples);
+                samples("Replay SPP", replaySamples);
+            }
+            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0",
+                    "Both use linear HDR input. Asinh reduces the influence of bright pixels in the loss.");
+            choices("Denoise forward", denoise, "Python default\0Off\0On\0",
+                    "Filter the render and reference using fixed reference edges. Backpropagate through the render filter.");
+            choices("Save RGB", snapshots, "Python default\0Both\0Rendered only\0Denoised only\0Neither\0",
+                    "Choose PNG snapshots independently of the loss. Denoised views use the training target as a guide.");
+            choices("Save linear EXR", linearExr, "Python default\0Off\0On\0",
+                    "Save raw float32 RGB. Include a filtered EXR when denoised snapshots are selected.");
+            ui::property("Image interval", [&] {
+                const bool changed = ImGui::InputTextWithHint("##interval", "Python default",
+                    imageInterval.data(), imageInterval.size(), ImGuiInputTextFlags_CharsDecimal);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+                    "Save selected images every N updates. 0 keeps initial, first-update and final images.");
+                return changed;
+            });
+        }
+    };
+
     struct TrainingControls {
         TrainingSession process;
         std::array<char, 2048> dataset{}, output{}, groundTruth{}, python{}, workingDirectory{}, moduleDirectory{}, datasetRoot{};
@@ -354,6 +465,7 @@ namespace viewer {
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
         DensificationControls densification;
+        ReconstructionLighting lighting;
         bool rollingMetrics=false,logMetrics=true;
         int metricWindow=5'000;
         int requestedMonitorTab=-1;
@@ -376,8 +488,9 @@ namespace viewer {
                     objective = recorded.IsScalar() ? recorded.Scalar() : "linear";
                 }
             }
-            if (objective == "asinh") label = "Asinh half-MSE (left)";
-            if (objective == "linear") label = "Linear half-MSE (left)";
+            const bool filtered = metadata.IsMap() && metadata["denoise_forward"].as<bool>(false);
+            if (objective == "asinh") label = filtered ? "Filtered asinh half-MSE (left)" : "Asinh half-MSE (left)";
+            if (objective == "linear") label = filtered ? "Filtered linear half-MSE (left)" : "Linear half-MSE (left)";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -874,7 +987,7 @@ namespace viewer {
             if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
                                       !std::filesystem::is_regular_file(input / "points.ply")))
                 throw std::runtime_error("Dataset needs scene.xml and points.ply");
-            if (overrideRunSettings&&(iterations < 1 || snapshotInterval < 1 || samples < 1))
+            if (overrideRunSettings && (iterations < 1 || snapshotInterval < 1 || (!lighting.replay() && samples < 1)))
                 throw std::runtime_error("Iterations, snapshot interval and samples must be positive");
             args.insert(args.end(), {"-s", input.string()});
             densification.appendArguments(args);
@@ -889,13 +1002,18 @@ namespace viewer {
                 std::replace(flag.begin(), flag.end(), '_', '-');
                 args.insert(args.end(), {flag, text});
             }
-            if(overrideRunSettings)args.insert(args.end(),{"--iterations",std::to_string(iterations),"--save-ply-files-interval",std::to_string(snapshotInterval),"--adjoint-spp",std::to_string(samples)});
+            if (overrideRunSettings) {
+                args.insert(args.end(), {"--iterations", std::to_string(iterations),
+                                         "--save-ply-files-interval", std::to_string(snapshotInterval)});
+                if (!lighting.replay()) args.insert(args.end(), {"--adjoint-spp", std::to_string(samples)});
+            }
             if(!evaluateGroundTruth)args.push_back("--no-dataset-ground-truth");
             if (evaluateGroundTruth && groundTruth[0]) {
                 const auto truth = expandedPath(groundTruth.data(), cwd);
                 if (!std::filesystem::is_regular_file(truth)) throw std::runtime_error("Ground truth file does not exist");
                 args.insert(args.end(), {"--gt", truth.string()});
             }
+            std::string snapshotBsdf;
             if (!workspace.empty()) {
                 const auto seed = reserveDirectory(expandedPath(output.data(), cwd) / ".viewer_seeds", "seed_");
                 auto saved = readJson(workspace);
@@ -907,8 +1025,7 @@ namespace viewer {
                     std::filesystem::copy_file(sourceScene, seed / "scene.xml");
                     saved["source_scene"] = (seed / "scene.xml").string();
                 }
-                if (saved["surfel_bsdf"])
-                    args.insert(args.end(), {"--surfel-bsdf", saved["surfel_bsdf"].as<std::string>()});
+                snapshotBsdf = saved["surfel_bsdf"].as<std::string>("");
                 if (saved["emitter_response_matrix"]) {
                     std::ostringstream response;
                     writeJsonValue(response, saved["emitter_response_matrix"]);
@@ -917,6 +1034,7 @@ namespace viewer {
                 writeJsonAtomic(seed / "workspace.json", saved);
                 args.insert(args.end(), {"--viewer-workspace", (seed / "workspace.json").string()});
             }
+            lighting.appendArguments(args, snapshotBsdf);
         }
         void saveDensificationPreferences() {
             try {
@@ -1062,10 +1180,26 @@ namespace viewer {
             if (ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("Override run settings from config.py",&overrideRunSettings);
             if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
-            else ImGui::TextWrapped("Iterations, sampling and checkpoint cadence use config.py.");
+            else ImGui::TextWrapped("Iterations and checkpoint cadence use config.py.");
             if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
             }
             if (!hasWorkspace) useWorkingSnapshot = false;
+            if (ui::section("Lighting & gradients", ImGuiTreeNodeFlags_DefaultOpen)) {
+                const auto& config = recordedConfig();
+                if (hasCurrentRun() && config.IsMap()) {
+                    const auto method = reconstructionRendererSetting(config, "integrator").as<std::string>("direct");
+                    const auto material = reconstructionRendererSetting(config, "surfel_bsdf").as<std::string>("lambertian");
+                    ImGui::TextWrapped("%s uses %s with %s.", openedReconstruction ? "Saved run" : "Current run",
+                                       method.c_str(), material.c_str());
+                    if (method != "direct") {
+                        const int forward = reconstructionRendererSetting(config, "path_bounces").as<int>(4);
+                        const int adjoint = reconstructionRendererSetting(config, "adjoint_bounces").as<int>(forward);
+                        ImGui::Text("Forward %d   Adjoint %d", forward, std::min(adjoint, forward));
+                    }
+                    ImGui::TextDisabled("New run settings");
+                }
+                lighting.draw(useWorkingSnapshot);
+            }
             if (ui::section("Python environment")) {
                 ImGui::SetNextItemWidth(-1);
                 ui::pathInput("Python executable",python);
@@ -1077,7 +1211,10 @@ namespace viewer {
                 ImGui::TextWrapped("Leave module directory empty to inherit PYTHONPATH. Select the same Python environment used by your training script.");
             }
             if(ui::section("Run options")) {
-                if(overrideRunSettings) {ImGui::InputInt("Snapshot every", &snapshotInterval);ImGui::InputInt("Adjoint samples", &samples);}
+                if (overrideRunSettings) {
+                    ImGui::InputInt("PLY interval", &snapshotInterval);
+                    if (!lighting.replay()) ImGui::InputInt("Adjoint samples", &samples);
+                }
                 ImGui::DragFloat("Live interval (s)", &liveInterval, .1f, .1f, 60.f, "%.1f");
                 ui::pathInput("Output root",output);
                 ui::pathInput("Dataset library",datasetRoot);

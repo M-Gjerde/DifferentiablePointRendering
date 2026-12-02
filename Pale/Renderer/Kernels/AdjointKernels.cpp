@@ -6,7 +6,7 @@
 #include "Renderer/AdjointKernelProgress.h"
 #include "AdjointGradientKernels.h"
 #include "Core/ScopedTimer.h"
-#include "IntersectionKernels.h"
+#include "CameraDirectLighting.h"
 #include "CameraCoverage.h"
 #include "SelectedLayerDepth.h"
 #include "Renderer/Kernels/KernelHelpers.h"
@@ -1608,9 +1608,7 @@ namespace Pale {
                         scene, sensor, eventRecord, parameterIndex, invSpp,
                         alphaEff, slabMaterial, slabDirectRadiance, slabWeightNormalization, sharedEvents ? &settings.emitterResponse : nullptr);
                     if (accumulateSurfelGradientRecordDirect(gradients, gradientRecord, cameraSlot, cameraSlotCount)) {
-                        accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
-                                                          settings.surfelIndexForDebugImages, surface.pathId,
-                                                          gradientRecord);
+                        accumulateDebugGradientIfSelected(debugImage, settings, surface.pathId, gradientRecord);
                     }
                 }
             }
@@ -1813,8 +1811,7 @@ namespace Pale {
                 setRelativeDensificationSignal(
                     gradientRecord, sensor, eventRecord.xSurface[anchorSurfaceIndex].pathId);
                 if (accumulateSurfelGradientRecordDirect(gradients, gradientRecord, cameraSlot, cameraSlotCount)) {
-                    accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
-                                                      settings.surfelIndexForDebugImages,
+                    accumulateDebugGradientIfSelected(debugImage, settings,
                                                       eventRecord.xSurface[anchorSurfaceIndex].pathId, gradientRecord);
                 }
                 suffixTransmittance *= occluder.oneMinusAlpha;
@@ -2187,12 +2184,8 @@ namespace Pale {
                             gradientRecord,
                             cameraSlot,
                             cameraSlotCount)) {
-                        accumulateDebugGradientIfSelected(
-                            debugImage,
-                            settings.renderDebugGradientImages,
-                            settings.surfelIndexForDebugImages,
-                            eventRecord.xSurface[0].pathId,
-                            gradientRecord);
+                        accumulateDebugGradientIfSelected(debugImage, settings, eventRecord.xSurface[0].pathId,
+                                                          gradientRecord);
                     }
                     suffixTransmittance *= occluder.oneMinusAlpha;
                 }
@@ -2316,12 +2309,7 @@ namespace Pale {
                             targetRecord,
                             cameraSlot,
                             cameraSlotCount)) {
-                        accumulateDebugGradientIfSelected(
-                            debugImage,
-                            settings.renderDebugGradientImages,
-                            settings.surfelIndexForDebugImages,
-                            surface.pathId,
-                            targetRecord);
+                        accumulateDebugGradientIfSelected(debugImage, settings, surface.pathId, targetRecord);
                     }
                 }
             });
@@ -2642,9 +2630,7 @@ namespace Pale {
                     setRelativeDensificationSignal(gradientRecord, sensor, xSurface.pathId);
                     if (accumulateSurfelGradientRecordDirect(
                             gradients, gradientRecord, cameraSlot, cameraSlotCount)) {
-                        accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
-                                                          settings.surfelIndexForDebugImages, xSurface.pathId,
-                                                          gradientRecord);
+                        accumulateDebugGradientIfSelected(debugImage, settings, xSurface.pathId, gradientRecord);
                     }
                     suffixTransmittance *= occluder.oneMinusAlpha;
                 }
@@ -2690,9 +2676,7 @@ namespace Pale {
                 setRelativeDensificationSignal(targetRecord, sensor, xSurface.pathId);
                 if (accumulateSurfelGradientRecordDirect(
                         gradients, targetRecord, cameraSlot, cameraSlotCount)) {
-                    accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
-                                                      settings.surfelIndexForDebugImages, xSurface.pathId,
-                                                      targetRecord);
+                    accumulateDebugGradientIfSelected(debugImage, settings, xSurface.pathId, targetRecord);
                 }
             }
         });
@@ -3088,7 +3072,7 @@ namespace Pale {
                         record.gradScaleV = g.scaleV;
                         record.gradEta = g.opacity;
                         record.gradBeta = g.beta;
-                        accumulateDebugGradientIfSelected(debugImage, true, settings.surfelIndexForDebugImages, pixel, record);
+                        accumulateDebugGradientIfSelected(debugImage, settings, pixel, record);
                     }
                 }
             });
@@ -3180,7 +3164,7 @@ namespace Pale {
                         debugRecord.gradScaleV = gradient.scaleV;
                         debugRecord.gradEta = gradient.opacity;
                         debugRecord.gradBeta = gradient.beta;
-                        accumulateDebugGradientIfSelected(debug, true, settings.surfelIndexForDebugImages, pixel, debugRecord);
+                        accumulateDebugGradientIfSelected(debug, settings, pixel, debugRecord);
                     }
                 }
             });
@@ -3600,8 +3584,7 @@ namespace Pale {
                         debugRecord.gradRotationZ = totalRotation.z();
                         debugRecord.gradEta = appliedDepthOpacity + normalGradient.opacity;
                         debugRecord.gradBeta = appliedDepthBeta + normalGradient.beta;
-                        accumulateDebugGradientIfSelected(debugImage, settings.renderDebugGradientImages,
-                                                          settings.surfelIndexForDebugImages, pixelIndex, debugRecord);
+                        accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
                     }
                 }
 
@@ -3670,12 +3653,7 @@ namespace Pale {
                             debugRecord.gradRotationX = rotationGradient.x();
                             debugRecord.gradRotationY = rotationGradient.y();
                             debugRecord.gradRotationZ = rotationGradient.z();
-                            accumulateDebugGradientIfSelected(
-                                debugImage,
-                                settings.renderDebugGradientImages,
-                                settings.surfelIndexForDebugImages,
-                                pixelIndex,
-                                debugRecord);
+                            accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
                         }
                     };
 

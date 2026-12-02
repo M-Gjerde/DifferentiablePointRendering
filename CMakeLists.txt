@@ -44,12 +44,17 @@ FetchContent_Declare(yaml_cpp SOURCE_DIR "${CMAKE_SOURCE_DIR}/vendor/yaml-cpp" B
 FetchContent_MakeAvailable(spdlog glm assimp yaml_cpp)
 
 # -------- Engine library (all sources + modules + kernels) --------
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/PaleAdaptiveCpp.cmake")
+set(TRANSPORT_KERNEL_SOURCES
+        Pale/Renderer/Kernels/PrimalKernels.cpp
+        Pale/Renderer/Kernels/ForwardPathTracing.cpp
+        Pale/Renderer/Kernels/PathReplay.cpp
+        Pale/Renderer/Kernels/PostprocessKernel.cpp
+)
 set(KERNEL_SOURCES
         Pale/Renderer/Kernels/SyclBridge.cpp
         Pale/Renderer/Kernels/AdjointKernels.cpp
-        Pale/Renderer/Kernels/PrimalKernels.cpp
-        Pale/Renderer/Kernels/ForwardPathTracing.cpp
-        Pale/Renderer/Kernels/PostprocessKernel.cpp
+        ${TRANSPORT_KERNEL_SOURCES}
 )
 
 set(ENGINE_SOURCES
@@ -139,8 +144,7 @@ target_include_directories(PaleLib
         ${TINY_PLY_DIR}/source
 )
 
-# Enable SYCL for the engine library (device code lives here)
-add_sycl_to_target(TARGET PaleLib)
+pale_add_sycl_to_target(PaleLib ${TRANSPORT_KERNEL_SOURCES})
 
 # -------- Executable (main only) --------
 add_executable(${PROJECT_NAME} Pale/main.cpp)
@@ -153,7 +157,7 @@ target_compile_options(${PROJECT_NAME}
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE PaleLib)
 # If main.cpp itself submits SYCL (unlikely), also decorate the exe:
-add_sycl_to_target(TARGET ${PROJECT_NAME})
+pale_add_sycl_to_target(${PROJECT_NAME})
 
 # -------- Cleanup of old AdaptiveCpp caches --------
 set(ACPP_APP_BASE_DIR "$ENV{HOME}/.acpp/apps")
@@ -208,7 +212,7 @@ if (BUILD_PYBIND)
     )
 
     # If the bindings submit SYCL, decorate the module as well
-    add_sycl_to_target(TARGET pale)
+    pale_add_sycl_to_target(pale)
 
     # Produce 'pale.so' without 'lib' prefix or 'd' postfix
     set_target_properties(pale PROPERTIES

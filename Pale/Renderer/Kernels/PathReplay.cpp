@@ -1,0 +1,719 @@
+#include "PathReplayLighting.h"
+#include <stdexcept>
+
+namespace Pale::replay {
+    using forward_path::Scatter;
+    namespace fp = forward_path;
+    constexpr uint32_t maxScatters = 12;
+    constexpr float supportMix = .05f;
+
+    struct Choice {
+        uint32_t member;
+        float probability, weight;
+    };
+    inline Choice sampleLayer(const PointCloudLocalLayer& layer, rng::Xorshift128& rng, bool terminal) {
+        float u = rng.nextFloat();
+        if (terminal) {
+            bool emits = false;
+            for (uint32_t i = 0; i < layer.hitCount; ++i)
+                emits |= layer.hits[i].emitterFrontFacing;
+            // No scattering remains. Every interaction in this slab has zero
+            // terminal radiance and zero intrinsic emission derivative. Sum
+            // them out, keeping the complete physical null weight and its VJP.
+            if (!emits)
+                return {kInvalidIndex, 1.f, layer.transmission};
+        }
+        const float uniform = supportMix / float(layer.hitCount + 1u);
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            const float p = (1.f - supportMix) * layer.weight[i] + uniform;
+            if (u < p)
+                return {i, p, layer.weight[i]};
+            u -= p;
+        }
+        return {kInvalidIndex, (1.f - supportMix) * layer.transmission + uniform, layer.transmission};
+    }
+
+    // Only the geometry pullback needs the neighboring interactions in reverse.
+    // The light transport replay itself retains no per-vertex radiance tape.
+    struct Reconnection {
+        Vertex hit;
+        Ray ray;
+        GeometryAdjoint bar;
+        float3 barRayDirection{};
+        float eta = 1.f, normalSign = 1.f, offset = 0.f, barLogArea = 0.f;
+        bool delta = false, refracted = false;
+    };
+
+    struct Step : Reconnection {
+        fp::WeightProduct segment;
+        float3 source{}, directLighting{}, continuation{};
+        uint32_t incomingMediumCount = 0;
+        float roulette = 1.f, emissionWeight = 0.f;
+        bool hasScatter = false, terminal = false;
+        bool gatherVisible = false, cameraEmission = false;
+        float3 gatherPosition{}, gatherShadowNormal{};
+        ShadingAdjoint gatherBar;
+        Scatter scatter;
+    };
+
+    struct SampledFootprint {
+        const LocalSurfelLayerHit& hit;
+        uint32_t instance;
+        float weightOverPdf = 0.f, derivativeOverPdf = 0.f;
+    };
+
+    inline Point surfacePoint(const GPUSceneBuffers& scene, const Vertex& v) {
+        if (!v.mesh)
+            return scene.points[v.primitive];
+        Point p;
+        p.alpha_r = 1.f;
+        p.albedo = scene.materials[scene.instances[v.instance].materialIndex].baseColor;
+        return p;
+    }
+    inline Material materialAt(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                               const Step& s) {
+        return Material(surfacePoint(scene, s.hit),
+                        s.hit.mesh ? SurfelBrdfKind::Lambertian : settings.surfelBrdfKind,
+                        s.normalSign * s.hit.normal, -s.ray.direction, s.eta);
+    }
+    inline fp::DiffuseGuide guideAt(const PathTracerSettings& settings, const PlanarLightGuide& lights,
+                                    const Step& s, const Material& m, uint32_t depth) {
+        if (settings.surfelBrdfKind == SurfelBrdfKind::Ggx && settings.pathLightSamples &&
+            depth + 1 < settings.pathBounces && m.opaque * (1.f - m.opaqueSpec) > 0.f)
+            return fp::reflectedLightDirections(lights, s.hit.position, m.n);
+        return {};
+    }
+
+    inline float3 pathDirect(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
+                             const Material& m, const fp::DiffuseGuide& guide, rng::Xorshift128& rng,
+                             bool differentiate, float3 barValue, ShadingAdjoint& bar) {
+        float3 sum{};
+        if (!sink.scene.lightCount)
+            return sum;
+        for (uint32_t k = 0; k < settings.pathLightSamples; ++k) {
+            const uint32_t index = fp::chooseLight(sink.scene, rng.nextFloat());
+            const auto light = sampleAreaLightByIndex(sink.scene, settings, index, rng);
+            const float inv = 1.f / (settings.pathLightSamples * fp::selectPdf(sink.scene, index));
+            sum += directConnection(sink, settings, s.hit, m, s.hit.position, m.n, s.offset,
+                                    index, light, inv, guide, true, differentiate, barValue, bar);
+            if (differentiate) {
+                rng::Xorshift128 shadowRng(rng::hashCombine64(
+                    (uint64_t(rng.stateX) << 32) | rng.stateY, (uint64_t(rng.stateZ) << 32) | rng.stateW));
+                shadowRimAdjoint(sink, settings, m, s.hit.position, m.n, s.offset, index, inv, guide,
+                                 true, barValue, shadowRng, bar.position, bar.shadowNormal);
+            }
+        }
+        return sum;
+    }
+
+    inline bool selectHit(const GradientSink& sink, const PathTracerSettings& settings, rng::Xorshift128& rng,
+                          Step& s, bool primaryGather, SampledFootprint* footprint = nullptr) {
+        return fp::walkLayers(
+            sink.scene, settings, s.ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                const auto c = sampleLayer(layer, rng, s.terminal);
+                s.segment.multiply(c.weight / c.probability);
+                if (footprint && footprint->instance == instance) {
+                    const float slope = slidingMemberDerivative(layer, c.member, footprint->hit.primitiveIndex);
+                    if (slope != 0.f) {
+                        footprint->weightOverPdf = c.weight / c.probability;
+                        footprint->derivativeOverPdf = slope / c.probability;
+                    }
+                }
+                if (c.member == kInvalidIndex)
+                    return false;
+                s.hit = surfelVertex(sink.scene, layer.hits[c.member], instance);
+                // A zero null-event weight still has an opacity derivative. The
+                // light behind it is the suffix multiplying that derivative.
+                s.gatherVisible = primaryGather;
+                if (s.gatherVisible) {
+                    s.cameraEmission = layer.hits[c.member].emitterFrontFacing;
+                    s.gatherPosition = s.hit.position;
+                    if (settings.rendererDebugShareLocalLayerDirectLighting) {
+                        const auto consensus = computePointCloudLocalLayerConsensus(
+                            layer, s.ray, sink.scene, &sink.scene.transforms[s.hit.transform]);
+                        s.gatherPosition = consensus.valid ? consensus.pointW : layer.hits[0].hitPositionW;
+                        s.gatherShadowNormal = layer.referenceNormalW;
+                    }
+                }
+                return true;
+            },
+            [&](const WorldHit& world) {
+                s.gatherVisible = primaryGather;
+                s.gatherPosition = world.hitPositionW;
+                s.cameraEmission = s.gatherVisible && dot(world.geometricNormalW, -s.ray.direction) > 0.f;
+                s.hit.mesh = true;
+                s.hit.position = world.hitPositionW;
+                s.hit.normal = world.geometricNormalW;
+                s.hit.primitive = world.primitiveIndex;
+                s.hit.instance = world.instanceIndex;
+            }, footprint ? &footprint->hit : nullptr, footprint ? footprint->instance : kInvalidIndex);
+    }
+
+    inline void segmentAdjoint(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
+                               bool fixedUV, uint64_t seed, float barWeight, float3& barOrigin,
+                               float3& barEnd, bool cameraSegment, bool separateRim) {
+        const bool shared =
+            s.gatherVisible && !s.hit.mesh && settings.rendererDebugShareLocalLayerDirectLighting;
+        if (!shared && barWeight == 0.f)
+            return;
+        rng::Xorshift128 rng(seed);
+        const float distance = length(s.hit.position - s.ray.origin);
+        fp::walkLayers(
+            sink.scene, settings, s.ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                const auto c = sampleLayer(layer, rng, s.terminal);
+                const float factor = barWeight * s.segment.excluding(c.weight / c.probability) / c.probability;
+                if (factor != 0.f) {
+                    layerAdjoint(sink, layer, instance, c.member, factor, fixedUV, s.ray, distance, barOrigin,
+                                 barEnd, cameraSegment, separateRim);
+                }
+                if (shared && c.member != kInvalidIndex)
+                    sharedGatherAdjoint(sink, s.ray, layer, instance, s.gatherBar.position,
+                                        s.gatherBar.shadowNormal);
+                return c.member != kInvalidIndex;
+            },
+            [](const WorldHit&) {});
+    }
+
+    inline float deltaFallbackShare(const Material& m) {
+        return m.smoothGlass() && m.point.alpha_t * (1.f - m.point.diffuseTransmission) > 0.f ? .5f : 0.f;
+    }
+
+    // Detach the proposal on direction AND medium transition. Half of the
+    // auxiliary mass on a smooth dielectric is reserved for its atomic events.
+    // The original marginal directional PDF still sets the two primal MIS weights.
+    inline Scatter sampleContinuation(const Material& m, rng::Xorshift128& rng,
+                                      const fp::DiffuseGuide& guide) {
+        const float deltaShare = deltaFallbackShare(m);
+        const bool twoMedia = !m.smoothGlass() && m.point.alpha_t * (1.f - m.point.diffuseTransmission) > 0.f;
+        Scatter s;
+        if (rng.nextFloat() < supportMix) {
+            if (deltaShare > 0.f && rng.nextFloat() < deltaShare) {
+                s = fp::sampleDielectric(m, m.n, rng);
+            } else {
+                const float z = 2.f * rng.nextFloat() - 1.f, phi = 2.f * M_PIf * rng.nextFloat();
+                const float r = sycl::sqrt(sycl::fmax(0.f, 1.f - z * z));
+                s.wi = float3{r * sycl::cos(phi), r * sycl::sin(phi), z};
+                s.refracted = twoMedia && dot(s.wi, m.n) < 0.f && rng.nextFloat() < .5f;
+            }
+        } else {
+            s = fp::sample(m, rng, guide);
+        }
+        if (dot(s.wi, s.wi) < .5f)
+            return {};
+        if (s.delta) {
+            const float proposal = (1.f - supportMix) * m.glass + supportMix * deltaShare;
+            s.weight *= m.glass / proposal;
+            return s;
+        }
+        const float cosine = dot(s.wi, m.n);
+        const auto marginal = fp::evaluate(m, s.wi, guide);
+        const auto bsdf = fp::eventDensity(m, s.wi, guide, s.refracted, marginal);
+        const float labelProbability = twoMedia && cosine < 0.f ? .5f : 1.f;
+        s.pdf = (1.f - supportMix) * bsdf.pdf +
+                supportMix * (1.f - deltaShare) * labelProbability / (4.f * M_PIf);
+        s.weight = bsdf.f * (sycl::fabs(cosine) / s.pdf);
+        s.marginalPdf = marginal.pdf;
+        s.guideShare = (1.f - supportMix) * bsdf.guidePdf / s.pdf;
+        return s;
+    }
+
+    // The hybrid primal composites all camera layers. Sampling one member with
+    // w/q gives the same expectation and lets its suffix be replayed as one path.
+    inline float3 gatheredLighting(const GradientSink& sink, const PathTracerSettings& settings, Step& s,
+                                   uint32_t sample, bool differentiate, float3 barValue) {
+        auto point = surfacePoint(sink.scene, s.hit);
+        const auto kind = s.hit.mesh ? SurfelBrdfKind::Lambertian : settings.surfelBrdfKind;
+        if ((!s.hit.mesh && traceHybridPrimaryLighting(settings, point, kind)) ||
+            (s.hit.mesh &&
+             sink.scene.materials[sink.scene.instances[s.hit.instance].materialIndex].isEmissive()))
+            return {};
+        // Primary gather evaluates the opaque BSDF of each eligible member.
+        point.alpha_t = 0.f;
+        const auto n = s.normalSign * s.hit.normal;
+        const Material m(point, kind, n, -s.ray.direction, 1.f);
+        const auto shadowNormal =
+            !s.hit.mesh && settings.rendererDebugShareLocalLayerDirectLighting ? s.gatherShadowNormal : n;
+        const float eps = rendererDebugLocalLayerDepthEpsilon(settings);
+        float3 sum{};
+        for (uint32_t l = 0; l < sink.scene.lightCount; ++l) {
+            rng::Xorshift128 shadowRng(rng::makeSeed(settings.random.seed, sink.pixel, l, rng::kStreamShadowRim,
+                                                     settings.directSampleOffset + sample));
+            for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
+                const auto light = sampleDirectEmitterPass(sink.scene, settings, sink.pixel, l, j,
+                                                           settings.directSampleOffset + sample);
+                sum += directConnection(
+                    sink, settings, s.hit, m, s.gatherPosition, shadowNormal, eps, l, light,
+                    1.f / settings.numShadowRays, {}, false, differentiate, barValue, s.gatherBar);
+                if (differentiate)
+                    shadowRimAdjoint(sink, settings, m, s.gatherPosition, shadowNormal, eps, l,
+                                     1.f / settings.numShadowRays, {}, false, barValue, shadowRng,
+                                     s.gatherBar.position, s.gatherBar.shadowNormal);
+            }
+        }
+        return sum;
+    }
+
+    inline uint64_t traversalSeed(uint32_t seed, uint32_t pixel, uint32_t depth, uint32_t sample) {
+        return rng::makeSeed(seed, pixel, depth, rng::kStreamTraversal, sample);
+    }
+
+    // One deterministic replay step. A hit can end at an emitter, roulette
+    // termination, or the prescribed forward depth without scattering again.
+    // A material-chart suffix estimates radiance only. Keep its GPU call stack
+    // free of the shadow adjoint and its traversal workspaces.
+    template <bool allowAdjoint = true>
+    [[gnu::noinline]] inline bool advanceReplay(const GradientSink& sink, const PathTracerSettings& settings,
+                              const PlanarLightGuide& lights, uint32_t sample, uint32_t depth,
+                              bool previousDelta, ForwardPathRay& path, Step& s, bool differentiate,
+                              float3 prefix = {}, SampledFootprint* footprint = nullptr) {
+        s.ray = path.ray;
+        s.incomingMediumCount = path.mediumCount;
+        s.terminal = depth == settings.pathBounces;
+        rng::Xorshift128 rng(traversalSeed(settings.random.seed, sink.pixel, depth, sample));
+        if (!selectHit(sink, settings, rng, s,
+                       depth == 0 && settings.integratorKind == IntegratorKind::hybrid, footprint))
+            return false;
+        s.normalSign = dot(s.hit.normal, -s.ray.direction) >= 0.f ? 1.f : -1.f;
+        if (path.includeHitEmission || (s.gatherVisible && s.cameraEmission)) {
+            s.emissionWeight =
+                fp::emissionMisWeight(sink.scene, settings, s.hit, path, depth && !previousDelta);
+            if (s.emissionWeight > 0.f)
+                s.source = s.emissionWeight *
+                           (s.hit.mesh ? meshEmitterRadiance(sink.scene, sink.scene.instances[s.hit.instance])
+                                       : projectEmission(settings.emitterResponse,
+                                                         sink.scene.points[s.hit.primitive].emission));
+        }
+        const bool localGradient = allowAdjoint && differentiate && depth < settings.maxAdjointBounces;
+        const auto barOutput = prefix * s.segment.value();
+        if (s.gatherVisible) {
+            s.directLighting = gatheredLighting(sink, settings, s, sample, localGradient, barOutput);
+            s.source += s.directLighting;
+            if (localGradient) {
+                s.bar.normal += s.normalSign * s.gatherBar.normal;
+                if (!settings.rendererDebugShareLocalLayerDirectLighting || s.hit.mesh) {
+                    s.bar.position += s.gatherBar.position;
+                    s.bar.normal += s.normalSign * s.gatherBar.shadowNormal;
+                }
+            }
+        }
+        s.roulette = path.nextScatterWeight;
+        if (s.terminal || s.roulette == 0.f ||
+            (s.hit.mesh &&
+             sink.scene.materials[sink.scene.instances[s.hit.instance].materialIndex].isEmissive()))
+            return true;
+        const auto point = surfacePoint(sink.scene, s.hit);
+        const bool front = s.normalSign > 0.f;
+        const float current =
+            path.mediumCount ? path.mediumIor[path.mediumCount - 1] : (front ? 1.f : point.ior);
+        const float next =
+            front ? point.ior : (path.mediumCount > 1 ? path.mediumIor[path.mediumCount - 2] : 1.f);
+        s.eta = next / current;
+        const auto m = materialAt(sink.scene, settings, s);
+        const auto guide = guideAt(settings, lights, s, m, depth);
+        const bool gathered = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
+                              !traceHybridPrimaryLighting(settings, point, m.kind);
+        if (gathered && settings.pathBounces == 1u)
+            return true;
+        s.offset = s.hit.mesh ? 2.f * RayEpsilon
+                              : sycl::fmax(2.f * RayEpsilon, rendererDebugLocalLayerDepthEpsilon(settings));
+        if (!gathered) {
+            ShadingAdjoint direct;
+            const auto light = s.roulette * pathDirect(sink, settings, s, m, guide, rng, localGradient,
+                                                       barOutput * s.roulette, direct);
+            s.source += light;
+            s.directLighting += light;
+            if (localGradient) {
+                s.bar.position += direct.position;
+                s.bar.normal += s.normalSign * (direct.normal + direct.shadowNormal);
+                s.barRayDirection -= direct.outgoing;
+            }
+        }
+        s.scatter = sampleContinuation(m, rng, guide);
+        if (dot(s.scatter.wi, s.scatter.wi) < .5f)
+            return true;
+        s.hasScatter = true;
+        s.continuation = s.roulette * s.scatter.weight;
+        const float segment = s.segment.value();
+        path.throughput *= segment * s.continuation;
+        if (s.scatter.refracted) {
+            if (front)
+                path.mediumIor[path.mediumCount++] = next;
+            else if (path.mediumCount)
+                --path.mediumCount;
+            path.rouletteEtaScale *= s.eta * s.eta;
+        }
+        path.nextScatterWeight = 1.f;
+        if (depth + 1 >= settings.pathRouletteStart && depth + 1 < settings.pathBounces) {
+            const float survival =
+                s.scatter.guideShare +
+                (1.f - s.scatter.guideShare) *
+                    sycl::clamp(fp::peak(path.throughput) * path.rouletteEtaScale, .05f, .98f);
+            path.nextScatterWeight = rng.nextFloat() < survival ? 1.f / survival : 0.f;
+        }
+        path.includeHitEmission = !gathered;
+        path.previousPdf = s.scatter.marginalPdf;
+        path.ray = {s.hit.position + (dot(m.n, s.scatter.wi) > 0.f ? s.offset : -s.offset) * m.n,
+                    normalize(s.scatter.wi)};
+        path.previousVertex = path.ray.origin;
+        return true;
+    }
+
+    struct RadianceReplay {
+        double value[3]{}, error[3]{}, throughput[3]{1., 1., 1.};
+        uint32_t lastSource[3]{}, endDepth = 0;
+
+        // Accumulate with unit local throughput; the actual camera throughput
+        // stays in ForwardPathRay for roulette, even after a black factor.
+        void accumulate(const Step& s, uint32_t depth) {
+            endDepth = depth + 1;
+            for (int c = 0; c < 3; ++c) {
+                if (s.source[c] != 0.f)
+                    lastSource[c] = depth;
+                throughput[c] *= s.segment.value();
+                const double contribution = throughput[c] * s.source[c];
+                value[c] += contribution;
+                error[c] += sycl::fabs(contribution);
+                throughput[c] *= s.continuation[c];
+            }
+        }
+
+        void finish() {
+            for (auto& bound : error)
+                bound *= 128. * std::numeric_limits<double>::epsilon();
+        }
+
+        // L_before = segment * (source + continuation * L_incident).
+        // A singular factor or inaccurate subtraction requests a suffix retrace.
+        bool recoverIncident(const Step& s, uint32_t depth) {
+            const double segment = s.segment.value();
+            for (int c = 0; c < 3; ++c) {
+                if (lastSource[c] <= depth) {
+                    value[c] = error[c] = 0.;
+                    continue;
+                }
+                const double continuation = s.continuation[c];
+                if (segment == 0. || continuation == 0.)
+                    return false;
+                const double outgoing = value[c] / segment;
+                const double indirect = outgoing - s.source[c];
+                const double bound = error[c] / segment + 4. * std::numeric_limits<double>::epsilon() *
+                                                              (sycl::fabs(outgoing) + sycl::fabs(s.source[c]));
+                if (!(bound <= 1.e-7 * sycl::fabs(indirect)) || !sycl::isfinite(indirect))
+                    return false;
+                value[c] = indirect / continuation;
+                error[c] = bound / sycl::fabs(continuation);
+            }
+            return true;
+        }
+        float3 rgb() const { return {float(value[0]), float(value[1]), float(value[2])}; }
+    };
+
+    inline void addRayOriginAdjoint(Reconnection& parent, float3 direction, float3 barOrigin) {
+        parent.bar.position += barOrigin;
+        const float side = dot(parent.hit.normal, direction) > 0.f ? 1.f : -1.f;
+        parent.bar.normal += (side * parent.offset) * barOrigin;
+    }
+
+    // Sample the continuous direction on the differentiated blocker's chart.
+    // The usual replay supplies outgoing radiance at the sampled material
+    // endpoint, including light that needs additional scattering vertices.
+    [[gnu::noinline]] inline void continuationRimAdjoint(
+        const GradientSink& sink, const PathTracerSettings& settings, const PlanarLightGuide& lights,
+        Step& parent, const ForwardPathRay& afterParent, uint32_t sample, uint32_t depth, float3 prefix) {
+        if (parent.offset == 0.f || prefix == float3{} || !supportsShadowRim(sink.scene, settings))
+            return;
+        const auto m = materialAt(sink.scene, settings, parent);
+        const bool roughGlass = m.glass > 0.f && !m.smoothGlass();
+        if (m.opaque == 0.f && m.thin == 0.f && !roughGlass)
+            return;
+        const auto guide = guideAt(settings, lights, parent, m, depth);
+        const bool gathered = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
+                              !traceHybridPrimaryLighting(settings, m.point, m.kind);
+        const int lastSide = m.thin > 0.f || roughGlass ? -1 : 1;
+        rng::Xorshift128 rng(rng::makeSeed(settings.random.seed, sink.pixel, depth, rng::kStreamContinuationRim, sample));
+        for (int side = 1; side >= lastSide; side -= 2) {
+            const auto start = parent.hit.position + (float(side) * parent.offset) * m.n;
+            for (uint32_t j = 0; j < settings.adjointShadowFootprintSamples; ++j) {
+                const auto draw = sampleSlidingFootprint(sink.scene, start, rng);
+                if (draw.weight == 0.)
+                    continue;
+                const float cosine = dot(m.n, draw.ray.direction);
+                if (side * cosine <= 0.f)
+                    continue;
+                const bool twoLabels = side < 0 && roughGlass && m.thin > 0.f;
+                const bool refracted = side < 0 && roughGlass && (!twoLabels || rng.nextFloat() < .5f);
+                const auto marginal = fp::evaluate(m, draw.ray.direction, guide);
+                const auto event = fp::eventDensity(m, draw.ray.direction, guide, refracted, marginal);
+                const auto barRadiance = prefix * event.f * (sycl::fabs(cosine) * (twoLabels ? 2.f : 1.f));
+                if (barRadiance == float3{})
+                    continue;
+
+                // Restart the conditional suffix in the actual medium. Its
+                // roulette can use unit local throughput; its expectation is unchanged.
+                auto path = afterParent;
+                path.ray = draw.ray;
+                path.mediumCount = parent.incomingMediumCount;
+                if (refracted) {
+                    if (parent.normalSign > 0.f)
+                        path.mediumIor[path.mediumCount++] = m.point.ior;
+                    else if (path.mediumCount)
+                        --path.mediumCount;
+                }
+                path.previousVertex = start;
+                path.previousPdf = marginal.pdf;
+                path.includeHitEmission = !gathered;
+                path.throughput = float3{1.f};
+                path.rouletteEtaScale = refracted ? parent.eta * parent.eta : 1.f;
+                path.nextScatterWeight = 1.f;
+                SampledFootprint footprint{draw.hit, draw.instance};
+                Step first;
+                const uint32_t suffixSample = rng.nextUint();
+                if (!advanceReplay<false>(sink, settings, lights, suffixSample, depth + 1u, false, path,
+                                          first, false, {}, &footprint) || footprint.derivativeOverPdf == 0.f)
+                    continue;
+                const float dWeight = first.segment.excluding(footprint.weightOverPdf) * footprint.derivativeOverPdf;
+                if (dWeight == 0.f)
+                    continue;
+                auto outgoing = first.source;
+                if (first.emissionWeight > 0.f && settings.pathLightSamples && !gathered) {
+                    const auto light = first.hit.mesh ? sink.scene.instances[first.hit.instance].firstLight
+                                                      : fp::surfelLightIndex(sink.scene, first.hit);
+                    if (light != kInvalidIndex && fp::selectPdf(sink.scene, light) > 0.f)
+                        outgoing = first.directLighting; // direct emitter hit is integrated with NEE already
+                }
+                double radiance[3] = {outgoing.x(), outgoing.y(), outgoing.z()};
+                double throughput[3] = {first.continuation.x(), first.continuation.y(), first.continuation.z()};
+                bool delta = first.scatter.delta;
+                for (uint32_t d = depth + 2; d <= settings.pathBounces && first.hasScatter; ++d) {
+                    Step next;
+                    if (!advanceReplay<false>(sink, settings, lights, suffixSample, d, delta, path, next, false))
+                        break;
+                    for (int c = 0; c < 3; ++c) {
+                        throughput[c] *= next.segment.value();
+                        radiance[c] += throughput[c] * next.source[c];
+                        throughput[c] *= next.continuation[c];
+                    }
+                    if (!next.hasScatter || (throughput[0] == 0. && throughput[1] == 0. && throughput[2] == 0.))
+                        break;
+                    delta = next.scatter.delta;
+                }
+                const double contraction = barRadiance.x()*radiance[0] + barRadiance.y()*radiance[1] +
+                                           barRadiance.z()*radiance[2];
+                const float factor = float(draw.weight * (contraction * dWeight / settings.adjointShadowFootprintSamples));
+                if (factor == 0.f)
+                    continue;
+                float3 barStart{}, barEnd{};
+                slidingFootprintAdjoint(sink, surfelVertex(sink.scene, draw.hit, draw.instance), factor,
+                                        start, draw.ray.direction, length(first.hit.position - start), barStart, barEnd);
+                addRayOriginAdjoint(parent, draw.ray.direction, barStart);
+                GeometryAdjoint endpoint;
+                endpoint.position = barEnd;
+                writeVertex(sink, first.hit, endpoint, true);
+            }
+        }
+    }
+
+    inline void differentiatePath(const GradientSink& sink, const PathTracerSettings& settings,
+                                  const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
+                                  uint32_t sample) {
+        enum class Pass { Measure, Differentiate, RecoverSuffix };
+        auto pass = Pass::Measure;
+        ForwardPathRay cameraPath;
+        cameraPath.ray = cameraRay;
+        cameraPath.includeHitEmission = settings.integratorKind != IntegratorKind::hybrid;
+        auto path = cameraPath;
+        RadianceReplay remaining;
+        // An exceptional inversion pauses just one differential vertex. Saving
+        // its post-scatter state preserves its medium, roulette and random draws.
+        Step pending;
+        ForwardPathRay afterPending;
+        uint32_t pendingDepth = 0, d = 0, limit = 0;
+        Reconnection vertices[maxScatters + 1];
+        float3 prefix = adjoint, nextDirectionBar{};
+        bool previousDelta = false;
+        // One call site for the traversal keeps the AdaptiveCpp device compiler
+        // from inlining a complete second BVH and light sampler for every pass.
+        while (true) {
+            Step s;
+            const bool differentiating = pass == Pass::Differentiate;
+            if (differentiating)
+                s.barRayDirection = nextDirectionBar;
+            const bool hit = advanceReplay(sink, settings, lights, sample, d, previousDelta, path, s,
+                                           differentiating, prefix);
+            if (!differentiating) {
+                if (hit) {
+                    remaining.accumulate(s, d);
+                    if (s.hasScatter) {
+                        previousDelta = s.scatter.delta;
+                        ++d;
+                        continue;
+                    }
+                }
+                remaining.finish();
+                if (pass == Pass::Measure) {
+                    limit = sycl::min(remaining.endDepth, settings.maxAdjointBounces + 1u);
+                    if (!limit)
+                        return;
+                    pass = Pass::Differentiate;
+                    path = cameraPath;
+                    d = 0;
+                    previousDelta = false;
+                    continue;
+                }
+                // The recovered RGB is already incident at the pending vertex.
+                // Its local light derivatives were accumulated before the pause.
+                pass = Pass::Differentiate;
+                s = pending;
+                path = afterPending;
+                d = pendingDepth;
+            } else if (!remaining.recoverIncident(s, d)) {
+                pending = s;
+                afterPending = path;
+                pendingDepth = d;
+                remaining = {};
+                pass = Pass::RecoverSuffix;
+                previousDelta = s.scatter.delta;
+                ++d;
+                continue;
+            }
+            nextDirectionBar = {};
+            const auto barOutput = prefix * s.segment.value();
+            const auto incident = remaining.rgb();
+            const auto outgoing = s.source + s.continuation * incident;
+            if (d < settings.maxAdjointBounces)
+                continuationRimAdjoint(sink, settings, lights, s, path, sample, d, barOutput * s.roulette);
+            if (s.emissionWeight > 0.f && !s.hit.mesh)
+                accumulateEmissionGradient(sink.gradients.gradEmission, s.hit.primitive,
+                                           settings.emitterResponse, s.emissionWeight * barOutput);
+            if (d < settings.maxAdjointBounces && s.hasScatter) {
+                const auto m = materialAt(sink.scene, settings, s);
+                const auto barWeight = barOutput * s.roulette * incident;
+                ScatteringAdjoint g;
+                if (s.scatter.delta) {
+                    const float proposal = (1.f - supportMix) * m.glass + supportMix * deltaFallbackShare(m);
+                    g = deltaWeightAdjoint(sink, s.hit, m, s.scatter.refracted, barWeight, proposal);
+                } else if (s.scatter.pdf > 0.f) {
+                    const float cosine = dot(m.n, s.scatter.wi);
+                    const auto event =
+                        s.scatter.refracted ? fp::TransmissionEvent::Refracted : fp::TransmissionEvent::Thin;
+                    g = scatteringAdjoint(sink, s.hit, m, s.scatter.wi,
+                                          barWeight * (sycl::fabs(cosine) / s.scatter.pdf), true, event);
+                    if (cosine != 0.f) {
+                        const float barCos = dot(barWeight, s.scatter.weight) / cosine;
+                        g.normal += barCos * s.scatter.wi;
+                        g.incoming += barCos * m.n;
+                    }
+                    nextDirectionBar = g.incoming;
+                }
+                s.bar.normal += s.normalSign * g.normal;
+                s.barRayDirection -= g.outgoing;
+            }
+            float3 start{}, end{};
+            const bool fixedUV = d > 0 && !vertices[d - 1].delta;
+            const bool separateRim = fixedUV && supportsShadowRim(sink.scene, settings);
+            segmentAdjoint(sink, settings, s, fixedUV,
+                           traversalSeed(settings.random.seed, sink.pixel, d, sample), dot(prefix, outgoing),
+                           start, end, d == 0, separateRim);
+            s.bar.position += end;
+            if (d)
+                addRayOriginAdjoint(vertices[d - 1], s.ray.direction, start);
+            s.barLogArea = dot(barOutput, outgoing);
+            s.delta = s.scatter.delta;
+            s.refracted = s.scatter.refracted;
+            vertices[d] = s;
+            previousDelta = s.delta;
+            prefix *= s.segment.value() * s.continuation;
+            if (++d == limit)
+                break;
+        }
+
+        // Reconnect adjacent vertices at fixed material coordinates. The angular
+        // density at the detached direction is converted to the material chart by
+        // |n_y . (-w)| |U_y x V_y| / r^2 exactly once for each continuous edge.
+        for (uint32_t i = limit; i > 0; --i) {
+            auto& s = vertices[i - 1];
+            const auto wi = s.ray.direction;
+            const float r = length(s.hit.position - s.ray.origin);
+            if (i > 1 && !vertices[i - 2].delta) {
+                const float cosine = dot(s.hit.normal, -wi);
+                if (cosine != 0.f && r > 0.f) {
+                    const float barLog = s.barLogArea;
+                    s.bar.logArea += barLog;
+                    s.bar.normal -= (barLog / cosine) * wi;
+                    const auto barDir = s.barRayDirection - (barLog / cosine) * s.hit.normal;
+                    const auto barDelta = (projectTangent(barDir, wi) - 2.f * barLog * wi) / r;
+                    s.bar.position += barDelta;
+                    addRayOriginAdjoint(vertices[i - 2], wi, -barDelta);
+                }
+                writeVertex(sink, s.hit, s.bar, true);
+            } else {
+                const auto free = intersectPlaneAdjoint(sink.scene, s.hit, wi, s.bar);
+                writeVertex(sink, s.hit, s.bar, false);
+                if (i > 1) {
+                    auto& prev = vertices[i - 2];
+                    addRayOriginAdjoint(prev, wi, free);
+                    const auto g = deltaDirectionAdjoint(prev.normalSign * prev.hit.normal,
+                                                         -prev.ray.direction, prev.eta, prev.refracted,
+                                                         projectTangent(s.barRayDirection + r * free, wi));
+                    prev.bar.normal += prev.normalSign * g.normal;
+                    prev.barRayDirection -= g.outgoing;
+                }
+            }
+        }
+    }
+} // namespace Pale::replay
+
+namespace Pale {
+    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide) {
+        auto settings = pkg.settings;
+        if (!settings.pathBounces || settings.pathBounces > replay::maxScatters ||
+            !settings.maxAdjointBounces || !settings.adjointSamplesPerPixel)
+            throw std::invalid_argument("Path replay requires 1–12 forward bounces, a "
+                                        "positive adjoint depth and positive samples");
+        settings.maxAdjointBounces = std::min(settings.maxAdjointBounces, settings.pathBounces);
+        // Keep the radiance Jacobian independent of a sampled linear-HDR loss
+        // cotangent.
+        settings.random.seed ^= 0x9e3779b9u;
+        const auto sensor = pkg.sensors[cameraIndex];
+        const auto gradients = pkg.gradients;
+        auto scene = pkg.scene;
+        scene.profileCounters = nullptr;
+        const auto debug = settings.renderDebugGradientImages && pkg.debugImages
+                               ? pkg.debugImages[cameraIndex]
+                               : DebugImages{};
+        const auto lights = guide;
+        const uint32_t pixels = sensor.width * sensor.height;
+        if (!pixels)
+            return;
+        // Limit the number of simultaneous private path checkpoints. The SYCL
+        // queue is in order, and every reduction is indexed by the original pixel.
+        const size_t total = size_t(pixels) * settings.adjointSamplesPerPixel;
+        constexpr size_t batchSize = 32768;
+        for (size_t first = 0; first < total; first += batchSize) {
+            const size_t work = std::min(total - first, batchSize);
+            pkg.queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
+                const size_t slot = first + id[0];
+                const uint32_t pixel = slot % pixels;
+                const uint32_t sample = settings.pathSampleOffset + uint32_t(slot / pixels);
+                const auto adjoint =
+                    float3(sensor.framebuffer[pixel]) / float(settings.adjointSamplesPerPixel);
+                if (adjoint == float3{})
+                    return;
+                const replay::GradientSink sink{
+                    scene,
+                    gradients,
+                    sensor,
+                    debug,
+                    pixel,
+                    sensor.cameraSlotIndex,
+                    settings.surfelIndexForDebugImages,
+                    sycl::max(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages)};
+                const auto ray = makePrimaryRayFromPixelJitteredFov(
+                    sensor.camera, float(pixel % sensor.width), float(pixel / sensor.width), 0.f, 0.f);
+                replay::differentiatePath(sink, settings, lights, ray, adjoint, sample);
+            });
+        }
+    }
+} // namespace Pale

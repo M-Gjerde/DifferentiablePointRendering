@@ -54,8 +54,12 @@ namespace Pale::forward_path {
         return normalize(m.alpha*h.x()*x + m.alpha*h.y()*y + sycl::fmax(0.f,h.z())*m.n);
     }
 
+    // Thin transmission and refraction lead to different medium stacks. At a
+    // continuous transmitted direction they must be integrated as separate events.
+    enum class TransmissionEvent { Both, Thin, Refracted };
     struct Density { float3 f{0.f}; float pdf = 0.f, guidePdf = 0.f; };
-    inline Density evaluate(const Material& m, float3 wi, const DiffuseGuide& guide) {
+    inline Density evaluate(const Material& m, float3 wi, const DiffuseGuide& guide,
+                            TransmissionEvent event = TransmissionEvent::Both) {
         Density result;
         const float ci = dot(m.n,wi), co = dot(m.n,m.wo), absI = sycl::fabs(ci);
         if (absI < 1.e-7f || co < 1.e-7f) return result;
@@ -65,9 +69,10 @@ namespace Pale::forward_path {
             const float diffuse = m.opaque*(1.f-m.opaqueSpec);
             result.guidePdf = guide.count ? diffuse*guide.fraction*guide.density(wi) : 0.f;
             result.pdf = diffuse*(1.f-guide.fraction)*ci*M_1_PIf + result.guidePdf;
-        } else {
+        } else if (event != TransmissionEvent::Refracted) {
             result.f = m.thin * m.point.albedo * M_1_PIf;
             result.pdf = m.thin * absI * M_1_PIf;
+            if (event == TransmissionEvent::Thin) return result;
         }
         if ((!reflection || m.opaqueSpec == 0.f) && (m.glass == 0.f || m.smoothGlass())) return result;
         const auto halfSum = m.wo + (reflection ? 1.f : m.eta)*wi;
@@ -96,7 +101,31 @@ namespace Pale::forward_path {
         return result;
     }
 
-    struct Scatter { float3 wi{0.f}, weight{0.f}; float pdf=0.f, guideShare=0.f; bool refracted=false; };
+    struct Scatter {
+        float3 wi{}, weight{};
+        float pdf=0.f, marginalPdf=0.f, guideShare=0.f;
+        bool refracted=false, delta=false;
+    };
+
+    inline Scatter sampleDielectric(const Material& m, float3 h, rng::Xorshift128& rng) {
+        Scatter s;
+        const float oh=sycl::clamp(dot(m.wo,h),0.f,1.f);
+        float cosT;
+        const float F=fresnel(oh,m.eta,cosT);
+        s.refracted = rng.nextFloat() >= F;
+        s.wi = s.refracted ? (-m.wo/m.eta + (oh/m.eta-cosT)*h) : (2.f*oh*h-m.wo);
+        if ((dot(s.wi,m.n)<0.f) != s.refracted) return {};
+        s.delta=m.smoothGlass();
+        if (s.delta) s.weight=s.refracted ? m.point.albedo/square(m.eta) : float3{1.f};
+        return s;
+    }
+
+    inline Density eventDensity(const Material& m, float3 wi, const DiffuseGuide& guide,
+                                bool refracted, const Density& marginal) {
+        if (dot(wi,m.n)>=0.f) return marginal;
+        return evaluate(m,wi,guide,refracted ? TransmissionEvent::Refracted : TransmissionEvent::Thin);
+    }
+
     inline Scatter sample(const Material& m, rng::Xorshift128& rng, const DiffuseGuide& guide) {
         Scatter s;
         const float choice=rng.nextFloat();
@@ -112,19 +141,12 @@ namespace Pale::forward_path {
         } else if (choice < m.opaque+m.thin) {
             sampleCosineHemisphere(rng,-m.n,s.wi,s.pdf);
         } else {
-            const auto h=m.smoothGlass() ? m.n : visibleNormal(m,rng);
-            const float oh=sycl::clamp(dot(m.wo,h),0.f,1.f);
-            float cosT;
-            const float F=fresnel(oh,m.eta,cosT);
-            s.refracted = rng.nextFloat() >= F;
-            s.wi = s.refracted ? (-m.wo/m.eta + (oh/m.eta-cosT)*h) : (2.f*oh*h-m.wo);
-            if ((dot(s.wi,m.n)<0.f) != s.refracted) return {};
-            if (m.smoothGlass()) {
-                s.weight=s.refracted ? m.point.albedo/square(m.eta) : float3{1.f};
-                return s;  // Discrete event, with its Fresnel probability already cancelled.
-            }
+            s=sampleDielectric(m,m.smoothGlass() ? m.n : visibleNormal(m,rng),rng);
+            if (s.delta || dot(s.wi,s.wi)<.5f) return s;
         }
-        const auto bsdf=evaluate(m,s.wi,guide);
+        const auto marginal=evaluate(m,s.wi,guide);
+        const auto bsdf=eventDensity(m,s.wi,guide,s.refracted,marginal);
+        s.marginalPdf=marginal.pdf;
         s.pdf=bsdf.pdf;
         if (s.pdf>0.f) {
             s.weight=bsdf.f*(sycl::fabs(dot(m.n,s.wi))/s.pdf);

@@ -38,16 +38,31 @@ def _rgb_residual(rendered: np.ndarray, target: np.ndarray, scale: float) -> np.
     return scale * (np.arcsinh(rendered / scale) - np.arcsinh(target / scale))
 
 
-def compute_l2_grad(rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0) -> np.ndarray:
+def compute_l2_grad(
+    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
+) -> np.ndarray:
     """Derivative of the mean per-channel half squared error with respect to linear RGB."""
+    guide = target
+    if denoise_forward:
+        from pale import denoise_training_rgb
+        rendered = denoise_training_rgb(rendered, guide)
+        target = denoise_training_rgb(target, guide)
     prediction = np.asarray(rendered, dtype=np.float64)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
     if rgb_asinh_scale:
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
-    return (diff / diff.size).astype(np.float32)
+    gradient = (diff / diff.size).astype(np.float32)
+    # The fixed, symmetric filter is its own transpose, including at the borders.
+    return denoise_training_rgb(gradient, guide) if denoise_forward else gradient
 
 
-def compute_l2_loss(rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0) -> float:
+def compute_l2_loss(
+    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
+) -> float:
     """Mean per-channel half squared error in linear or asinh-transformed RGB."""
+    if denoise_forward:
+        from pale import denoise_training_rgb
+        rendered = denoise_training_rgb(rendered, target)
+        target = denoise_training_rgb(target, target)
     diff = _rgb_residual(np.asarray(rendered, dtype=np.float64), np.asarray(target, dtype=np.float64), rgb_asinh_scale)
     return float(0.5 * np.mean(diff ** 2))

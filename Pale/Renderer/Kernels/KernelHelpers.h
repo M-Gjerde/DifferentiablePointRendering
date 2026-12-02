@@ -55,6 +55,8 @@ namespace Pale::rng {
     static constexpr uint32_t kStreamDeposit = 5u;
     static constexpr uint32_t kStreamGather = 6u;
     static constexpr uint32_t kStreamDirectLight = 7u;
+    static constexpr uint32_t kStreamShadowRim = 8u;
+    static constexpr uint32_t kStreamContinuationRim = 9u;
 
     // ---------- Xorshift128 (32-bit state, very fast) ----------
     struct Xorshift128 {
@@ -712,21 +714,12 @@ namespace Pale {
             *outOpacity = 0.0f;
             return false;
         }
-        float base = 1 - r2;
-        float exp = 4 * std::exp(surfel.beta);
-        *outOpacity = std::pow(base, exp);
+        const float exponent = 4.f * sycl::exp(surfel.beta);
+        *outOpacity = sycl::pow(1.f - r2, exponent);
         return true;
     }
     SYCL_EXTERNAL static bool opacityBeta(float2 uv, const Point &surfel, float *outOpacity) {
-        const float r2 = uv[0] * uv[0] + uv[1] * uv[1];
-        if (r2 > 1.0f) {
-            *outOpacity = 0.0f;
-            return false;
-        }
-        float base = 1 - r2;
-        float exp = 4 * std::exp(surfel.beta);
-        *outOpacity = std::pow(base, exp);
-        return true;
+        return opacityBeta(uv.x(), uv.y(), surfel, outOpacity);
     }
 
     SYCL_EXTERNAL static bool opacityBeta(float u, float v, const SurfelTraversalData &surfel, float *outOpacity) {
@@ -764,6 +757,21 @@ namespace Pale {
             --insertIndex;
         }
         hits[insertIndex] = candidateHit;
+    }
+
+    // A material-chart draw can be inside while its rounded world position
+    // falls on the rim. Preserve its known opacity and UV in the physical slab.
+    inline void includeMaterialHit(LocalSurfelLayerHit* hits, uint32_t& count, uint32_t capacity,
+                                   const LocalSurfelLayerHit& known, const Ray& ray) {
+        if (!(known.tWorld > sycl::fmax(RayEpsilon, ray.minimumT)))
+            return;
+        for (uint32_t j = 0; j < count; ++j) {
+            if (hits[j].primitiveIndex == known.primitiveIndex) {
+                hits[j] = known;
+                return;
+            }
+        }
+        insertLocalSurfelLayerHit(hits, count, capacity, known);
     }
 
 
@@ -1268,11 +1276,15 @@ namespace Pale {
         return rgb;
     }
 
+    inline float3 surfelChartNormal(const Point& point, const Transform* transform) {
+        if (!transform) return cross(point.tanU, point.tanV);
+        const auto u = transformDisplacement(transform->objectToWorld, point.tanU);
+        const auto v = transformDisplacement(transform->objectToWorld, point.tanV);
+        return cross(u, v);
+    }
+
     inline bool emitterFacesRay(const Point& p, const Transform& transform, const Ray& ray) {
-        if (!p.isEmissive()) return false;
-        const auto u = transformDisplacement(transform.objectToWorld, p.tanU);
-        const auto v = transformDisplacement(transform.objectToWorld, p.tanV);
-        return dot(cross(u,v), -ray.direction) > 0;
+        return p.isEmissive() && dot(surfelChartNormal(p, &transform), -ray.direction) > 0;
     }
 
     inline float3 meshEmitterRadiance(const GPUSceneBuffers& scene, const InstanceRecord& instance) {
@@ -1357,6 +1369,7 @@ namespace Pale {
             normalWorld = normalWorld / normal_length;
             sample.positionW = toWorldPoint(x_obj, transform);
             sample.normalW = normalWorld;
+            sample.meshTriangleIndex = emissive_triangle.globalTriangleIndex;
             sample.pdfArea = 1.0f / light.totalAreaWorld;
             sample.radianceOverPdf = light.flux * light.color * M_1_PIf;
         } else {
@@ -1367,7 +1380,7 @@ namespace Pale {
             const auto areaVector = cross(u, v);
             const float jacobian = length(areaVector);
             const float k = 4.0f * sycl::exp(p.beta);
-            if (!(p.scale.x() > 0 && p.scale.y() > 0 && jacobian > 0 && p.opacity > 0) ||
+            if (!(p.scale.x() > 0 && p.scale.y() > 0 && jacobian > 0 && p.opacity >= 0) ||
                 !sycl::isfinite(jacobian) || !sycl::isfinite(k)) return sample;
 
             // F(r) = 1 - (1-r²)^(k+1). log1p/expm1 retain precision for narrow lobes.
@@ -1425,6 +1438,15 @@ namespace Pale {
                (kind == SurfelBrdfKind::Ggx && point.roughness < glossyRoughness);
     }
 
+    // At a path endpoint the propagation operator supplies the normalized slab
+    // member weight. Use the intrinsic radiance here so opacity occurs once.
+    inline float3 emitterRadianceOverAreaPdf(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                             uint32_t light, const AreaLightSample& sample) {
+        const auto& record = scene.lights[light];
+        return record.lightType == LightType::Mesh ? sample.radianceOverPdf :
+            projectEmission(settings.emitterResponse, scene.points[record.primitiveIndex].emission) / sample.pdfArea;
+    }
+
     struct CameraLightSamples {
         // Share one stratified direct-light estimate across four continuation samples.
         // Address groups by absolute sample index so splitting a progressive batch
@@ -1450,6 +1472,8 @@ namespace Pale {
             const uint32_t group = firstGroup + index / settings.numShadowRays;
             auto value = sampleDirectEmitterPass(scene, settings, pixel, light, index % settings.numShadowRays,
                                                  settings.directSampleOffset + group);
+            if (!value.valid || !(value.pdfArea > 0.f)) { value.valid = false; return value; }
+            value.radianceOverPdf = emitterRadianceOverAreaPdf(scene, settings, light, value);
             if (groups > 1) {
                 const uint64_t start = uint64_t(group) * pathsPerGroup;
                 const uint64_t first = settings.pathSampleOffset;

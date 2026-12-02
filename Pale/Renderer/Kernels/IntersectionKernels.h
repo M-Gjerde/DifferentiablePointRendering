@@ -1293,7 +1293,7 @@ namespace Pale {
     SYCL_EXTERNAL static PointCloudLocalLayerConsensus computePointCloudLocalLayerConsensus(
         const PointCloudLocalLayer &layer,
         const Ray &rayWorld,
-        const GPUSceneBuffers &scene) {
+        const GPUSceneBuffers &scene, const Transform* transform = nullptr) {
         PointCloudLocalLayerConsensus consensus{};
         if (layer.hitCount == 0u) {
             return consensus;
@@ -1309,7 +1309,7 @@ namespace Pale {
                 return consensus;
             }
             const Point &surfel = scene.points[localHit.primitiveIndex];
-            const float3 normalRaw = cross(surfel.tanU, surfel.tanV);
+            const float3 normalRaw = surfelChartNormal(surfel, transform);
             const float normalLengthSquared = dot(normalRaw, normalRaw);
             if (normalLengthSquared <= 1.0e-16f) {
                 return consensus;
@@ -1317,7 +1317,8 @@ namespace Pale {
             const float3 normalW = normalRaw / sycl::sqrt(normalLengthSquared);
             const float viewCosine = dot(normalW, rayWorld.direction);
             denominator += viewCosine * viewCosine;
-            numerator += viewCosine * dot(normalW, surfel.position - rayWorld.origin);
+            const auto center = transform ? toWorldPoint(surfel.position, *transform) : surfel.position;
+            numerator += viewCosine * dot(normalW, center - rayWorld.origin);
         }
 
         consensus.denominator = denominator;
@@ -1342,7 +1343,7 @@ namespace Pale {
         const Ray &rayWorld,
         const LocalSurfelLayerHit &hit,
         const GPUSceneBuffers &scene,
-        float localLayerDepthEpsilon) {
+        float localLayerDepthEpsilon, const Transform* transform = nullptr) {
         PointCloudLocalLayer layer{};
         layer.hitCount = 0u;
         layer.furthestT = hit.tWorld;
@@ -1354,7 +1355,7 @@ namespace Pale {
         }
 
         const Point &surfel = scene.points[hit.primitiveIndex];
-        layer.referenceNormalW = normalize(cross(surfel.tanU, surfel.tanV));
+        layer.referenceNormalW = normalize(surfelChartNormal(surfel, transform));
         if (dot(layer.referenceNormalW, -rayWorld.direction) < 0.0f) {
             layer.referenceNormalW = -layer.referenceNormalW;
         }
@@ -1387,7 +1388,7 @@ namespace Pale {
         float localLayerDepthEpsilon,
         uint32_t maxLocalSurfelHits,
         float localLayerNormalCosineThreshold,
-        LocalLayerDepthMode depthMode) {
+        LocalLayerDepthMode depthMode, const Transform* transform = nullptr) {
         PointCloudLocalLayer layer{};
         layer.hitCount = 0u;
         layer.furthestT = firstHit.tWorld;
@@ -1397,12 +1398,12 @@ namespace Pale {
         if (maxLocalSurfelHits == 0u) return layer;
         if (firstHit.primitiveIndex == kInvalidIndex) return layer;
         if (maxLocalSurfelHits == 1u) {
-            return makeSingleHitPointCloudLocalLayer(rayWorld, firstHit, scene, localLayerDepthEpsilon);
+            return makeSingleHitPointCloudLocalLayer(rayWorld, firstHit, scene, localLayerDepthEpsilon, transform);
         }
 
         const Point &referenceSurfel = scene.points[firstHit.primitiveIndex];
 
-        layer.referenceNormalW = normalize(cross(referenceSurfel.tanU, referenceSurfel.tanV));
+        layer.referenceNormalW = normalize(surfelChartNormal(referenceSurfel, transform));
         if (dot(layer.referenceNormalW, -rayWorld.direction) < 0.0f) layer.referenceNormalW = -layer.referenceNormalW;
 
         const float raySearchDepth = pointCloudLocalLayerRayHalfWidth(
@@ -1421,7 +1422,7 @@ namespace Pale {
 
             const Point &candidateSurfel = scene.points[candidate.primitiveIndex];
 
-            float3 candidateNormalW = normalize(cross(candidateSurfel.tanU, candidateSurfel.tanV));
+            const float3 candidateNormalW = normalize(surfelChartNormal(candidateSurfel, transform));
             // Keep the normal-consistency criterion. This prevents nearby but
             // differently oriented surfaces from becoming one unresolved slab.
             const float normalAgreement = localLayerFacingNormalAgreement(
@@ -1488,14 +1489,15 @@ namespace Pale {
         float localLayerDepthEpsilon,
         uint32_t maxLocalSurfelHits,
         float localLayerNormalCosineThreshold,
-        LocalLayerDepthMode depthMode) {
+            LocalLayerDepthMode depthMode, bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr) {
         if (maxLocalSurfelHits == 0u) {
             return PointCloudLocalLayer{};
         }
 
         const Transform &transform = scene.transforms[instance.transformIndex];
         const Point &referenceSurfel = scene.points[firstHit.primitiveIndex];
-        float3 referenceNormalW = normalize(cross(referenceSurfel.tanU, referenceSurfel.tanV));
+        const auto* chartTransform = worldFrame ? &transform : nullptr;
+        float3 referenceNormalW = normalize(surfelChartNormal(referenceSurfel, chartTransform));
         if (dot(referenceNormalW, -rayWorld.direction) < 0.0f) referenceNormalW = -referenceNormalW;
 
         const float raySearchDepth = pointCloudLocalLayerRayHalfWidth(
@@ -1508,7 +1510,7 @@ namespace Pale {
 
         LocalSurfelLayerHit candidateHits[kMaxLocalSurfelHits];
 
-        const uint32_t candidateCount = collectBLASPointCloudLocalLayer(
+        uint32_t candidateCount = collectBLASPointCloudLocalLayer(
             rayWorld,
             rayObject,
             instance.blasRangeIndex,
@@ -1518,6 +1520,8 @@ namespace Pale {
             candidateHits,
             maxLocalSurfelHits,
             scene);
+        if (known && known->tWorld >= localTMin && known->tWorld <= localTMax)
+            includeMaterialHit(candidateHits, candidateCount, maxLocalSurfelHits, *known, rayWorld);
 
         LocalSurfelLayerHit firstLocalHit{};
         firstLocalHit.tWorld = firstHit.t;
@@ -1526,6 +1530,8 @@ namespace Pale {
         firstLocalHit.hitPositionW = firstHit.hitPositionW;
         firstLocalHit.uv = phiInverse(transformPoint(transform.worldToObject, firstHit.hitPositionW), referenceSurfel);
         firstLocalHit.emitterFrontFacing = emitterFacesRay(referenceSurfel, transform, rayWorld);
+        if (known && firstHit.primitiveIndex == known->primitiveIndex)
+            firstLocalHit = *known;
 
         return buildPointCloudLocalLayerFromHits(
             rayWorld,
@@ -1536,7 +1542,7 @@ namespace Pale {
             localLayerDepthEpsilon,
             maxLocalSurfelHits,
             localLayerNormalCosineThreshold,
-            depthMode);
+            depthMode, chartTransform);
     }
 
     // Transmit and only attenuate the ray.
@@ -2235,7 +2241,7 @@ namespace Pale {
                 localHits[0].primitiveIndex = shadowHit.primitiveIndex;
                 localHits[0].alphaGeom = shadowHit.alphaGeom;
                 localHits[0].hitPositionW = shadowHit.hitPositionW;
-                localHits[0].uv = phiInverse(shadowHit.hitPositionW, scene.points[shadowHit.primitiveIndex]);
+                localHits[0].uv = phiInverse(transformPoint(transform.worldToObject, shadowHit.hitPositionW), scene.points[shadowHit.primitiveIndex]);
                 localHitCount = 1u;
             }
 
@@ -2374,53 +2380,6 @@ namespace Pale {
         return shadowTransmission;
     }
     */
-
-    inline float3 estimateDirectAreaLights(
-        const GPUSceneBuffers& scene, const PathTracerSettings& settings, uint32_t pixel,
-        const float3& position, const float3& normal, const float3& diffuseAlbedo,
-        float eps = RayEpsilon, uint32_t* occluderHits = nullptr, size_t pointCount = 0,
-        float* occluderScore = nullptr, float receiverWeight = 1.0f,
-        const Point* surfel = nullptr, const float3& outgoing = float3{0.0f},
-        SurfelBrdfMaterialDerivatives* material = nullptr) {
-        float3 radiance{0.0f};
-        if (material) *material = {};
-        const CameraLightSamples samples(settings);
-        for (uint32_t l = 0; l < scene.lightCount; ++l) {
-            for (uint32_t j = 0; j < samples.count; ++j) {
-                const auto sample = samples.sample(scene, settings, pixel, l, j);
-                if (!sample.valid) continue;
-                const auto delta = sample.positionW - position;
-                const float d2 = dot(delta, delta);
-                if (d2 <= 1.0e-12f) continue;
-                const auto wi = delta / sycl::sqrt(d2);
-                const float cosX = dot(normal, wi), cosY = dot(sample.normalW, -wi);
-                if (cosX <= 0 || cosY <= 0) continue;
-                const float tau = traceShadowTransmissionToPoint(scene, settings, position, normal, sample.positionW,
-                    eps, occluderHits, pointCount, occluderScore, receiverWeight / samples.count,
-                    sample.surface.primitiveIndex, scene.lights[l].transformIndex);
-                const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * samples.count));
-                SurfelBrdfMaterialDerivatives derivatives{};
-                const auto brdf = surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind,
-                    *surfel, normal, wi, outgoing, material ? &derivatives : nullptr) : diffuseAlbedo * M_1_PIf;
-                radiance += incident * brdf;
-                if (material) {
-                    material->baseColor += derivatives.baseColor * incident;
-                    material->roughness += derivatives.roughness * incident;
-                    material->metalness += derivatives.metalness * incident;
-                }
-            }
-        }
-        return radiance;
-    }
-
-    inline float3 estimateDirectSurfelAreaLights(
-        const GPUSceneBuffers& scene, const PathTracerSettings& settings, uint32_t pixel,
-        const float3& position, const float3& normal, const Point& surfel, const float3& outgoing,
-        float eps = RayEpsilon, uint32_t* occluderHits = nullptr, size_t pointCount = 0,
-        float* occluderScore = nullptr, float receiverWeight = 1.0f, SurfelBrdfMaterialDerivatives* material = nullptr) {
-        return estimateDirectAreaLights(scene, settings, pixel, position, normal, surfel.albedo, eps, occluderHits,
-            pointCount, occluderScore, receiverWeight, &surfel, outgoing, material);
-    }
 
     /*
     struct PointSampledSceneHit {

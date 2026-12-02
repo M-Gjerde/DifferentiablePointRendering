@@ -169,6 +169,70 @@ static inline glm::quat quaternionFromFrame(const Pale::float3& tangentUIn,
 }
 
 
+// A fixed target guides the averaging of both linear radiance images. With
+// a constant guide, interior weights are the outer product of [1, 2, 1] / 4.
+// Suppressed or out-of-bounds neighbor weights stay at the center. The resulting
+// matrix is symmetric, including at borders, so the same stencil is its transpose.
+template<class Pixels>
+static inline Pale::float4 denoiseTrainingPixel(
+    Pixels image, Pixels guide, int width, int height, size_t pixel)
+{
+    const auto center = image[pixel];
+    const auto reference = guide[pixel];
+    auto result = center;
+    const int col = static_cast<int>(pixel % width);
+    const int row = static_cast<int>(pixel / width);
+    constexpr float relativeSigma = 0.15f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int x = col + dx, y = row + dy;
+            if ((!dx && !dy) || x < 0 || x >= width || y < 0 || y >= height) continue;
+            const size_t j = static_cast<size_t>(y) * width + x;
+            const auto neighbor = guide[j];
+            float distance2 = 0.f, radius2 = 0.f;
+            for (int c = 0; c < 3; ++c) {
+                const float delta = reference[c] - neighbor[c];
+                distance2 += delta * delta;
+                radius2 += sycl::fmax(reference[c] * reference[c], neighbor[c] * neighbor[c]);
+            }
+            const float contrast2 = distance2 / sycl::fmax(radius2, 1e-12f);
+            const float spatial = (dx && dy) ? 1.f / 16.f : 1.f / 8.f;
+            const float weight = spatial * sycl::exp(-contrast2 / (2.f * relativeSigma * relativeSigma));
+            const auto sample = image[j];
+            for (int c = 0; c < 3; ++c) result[c] += weight * (sample[c] - center[c]);
+        }
+    }
+    return result; // Preserve the alpha value or its adjoint.
+}
+
+// Initial/final loss reports and snapshot adjoints use the same stencil on the host.
+using PackedRgb = py::array_t<float, py::array::c_style | py::array::forcecast>;
+static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, const PackedRgb& guide)
+{
+    if (image.ndim() != 3 || image.shape(2) != 3 || guide.ndim() != 3 ||
+        !std::equal(image.shape(), image.shape() + 3, guide.shape()))
+        throw std::invalid_argument("Expected equally sized (height, width, 3) RGB arrays");
+    struct Pixels {
+        const float* data;
+        Pale::float4 operator[](size_t i) const {
+            return {data[3*i], data[3*i+1], data[3*i+2], 0.f};
+        }
+    };
+    const Pixels input{image.data()}, target{guide.data()};
+    const auto height = image.shape(0), width = image.shape(1);
+    py::array_t<float> output({height, width, py::ssize_t{3}});
+    float* values = output.mutable_data();
+    {
+        py::gil_scoped_release release;
+        #pragma omp parallel for if (width * height >= 65536)
+        for (py::ssize_t i = 0; i < width * height; ++i) {
+            const auto filtered = denoiseTrainingPixel(input, target, width, height, i);
+            for (int c = 0; c < 3; ++c) values[3*i+c] = filtered[c];
+        }
+    }
+    return output;
+}
+
 class PythonRenderer
 {
     struct TrainingTargetDevice
@@ -177,13 +241,14 @@ class PythonRenderer
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         Pale::float4* rgba = nullptr;
-        // [mean RGB half squared error, weighted camera alpha half squared error].
+        // Optimized RGB objective, weighted alpha loss and raw linear RGB half-MSE.
         float* loss = nullptr;
     };
 
     struct RgbLossOptions
     {
         float rgbAsinhScale = 0.0f;
+        bool denoiseForward = false;
         float alphaLossWeight = 0.0f;
         bool alphaLossOpacityOnly = false;
         bool alphaLossAbsolute = false;
@@ -210,6 +275,7 @@ class PythonRenderer
         std::string optimizer = "adam";
         bool skipZeroGradientSurfels = false;
         bool useLogScale = true;
+        bool optimizeEmitterGeometry = false;
         float learningRatePosition = 0.0f;
         float learningRateRotation = 0.0f;
         float learningRateScale = 0.0f;
@@ -339,9 +405,13 @@ public:
                 if (value<low || value>high) throw std::invalid_argument(std::string("Invalid ")+key);
                 return static_cast<uint32_t>(value);
             };
-            m_settings.pathBounces=pathOption("path_bounces",m_settings.pathBounces,1,12);
+            constexpr uint32_t maxForwardDepth = 12;
+            const bool replay = Pale::usesForwardPaths(m_settings.integratorKind);
+            m_settings.pathBounces=pathOption("path_bounces",m_settings.pathBounces,1,maxForwardDepth);
             m_settings.pathSamples=pathOption("path_samples",m_settings.pathSamples,1,65536);
             m_settings.pathLightSamples=pathOption("path_light_samples",m_settings.pathLightSamples,0,256);
+            m_settings.adjointShadowFootprintSamples = pathOption("adjoint_shadow_footprint_samples",
+                m_settings.adjointShadowFootprintSamples, 0, 256);
             m_settings.pathRouletteStart=pathOption("path_roulette_start",m_settings.pathRouletteStart,1,13);
             m_settings.pathSampleOffset=pathOption("path_sample_offset",0,0,std::numeric_limits<int>::max());
             m_settings.numForwardPasses = get_i(settingsDict, "forward_passes", m_settings.numForwardPasses);
@@ -353,9 +423,12 @@ public:
             m_settings.numShadowRays = primalShadowRays;
             m_settings.numAdjointShadowRays = get_i(settingsDict, "adjoint_shadow_rays",
                                                     m_settings.numAdjointShadowRays);
-            m_settings.maxAdjointBounces = get_i(settingsDict, "adjoint_bounces", m_settings.maxAdjointBounces);
-            m_settings.adjointSamplesPerPixel =
-                get_i(settingsDict, "adjoint_passes", m_settings.adjointSamplesPerPixel);
+            // Replay clamps to the current forward depth, including after set_forward_path_sampling.
+            m_settings.maxAdjointBounces = pathOption("adjoint_bounces",
+                replay ? maxForwardDepth : m_settings.maxAdjointBounces, replay ? 1 : 0,
+                std::numeric_limits<int>::max());
+            m_settings.adjointSamplesPerPixel = pathOption("adjoint_passes",m_settings.adjointSamplesPerPixel,
+                replay ? 1 : 0,std::numeric_limits<int>::max());
             m_settings.adjointPrimarySlabCache =
                 get_b(settingsDict, "adjoint_primary_slab_cache", m_settings.adjointPrimarySlabCache);
             m_settings.adjointPrimarySampleCoalescing =
@@ -366,6 +439,7 @@ public:
             m_settings.surfelIndexForDebugImages = get_b(settingsDict, "debug_all_surfels", false)
                 ? Pale::kDebugGradientAllSurfels
                 : get_i(settingsDict, "debug_surfel_index", m_settings.surfelIndexForDebugImages);
+            m_settings.lastSurfelIndexForDebugImages = get_i(settingsDict, "debug_surfel_last_index", 0);
             m_settings.enableAdjointDirectLight =
                 get_b(settingsDict, "enable_adjoint_shadow_rays", m_settings.enableAdjointDirectLight);
             const int adjointShadowRays = get_i(settingsDict, "adjoint_shadow_path_rays", m_settings.numAdjointPathShadowRays);
@@ -4476,7 +4550,12 @@ public:
             rebuildSceneAcceleration(false);
             return;
         }
-        Pale::SceneUpload::upload(buildProducts, sceneGpu, deviceSelector->getQueue());
+        auto queue = deviceSelector->getQueue();
+        Pale::SceneUpload::upload(buildProducts, sceneGpu, queue);
+        // The upload retains the tree topology and its previous node bounds.
+        // Refit before the next forward or replay ray uses the moved surfels.
+        launchPointBvhRefitKernel(queue);
+        queue.wait_and_throw();
         sceneGpu.profileCounters = gpuCounterProfilingEnabled ? deviceProfilingCounters : nullptr;
         pathTracer->setScene(sceneGpu, buildProducts);
         devicePointParametersDirty = false;
@@ -5317,6 +5396,7 @@ private:
         options.learningRateScale =
             get_f(optionsDictionary, "learning_rate_scale", options.learningRateScale);
         options.useLogScale = get_b(optionsDictionary, "use_log_scale", options.useLogScale);
+        options.optimizeEmitterGeometry = get_b(optionsDictionary, "optimize_emitter_geometry", false);
         options.learningRateEmission = get_f(optionsDictionary, "learning_rate_emission", 0.f);
         if (!std::isfinite(options.learningRateEmission) || options.learningRateEmission < 0)
             throw std::invalid_argument("learning_rate_emission must be finite and nonnegative");
@@ -5353,6 +5433,7 @@ private:
     {
         RgbLossOptions options;
         options.rgbAsinhScale = get_f(optionsDictionary, "rgb_asinh_scale", 0.0f);
+        options.denoiseForward = get_b(optionsDictionary, "denoise_forward", false);
         if (!std::isfinite(options.rgbAsinhScale) || options.rgbAsinhScale < 0.0f)
             throw std::invalid_argument("rgb_asinh_scale must be finite and nonnegative");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
@@ -5794,6 +5875,7 @@ private:
                 useAdam,
                 skipZeroGradientSurfels = options.skipZeroGradientSurfels,
                 useLogScale = options.useLogScale,
+                optimizeEmitterGeometry = options.optimizeEmitterGeometry,
                 beta1 = options.beta1,
                 beta2 = options.beta2,
                 epsilon = options.epsilon,
@@ -5864,8 +5946,8 @@ private:
                     return sycl::isfinite(update) ? update : 0.0f;
                 };
                 if (point.isEmissive()) {
-                    // Emitter material and geometry stay fixed. Their otherwise idle
-                    // RGB moment slots track the three spectral amplitudes.
+                    // Fixed emitter scattering leaves the RGB material moment slots
+                    // available for the three emission amplitudes.
                     if (lrEmission > 0) {
                         for (int k = 0; k < 3; ++k) {
                             const float g = cleanGradient(gradEmission[primitiveIndex][k] * cameraBatchScale);
@@ -5873,7 +5955,7 @@ private:
                             point.emission[k] = sycl::fmax(0.f, point.emission[k] - update);
                         }
                     }
-                    return;
+                    if (!optimizeEmitterGeometry) return;
                 }
                 auto dot3 = [](const Pale::float3& a, const Pale::float3& b) -> float
                 {
@@ -5988,7 +6070,7 @@ private:
                 const float metalnessGradient = lrMetalness > 0.0f
                     ? cleanGradient(gradMetalness[primitiveIndex] * cameraBatchScale) : 0.0f;
                 // Project legacy values below the lobe floor even if the current gradient is zero.
-                if (lrRoughness > 0.0f && point.roughness < minimumRoughness)
+                if (!point.isEmissive() && lrRoughness > 0.0f && point.roughness < minimumRoughness)
                 {
                     point.roughness = minimumRoughness;
                 }
@@ -6157,6 +6239,7 @@ private:
                     }
                 }
 
+                if (point.isEmissive()) return;
                 const float albedoUpdateX = adamUpdate(
                     cleanGradient(albedoGradient.x() * cameraBatchScale),
                     albedoM[primitiveIndex].x(),
@@ -6738,6 +6821,9 @@ private:
 
     void freeTrainingTargets(sycl::queue queue)
     {
+        if (denoiseAdjoints) sycl::free(denoiseAdjoints, queue);
+        denoiseAdjoints = nullptr;
+        denoiseCapacity = 0;
         for (auto& [cameraName, target] : trainingTargets)
         {
             freeTrainingTarget(target, queue);
@@ -6862,11 +6948,24 @@ private:
         sensor.densificationImageSpace = options.densificationImageSpace;
         const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
 
+        // The loss reads neighboring predictions. Write its source out of place
+        // until the transpose pass. The in-order queue reuses one image across cameras.
+        const bool filteredBackward = options.denoiseForward && writeAdjoints;
+        if (filteredBackward && pixelCount > denoiseCapacity) {
+            queue.wait_and_throw();
+            auto* buffer = sycl::malloc_device<Pale::float4>(pixelCount, queue);
+            if (!buffer) throw std::bad_alloc();
+            if (denoiseAdjoints) sycl::free(denoiseAdjoints, queue);
+            denoiseAdjoints = buffer;
+            denoiseCapacity = pixelCount;
+        }
+        auto* source = filteredBackward ? denoiseAdjoints : sensor.framebuffer;
         queue.fill(target.loss, 0.0f, 3u);
 
         queue.parallel_for<class RgbLossAdjointKernelTag>(
             sycl::range<1>(pixelCount),
-            [framebuffer = sensor.framebuffer,
+            [framebuffer = sensor.framebuffer, source, denoise = options.denoiseForward,
+                width = sensor.width, height = sensor.height,
                 densificationWeights = sensor.relativeDensificationWeightBuffer,
                 targetRgba = target.rgba,
                 lossOut = target.loss,
@@ -6877,8 +6976,16 @@ private:
                 floorSquared, rgbAsinhScale = options.rgbAsinhScale, writeAdjoints](sycl::id<1> pixelId)
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
-                const Pale::float4 rendered = framebuffer[pixelIndex];
+                const auto raw = framebuffer[pixelIndex];
+                const auto rendered = denoise
+                    ? denoiseTrainingPixel(framebuffer, targetRgba, width, height, pixelIndex)
+                    : raw;
                 const Pale::float4 targetPixel = targetRgba[pixelIndex];
+                // Compare at the same spatial bandwidth. Comparing D(I) to T
+                // produces a nonzero camera source even when I equals T.
+                const auto reference = denoise
+                    ? denoiseTrainingPixel(targetRgba, targetRgba, width, height, pixelIndex)
+                    : targetPixel;
 
                 auto residual = [rgbAsinhScale](float prediction, float reference) {
                     if (rgbAsinhScale == 0.0f) return prediction - reference;
@@ -6889,9 +6996,9 @@ private:
                     if (rgbAsinhScale == 0.0f) return 1.0f;
                     return rgbAsinhScale / sycl::hypot(prediction, rgbAsinhScale);
                 };
-                const float diffR = residual(rendered.x(), targetPixel.x());
-                const float diffG = residual(rendered.y(), targetPixel.y());
-                const float diffB = residual(rendered.z(), targetPixel.z());
+                const float diffR = residual(rendered.x(), reference.x());
+                const float diffG = residual(rendered.y(), reference.y());
+                const float diffB = residual(rendered.z(), reference.z());
                 const float l2Contribution =
                     0.5f * (diffR * diffR + diffG * diffG + diffB * diffB) * invElementCount;
 
@@ -6901,9 +7008,9 @@ private:
                     sycl::memory_scope::device,
                     sycl::access::address_space::global_space>(lossOut[0]);
                 lossAtomic.fetch_add(l2Contribution);
-                const float rawR = rendered.x() - targetPixel.x();
-                const float rawG = rendered.y() - targetPixel.y();
-                const float rawB = rendered.z() - targetPixel.z();
+                const float rawR = raw.x() - targetPixel.x();
+                const float rawG = raw.y() - targetPixel.y();
+                const float rawB = raw.z() - targetPixel.z();
                 auto linearL2Atomic = sycl::atomic_ref<
                     float, sycl::memory_order::relaxed, sycl::memory_scope::device,
                     sycl::access::address_space::global_space>(lossOut[2]);
@@ -6933,16 +7040,23 @@ private:
                 if (!writeAdjoints) return;
                 if (densificationWeights)
                     densificationWeights[pixelIndex] = relativeDensification
-                        ? relativeDensificationWeight(rendered, targetPixel, floorSquared) : 0.0f;
+                        ? relativeDensificationWeight(rendered, reference, floorSquared) : 0.0f;
 
-                framebuffer[pixelIndex] = Pale::float4{
+                source[pixelIndex] = Pale::float4{
                     diffR * pullback(rendered.x()) * invElementCount,
                     diffG * pullback(rendered.y()) * invElementCount,
                     diffB * pullback(rendered.z()) * invElementCount,
                     barAlpha
                 };
             });
-
+        if (filteredBackward) {
+            queue.parallel_for<class TrainingDenoiserTransposeTag>(
+                sycl::range<1>(pixelCount),
+                [source, guide = target.rgba, output = sensor.framebuffer,
+                 width = sensor.width, height = sensor.height](sycl::id<1> i) {
+                    output[i[0]] = denoiseTrainingPixel(source, guide, width, height, i[0]);
+                });
+        }
     }
 
     std::unique_ptr<Pale::AssetManager> assetManager{};
@@ -6967,6 +7081,8 @@ private:
     Pale::PrimalActivityStats primalActivityStats{};
     bool primalActivityTrackingEnabled{false};
     std::unordered_map<std::string, TrainingTargetDevice> trainingTargets{};
+    Pale::float4* denoiseAdjoints = nullptr;
+    size_t denoiseCapacity = 0;
     SurfaceRegularizerScratch surfaceRegularizerScratch{};
     Pale::DensificationAccumulator densificationAccumulator{};
     DeviceAdamState deviceTrainingState{};
@@ -6994,6 +7110,8 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
+    m.def("denoise_training_rgb", &denoiseTrainingRgb, py::arg("image"), py::arg("target"),
+          "Apply the symmetric training filter to linear RGB or its adjoint.");
     m.attr("GGX_MIN_ROUGHNESS") = Pale::kMinimumGgxRoughness;
     m.def("emitter_spectral_basis", &Pale::spectrum::basis, py::arg("wavelength_nm"));
     m.def("default_emitter_response", &Pale::spectrum::relativeResponse);

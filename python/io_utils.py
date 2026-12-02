@@ -639,6 +639,8 @@ def save_run_config(
         "renderer_settings": _jsonify_value(renderer_settings_dict),
     }
 
+    if config.integrator in ("hybrid", "path_tracing"):
+        run_config["training_path_sample_stride"] = renderer_settings.training_path_sample_stride(config)
     run_config_path = output_dir / "run_config.json"
     with open(run_config_path, "w", encoding="utf-8") as json_file:
         json.dump(run_config, json_file, indent=2)

@@ -1,0 +1,261 @@
+#pragma once
+#include "AdjointGradientKernels.h"
+#include "PathTransport.h"
+
+namespace Pale::replay {
+    using forward_path::Hit;
+
+    struct Vertex : Hit {
+        float2 uv{0.f};
+        uint32_t transform = kInvalidIndex;
+    };
+
+    struct GeometryAdjoint {
+        float3 position{}, normal{};
+        float logArea = 0.f;
+    };
+
+    struct GradientSink {
+        const GPUSceneBuffers& scene;
+        const PointGradients& gradients;
+        const SensorGPU& sensor;
+        DebugImages debug;
+        uint32_t pixel, cameraSlot, firstDebug, lastDebug;
+
+        bool selected(uint32_t id) const {
+            return debugGradientSelects(firstDebug, lastDebug, id);
+        }
+
+        void cloneSignal(uint32_t id, float3 worldGradient, float2 imageGradient = {}) const {
+            if (!gradients.cloneSignal || cameraSlot >= gradients.cameraSlotCount ||
+                scene.points[id].isEmissive())
+                return;
+            const float weight = sensor.relativeDensification && sensor.relativeDensificationWeightBuffer
+                                     ? sensor.relativeDensificationWeightBuffer[pixel]
+                                     : 1.f;
+            const size_t slot = size_t(id) * gradients.cameraSlotCount + cameraSlot;
+            atomicAddFloat3(gradients.cloneSignal[id], weight * worldGradient);
+            atomicAddFloat3(gradients.cloneSignalPerPrimitivePerCamera[slot], weight * worldGradient);
+            if (sensor.densificationImageSpace) {
+                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].x(),
+                               weight * imageGradient.x());
+                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].y(),
+                               weight * imageGradient.y());
+            }
+            atomicAddUint32(gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot], 1u);
+        }
+        void geometry(uint32_t id, float3 position, float3 rotation, float2 scale,
+                      uint32_t transform = kInvalidIndex) const {
+            atomicAddFloat3(gradients.gradPosition[id], position);
+            atomicAddFloat3(gradients.gradRotation[id], rotation);
+            atomicAddFloat2(gradients.gradScale[id], scale);
+            if (gradients.gradPositionPerPrimitivePerCamera && cameraSlot < gradients.cameraSlotCount) {
+                const size_t slot = id * gradients.cameraSlotCount + cameraSlot;
+                atomicAddFloat3(gradients.gradPositionPerPrimitivePerCamera[slot], position);
+                atomicAddUint32(gradients.gradPositionRecordCountPerPrimitivePerCamera[slot], 1u);
+            }
+            if (sensor.relativeDensification && sensor.densificationFullPosition && position != float3{}) {
+                const auto world =
+                    transform == kInvalidIndex
+                        ? position
+                        : transpose(linearPart(scene.transforms[transform].worldToObject)) * position;
+                cloneSignal(id, world);
+            }
+            if (debug.framebufferPosX && selected(id)) {
+                atomicAddFloat(debug.framebufferPosX[pixel], position.x());
+                atomicAddFloat(debug.framebufferPosY[pixel], position.y());
+                atomicAddFloat(debug.framebufferPosZ[pixel], position.z());
+                atomicAddFloat(debug.framebufferRotX[pixel], rotation.x());
+                atomicAddFloat(debug.framebufferRotY[pixel], rotation.y());
+                atomicAddFloat(debug.framebufferRotZ[pixel], rotation.z());
+                atomicAddFloat(debug.framebufferScaleU[pixel], scale.x());
+                atomicAddFloat(debug.framebufferScaleV[pixel], scale.y());
+            }
+        }
+        void opacity(uint32_t id, float eta, float beta) const {
+            atomicAddFloat(gradients.gradOpacity[id], eta);
+            atomicAddFloat(gradients.gradBeta[id], beta);
+            if (debug.framebufferOpacity && selected(id)) {
+                atomicAddFloat(debug.framebufferOpacity[pixel], eta);
+                atomicAddFloat(debug.framebufferBeta[pixel], beta);
+            }
+        }
+        void albedo(uint32_t id, float3 gradient) const {
+            atomicAddFloat3(gradients.gradAlbedo[id], gradient);
+            if (debug.framebufferAlbedo && selected(id))
+                atomicAddFloat(debug.framebufferAlbedo[pixel], gradient.x());
+        }
+    };
+
+    inline Vertex surfelVertex(const GPUSceneBuffers& scene, const LocalSurfelLayerHit& hit,
+                               uint32_t instance) {
+        Vertex v;
+        v.position = hit.hitPositionW;
+        v.primitive = hit.primitiveIndex;
+        v.instance = instance;
+        v.transform = scene.instances[instance].transformIndex;
+        v.uv = hit.uv;
+        v.profile = hit.alphaGeom;
+        const auto& pt = scene.points[v.primitive];
+        v.normal = normalize(surfelChartNormal(pt, &scene.transforms[v.transform]));
+        return v;
+    }
+
+    inline float3 projectTangent(float3 v, float3 unit) { return v - dot(v, unit) * unit; }
+
+    // Pull back X = C + u U + v V, n = normalize(U x V), dA = |U x V| du dv.
+    // With an implicit ray hit the position pullback is performed by intersectPlaneAdjoint.
+    inline void writeVertex(const GradientSink& sink, const Vertex& v, GeometryAdjoint bar, bool fixedUV) {
+        if (v.mesh || v.primitive == kInvalidIndex)
+            return;
+        const auto& p = sink.scene.points[v.primitive];
+        const auto A = linearPart(sink.scene.transforms[v.transform].objectToWorld);
+        const auto U = A * (p.scale.x() * p.tanU), V = A * (p.scale.y() * p.tanV);
+        const float area = length(cross(U, V));
+        if (area <= 0.f)
+            return;
+        const auto barCross = (projectTangent(bar.normal, v.normal) + bar.logArea * v.normal) / area;
+        const auto barU =
+            transpose(A) * (cross(V, barCross) + (fixedUV ? v.uv.x() * bar.position : float3{}));
+        const auto barV =
+            transpose(A) * (cross(barCross, U) + (fixedUV ? v.uv.y() * bar.position : float3{}));
+        const auto rotation = computeLocalRotationGradientFromTangentGradients(
+            p.tanU, p.tanV, p.scale.x() * barU, p.scale.y() * barV);
+        sink.geometry(v.primitive, transpose(A) * bar.position, rotation,
+                      {dot(p.tanU, barU), dot(p.tanV, barV)}, v.transform);
+    }
+
+    // A hit on a given ray satisfies n.(x-C) = 0. Return the part due to motion of
+    // the ray itself. The rest differentiates the center and normal of the hit plane.
+    inline float3 intersectPlaneAdjoint(const GPUSceneBuffers& scene, const Vertex& v, float3 direction,
+                                        GeometryAdjoint& bar) {
+        const float cosine = dot(v.normal, direction);
+        if (cosine == 0.f)
+            return {};
+        const float barHeight = dot(bar.position, direction) / cosine;
+        const auto free = bar.position - barHeight * v.normal;
+        if (!v.mesh) {
+            const auto center = transformPoint(scene.transforms[v.transform].objectToWorld,
+                                               scene.points[v.primitive].position);
+            bar.normal += (center - v.position) * barHeight;
+        }
+        bar.position = barHeight * v.normal;
+        return free;
+    }
+
+    inline void slidingFootprintAdjoint(const GradientSink& sink, const Vertex& v, float factor,
+                                        float3 origin, float3 direction, float distance, float3& barOrigin,
+                                        float3& barEndpoint, bool cameraFootprint = false) {
+        const auto& p = sink.scene.points[v.primitive];
+        const float u = v.uv.x(), w = v.uv.y();
+        const auto& tf = sink.scene.transforms[v.transform];
+        const auto localOffset = transformPoint(tf.worldToObject, v.position) - p.position;
+        const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
+        const auto localHitForce = ru * p.tanU + rv * p.tanV;
+        const auto rotation = computeLocalRotationGradientFromTangentGradients(
+            p.tanU, p.tanV, ru * localOffset, rv * localOffset);
+        sink.geometry(v.primitive, -localHitForce, rotation, {-ru * u, -rv * w}, v.transform);
+        GeometryAdjoint plane;
+        plane.position = transpose(linearPart(tf.worldToObject)) * localHitForce;
+        const auto free = intersectPlaneAdjoint(sink.scene, v, direction, plane);
+        writeVertex(sink, v, plane, false);
+        if (cameraFootprint &&
+            !(sink.sensor.relativeDensification && sink.sensor.densificationFullPosition)) {
+            // The plane and footprint translation terms together give -free in world space.
+            const auto image = sink.sensor.densificationImageSpace
+                                   ? footprintTranslationGradientNdc(-free, v.position, sink.sensor.camera)
+                                   : float2{};
+            sink.cloneSignal(v.primitive, -free, image);
+        }
+        if (distance > 0.f) {
+            const float fraction = dot(v.position - origin, direction) / distance;
+            barOrigin += (1.f - fraction) * free;
+            barEndpoint += fraction * free;
+        }
+    }
+
+    // Split only the sliding-coordinate part of sharp profiles on continuous edges.
+    // In the outer annulus its singular factor is cancelled in the blocker chart.
+    constexpr float shadowRimWidth = 0x1p-10f; // measured in 1 - u² - v²
+    inline bool sampleShadowRim(float exponent) { return exponent > 0.f && exponent <= .5f; }
+
+    inline void footprintAdjoint(const GradientSink& sink, const Vertex& v, float barAlpha, bool fixedUV,
+                                 float3 origin, float3 direction, float distance, float3& barOrigin,
+                                 float3& barEndpoint, bool cameraFootprint = false, bool separateShadowRim = false) {
+        if (barAlpha == 0.f || v.mesh)
+            return;
+        const auto& p = sink.scene.points[v.primitive];
+        const float u = v.uv.x(), w = v.uv.y(), base = 1.f - (u * u + w * w);
+        if (base <= 0.f)
+            return;
+        const float exponent = 4.f * sycl::exp(p.beta), alpha = p.opacity * v.profile;
+        sink.opacity(v.primitive, barAlpha * v.profile, barAlpha * alpha * exponent * sycl::log(base));
+        if (!fixedUV && (u != 0.f || w != 0.f) &&
+            !(separateShadowRim && sampleShadowRim(exponent) && base < shadowRimWidth))
+            slidingFootprintAdjoint(sink, v, -2.f * barAlpha * alpha * exponent / base, origin, direction,
+                                    distance, barOrigin, barEndpoint, cameraFootprint);
+    }
+
+    inline float layerWeightDerivative(const PointCloudLocalLayer& layer, uint32_t member, uint32_t i,
+                                       const SlabWeightNormalization& norm) {
+        if (member == kInvalidIndex) {
+            float derivative = -1.f;
+            for (uint32_t j = 0; j < layer.hitCount; ++j)
+                if (j != i)
+                    derivative *= 1.f - layer.alphaEff[j];
+            return derivative;
+        }
+        if (layer.hitCount == 1u)
+            return 1.f;
+        float column[kMaxLocalSurfelHits];
+        computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
+        return column[member];
+    }
+
+    inline void layerAdjoint(const GradientSink& sink, const PointCloudLocalLayer& layer, uint32_t instance,
+                             uint32_t member, float barWeight, bool fixedEndpoint, Ray ray, float distance,
+                             float3& start, float3& end, bool cameraFootprint = false, bool separateShadowRim = false) {
+        SlabWeightNormalization norm;
+        if (member != kInvalidIndex && layer.hitCount > 1u)
+            norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            const float derivative = layerWeightDerivative(layer, member, i, norm);
+            footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance), barWeight * derivative,
+                             fixedEndpoint && i == member, ray.origin, ray.direction, distance, start, end,
+                             cameraFootprint, separateShadowRim);
+        }
+    }
+
+    // Pull back the camera-ray least-squares intersection of the member planes.
+    inline void sharedGatherAdjoint(const GradientSink& sink, const Ray& ray,
+                                    const PointCloudLocalLayer& layer, uint32_t instance, float3 barPosition,
+                                    float3 barShadowNormal) {
+        const auto anchor = surfelVertex(sink.scene, layer.hits[0], instance);
+        const auto& transform = sink.scene.transforms[anchor.transform];
+        GeometryAdjoint anchorBar;
+        const float side = dot(anchor.normal, -ray.direction) >= 0.f ? 1.f : -1.f;
+        anchorBar.normal = side * barShadowNormal;
+        writeVertex(sink, anchor, anchorBar, false);
+        const auto consensus = computePointCloudLocalLayerConsensus(layer, ray, sink.scene, &transform);
+        if (!consensus.valid) {
+            GeometryAdjoint bar;
+            bar.position = barPosition;
+            intersectPlaneAdjoint(sink.scene, anchor, ray.direction, bar);
+            writeVertex(sink, anchor, bar, false);
+            return;
+        }
+        const float barNumerator = dot(barPosition, ray.direction) / consensus.denominator;
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            const auto member = surfelVertex(sink.scene, layer.hits[i], instance);
+            const auto center = toWorldPoint(sink.scene.points[member.primitive].position, transform);
+            const float cosine = dot(member.normal, ray.direction);
+            const auto offset = center - ray.origin;
+            GeometryAdjoint bar;
+            bar.position = (barNumerator * cosine) * member.normal;
+            bar.normal =
+                barNumerator *
+                (cosine * offset + (dot(member.normal, offset) - 2.f * consensus.t * cosine) * ray.direction);
+            writeVertex(sink, member, bar, false);
+        }
+    }
+} // namespace Pale::replay

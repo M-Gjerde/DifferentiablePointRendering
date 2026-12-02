@@ -45,6 +45,7 @@
 #include <stb_image.h>
 #include <yaml-cpp/yaml.h>
 #include "TrainingDebugDefaults.h"
+#include "AdjointTarget.h"
 #include "OptimizationSnapshots.h"
 #include "TargetLossProjection.h"
 #include "TransportScores.h"
@@ -1574,6 +1575,80 @@ namespace {
         return group != groups.end() ? group->name : "Emitter surfel " + std::to_string(index);
     }
 
+    bool drawAdjointTarget(viewer::AdjointTarget& target, const std::vector<Pale::SurfelGroup>& groups,
+                           int selectedGroup, std::optional<viewer::AdjointRange> picked) {
+        using Target = viewer::AdjointTarget;
+        const auto groupLabel = [](int id, const std::string& name) {
+            return "#" + std::to_string(id) + "  " + name;
+        };
+        constexpr const char* labels[] = {"All surfels", "Scene hierarchy", "Surfel ID", "Surfel ID range"};
+        const std::string preview = target.kind == Target::Group
+            ? groupLabel(target.groupId, target.groupName) : labels[target.kind];
+        bool changed = false;
+        ImGui::TextDisabled("Differentiate with respect to");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##AdjointTarget", preview.c_str())) {
+            for (auto kind : {Target::All, Target::Surfel, Target::Range}) {
+                if (ImGui::Selectable(labels[kind], kind == target.kind)) {
+                    target.kind = kind;
+                    if (kind == Target::Range) target.lastId = std::max(target.firstId, target.lastId);
+                    changed = true;
+                }
+            }
+            ImGui::SeparatorText(labels[Target::Group]);
+            if (groups.empty()) ImGui::TextDisabled("No named surfel groups");
+            for (int i = 0; i < static_cast<int>(groups.size()); ++i) {
+                const bool selected = target.kind == Target::Group && target.groupId == i &&
+                                      target.groupName == groups[i].name;
+                if (ImGui::Selectable(groupLabel(i, groups[i].name).c_str(), selected)) {
+                    target.selectGroup(i, groups[i].name);
+                    changed = true;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (target.kind == Target::Surfel || target.kind == Target::Range) {
+            changed |= viewer::ui::property(target.kind == Target::Surfel ? "Global surfel ID" : "First ID", [&] {
+                return ImGui::InputInt("##first", &target.firstId);
+            });
+            if (target.kind == Target::Range)
+                changed |= viewer::ui::property("Last ID (inclusive)", [&] {
+                    return ImGui::InputInt("##last", &target.lastId);
+                });
+        }
+        if (selectedGroup >= 0 && selectedGroup < static_cast<int>(groups.size())) {
+            if (ImGui::Button("Use selected group")) {
+                target.selectGroup(selectedGroup, groups[selectedGroup].name);
+                changed = true;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", groups[selectedGroup].name.c_str());
+        } else if (picked || target.kind == Target::Surfel) {
+            ImGui::BeginDisabled(!picked);
+            if (ImGui::Button("Use picked surfel") && picked) {
+                target.kind = Target::Surfel;
+                target.firstId = static_cast<int>(picked->first);
+                changed = true;
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Pick a surfel in the viewport to use its global ID.");
+        }
+        return changed;
+    }
+
+    // A few large Monte Carlo contributions can wash out the entire map.
+    // Ignore unaffected pixels so even a single surfel gets a useful scale.
+    float adjointColorScale(const std::vector<float>& image) {
+        std::vector<float> magnitudes;
+        for (float g : image)
+            if (std::isfinite(g) && g != 0.0f) magnitudes.push_back(std::abs(g));
+        if (magnitudes.empty()) return 1.0f;
+        const auto p98 = magnitudes.end() - 1 - magnitudes.size() / 50;
+        std::nth_element(magnitudes.begin(), p98, magnitudes.end());
+        return std::max(1.0e-10f, *p98);
+    }
+
     void resizeSurfel(Pale::PointGeometry& geometry, std::size_t index, glm::vec2 radii) {
         radii = glm::max(radii, glm::vec2(1.e-6f));
         if (geometry.powers[index] > 0 && geometry.areaNormalizedEmitters.contains(index))
@@ -2355,14 +2430,6 @@ namespace {
         return matrix;
     }
 
-    Pale::SurfelBrdfKind reconstructionSurfelBrdf(const YAML::Node& config) {
-        const auto renderer = config["renderer_settings"];
-        // Training used Lambertian before the material model was recorded.
-        auto bsdf = viewer::reconstructionSetting(config, "surfel_bsdf").as<std::string>("lambertian");
-        if (renderer && renderer.IsMap()) bsdf = renderer["surfel_bsdf"].as<std::string>(bsdf);
-        return bsdf == "ggx" ? Pale::SurfelBrdfKind::Ggx : Pale::SurfelBrdfKind::Lambertian;
-    }
-
     Pale::PathTracerSettings makeDefaultSettings() {
         Pale::PathTracerSettings settings{};
         settings.integratorKind = Pale::IntegratorKind::hybrid;
@@ -2420,6 +2487,25 @@ namespace {
         settings.numForwardPasses = preset["forward_passes"].as<uint32_t>(settings.numForwardPasses);
         settings.photonsPerLaunch = preset["photons"].as<uint64_t>(settings.photonsPerLaunch);
         settings.maxBounces = preset["bounces"].as<uint32_t>(settings.maxBounces);
+    }
+
+    void applyReconstructionLighting(Pale::PathTracerSettings& settings, const YAML::Node& config) {
+        // Old runs predate selectable integrators and BSDFs.
+        YAML::Node preset;
+        preset["integrator"] = "direct";
+        preset["surfel_bsdf"] = "lambertian";
+        preset["bounces"] = 0;
+        for (const char* key : {"integrator", "surfel_bsdf", "bounces", "path_bounces", "path_samples",
+                                "path_light_samples", "path_roulette_start", "primal_shadow_rays", "seed"}) {
+            const auto value = viewer::reconstructionRendererSetting(config, key);
+            if (value.IsScalar()) preset[key] = value;
+        }
+        settings.sharedHeightEnabled = false;
+        applyRenderPreset(settings, preset);
+        settings.stableGgx = viewer::reconstructionRendererSetting(config, "stable_ggx").as<bool>(false);
+        settings.adjointShadowFootprintSamples =
+            viewer::reconstructionRendererSetting(config, "adjoint_shadow_footprint_samples").as<uint32_t>(1);
+        settings.emitterResponse = reconstructionEmitterResponse(config["renderer_settings"]);
     }
 
     Pale::PathTracerSettings makeViewerDebugSettings(
@@ -3019,13 +3105,13 @@ int main(int argc, char** argv) {
             settings.emitterResponse = Pale::spectrum::relativeResponse();
             settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
             if (config.IsMap()) {
-                settings.surfelBrdfKind = reconstructionSurfelBrdf(config);
-                settings.emitterResponse = reconstructionEmitterResponse(config["renderer_settings"]);
+                applyReconstructionLighting(settings, config);
             }
         };
         loadPointCloudShading(startupPointCloudPath);
         applyRenderPreset(settings, preset);
         if (args.sharedSlabs) {
+            settings.integratorKind = Pale::IntegratorKind::photonMapping;
             settings.sharedHeightEnabled = true;
             settings.sharedHeightTwoSlabs = true;
             settings.sharedHeightShading = 2;
@@ -3197,11 +3283,14 @@ int main(int argc, char** argv) {
         bool viewerAdjointDirectLight = true;
         int viewerAdjointSamplesPerPixel = 1;
         int viewerAdjointBounces = 1;
-        bool viewerAdjointAllSurfels = true;
-        int viewerAdjointSurfelIndex = 1;
+        bool viewerAdjointMatchPathDepth = true;
+        viewer::AdjointTarget viewerAdjointTarget;
         int viewerAdjointProperty = 8;
         int viewerAdjointSeed = 42;
         float viewerAdjointColorMaximum = 1.0f;
+        float viewerAdjointPeak = 0.0f;
+        bool fitAdjointOnNextImage = true;
+        bool revealAdjointControls = false;
         std::vector<float> viewerAdjointImage;
         bool viewerAdjointImageValid = false;
         constexpr const char* adjointProperties[] = {
@@ -4072,7 +4161,6 @@ int main(int argc, char** argv) {
                 const auto saved = savedRun["renderer_settings"];
                 if (saved && saved.IsMap()) {
                     settings = Pale::PathTracerSettings{};
-                    settings.integratorKind = Pale::IntegratorKind::photonMapping;
                     settings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
                     settings.pointGeometrySupportRadius = 0.1f;
                     settings.pointGeometryReconstructionLength = 0.0f;
@@ -4081,9 +4169,7 @@ int main(int argc, char** argv) {
                     VIEWER_RUN_SETTING("local_layer_depth_epsilon", rendererDebugLocalLayerDepthEpsilon, float);
                     VIEWER_RUN_SETTING("local_layer_normal_cosine_threshold", rendererDebugLocalLayerNormalCosineThreshold, float);
                     VIEWER_RUN_SETTING("share_local_layer_direct_lighting", rendererDebugShareLocalLayerDirectLighting, bool);
-                    VIEWER_RUN_SETTING("primal_shadow_rays", numShadowRays, uint32_t);
                     VIEWER_RUN_SETTING("gather_passes", numGatherPasses, uint32_t);
-                    VIEWER_RUN_SETTING("bounces", maxBounces, uint32_t);
                     VIEWER_RUN_SETTING("forward_passes", numForwardPasses, uint32_t);
                     VIEWER_RUN_SETTING("max_splat_events_per_ray", rendererDebugMaxSplatEventsPerRay, int);
                     VIEWER_RUN_SETTING("max_local_surfel_hits", rendererDebugMaxLocalSurfelHits, int);
@@ -4096,8 +4182,11 @@ int main(int argc, char** argv) {
                         settings.rendererDebugLocalLayerDepthMode = saved["local_layer_depth_mode"].as<std::string>() == "normal_distance"
                             ? Pale::LocalLayerDepthMode::NormalDistance : Pale::LocalLayerDepthMode::SymmetricRayDepth;
                 }
-                settings.surfelBrdfKind = reconstructionSurfelBrdf(savedRun);
-                settings.emitterResponse = reconstructionEmitterResponse(saved);
+                applyReconstructionLighting(settings, savedRun);
+                const int maxDepth = Pale::usesForwardPaths(settings.integratorKind) ? int(settings.pathBounces) : 1;
+                viewerAdjointBounces = std::clamp(
+                    viewer::reconstructionRendererSetting(savedRun, "adjoint_bounces").as<int>(maxDepth), 1, maxDepth);
+                viewerAdjointMatchPathDepth = viewerAdjointBounces == maxDepth;
                 previewSettingsRun = training.runIdentity();
                 tracerDirty = renderRequested = true;
             }
@@ -4149,8 +4238,7 @@ int main(int argc, char** argv) {
                     if (!*loaded) throw std::runtime_error("Scene update failed: " + pointCloudStatus);
                     // Returning from an editable cloud can re-enter the same training run.
                     if (loadedTrainingSceneRun != run && training.recordedConfig().IsMap()) {
-                        settings.surfelBrdfKind = reconstructionSurfelBrdf(training.recordedConfig());
-                        settings.emitterResponse = reconstructionEmitterResponse(training.recordedConfig()["renderer_settings"]);
+                        applyReconstructionLighting(settings, training.recordedConfig());
                     }
                     loadedTrainingSceneRun = run;
                     training.loadedGeneration = generation;
@@ -4689,7 +4777,10 @@ int main(int argc, char** argv) {
                 switch (mode) {
                     case ViewImageMode::Rendered: ready = true; break;
                     case ViewImageMode::RawLinear: ready = !rawLinearPixels.empty(); break;
-                    case ViewImageMode::AdjointDerivative: ready = viewerAdjointImageValid; break;
+                    // An unavailable target/integrator stays unavailable until a
+                    // setting changes. Do not schedule an endless render loop.
+                    case ViewImageMode::AdjointDerivative:
+                        return viewerAdjointImageValid && viewerAdjointImage.size() == pixelCount;
                     case ViewImageMode::TransportScore:
                     case ViewImageMode::TargetLoss: ready = debugDisplayBuffers.positionPrimitiveIndicesValid; break;
                     case ViewImageMode::SurfaceOverlap: ready = debugDisplayBuffers.surfaceOverlapValid; break;
@@ -5276,9 +5367,10 @@ int main(int argc, char** argv) {
             if (viewImageMode != ViewImageMode::Rendered) {
                 if (!ensureDebugDisplayBuffer(viewImageMode, false)) {
                     if (viewImageMode == ViewImageMode::AdjointDerivative) {
-                        // A disabled/failed derivative pass must not show an old map.
-                        texture.update(renderPixels, displayedRenderWidth, displayedRenderHeight);
-                        screenshotPixels = renderPixels;
+                        // Clear the old map. The viewport explains why it is unavailable.
+                        pixels.assign(renderPixels.size(), 0u);
+                        screenshotPixels.clear();
+                        texture.update(pixels, displayedRenderWidth, displayedRenderHeight);
                     }
                     return;
                 }
@@ -5522,8 +5614,10 @@ int main(int argc, char** argv) {
                 return;
             }
 
-            // A newly selected diagnostic needs fresh buffers. Never display
+            // A newly selected diagnostic needs fresh buffers.
             viewImageMode = nextMode;
+            revealAdjointControls = nextMode == ViewImageMode::AdjointDerivative;
+            if (revealAdjointControls) holdPreviewForInspector = true;
             previewRecovery.manualRetry();
             renderRequested = true;
             if (nextMode == ViewImageMode::Rendered) {
@@ -5574,11 +5668,7 @@ int main(int argc, char** argv) {
                 Pale::freeGradientsForScene(queue, viewerAdjointGradients);
             }
 
-            Pale::SceneBuild::BuildProducts adjointBuildProducts = renderBuildProducts;
-            adjointBuildProducts.cameraGPUs.clear();
-            adjointBuildProducts.cameraGPUs.push_back(sensor.camera);
-            viewerAdjointGradients =
-                Pale::makeGradientsForScene(queue, adjointBuildProducts, nullptr);
+            viewerAdjointGradients = Pale::makeGradientsForScene(queue, renderBuildProducts, nullptr);
         };
 
         auto freeViewerRegularizerGradients = [&]() {
@@ -5642,30 +5732,59 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::milli>(stop - start).count();
         };
 
-        auto runViewerAdjointPass = [&](std::vector<Pale::SensorGPU>& renderSensors) {
-            viewerAdjointImageValid = false;
-            if (Pale::usesForwardPaths(settings.integratorKind) || settings.sharedHeightEnabled) {
-                viewerAdjointImage.clear();
-                runAdjointNextRender = false;
-                viewerAdjointStatus = "This integrator supports forward rendering only";
-                return;
+        const auto adjointCloud = [&]() -> viewer::AdjointCloud {
+            if (const auto handle = firstPointCloudHandle(scene)) {
+                const auto found = buildProducts.pointCloudIndexById.find(*handle);
+                if (found != buildProducts.pointCloudIndexById.end()) {
+                    const auto& range = buildProducts.pointCloudRanges.at(found->second);
+                    return {range.firstPoint, range.pointCount};
+                }
             }
+            return {};
+        };
+
+        const auto adjointUnavailable = [&]() -> const char* {
+            if (settings.sharedHeightEnabled) return "Disable the shared surface experiment to compute derivatives.";
+            if (!Pale::usesForwardPaths(settings.integratorKind) &&
+                settings.integratorKind != Pale::IntegratorKind::photonMapping)
+                return "Choose Direct lighting, Path tracing or Hybrid lighting.";
+            if (buildProducts.points.empty()) return "Load a point cloud to compute derivatives.";
+            return nullptr;
+        };
+
+        auto runViewerAdjointPass = [&](std::vector<Pale::SensorGPU>& renderSensors,
+                                        Pale::PathTracerSettings adjointSettings) {
+            viewerAdjointImageValid = false;
             const bool derivativeView = viewImageMode == ViewImageMode::AdjointDerivative;
             if (!runAdjointEveryRender && !runAdjointNextRender && !derivativeView) {
                 return;
             }
             runAdjointNextRender = false;
-
-            if (!hasSensor || sceneGpu.pointCount == 0u) {
-                viewerAdjointStatus = "Adjoint skipped: no active sensor or surfels";
-                lastViewerAdjointMs = 0.0;
-                lastViewerAdjointLoss = 0.0f;
+            lastViewerAdjointMs = 0.0;
+            lastViewerAdjointLoss = 0.0f;
+            if (const char* reason = adjointUnavailable()) {
+                viewerAdjointStatus = reason;
                 return;
             }
-
-            viewerAdjointSamplesPerPixel = std::clamp(viewerAdjointSamplesPerPixel, 1, 256);
-            viewerAdjointBounces = std::clamp(viewerAdjointBounces, 1, 8);
-
+            if (derivativeView) {
+                const auto target = viewerAdjointTarget.resolve(sceneGpu.pointCount, adjointCloud(), sceneTreeGroups);
+                if (!target) {
+                    viewerAdjointStatus = "Choose a valid group or surfel ID in Engine > Adjoint profiling.";
+                    return;
+                }
+                adjointSettings.surfelIndexForDebugImages = target->first;
+                adjointSettings.lastSurfelIndexForDebugImages = target->last;
+            }
+            const bool replay = Pale::usesForwardPaths(adjointSettings.integratorKind);
+            adjointSettings.maxAdjointBounces = replay && viewerAdjointMatchPathDepth
+                ? adjointSettings.pathBounces
+                : std::min(static_cast<uint32_t>(viewerAdjointBounces), replay ? adjointSettings.pathBounces : 8u);
+            adjointSettings.adjointSamplesPerPixel = interactivePreview ? 1u
+                : static_cast<uint32_t>(viewerAdjointSamplesPerPixel);
+            adjointSettings.enableAdjointDirectLight = viewerAdjointDirectLight;
+            adjointSettings.renderDebugGradientImages = derivativeView;
+            adjointSettings.random.seed = static_cast<uint64_t>(viewerAdjointSeed);
+            adjointSettings.numAdjointPathShadowRays = std::max(adjointSettings.numAdjointPathShadowRays, 1u);
             const auto start = std::chrono::steady_clock::now();
             {
                 Pale::ScopedTimer timer("Viewer adjoint source setup", spdlog::level::debug);
@@ -5674,7 +5793,6 @@ int main(int argc, char** argv) {
                     // normalization, exposure, tone mapping, or regularizer terms.
                     queue.fill(sensor.framebuffer, Pale::float4{1.0f, 1.0f, 1.0f, 0.0f},
                         static_cast<std::size_t>(sensor.width) * sensor.height).wait();
-                    lastViewerAdjointLoss = 0.0f;
                 } else {
                     prepareRealtimeViewerRgbLossAdjointSource(
                         queue, sensor, lastViewerAdjointLoss);
@@ -5687,36 +5805,22 @@ int main(int argc, char** argv) {
                     const auto pixelCount = static_cast<std::size_t>(sensor.width) * sensor.height;
                     if (viewerAdjointDebugImages.numPixels != pixelCount) {
                         Pale::freeDebugImagesForScene(queue, &viewerAdjointDebugImages, 1u);
+                        Pale::SceneBuild::BuildProducts debugBuildProducts;
+                        debugBuildProducts.cameraGPUs = {sensor.camera};
+                        debugBuildProducts.cameraGPUs[0].useForAdjointPass = 1u;
+                        Pale::ensureDebugImagesForScene(queue, debugBuildProducts, &viewerAdjointDebugImages);
                     }
-                    auto debugBuildProducts = renderBuildProducts;
-                    debugBuildProducts.cameraGPUs = {sensor.camera};
-                    debugBuildProducts.cameraGPUs[0].useForAdjointPass = 1u;
-                    Pale::ensureDebugImagesForScene(queue, debugBuildProducts, &viewerAdjointDebugImages);
                 }
             }
-
-            Pale::PathTracerSettings adjointSettings = settings;
-            adjointSettings.maxAdjointBounces = static_cast<uint32_t>(viewerAdjointBounces);
-            adjointSettings.adjointSamplesPerPixel =
-                static_cast<uint32_t>(viewerAdjointSamplesPerPixel);
-            adjointSettings.enableAdjointDirectLight = viewerAdjointDirectLight;
-            adjointSettings.renderDebugGradientImages = derivativeView;
-            adjointSettings.surfelIndexForDebugImages = viewerAdjointAllSurfels
-                ? Pale::kDebugGradientAllSurfels
-                : static_cast<uint32_t>(std::clamp(viewerAdjointSurfelIndex,
-                    0, static_cast<int>(sceneGpu.pointCount) - 1));
-            adjointSettings.random.seed = static_cast<uint64_t>(viewerAdjointSeed);
-            adjointSettings.numAdjointPathShadowRays =
-                std::max(adjointSettings.numAdjointPathShadowRays, 1u);
 
             tracer.getSettings() = adjointSettings;
             {
                 Pale::ScopedTimer timer("Viewer adjoint pass total", spdlog::level::debug);
                 tracer.renderBackward(renderSensors, viewerAdjointGradients,
-                    derivativeView ? &viewerAdjointDebugImages : nullptr);
+                    derivativeView ? &viewerAdjointDebugImages : nullptr, true, !derivativeView);
             }
             tracer.getSettings() = settings;
-            queue.wait();
+            queue.wait_and_throw();
 
             const auto stop = std::chrono::steady_clock::now();
             lastViewerAdjointMs =
@@ -5729,13 +5833,20 @@ int main(int argc, char** argv) {
                     viewerAdjointDebugImages.framebufferScaleU, viewerAdjointDebugImages.framebufferScaleV,
                     viewerAdjointDebugImages.framebufferOpacity, viewerAdjointDebugImages.framebufferAlbedo,
                     viewerAdjointDebugImages.framebufferBeta};
+                static_assert(std::size(columns) == std::size(adjointProperties));
                 viewerAdjointImage = Pale::downloadFloatBuffer(queue,
                     columns[viewerAdjointProperty], viewerAdjointDebugImages.numPixels);
+                viewerAdjointPeak = 0.0f;
+                for (float g : viewerAdjointImage)
+                    if (std::isfinite(g)) viewerAdjointPeak = std::max(viewerAdjointPeak, std::abs(g));
+                if (fitAdjointOnNextImage && viewerAdjointPeak > 0.0f && !interactivePreview) {
+                    viewerAdjointColorMaximum = adjointColorScale(viewerAdjointImage);
+                    fitAdjointOnNextImage = false;
+                }
                 viewerAdjointImageValid = true;
-                viewerAdjointStatus = "Unit RGB source; samples averaged, fixed color scale";
+                viewerAdjointStatus = viewerAdjointPeak > 0.0f ? "" : "No nonzero finite sensitivities in this sample.";
             } else {
-                viewerAdjointStatus = "Last adjoint: " + std::to_string(lastViewerAdjointMs) +
-                    " ms, loss " + std::to_string(lastViewerAdjointLoss);
+                viewerAdjointStatus.clear();
             }
         };
 
@@ -5839,18 +5950,10 @@ int main(int argc, char** argv) {
                     Pale::rendererDebugMaxSplatEventsPerRay(activeTracerSettings), static_cast<uint32_t>(movingSurfelLayers));
                 activeTracerSettings.rendererDebugShareLocalLayerDirectLighting=true;
             }
-            if (runAdjointEveryRender || runAdjointNextRender ||
-                viewImageMode == ViewImageMode::AdjointDerivative) {
-                viewerAdjointSamplesPerPixel = std::clamp(viewerAdjointSamplesPerPixel, 1, 256);
-                viewerAdjointBounces = std::clamp(viewerAdjointBounces, 1, 8);
-                activeTracerSettings.maxAdjointBounces =
-                    static_cast<uint32_t>(viewerAdjointBounces);
-                activeTracerSettings.adjointSamplesPerPixel =
-                    static_cast<uint32_t>(viewerAdjointSamplesPerPixel);
-                activeTracerSettings.enableAdjointDirectLight = viewerAdjointDirectLight;
-                activeTracerSettings.numAdjointPathShadowRays =
-                    std::max(activeTracerSettings.numAdjointPathShadowRays, 1u);
-            }
+            // Replay samples the unit-source derivative independently. Keep one
+            // primal sample for the viewport without paying for a full beauty pass.
+            if (viewImageMode == ViewImageMode::AdjointDerivative)
+                activeTracerSettings.pathSamples = 1u;
 
             if (tracerDirty) {
                 tracer.getSettings() = activeTracerSettings;
@@ -5908,7 +6011,7 @@ int main(int argc, char** argv) {
                 rawLinearPixels.clear();
             }
             runViewerRegularizerGradientPass(renderSensors);
-            runViewerAdjointPass(renderSensors);
+            runViewerAdjointPass(renderSensors, activeTracerSettings);
             const auto stop = std::chrono::steady_clock::now();
             lastRenderMs =
                 std::chrono::duration<double, std::milli>(stop - start).count();
@@ -6219,7 +6322,9 @@ int main(int argc, char** argv) {
             const bool trainingActive = training.process.active();
             const auto mode=busy?queuedView.value_or(viewImageMode):viewImageMode;
             ImGui::SetNextItemWidth(175);
-            if (ImGui::BeginCombo("##ViewportMode",viewImageModeLabel(mode))) {
+            const char* modeLabel = mode == ViewImageMode::AdjointDerivative
+                ? "Adjoint radiance derivative" : viewImageModeLabel(mode);
+            if (ImGui::BeginCombo("##ViewportMode", modeLabel)) {
                 for(auto candidate:kViewImageModeCycleOrder)
                     if(ImGui::Selectable(viewImageModeLabel(candidate),mode==candidate)) {
                         if(busy)queuedView=candidate;else setViewImageMode(candidate);
@@ -7087,7 +7192,8 @@ int main(int argc, char** argv) {
                 const bool replacingScene=previewActivity=="Updating training scene"||!busyOverlayMatchesScene;
                 const int viewportSurfel = (busySelectionKind == viewer::SceneItemKind::Geometry || busySelectionKind == viewer::SceneItemKind::SurfelEmitter)
                     ? busySelectionIndex : -1;
-                if (busyOverlayMatchesScene && busyHasSelection && viewportSurfel >= 0) {
+                if (viewImageMode != ViewImageMode::AdjointDerivative &&
+                    busyOverlayMatchesScene && busyHasSelection && viewportSurfel >= 0) {
                     const auto footprint = surfelFootprint(busyPointCloudTransform, busySelectionPosition,
                         glm::quat(glm::radians(busySelectionRotation)), glm::vec2(busySelectionScale));
                     viewer::drawSurfelOutline(*ImGui::GetWindowDrawList(), busyCamera, origin, size, footprint);
@@ -7116,7 +7222,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 ImGuizmo::Enable(!navigationMouse && !ImGui::GetTopMostPopupModal());
-                if(busyHasSelection&&!replacingScene&&gizmosEnabled&&viewportTool!=0&&
+                if(viewImageMode != ViewImageMode::AdjointDerivative &&
+                   busyHasSelection&&!replacingScene&&gizmosEnabled&&viewportTool!=0&&
                    (busySelectionKind==viewer::SceneItemKind::Emitter?showLightGizmo:showSurfelGizmo)) {
                     const bool emitter=busySelectionKind==viewer::SceneItemKind::Emitter;
                     glm::mat4 matrix=glm::translate(glm::mat4(1),busySelectionPosition)*glm::mat4_cast(glm::quat(glm::radians(busySelectionRotation)));
@@ -7677,6 +7784,7 @@ int main(int argc, char** argv) {
                 inspectorPage = viewer::ui::Inspector::Selection;
                 sceneSelectionKind = openLightControls ? (selectedSurfelEditorIndex >= 0 ? viewer::SceneItemKind::SurfelEmitter : viewer::SceneItemKind::Emitter) : viewer::SceneItemKind::Geometry;
             }
+            if (revealAdjointControls) inspectorPage = viewer::ui::Inspector::Engine;
             ImGui::Begin("Properties", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::BeginChild("InspectorRail", ImVec2(32,0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
             viewer::ui::inspectorRail(inspectorPage);
@@ -7709,7 +7817,11 @@ int main(int argc, char** argv) {
                 if (viewImageMode == ViewImageMode::RawLinear) {
                     ImGui::TextWrapped("Raw primal RGB: no exposure, sRGB/gamma, normalization, or alpha blending. Display clips to [0,1]; non-finite RGB is magenta.");
                 }
-                if (viewImageMode != ViewImageMode::Rendered && viewImageMode != ViewImageMode::RawLinear &&
+                if (viewImageMode == ViewImageMode::AdjointDerivative &&
+                    ImGui::Button("Open Engine > Adjoint profiling"))
+                    revealAdjointControls = true;
+                if (viewImageMode != ViewImageMode::AdjointDerivative &&
+                    viewImageMode != ViewImageMode::Rendered && viewImageMode != ViewImageMode::RawLinear &&
                         viewer::ui::section("View options", ImGuiTreeNodeFlags_DefaultOpen)) {
                     const ScopedSectionIndent sectionIndent;
                     if (viewImageMode == ViewImageMode::DepthDistortion ||
@@ -7735,63 +7847,6 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    if (viewImageMode == ViewImageMode::AdjointDerivative) {
-                        bool changed = ImGui::Combo("Derivative property", &viewerAdjointProperty,
-                            adjointProperties, static_cast<int>(std::size(adjointProperties)));
-                        changed |= ImGui::Checkbox("All surfels (common change)", &viewerAdjointAllSurfels);
-                        if (!viewerAdjointAllSurfels) {
-                            changed |= ImGui::InputInt("Global surfel index", &viewerAdjointSurfelIndex);
-                            viewerAdjointSurfelIndex = std::clamp(viewerAdjointSurfelIndex, 0,
-                                std::max(0, static_cast<int>(sceneGpu.pointCount) - 1));
-                            std::optional<uint32_t> pickedGlobalIndex;
-                            if (const auto handle = firstPointCloudHandle(scene);
-                                handle && selectedSurfelEditorIndex >= 0) {
-                                const auto found = buildProducts.pointCloudIndexById.find(*handle);
-                                if (found != buildProducts.pointCloudIndexById.end()) {
-                                    const auto& range = buildProducts.pointCloudRanges.at(found->second);
-                                    if (static_cast<uint32_t>(selectedSurfelEditorIndex) < range.pointCount)
-                                        pickedGlobalIndex = range.firstPoint + selectedSurfelEditorIndex;
-                                }
-                            }
-                            ImGui::BeginDisabled(!pickedGlobalIndex);
-                            if (ImGui::Button("Use picked surfel") && pickedGlobalIndex) {
-                                viewerAdjointSurfelIndex = static_cast<int>(*pickedGlobalIndex);
-                                changed = true;
-                            }
-                            ImGui::EndDisabled();
-                            ImGui::TextDisabled("Click the viewport to pick, then use the picked surfel");
-                        }
-                        changed |= ImGui::SliderInt("Derivative adjoint SPP", &viewerAdjointSamplesPerPixel,
-                            1, 256, "%d", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-                        ImGui::Text("Fixed: qNull %.3f, qReflect %.3f",
-                            settings.sampling.qNull, settings.sampling.qReflect);
-                        changed |= ImGui::InputInt("Adjoint seed", &viewerAdjointSeed);
-                        viewerAdjointSeed = std::max(0, viewerAdjointSeed);
-                        if (ImGui::Button("Resample adjoint")) {
-                            viewerAdjointSeed = (viewerAdjointSeed + 1u) % 2147483647u;
-                            changed = true;
-                        }
-                        if (changed) renderRequested = true;
-                        if (ImGui::DragFloat("Full color at |derivative|", &viewerAdjointColorMaximum,
-                            0.001f, 1.0e-10f, 1.0e10f, "%.6g", ImGuiSliderFlags_Logarithmic)) {
-                            viewerAdjointColorMaximum = std::max(1.0e-10f, viewerAdjointColorMaximum);
-                            updateDisplayTexture();
-                        }
-                        if (ImGui::Button("Fit derivative colors") && viewerAdjointImageValid) {
-                            viewerAdjointColorMaximum = 1.0e-10f;
-                            for (float g : viewerAdjointImage) if (std::isfinite(g))
-                                viewerAdjointColorMaximum = std::max(viewerAdjointColorMaximum, std::abs(g));
-                            updateDisplayTexture();
-                        }
-                        ImGui::TextWrapped("Red: increasing this property increases linear R+G+B. "
-                            "Blue: decreases it. White: zero. Colors stay fixed across SPP and seed changes.");
-                        ImGui::TextWrapped("All surfels sums the derivative for the same property change everywhere. "
-                            "Rotation uses local tangent-frame radians; albedo changes the red channel only.");
-                        ImGui::Text("Adjoint: %.3f ms", lastViewerAdjointMs);
-                        ImGui::TextWrapped("%s", viewerAdjointStatus.c_str());
-                        if (settings.rendererDebugShareLocalLayerDirectLighting)
-                            ImGui::TextWrapped("Shared lighting is enabled: this displays its existing detached-lighting VJP.");
-                    }
                     if ((viewImageMode == ViewImageMode::MedianDepth || viewImageMode == ViewImageMode::MedianDepthNormal ||
                          viewImageMode == ViewImageMode::NormalPositionGradient) &&
                         viewer::ui::section("Median depth settings", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -8318,7 +8373,7 @@ int main(int argc, char** argv) {
                     auto& geometry = cloud->points.front();
                     const auto& group = geometry.groups[selectedSurfelGroup];
                     ImGui::SeparatorText(group.name.c_str());
-                    ImGui::Text("%zu beta surfels", group.count);
+                    ImGui::Text("Group #%d  ·  %zu beta surfels", selectedSurfelGroup, group.count);
                     ImGui::DragFloat3("Translate", &groupTranslation.x, 0.01f);
                     ImGui::DragFloat3("Rotate (degrees)", &groupRotation.x, 0.5f);
                     ImGui::DragFloat("Uniform scale", &groupScale, 0.01f, 0.001f, 1000.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -8964,42 +9019,123 @@ int main(int argc, char** argv) {
                         renderRequested = true;
                     }
                 }
+                if (revealAdjointControls) ImGui::SetNextItemOpen(true);
                 if (viewer::ui::section("Adjoint profiling")) {
+                    if (revealAdjointControls) {
+                        ImGui::SetScrollHereY(0.05f);
+                        // Cache the scrolled inspector before a render takes over the UI.
+                        inspectorHandoffFrames = std::max(inspectorHandoffFrames, 1);
+                    }
+                    revealAdjointControls = false;
                     const ScopedSectionIndent sectionIndent;
-                    if (ImGui::Button("Run adjoint once")) {
-                        runAdjointNextRender = true;
-                        tracerDirty = true;
-                        renderRequested = true;
+                    bool derivativeView = viewImageMode == ViewImageMode::AdjointDerivative;
+                    if (ImGui::Checkbox("Show derivative image", &derivativeView)) {
+                        setViewImageMode(derivativeView ? ViewImageMode::AdjointDerivative : ViewImageMode::Rendered);
+                        revealAdjointControls = false;
                     }
-                    ImGui::SameLine();
-                    if (ImGui::Checkbox("Every render", &runAdjointEveryRender)) {
-                        tracerDirty = true;
-                        renderRequested = true;
+                    const auto cloud = adjointCloud();
+                    const int selectedGroup = sceneSelectionKind == viewer::SceneItemKind::SurfelGroup
+                        ? selectedSurfelGroup : -1;
+                    const auto picked = selectedSurfelEditorIndex >= 0 &&
+                        (sceneSelectionKind == viewer::SceneItemKind::Geometry ||
+                         sceneSelectionKind == viewer::SceneItemKind::SurfelEmitter)
+                        ? cloud.globalRange(selectedSurfelEditorIndex, 1) : std::nullopt;
+                    bool targetChanged = drawAdjointTarget(viewerAdjointTarget, sceneTreeGroups, selectedGroup, picked);
+                    const auto pointCount = static_cast<uint32_t>(buildProducts.points.size());
+                    const auto target = viewerAdjointTarget.resolve(pointCount, cloud, sceneTreeGroups);
+                    if (target && target->first == target->last)
+                        ImGui::Text("Global ID %u  ·  1 surfel", target->first);
+                    else if (target)
+                        ImGui::TextWrapped("Global IDs %u to %u  ·  %u surfels", target->first, target->last,
+                                           target->last - target->first + 1);
+                    else if (pointCount)
+                        ImGui::TextWrapped("Choose a current group or ordered IDs from 0 to %u.", pointCount - 1);
+                    targetChanged |= viewer::ui::property("Derivative property", [&] {
+                        return ImGui::Combo("##property", &viewerAdjointProperty, adjointProperties,
+                                            IM_ARRAYSIZE(adjointProperties));
+                    });
+                    if (targetChanged) {
+                        fitAdjointOnNextImage = true;
+                        viewerAdjointImageValid = false;
+                        inspectorHandoffFrames = std::max(inspectorHandoffFrames, 1);
+                        if (derivativeView) renderRequested = true;
                     }
+                    ImGui::TextWrapped("Each pixel measures the change in linear R+G+B when all selected "
+                        "surfels change by the same amount. Rotations use local radians.");
 
-                    if (ImGui::SliderInt("Adjoint SPP", &viewerAdjointSamplesPerPixel, 1, 256,
-                                         "%d", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
-                        viewerAdjointSamplesPerPixel = std::clamp(viewerAdjointSamplesPerPixel, 1, 256);
-                        tracerDirty = true;
-                        if (runAdjointEveryRender || viewImageMode == ViewImageMode::AdjointDerivative) {
-                            renderRequested = true;
+                    ImGui::SeparatorText("Sampling");
+                    bool changed = viewer::ui::property("Adjoint SPP", [&] {
+                        return ImGui::SliderInt("##spp", &viewerAdjointSamplesPerPixel, 1, 256, "%d",
+                            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                    });
+                    const bool replay = Pale::usesForwardPaths(settings.integratorKind);
+                    if (replay)
+                        changed |= ImGui::Checkbox("Match path bounces", &viewerAdjointMatchPathDepth);
+                    if (replay && viewerAdjointMatchPathDepth) {
+                        ImGui::TextDisabled("Adjoint bounces  %u", settings.pathBounces);
+                    } else {
+                        const int limit = replay ? static_cast<int>(settings.pathBounces) : 8;
+                        int depth = std::min(viewerAdjointBounces, limit);
+                        if (viewer::ui::property("Adjoint bounces", [&] {
+                            return ImGui::SliderInt("##depth", &depth, 1, limit, "%d", ImGuiSliderFlags_AlwaysClamp);
+                        })) {
+                            viewerAdjointBounces = depth;
+                            changed = true;
                         }
                     }
-                    if (ImGui::DragInt("Adjoint bounces", &viewerAdjointBounces, 0.1f, 1, 8)) {
-                        viewerAdjointBounces = std::clamp(viewerAdjointBounces, 1, 8);
-                        tracerDirty = true;
-                        if (runAdjointEveryRender || viewImageMode == ViewImageMode::AdjointDerivative) {
-                            renderRequested = true;
+                    if (!replay) {
+                        changed |= ImGui::Checkbox("Adjoint direct light", &viewerAdjointDirectLight);
+                        ImGui::TextDisabled("qNull %.3f  ·  qReflect %.3f", settings.sampling.qNull, settings.sampling.qReflect);
+                    }
+                    changed |= viewer::ui::property("Adjoint seed", [&] {
+                        return ImGui::InputInt("##seed", &viewerAdjointSeed);
+                    });
+                    viewerAdjointSeed = std::max(0, viewerAdjointSeed);
+                    if (ImGui::Button("Resample adjoint")) {
+                        viewerAdjointSeed = viewerAdjointSeed == std::numeric_limits<int>::max() ? 0 : viewerAdjointSeed + 1;
+                        changed = true;
+                    }
+                    if (changed && (derivativeView || runAdjointEveryRender)) renderRequested = true;
+
+                    if (derivativeView) {
+                        ImGui::SeparatorText("Signed sensitivity");
+                        if (viewer::ui::property("Full color at |derivative|", [&] {
+                            return ImGui::DragFloat("##peak", &viewerAdjointColorMaximum, 0.001f,
+                                1.0e-10f, 1.0e10f, "%.6g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                        })) {
+                            fitAdjointOnNextImage = false;
+                            updateDisplayTexture();
                         }
+                        ImGui::BeginDisabled(!viewerAdjointImageValid || viewerAdjointPeak == 0.0f);
+                        if (ImGui::Button("Fit colors (98%)")) {
+                            viewerAdjointColorMaximum = adjointColorScale(viewerAdjointImage);
+                            updateDisplayTexture();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Fit to peak")) {
+                            viewerAdjointColorMaximum = viewerAdjointPeak;
+                            updateDisplayTexture();
+                        }
+                        ImGui::EndDisabled();
+                        if (viewerAdjointImageValid) ImGui::Text("Peak |derivative|  %.6g", viewerAdjointPeak);
+                        ImGui::TextWrapped("Red positive, blue negative, white zero, magenta non-finite. "
+                            "Hover for the signed value. A new target or property fits colors to the "
+                            "98th percentile of nonzero magnitudes.");
+                        if (replay) ImGui::TextWrapped("Path replay differentiates continuous changes along sampled paths. "
+                            "Visibility boundary terms are omitted.");
+                        if (settings.rendererDebugShareLocalLayerDirectLighting &&
+                            settings.integratorKind == Pale::IntegratorKind::photonMapping)
+                            ImGui::TextWrapped("The shared lighting position is held fixed.");
+                    } else {
+                        ImGui::SeparatorText("RGB loss");
+                        if (ImGui::Button("Run adjoint once")) runAdjointNextRender = renderRequested = true;
+                        ImGui::SameLine();
+                        if (ImGui::Checkbox("Every render", &runAdjointEveryRender)) renderRequested = true;
+                        ImGui::Text("Adjoint RGB objective  %.6g", lastViewerAdjointLoss);
                     }
-                    if (ImGui::Checkbox("Adjoint direct light", &viewerAdjointDirectLight) &&
-                        (runAdjointEveryRender || viewImageMode == ViewImageMode::AdjointDerivative)) {
-                        tracerDirty = true;
-                        renderRequested = true;
-                    }
-                    ImGui::Text("Last adjoint: %.3f ms", lastViewerAdjointMs);
-                    ImGui::Text("Adjoint RGB objective: %.6g", static_cast<double>(lastViewerAdjointLoss));
-                    ImGui::TextWrapped("%s", viewerAdjointStatus.c_str());
+                    ImGui::Text("Last adjoint  %.3f ms", lastViewerAdjointMs);
+                    if (const char* reason = adjointUnavailable()) ImGui::TextWrapped("%s", reason);
+                    else if (!viewerAdjointStatus.empty()) ImGui::TextWrapped("%s", viewerAdjointStatus.c_str());
                 }
                 if (viewer::ui::section("Scene statistics & profiling")) {
                     const ScopedSectionIndent sectionIndent;
@@ -9116,7 +9252,9 @@ int main(int argc, char** argv) {
                 const auto cloud = pointCloudEntity
                     ? assetAccessor.getPointCloud(pointCloudEntity.getComponent<Pale::PointCloudComponent>().pointCloudID) : nullptr;
                 const auto editableSurfel = cloud ? resolveEditableSurfel(*cloud, viewportSurfel) : std::nullopt;
-                const bool hasFootprint = editableSurfel && editableSurfel->hasFootprint();
+                // Edit handles would obscure the very pixels being inspected.
+                const bool hasFootprint = viewImageMode != ViewImageMode::AdjointDerivative &&
+                                          editableSurfel && editableSurfel->hasFootprint();
                 const auto pointCloudTransform = pointCloudEntity && pointCloudEntity.hasComponent<Pale::TransformComponent>()
                     ? pointCloudEntity.getComponent<Pale::TransformComponent>().getTransform() : glm::mat4(1.f);
                 if (hasFootprint) {
@@ -9163,7 +9301,8 @@ int main(int argc, char** argv) {
                 bool viewportGizmoUsing = false;
                 const int firstHandleIndex=ImGui::GetWindowDrawList()->IdxBuffer.Size;
                 if(overlayMatchesScene) {
-                if (gizmosEnabled && viewportTool != 0 && sceneSelectionKind == viewer::SceneItemKind::Emitter && !navigationInputCaptured && showLightGizmo && selectedLight && selectedSurfelEditorIndex < 0) {
+                if (viewImageMode != ViewImageMode::AdjointDerivative &&
+                    gizmosEnabled && viewportTool != 0 && sceneSelectionKind == viewer::SceneItemKind::Emitter && !navigationInputCaptured && showLightGizmo && selectedLight && selectedSurfelEditorIndex < 0) {
                     auto& transform = selectedLight.getComponent<Pale::TransformComponent>();
                     const glm::vec3 localCenter = lightLocalCenters.size() == areaLights.size()
                         ? lightLocalCenters[static_cast<std::size_t>(selectedLightIndex)] : glm::vec3(0);
@@ -9244,6 +9383,17 @@ int main(int argc, char** argv) {
                 const bool viewportCameraInputBlocked =
                     contextInput || previewNoticeHovered || navigationInputCaptured || navigationMouse || toolsHovered || viewportGizmoUsing ||
                     (!lightMarkerInput && (viewportGizmoHovered || viewportGizmoMouseCapture));
+                if (viewImageMode == ViewImageMode::AdjointDerivative && viewerAdjointImageValid &&
+                    imageHovered && !viewportCameraInputBlocked && !lightMarkerInput) {
+                    const auto mouse = ImGui::GetMousePos();
+                    const int x = static_cast<int>((mouse.x - imageMin.x) * texture.width / imageSize.x);
+                    const int y = static_cast<int>((mouse.y - imageMin.y) * texture.height / imageSize.y);
+                    if (x >= 0 && x < int(texture.width) && y >= 0 && y < int(texture.height)) {
+                        const float g = viewerAdjointImage[static_cast<std::size_t>(y) * texture.width + x];
+                        ImGui::SetTooltip("Pixel (%d, %d)\nd(R+G+B) / d(%s) = %+.7g",
+                                          x, y, adjointProperties[viewerAdjointProperty], g);
+                    }
+                }
                 const ImVec2 imageMax{imageMin.x + imageSize.x, imageMin.y + imageSize.y};
                 if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     pressedLightMarker = !viewportCameraInputBlocked ? hoveredLightMarker : std::nullopt;
@@ -9329,7 +9479,11 @@ int main(int argc, char** argv) {
                 ImGui::TextWrapped("%s", training.openedReconstruction?"Loading saved reconstruction...":modelReadOnly() ? "Waiting for the launched training run to publish a scene. See Run monitor for initialization or errors." : "No preview yet");
             }
             navigationGizmo.draw(*ImGui::GetWindowDrawList(), viewportBackgroundColor);
-            drawAdjointKernelStatus(viewportCanvas,kernelStatus);
+            if (viewImageMode == ViewImageMode::AdjointDerivative && !viewerAdjointImageValid &&
+                !renderRequested && kernelStatus.empty())
+                drawAdjointKernelStatus(viewportCanvas, viewerAdjointStatus);
+            else
+                drawAdjointKernelStatus(viewportCanvas,kernelStatus);
             drawViewportStatus(false);
             ImGui::End();
 

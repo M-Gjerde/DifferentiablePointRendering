@@ -5,9 +5,10 @@
 
 namespace Pale {
     inline void requireCameraCoverageSupport(const PathTracerSettings &settings) {
-        if (settings.sharedHeightEnabled || settings.integratorKind != IntegratorKind::photonMapping ||
-            settings.cameraGatherKernelKind != CameraGatherKernelKind::CameraGatherKernel2)
-            throw std::invalid_argument("Alpha adjoints require photon mapping with CameraGatherKernel2 (without shared height)");
+        if (settings.sharedHeightEnabled || (!usesForwardPaths(settings.integratorKind) &&
+            (settings.integratorKind != IntegratorKind::photonMapping ||
+             settings.cameraGatherKernelKind != CameraGatherKernelKind::CameraGatherKernel2)))
+            throw std::invalid_argument("Alpha adjoints require the standard camera coverage gather without shared height");
     }
 
     struct CameraCoverageResult {
@@ -24,7 +25,9 @@ namespace Pale {
     inline CameraCoverageResult traceCameraCoverage(
         Ray ray, const GPUSceneBuffers &scene, const PathTracerSettings &settings, Visit visit) {
         CameraCoverageResult result;
-        constexpr float alphaEpsilon = 1.0e-8f;
+        // For path rendering, coverage from a closed layer has a one-sided
+        // derivative proportional to the transmission of every later layer.
+        const bool truncateSmallTransmission = !usesForwardPaths(settings.integratorKind);
         const auto maxEvents = rendererDebugMaxSplatEventsPerRay(settings);
         const auto batchSize = rendererDebugPointHitBatchSize(settings);
         const auto apply = [&](const PointCloudLocalLayer &layer, uint32_t instanceIndex) {
@@ -49,13 +52,17 @@ namespace Pale {
                     const auto layer = buildPointCloudLocalLayerFromHits(ray, hits[cursor],
                         hits + cursor, count - cursor, scene,
                         rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                        rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode);
+                        rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode,
+                        usesForwardPaths(settings.integratorKind) ?
+                            &scene.transforms[scene.instances[instanceIndex].transformIndex] : nullptr);
                     apply(layer, instanceIndex);
                     ++event;
                     consumed = sycl::fmax(consumed, layer.furthestT);
                     while (cursor < count && hits[cursor].tWorld <= layer.furthestT + RayEpsilon) ++cursor;
                     if (cursor == previous) ++cursor;
-                    if (result.transmission <= alphaEpsilon) { result.complete = true; return result; }
+                    if (truncateSmallTransmission && result.transmission <= kCameraTransmittanceCutoff) {
+                        result.complete = true; return result;
+                    }
                 }
                 if (consumed <= 0.0f) return result;
                 advanceRayPast(ray, consumed, RayEpsilon);
@@ -76,11 +83,14 @@ namespace Pale {
                 buildIntersectionNormal(scene, hit);
                 const auto layer = collectPointCloudLocalLayer(ray, hit, instance, scene,
                     rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                    rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode);
+                    rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode,
+                    usesForwardPaths(settings.integratorKind));
                 if (layer.hitCount == 0u) return result;
                 apply(layer, hit.instanceIndex);
                 advanceRayPast(ray, layer.furthestT, RayEpsilon);
-                if (result.transmission <= alphaEpsilon) { result.complete = true; return result; }
+                if (truncateSmallTransmission && result.transmission <= kCameraTransmittanceCutoff) {
+                    result.complete = true; return result;
+                }
             }
         }
         // Reaching the iteration limit is not evidence of scene escape. A final

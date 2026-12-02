@@ -11,6 +11,7 @@
 #include "Renderer/Kernels/PrimalKernels.h"
 #include "Renderer/Kernels/AdjointKernels.h"
 #include "Renderer/Kernels/SyclBridge.h"
+#include "ForwardPathTracing.h"
 
 import Pale.Log;
 
@@ -197,7 +198,7 @@ namespace Pale {
     }
 
     // ---- Orchestrator -------------------------------------------------------
-    void submitAdjointKernel(RenderPackage& pkg, bool computeCloneStatistics) {
+    void submitAdjointKernel(RenderPackage& pkg, bool computeCloneStatistics, const PlanarLightGuide* replayGuide) {
         if (pkg.settings.sharedHeightEnabled)
             throw std::runtime_error("Shared-height rendering is forward-only; its adjoint is not implemented.");
         {
@@ -240,6 +241,10 @@ namespace Pale {
             // Deterministic coverage is differentiated once, independently of
             // the number of sampled radiance paths or secondary bounces.
             launchCameraCoverageBackwardKernel(pkg, static_cast<uint32_t>(cameraIndex));
+            if (replayGuide) {
+                launchPathReplayCamera(pkg, static_cast<uint32_t>(cameraIndex), *replayGuide);
+                continue;
+            }
             const uint32_t samplesPerPixel = pkg.settings.adjointSamplesPerPixel;
 
             for (uint32_t spp = 0; spp < samplesPerPixel; ++spp) {

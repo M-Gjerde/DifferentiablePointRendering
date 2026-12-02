@@ -1,152 +1,12 @@
 #include "ForwardPathTracing.h"
 #include "PrimalKernels.h"
 #include "PostprocessKernel.h"
-#include "IntersectionKernels.h"
-#include "PathScattering.h"
+#include "PathTransport.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 
-namespace Pale {
-    struct ForwardPathRay {
-        Ray ray{};
-        float3 throughput{1.f}, previousVertex{0.f};
-        float previousPdf=0.f, rouletteEtaScale=1.f, nextScatterWeight=1.f;
-        uint32_t sampleSlot=0, mediumCount=0;
-        bool includeHitEmission = true;
-        float mediumIor[12]{}; // nested, oriented dielectric interfaces
-    };
-}
-
 namespace Pale::forward_path {
-    struct Hit {
-        float3 position{}, normal{};
-        uint32_t primitive=kInvalidIndex, instance=kInvalidIndex;
-        float profile=1.f;
-        bool mesh=false;
-    };
-
-    inline bool selectMember(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
-                             uint32_t instanceId, rng::Xorshift128& rng, Hit& hit) {
-        float u=rng.nextFloat();
-        if (u >= layer.opacity || !layer.hitCount) return false;
-        uint32_t member=0;
-        while (member+1 < layer.hitCount && u >= layer.weight[member]) {
-            u -= layer.weight[member];
-            ++member;
-        }
-        const auto& selected=layer.hits[member];
-        const auto& point=scene.points[selected.primitiveIndex];
-        const auto& transform=scene.transforms[scene.instances[instanceId].transformIndex].objectToWorld;
-        hit.normal=normalize(cross(transformDisplacement(transform,point.tanU),
-                                   transformDisplacement(transform,point.tanV)));
-        hit.position=selected.hitPositionW;
-        hit.primitive=selected.primitiveIndex;
-        hit.profile=selected.alphaGeom;
-        hit.instance=instanceId;
-        return true;
-    }
-
-    inline bool intersect(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                          Ray ray, rng::Xorshift128& rng, Hit& hit) {
-        const auto layers=rendererDebugMaxSplatEventsPerRay(settings);
-        const auto members=rendererDebugMaxLocalSurfelHits(settings);
-        const auto eps=rendererDebugLocalLayerDepthEpsilon(settings);
-        const auto cosine=rendererDebugLocalLayerNormalCosineThreshold(settings);
-        const auto mode=settings.rendererDebugLocalLayerDepthMode;
-        uint32_t instanceId;
-        if (rendererDebugPointHitBatchSize(settings)>1 && tryGetSinglePointCloudInstance(scene,instanceId)) {
-            const auto batch=rendererDebugPointHitBatchSize(settings);
-            const auto capacity=rendererDebugPointHitBatchLookaheadCapacity(settings);
-            for (uint32_t visits=0; visits<layers;) {
-                LocalSurfelLayerHit hits[kMaxPointHitBatchWithLookahead];
-                const auto count=collectScenePointHitsDirect(ray,scene,RayEpsilon,
-                    std::numeric_limits<float>::infinity(),hits,capacity,instanceId);
-                if (!count) return false;
-                uint32_t i=0;
-                float last=0.f;
-                while (i<sycl::min(count,batch) && visits<layers) {
-                    const auto layer=buildPointCloudLocalLayerFromHits(ray,hits[i],hits+i,count-i,
-                        scene,eps,members,cosine,mode);
-                    if (selectMember(scene,layer,instanceId,rng,hit)) return true;
-                    ++visits;
-                    last=sycl::fmax(hits[i].tWorld,layer.furthestT);
-                    do { ++i; } while (i<count && hits[i].tWorld<=last+RayEpsilon);
-                }
-                if (i==count && count<capacity) return false;
-                advanceRayPast(ray,last,RayEpsilon);
-            }
-        } else {
-            for (uint32_t visits=0; visits<layers; ++visits) {
-                WorldHit world{};
-                intersectScene(ray,&world,scene,SurfelIntersectMode::FirstHit);
-                if (!world.hit) return false;
-                const auto& instance=scene.instances[world.instanceIndex];
-                if (instance.geometryType==GeometryType::Mesh) {
-                    buildIntersectionNormal(scene,world);
-                    hit={world.hitPositionW,world.geometricNormalW,world.primitiveIndex,world.instanceIndex,1.f,true};
-                    return true;
-                }
-                const auto layer=collectPointCloudLocalLayer(ray,world,instance,scene,eps,members,cosine,mode);
-                if (selectMember(scene,layer,world.instanceIndex,rng,hit)) return true;
-                advanceRayPast(ray,sycl::fmax(world.t,layer.furthestT),RayEpsilon);
-            }
-        }
-        return false;
-    }
-
-    inline float selectPdf(const GPUSceneBuffers& scene,uint32_t index) {
-        return float(scene.lights[index].selectionCdf - (index ? scene.lights[index-1].selectionCdf : 0.0));
-    }
-    inline uint32_t chooseLight(const GPUSceneBuffers& scene,float u) {
-        uint32_t lo=0, hi=scene.lightCount-1;
-        while (lo<hi) {
-            const auto mid=lo+(hi-lo)/2;
-            if (u < scene.lights[mid].selectionCdf) hi=mid; else lo=mid+1;
-        }
-        return lo;
-    }
-    inline float mis(float a,float b) {
-        if (a<=0.f) return 0.f;
-        const float ratio=b/a;
-        return 1.f/(1.f+ratio*ratio);
-    }
-
-    inline float3 emitted(const GPUSceneBuffers& scene,const PathTracerSettings& settings,const Hit& hit,
-                          const ForwardPathRay& path) {
-        const auto& instance=scene.instances[hit.instance];
-        const float cosine=dot(hit.normal,-path.ray.direction);
-        if (cosine<=0.f) return {};
-        const auto& point=hit.mesh ? Point{} : scene.points[hit.primitive];
-        if (hit.mesh ? !scene.materials[instance.materialIndex].isEmissive() : !point.isEmissive()) return {};
-        const auto radiance=hit.mesh ? meshEmitterRadiance(scene,instance) :
-            projectEmission(settings.emitterResponse,point.emission);
-        if (path.previousPdf==0.f || settings.pathLightSamples==0) return radiance;
-        const auto displacement=hit.position-path.previousVertex;
-        if (!instance.lightCount) return radiance;
-        uint32_t index = instance.firstLight;
-        float areaPdf;
-        if (hit.mesh) {
-            areaPdf = 1.f / scene.lights[index].totalAreaWorld;
-        } else {
-            // Each instance's emitter records are contiguous and sorted by original surfel ID.
-            const uint32_t end = index + instance.lightCount;
-            uint32_t hi = end;
-            while (index < hi) {
-                const uint32_t mid = index + (hi-index)/2;
-                if (scene.lights[mid].primitiveIndex < hit.primitive) index = mid+1;
-                else hi = mid;
-            }
-            if (index == end || scene.lights[index].primitiveIndex != hit.primitive) return radiance;
-            const auto& tf = scene.transforms[instance.transformIndex].objectToWorld;
-            const auto u = transformDisplacement(tf,point.scale.x()*point.tanU);
-            const auto v = transformDisplacement(tf,point.scale.y()*point.tanV);
-            areaPdf = hit.profile*(1.f+4.f*sycl::exp(point.beta))/(M_PIf*length(cross(u,v)));
-        }
-        const float lightPdf = selectPdf(scene,index)*areaPdf*dot(displacement,displacement)/cosine;
-        return radiance*mis(path.previousPdf,settings.pathLightSamples*lightPdf);
-    }
-
     inline float3 direct(const GPUSceneBuffers& scene,const PathTracerSettings& settings,
                          const Hit& hit,const Material& m,const DiffuseGuide& guide,rng::Xorshift128& rng,float eps) {
         float3 sum{0.f};
@@ -155,21 +15,23 @@ namespace Pale::forward_path {
             const uint32_t index=chooseLight(scene,rng.nextFloat());
             const auto light=sampleAreaLightByIndex(scene,settings,index,rng);
             if (!light.valid) continue;
-            const auto displacement=light.positionW-hit.position;
+            const float side=dot(m.n,light.positionW-hit.position)>0.f ? 1.f : -1.f;
+            const auto start=hit.position+(side*eps)*m.n;
+            const auto displacement=light.positionW-start;
             const float distance2=dot(displacement,displacement);
-            if (distance2<=eps*eps) continue;
+            if (distance2<=0.f || light.pdfArea<=0.f) continue;
             const auto wi=displacement/sycl::sqrt(distance2);
-            const float emitterCos=dot(light.normalW,-wi);
-            if (emitterCos<=0.f) continue;
+            const float emitterCos=dot(light.normalW,-wi), ci=dot(m.n,wi);
+            if (emitterCos<=0.f || ci*side<=0.f) continue;
             const auto bsdf=evaluate(m,wi,guide);
             if (peak(bsdf.f)<=0.f) continue;
-            const float ci=dot(m.n,wi);
-            const float visibility=traceShadowTransmissionToPoint(scene,settings,hit.position,ci>0.f?m.n:-m.n,
-                light.positionW,eps,nullptr,0,nullptr,1.f,light.surface.primitiveIndex,scene.lights[index].transformIndex);
+            const auto connection=connectLight(scene,settings,{start,wi},index,light,
+                [](const PointCloudLocalLayer&,uint32_t,uint32_t,float){});
+            const auto radianceOverPdf=emitterRadianceOverAreaPdf(scene,settings,index,light);
             const float p=selectPdf(scene,index);
             const float lightPdf=p*light.pdfArea*distance2/emitterCos;
-            sum+=bsdf.f*light.radianceOverPdf*(visibility*sycl::fabs(ci)*emitterCos/(p*distance2)*
-                                              mis(settings.pathLightSamples*lightPdf,bsdf.pdf));
+            sum+=bsdf.f*radianceOverPdf*(connection.weight()*sycl::fabs(ci)*emitterCos/(p*distance2)*
+                                        mis(settings.pathLightSamples*lightPdf,bsdf.pdf));
         }
         return sum/float(settings.pathLightSamples);
     }
@@ -231,9 +93,9 @@ namespace Pale::forward_path {
             const float survival=scatter.guideShare+(1.f-scatter.guideShare)*bsdfSurvival;
             path.nextScatterWeight=rng.nextFloat()<survival ? 1.f/survival : 0.f;
         }
-        path.previousPdf=scatter.pdf;
-        path.previousVertex=hit.position;
+        path.previousPdf=scatter.marginalPdf;
         path.ray={hit.position+(dot(normal,scatter.wi)>0.f?eps:-eps)*normal,normalize(scatter.wi)};
+        path.previousVertex=path.ray.origin;
         return true;
     }
 }

@@ -23,6 +23,7 @@ namespace Pale {
         float3* samples = nullptr;
         uint32_t capacity = 0;
     };
+    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide);
     void freeForwardPaths(sycl::queue& queue, ForwardPathWorkspace& workspace);
     void submitForwardPaths(RenderPackage& pkg, ForwardPathWorkspace& workspace, const PlanarLightGuide& guide);
 }

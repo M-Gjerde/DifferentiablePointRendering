@@ -195,12 +195,16 @@ target_include_directories(imguizmo
         "${IMGUIZMO_INCLUDE_DIR}")
 target_link_libraries(imguizmo PUBLIC imgui)
 
+include("${PALE_ROOT}/cmake/PaleAdaptiveCpp.cmake")
+set(TRANSPORT_KERNEL_SOURCES
+        "${PALE_ROOT}/Pale/Renderer/Kernels/PrimalKernels.cpp"
+        "${PALE_ROOT}/Pale/Renderer/Kernels/ForwardPathTracing.cpp"
+        "${PALE_ROOT}/Pale/Renderer/Kernels/PathReplay.cpp"
+        "${PALE_ROOT}/Pale/Renderer/Kernels/PostprocessKernel.cpp")
 set(KERNEL_SOURCES
         "${PALE_ROOT}/Pale/Renderer/Kernels/SyclBridge.cpp"
         "${PALE_ROOT}/Pale/Renderer/Kernels/AdjointKernels.cpp"
-        "${PALE_ROOT}/Pale/Renderer/Kernels/PrimalKernels.cpp"
-        "${PALE_ROOT}/Pale/Renderer/Kernels/ForwardPathTracing.cpp"
-        "${PALE_ROOT}/Pale/Renderer/Kernels/PostprocessKernel.cpp")
+        ${TRANSPORT_KERNEL_SOURCES})
 
 set(ENGINE_SOURCES
         "${PALE_ROOT}/Pale/Core/DeviceSelector.cpp"
@@ -279,7 +283,7 @@ target_include_directories(PaleLibRealtime
         "${PALE_ROOT}/vendor/yaml-cpp/include"
         "${PALE_ROOT}/vendor/stb_image"
         "${PALE_ROOT}/vendor/tinyply/source")
-add_sycl_to_target(TARGET PaleLibRealtime)
+pale_add_sycl_to_target(PaleLibRealtime ${TRANSPORT_KERNEL_SOURCES})
 
 add_executable(PaleRealtimeViewer main.cpp ViewportPathFilm.cpp)
 if(REALTIME_VIEWER_OIDN)
@@ -387,13 +391,13 @@ target_link_libraries(PaleRealtimeViewer
         imgui
         imguizmo
         OpenGL::GL)
-add_sycl_to_target(TARGET PaleRealtimeViewer)
+pale_add_sycl_to_target(PaleRealtimeViewer)
 
 # Explicitly built, headless forward-render benchmark (no UI or training updates).
 #add_executable(PaleSplatEventsBenchmark EXCLUDE_FROM_ALL
 #        "${PALE_ROOT}/python/test/benchmark_splat_events.cpp")
 #target_link_libraries(PaleSplatEventsBenchmark PRIVATE PaleLibRealtime)
-#add_sycl_to_target(TARGET PaleSplatEventsBenchmark)
+#pale_add_sycl_to_target(PaleSplatEventsBenchmark)
 
 option(REALTIME_VIEWER_BUILD_TESTS "Build real-time viewer test executables" OFF)
 if(REALTIME_VIEWER_BUILD_TESTS)
@@ -403,7 +407,7 @@ if(REALTIME_VIEWER_BUILD_TESTS)
     target_compile_options(PaleViewerTrainingIntegration PRIVATE -UNDEBUG)
     target_include_directories(PaleViewerTrainingIntegration PRIVATE "${PALE_ROOT}")
     target_link_libraries(PaleViewerTrainingIntegration PRIVATE PaleLibRealtime yaml-cpp imgui)
-    add_sycl_to_target(TARGET PaleViewerTrainingIntegration)
+    pale_add_sycl_to_target(PaleViewerTrainingIntegration)
 
     # Viewport geometry regression; Dear ImGui only, with no display or SYCL work.
     add_executable(PaleViewerViewportLayout EXCLUDE_FROM_ALL
@@ -441,7 +445,7 @@ if(REALTIME_VIEWER_BUILD_TESTS)
     target_include_directories(PaleViewerMetricsPlots PRIVATE "${PALE_ROOT}")
     target_link_libraries(PaleViewerMetricsPlots PRIVATE imgui)
 
-    foreach(check IN ITEMS responsive_work preview_recovery)
+    foreach(check IN ITEMS responsive_work preview_recovery adjoint_target)
         add_executable(PaleViewer_${check} EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_viewer_${check}.cpp")
         target_compile_options(PaleViewer_${check} PRIVATE -UNDEBUG)
         target_include_directories(PaleViewer_${check} PRIVATE "${PALE_ROOT}")

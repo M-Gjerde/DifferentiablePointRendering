@@ -14,13 +14,13 @@ from terminal_output import print_status
 @dataclass
 class RendererSettingsConfig:
     photons: float = 1e6
-    bounces: int = 0
-    adjoint_bounces: int = 1
+    bounces: int = 0  # Legacy photon-scattering depth. Zero gives direct lighting.
+    adjoint_bounces: int | None = None
     forward_passes: int = 1
     primal_shadow_rays: int = 1  # Li
     adjoint_shadow_rays: int = 1  # Li
     gather_passes: int = 1
-    adjoint_passes: int = 4
+    adjoint_passes: int = 4  # Backward samples per pixel per update, overridden by adjoint_spp.
     adjoint_opacity_sampling: bool = True  # False restores fixed qNull/qReflect sampling.
     # qReflect = (1 - mix) * slab_opacity + mix/2; 0.2 keeps both branches >= 0.1.
     # 0 reproduces the pure-opacity experiment but loses derivative support at 0/1.
@@ -30,11 +30,28 @@ class RendererSettingsConfig:
     logging: int = 3
     local_layer_depth_mode: str = "symmetric_ray_depth"
 
+    def training_path_sample_stride(self, config: "OptimizationConfig") -> int:
+        stride = max(config.path_samples, self.adjoint_passes)
+        if config.integrator == "hybrid":
+            # CameraLightSamples reuses one direct-light draw for four consecutive
+            # path indices. Each optimizer step needs a new group at its current scene.
+            stride += (-stride) % 4
+        return stride
+
     def as_dict(self, config: "OptimizationConfig") -> dict:
         if not math.isfinite(self.adjoint_opacity_uniform_mix) or not 0.0 <= self.adjoint_opacity_uniform_mix <= 1.0:
             raise ValueError("adjoint_opacity_uniform_mix must be finite and in [0, 1]")
         config.validate_surfel_bsdf()
         settings = asdict(self)
+        settings.update(integrator=config.integrator, path_bounces=config.path_bounces,
+                        path_samples=config.path_samples, path_light_samples=config.path_light_samples,
+                        path_roulette_start=config.path_roulette_start)
+        if config.adjoint_bounces is not None:
+            settings["adjoint_bounces"] = config.adjoint_bounces
+        elif self.adjoint_bounces is None:
+            settings["adjoint_bounces"] = config.path_bounces if config.integrator in ("hybrid", "path_tracing") else 1
+        if config.adjoint_shadow_footprint_samples is not None:
+            settings["adjoint_shadow_footprint_samples"] = config.adjoint_shadow_footprint_samples
         if config.emitter_samples is not None:
             if config.emitter_samples < 1:
                 raise ValueError("emitter_samples must be positive")
@@ -76,7 +93,7 @@ class OptimizationConfig:
     dataset_path: Path = Path("./Output/target")
     emitter_response_matrix: list[list[float]] | None = None
     target_color_space: str = "linear"
-    rgb_objective: str = "linear" # "linear" or "asinh" objective function
+    rgb_objective: str = "asinh" # "linear" or "asinh" objective function
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
     # across the training images. The run records it as "resolved_asinh_scale" in rgb_objective.json.
     rgb_asinh_scale: float | None = None
@@ -85,7 +102,7 @@ class OptimizationConfig:
 
     # Execution
     device: str = "cpu"
-    iterations: int = 10_000
+    iterations: int = 30_000
     optimizer_type: str = "adam"
     use_device_training_step: bool = True
     skip_zero_gradient_surfels: bool = False # Sparse-adam like implementation
@@ -106,6 +123,7 @@ class OptimizationConfig:
     # Positive material rates require surfel_bsdf="ggx".
     learning_rate_roughness: float = 0.001
     learning_rate_metalness: float = 0.001
+    optimize_emitter_geometry: bool = False
 
     # Optimizer: learning-rate schedules
     # All parameter groups receive the optional exponential global scale;
@@ -121,9 +139,9 @@ class OptimizationConfig:
     # Decay duration independent of training length; hold final scales afterward.
     lr_decay_max_steps: int = 30_000
 
-    depth_distort_weight: float = 0.0005
+    depth_distort_weight: float = 0.0075
     depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
-    depth_distort_squared: bool = False  # Use absolute world-space depth differences. NDC is always squared.
+    depth_distort_squared: bool = True  # Use absolute world-space depth differences. NDC is always squared.
     depth_distort_start_iteration: int = 3_000
     normal_consistency_weight: float = 0.001  # PGSR single-view componentwise L1, with uniform pixel weights.
     normal_consistency_start_iteration: int = 2_000
@@ -138,10 +156,29 @@ class OptimizationConfig:
 
     intra_slab_depth_weight: float = 0.0e-5
 
-    # Rendering model
+    # The surfel BSDF is independent of the integrator. For diffuse-only reflection
+    # use "lambertian" and set learning_rate_roughness and learning_rate_metalness to 0.
     surfel_bsdf: str = "ggx"
     minimum_roughness: float = 0.12  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
+    # Choose a string here. The numbers are native IntegratorKind IDs.
+    # "direct"       (4, photonMapping) uses the original gather and adjoint.
+    # "path_tracing" (8) traces camera paths and uses Path Replay Backpropagation (PRB).
+    # "hybrid"      (16) combines a direct-light gather with path tracing and PRB.
+    integrator: str = "hybrid"
+    # These four settings apply to "path_tracing" and "hybrid".
+    path_bounces: int = 2  # Max scattering vertices (1–12). Two can show a lit object in a mirror.
+    path_samples: int = 1  # Forward paths per pixel per update.
+    path_light_samples: int = 1  # Explicit light samples per traced vertex (0–256).
+    path_roulette_start: int = 2  # First depth eligible for Russian roulette. 13 disables it.
+    # None inherits the renderer preset. Without a preset, PRB uses the full depth and direct uses 1.
+    # A smaller PRB cap differentiates fewer vertices while still tracing the full incident light.
+    adjoint_bounces: int | None = None
+    # Filter both linear RGB images before evaluating the training loss. A symmetric 3x3
+    # filter uses the fixed target to preserve edges. Its transpose acts on the RGB
+    # loss gradient. Raw EXRs, linear error metrics and alpha use the unfiltered image.
+    denoise_forward: bool = True
+    adjoint_shadow_footprint_samples: int | None = None
     renderer_seed: int = 137
     adjoint_spp: int | None = None  # None preserves RendererSettingsConfig defaults.
     emitter_samples: int | None = None  # Per light and shading vertex in the forward and adjoint passes.
@@ -218,16 +255,17 @@ class OptimizationConfig:
 
     # Output and monitoring
     log_interval: int = 25
-    # When enabled (> 0), save images on the first iteration, immediately before
-    # each scheduled densification, and on the final iteration.
-    save_interval: int = 500
+    # Save selected images every N updates and on the last update. 0 skips those
+    # periodic saves. Initial, first-update and final snapshots are separate.
+    save_interval: int = 5
     # When enabled (> 0), also save the first iteration, matching image snapshots.
     save_ply_files_interval: int = 100
     # Debug snapshots at the iteration immediately before the next scheduled
     # densification, replacing periodic PLY saves. Interval 0 still disables saves.
     save_ply_before_densification: bool = False
-    save_snapshot_rgb: bool = False
-    save_snapshot_linear_raw: bool = False  # Loss-input RGB in lossless float32 EXR.
+    save_snapshot_rgb: bool = False  # Display PNG of the unfiltered forward render.
+    save_snapshot_rgb_denoised: bool = False  # Filtered PNG for cameras with a target, even if denoise_forward=False.
+    save_snapshot_linear_raw: bool = False  # Raw float32 EXR. Also save filtered EXR if save_snapshot_rgb_denoised.
     save_snapshot_median_depth: bool = False
     save_snapshot_depth_distortion: bool = False
     save_snapshot_visible_normal: bool = False
@@ -301,15 +339,27 @@ def _checkpoint_config_value(run_config: dict, key: str):
         optimization_config = run_config.get("optimization_config", {})
         value = optimization_config.get(key) if isinstance(optimization_config, dict) else None
 
-    # Older runs saved adjoint_spp=null when sampling came from renderer
-    # settings. Resume the recorded sampling rate, not today's defaults.
-    if key == "adjoint_spp" and value is None:
+    # Sampling may come from the renderer preset even when the optimization
+    # override was null. Resume the effective settings used by that run.
+    if value is None and key in (
+        "path_bounces", "path_samples", "path_light_samples", "path_roulette_start", "adjoint_shadow_footprint_samples",
+        "adjoint_bounces", "adjoint_spp",
+    ):
         renderer_settings = run_config.get("renderer_settings", {})
         if isinstance(renderer_settings, dict):
-            return renderer_settings.get("adjoint_passes")
+            return renderer_settings.get("adjoint_passes" if key == "adjoint_spp" else key)
     if value is None:
         # Historical stock checkpoints predate HDR objectives and the configurable GGX floor.
         renderer = run_config.get("renderer_settings", {})
+        if key == "integrator":
+            return renderer.get(key, "direct")
+        if key == "surfel_bsdf":
+            return renderer.get(key, "lambertian")
+        if key in ("learning_rate_roughness", "learning_rate_metalness"):
+            if _checkpoint_config_value(run_config, "surfel_bsdf") == "lambertian":
+                return 0.0
+        if key in ("denoise_forward", "save_snapshot_rgb_denoised"):
+            return False
         if key == "rgb_objective":
             return "linear"
         if key == "minimum_roughness":
@@ -607,6 +657,8 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         "--skip-zero-gradient-surfels",
         help="Device Adam: preserve a surfel and its moments when all enabled parameter gradients are zero; retain global bias correction.",
     )
+    _add_boolean_argument(optimizer, "--optimize-emitter-geometry",
+                          help="Refine existing emitter positions, rotations and radii at their respective learning rates.")
     _add_typed_fields(
         optimizer,
         float,
@@ -689,8 +741,21 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
     _add_boolean_argument(rendering, "--stable-ggx",
                           help="Evaluate the GGX lobe and its directional derivatives using cross products.")
     rendering.add_argument("--surfel-bsdf", choices=["lambertian", "ggx"],
-                           help=f"Direct-light surfel BSDF (default: {config_type.surfel_bsdf}).")
+                           help=f"Surfel BSDF for any integrator (default {config_type.surfel_bsdf}).")
+    rendering.add_argument("--integrator", choices=["direct", "path_tracing", "hybrid"],
+                           help="Direct uses the original adjoint. Path tracing and hybrid use PRB. "
+                                f"Hybrid gathers primary direct lighting (default {config_type.integrator}).")
+    rendering.add_argument("--path-bounces", type=int, help="Forward scattering depth (1–12).")
+    rendering.add_argument("--path-samples", type=int, help="Forward paths per pixel.")
+    _add_boolean_argument(rendering, "--denoise-forward",
+                          help="For the RGB loss, apply the same target-guided 3x3 filter to the render "
+                               "and the reference. Backpropagate through the render filter. Raw metrics stay unfiltered.")
+    rendering.add_argument("--path-light-samples", type=int, help="Area-light samples per path vertex.")
+    rendering.add_argument("--path-roulette-start", type=int, help="First scattering depth eligible for roulette (13 disables it).")
+    rendering.add_argument("--adjoint-bounces", type=int, help="Number of scattering vertices differentiated per path. Path replay defaults to the full forward depth.")
     rendering.add_argument("--adjoint-spp", type=int, help="Override adjoint samples per pixel.")
+    rendering.add_argument("--adjoint-shadow-footprint-samples", type=int,
+                           help="Material-chart draws for steep opacity gradients on explicit light and continuous scattering connections (default 1, 0 disables).")
     rendering.add_argument("--emitter-samples", type=int, help="Area samples per light and shading vertex.")
     rendering.add_argument("--local-layer-depth-epsilon", type=float,
                            help="Override slab depth h in scene units; must exceed 1e-6.")
@@ -826,9 +891,13 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
     output.add_argument("--viewer-live-interval", type=float, default=1.0,
                         help="Minimum seconds between viewer live scene publications.")
     _add_typed_fields(output, int, "log_interval", "save_interval", "save_ply_files_interval")
+    _add_boolean_argument(output, "--save-snapshot-rgb", help="Save the unfiltered forward render as PNG.")
+    _add_boolean_argument(output, "--save-snapshot-rgb-denoised",
+                          help="Save a denoised training-view PNG from the same forward samples. "
+                               "Works independently of --denoise-forward.")
     _add_boolean_argument(
         output, "--save-snapshot-linear-raw",
-        help="Save unmodified linear RGB as float32 EXR at image snapshots, initialization and completion.",
+        help="Save linear raw RGB as float32 EXR and include a denoised EXR if denoised snapshots are enabled.",
     )
     _add_boolean_argument(
         output, "--save-ply-before-densification",
@@ -919,8 +988,16 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig) -> Op
         parser.error("--densification-seed must be an unsigned 64-bit integer")
     if not 0 <= config.renderer_seed <= 2**31 - 1:
         parser.error("--renderer-seed must be a nonnegative 32-bit signed integer")
+    if not (1 <= config.path_bounces <= 12 and 1 <= config.path_samples <= 65536
+            and 0 <= config.path_light_samples <= 256 and 1 <= config.path_roulette_start <= 13):
+        parser.error("Path sampling settings exceed the renderer's supported ranges")
+    if config.adjoint_bounces is not None:
+        if config.adjoint_bounces < 0 or (config.integrator != "direct" and config.adjoint_bounces == 0):
+            parser.error("--adjoint-bounces must be positive for path replay and nonnegative for direct lighting")
     if config.adjoint_spp is not None and config.adjoint_spp < 1:
         parser.error("--adjoint-spp must be positive")
+    if config.adjoint_shadow_footprint_samples is not None and not 0 <= config.adjoint_shadow_footprint_samples <= 256:
+        parser.error("--adjoint-shadow-footprint-samples must lie between 0 and 256")
     if config.local_layer_depth_epsilon is not None and (
         not math.isfinite(config.local_layer_depth_epsilon) or config.local_layer_depth_epsilon <= 1e-6
     ):

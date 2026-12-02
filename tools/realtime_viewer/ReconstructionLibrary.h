@@ -27,6 +27,17 @@ namespace viewer {
         }
         return {};
     }
+    // The renderer records effective values after resolving optional Python overrides.
+    inline YAML::Node reconstructionRendererSetting(const YAML::Node& config, const char* name) {
+        if (config.IsMap()) {
+            const auto renderer = config["renderer_settings"];
+            if (renderer && renderer.IsMap() && renderer[name] && !renderer[name].IsNull())
+                return renderer[name];
+            const auto value = reconstructionSetting(config, name);
+            if (value && !value.IsNull()) return value;
+        }
+        return YAML::Node(YAML::NodeType::Undefined);
+    }
     inline bool reconstructionFile(const std::filesystem::path& path) {
         std::error_code error;return std::filesystem::is_regular_file(path,error);
     }

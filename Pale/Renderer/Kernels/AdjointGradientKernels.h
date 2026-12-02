@@ -44,23 +44,21 @@ namespace Pale {
         atomicAddFloat(destination.y(), valueToAdd.y());
     }
 
+    // Filter contributions by the differentiated primitive, never by the
+    // primitive visible in the source pixel. This preserves indirect effects.
+    inline constexpr bool debugGradientSelects(uint32_t first, uint32_t last, uint32_t id) {
+        return id != kInvalidIndex && first != kInvalidIndex &&
+               (first == kDebugGradientAllSurfels || id == first || (id > first && id <= last));
+    }
+
     SYCL_EXTERNAL inline void accumulateDebugGradientIfSelected(
-        DebugImages debugImage,
-        bool renderDebugGradientImages,
-        uint32_t selectedPrimitiveIndex,
+        const DebugImages& debugImage,
+        const PathTracerSettings& settings,
         uint32_t pathId,
         const SurfelGradientRecord &gradientRecord) {
-        if (!renderDebugGradientImages) {
-            return;
-        }
-
-        if (selectedPrimitiveIndex == UINT32_MAX ||
-            gradientRecord.primitiveIndex == UINT32_MAX) {
-            return;
-        }
-
-        if (selectedPrimitiveIndex != kDebugGradientAllSurfels &&
-            gradientRecord.primitiveIndex != selectedPrimitiveIndex) {
+        if (!settings.renderDebugGradientImages ||
+            !debugGradientSelects(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages,
+                                  gradientRecord.primitiveIndex)) {
             return;
         }
 
@@ -699,8 +697,7 @@ namespace Pale {
         float scalarMaterialEdgeWeight,
         float invSpp,
         const DebugImages &debugImage,
-        bool renderDebugGradientImages,
-        uint32_t selectedPrimitiveIndex,
+        const PathTracerSettings& settings,
         uint32_t pathId) {
         float suffixTransmittance = 1.0f;
 
@@ -751,8 +748,7 @@ namespace Pale {
 
             accumulateDebugGradientIfSelected(
                 debugImage,
-                renderDebugGradientImages,
-                selectedPrimitiveIndex,
+                settings,
                 pathId,
                 occluderRecord);
         }

@@ -31,6 +31,11 @@ Configure from the Python environment used for training or pass
 `-DPython3_EXECUTABLE=/path/to/environment/bin/python` to select it explicitly.
 The interpreter needs Python development headers for the native module build.
 
+AdaptiveCpp uses `device-temporaries` inside each project's build directory.
+Set `TMPDIR` at build time to override the location. Use `--acpp-save-temps`
+only if you want to inspect the generated GPU code. Incremental builds work
+with or without saved files.
+
 Set `-DPALE_TRAINING_BUILD_DIR=/path/to/training-build` to reuse a build of this
 repository already configured with `BUILD_PYBIND=ON`. Clear the option to use the
 viewer-owned build. Explicit runtime choices take precedence.
@@ -169,6 +174,32 @@ Each new reconstruction reads the current `python/config.py` defaults. **Overrid
 from config.py** overrides iterations, checkpoint cadence and adjoint sampling.
 Enter a learning rate or loss weight directly under **Hyperparameters** to use it
 when starting a new reconstruction. Blank fields use `config.py`.
+
+Use **Reconstruction → Lighting & gradients** for a new run. These choices work
+without checking **Override run settings**. **Engine** controls the viewport.
+
+- For the original diffuse method, choose **Direct lighting** and **Lambertian**.
+  The launcher sets the roughness and metalness learning rates to zero.
+- For Path Replay Backpropagation, choose **Hybrid (PRB)** or **Path tracing (PRB)**.
+  **Forward bounces** limits the number of scattering vertices. **Full** differentiates
+  all of them. To compare adjoint depths, keep the forward depth and sample counts
+  fixed and select 1, 2, etc. under **Adjoint bounces**. A shorter adjoint still
+  traces the full incident light but omits derivatives at later vertices.
+- **RGB objective → Linear** uses the mean half-squared linear RGB error.
+  **Asinh** compresses high radiances before taking the difference.
+- **Denoise forward** filters both linear RGB images before the loss. This changes
+  the objective. The symmetric 3×3 filter uses the fixed training image to
+  preserve edges, and the RGB gradient passes through its transpose. Alpha and
+  the reported raw linear error use the original render. Viewport OIDN is separate.
+- **Save RGB → Both** saves two display PNGs from the same samples, even with
+  **Denoise forward → Off**. For iteration snapshots, look under
+  `renders/<camera>/render/` and `renders/<camera>/render_denoised/`.
+  **Save linear EXR → On** also writes float32 `linear_raw/` and, when denoised
+  output is selected, `linear_denoised/`. Initial and final images live directly
+  under `renders/`. Cameras without a reference have no denoised output.
+- **Image interval** sets the number of updates between image snapshots. A blank
+  field uses `save_interval`. Zero keeps the initial, first-update and final
+  snapshots. The PLY checkpoint interval is independent.
 
 The separate **Densification** section offers **Python defaults**, **Object level**,
 and **Scene level** for new reconstructions. The factory profiles share the same defaults except
@@ -335,9 +366,10 @@ camera respects the **Ground truth comparison** toggle. Large surfel-emitter col
 show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
 
-The viewport reads the surfel shading model from `run_config.json` for live
-reconstructions, saved runs, and dropped checkpoints. Older configurations that
-omit the model use Lambertian. New scenes use GGX.
+The viewport reads the lighting integrator, path settings and surfel shading
+model from `run_config.json` for live reconstructions, saved runs and dropped
+checkpoints. Older configurations that omit these fields use direct lighting
+and Lambertian reflection.
 
 The Properties rail opens six tabs.
 
@@ -811,38 +843,46 @@ in the current build (122.1 MiB at 500×500), reported by
 constructor setting to false to compare against recomputation. Unsupported
 paths retain recomputation automatically.
 
-### Adjoint radiance derivative / sampling variance
+### Adjoint radiance derivative
 
-Select **Adjoint radiance derivative (signed)** under **Display**. This runs the
-existing backward pass with source `(1,1,1)` at every pixel of the current view
-camera. Each pixel shows `d(R+G+B)/d(property)` in linear radiance, without
-photometric loss, pixel-count normalization, tone mapping or regularizers.
-Red is positive, blue negative, white zero, and magenta non-finite.
+Open **Properties → Engine → Adjoint profiling**, choose a target and a
+**Derivative property**, then enable **Show derivative image**. Selecting
+**Adjoint radiance derivative (signed)** in the viewport or Display menu also
+opens these controls. Turn off **Show derivative image** to return to Prediction.
 
-Choose position, local rotation (radians), scale, opacity, albedo R, or beta.
-**All surfels (common change)** sums the pixel derivatives for the same scalar
-perturbation on all surfels; disabling it selects a global GPU surfel index. You can also click the viewport
-and press **Use picked surfel**.
-This is a camera-pixel Jacobian image, including shadow and camera occlusion
-contributions, rather than a projection of each visible surfel's total gradient.
-The current shared-lighting and traversal settings still apply.
+- Under **Scene hierarchy**, choose a named group such as **#1 Fox** in The
+  Clearing. You can also select Fox in the Scene Tree and press **Use selected
+  group**. The panel shows the corresponding global surfel IDs and count.
+- Use **Surfel ID** for one global ID or **Use picked surfel** after clicking
+  the viewport. **Surfel ID range** includes both endpoints. **All surfels**
+  selects every point in the scene.
 
-**Derivative adjoint SPP** ranges from 1 to 256 and averages the samples. The seed
-stays fixed when SPP changes; **Resample adjoint** increments it. Repeating a
-fixed configuration reproduces its samples, up to floating-point atomic order.
-**Full color at |derivative|** stays fixed across renders; **Fit derivative
-colors** explicitly sets it to the current peak. Hold this scale, geometry,
-camera, and seed fixed when comparing SPP. The ordinary screenshot button saves
-the signed map, including derivatives on pixels with zero rendered opacity.
+Each pixel shows the signed derivative of linear `R+G+B` when the selected
+property changes by the same amount on every selected surfel. For example,
+**Fox → Position Y** translates the whole fox along the point cloud's Y axis.
+Local rotations are in radians about each surfel's own frame. **Albedo R**
+varies only the red albedo component. A unit RGB source excludes loss weighting,
+pixel-count normalization, display transforms and regularizers.
 
-Adjoint scattering uses the configured fixed `qNull` and `qReflect` probabilities,
-shown below the SPP slider. Selected branches retain their inverse-probability
-weights. Positive probabilities for both branches preserve derivative support
-at opacity zero and one.
+**Path tracing** and **Hybrid lighting** use path replay. Leave **Match path
+bounces** on to include contributions from later vertices, such as the fox
+seen in the polished hematite. Replay estimates interior derivatives and omits
+visibility boundary terms. **Direct lighting** uses its existing adjoint
+scattering probabilities and lighting settings. **Adjoint SPP** averages 1–256
+samples per pixel. **Resample adjoint** changes the seed.
 
-Python diagnostics expose `debug_images=True`, `debug_all_surfels=True`
-(or `debug_surfel_index=N`), `adjoint_passes`, `adjoint_q_null`, and
-`adjoint_q_reflect`. These settings do not change forward sampling.
+Red is positive, blue negative, white zero and magenta non-finite. Hover over
+the image to read the signed value. For a new target or property, the first
+nonzero image sets full color at the 98th percentile of nonzero magnitudes.
+Larger values saturate only in the display. The scale stays fixed across seed
+and SPP changes. Use **Fit colors (98%)**, **Fit to peak** or **Full color at
+|derivative|** to adjust it. Screenshots preserve the signed colors even on
+pixels with zero rendered opacity.
+
+For Python diagnostics, enable `debug_images=True` and set
+`debug_surfel_index=first` and `debug_surfel_last_index=last` for an inclusive
+range. Omit the last ID for a single surfel or use `debug_all_surfels=True`.
+Pass a unit RGB image to `render_backward` to obtain these sensitivities.
 
 ### Opacity-based adjoint scattering in training
 
@@ -927,6 +967,33 @@ to an opaque 8-bit preview: 0.2 becomes 51/255, with no normalization. Only the
 preview clips values outside [0,1]; non-finite RGB is magenta. Appearance controls
 are disabled in this mode. PNG screenshots save this same opaque, clipped preview.
 
-For full-precision loss-input data, training's **s** snapshot writes
-`renders/linear_raw_final_<camera>.exr`. Enable `save_snapshot_linear_raw` in the
-training configuration (or `--save-snapshot-linear-raw`) for scheduled EXRs too.
+The training shortcut **s** always saves the original linear render to
+`renders/linear_raw_final_<camera>.exr`. Enable `save_snapshot_linear_raw` for
+scheduled EXRs too. With `save_snapshot_rgb_denoised`, each training camera's
+EXR also has a `linear_denoised` companion.
+
+### How the denoised training image affects the camera adjoint
+
+1. Start with the predicted linear RGB. For each pixel, visit its eight
+   neighbors. The axial neighbors start with weight 1/8 each, the diagonals
+   with 1/16 each. Reduce each weight according to the relative RGB contrast
+   **in the fixed reference**. This keeps opposite sides of reference edges
+   from mixing. Give any unused weight to the center, including at image borders.
+   In the saved denoised prediction, reference colors determine the weights
+   only. All averaged radiances come from the render.
+2. With `denoise_forward=False`, the denoised prediction is for export only.
+   With `True`, filter the reference using the same weights and compare the
+   two filtered images. An exact match still gives zero loss. For the linear
+   objective the derivative at each output channel is the residual divided
+   by the number of RGB values. For asinh, use the transformed residual and
+   multiply by the derivative of the transform at the filtered prediction.
+3. A change to one raw pixel affects several filtered pixels. Sum their loss
+   derivatives with the same weights to get the camera source $p_0$ for the
+   raw render. This is multiplication by the transpose. Each neighbor pair
+   has the same weight in either direction, so one more pass of the filter
+   computes the transpose exactly. Direct and PRB use that source unchanged.
+
+This chain rule differentiates the filtered objective. Use unfiltered linear
+RGB for comparisons against the original squared-error objective and for
+held-out scores. See the [interior gradient derivation](../../docs/path_replay_interior.md)
+for the transport terms, truncation and sampling limitations.

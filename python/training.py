@@ -456,8 +456,10 @@ def make_device_training_step_options(
         "optimizer": config.optimizer_type,
         "minimum_roughness": config.minimum_roughness,
         "rgb_asinh_scale": rgb_asinh_scale,
+        "denoise_forward": config.denoise_forward,
         "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
         "use_log_scale": bool(config.use_log_scale),
+        "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
         "learning_rate_position": active_learning_rates.get(
             "position",
             float(config.learning_rate_position),
@@ -559,6 +561,7 @@ def compute_iteration_gradients(
         alpha_loss_opacity_only: bool = False,
         alpha_loss_absolute: bool = False,
         rgb_asinh_scale: float = 0.0,
+        denoise_forward: bool = False,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -568,6 +571,7 @@ def compute_iteration_gradients(
         list(active_training_camera_ids),
         {
             "rgb_asinh_scale": rgb_asinh_scale,
+            "denoise_forward": denoise_forward,
             "densification_relative_error": densification_relative_error,
             "densification_radiance_floor": densification_radiance_floor,
             "densification_full_position": densification_full_position,
@@ -705,6 +709,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     rgb_asinh_scale = losses.resolve_rgb_asinh_scale(
         target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
     )
+    if (config.denoise_forward or config.save_snapshot_rgb_denoised) and not hasattr(pale, "denoise_training_rgb"):
+        raise RuntimeError(f"Forward denoising requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if (rgb_asinh_scale or config.stable_ggx or config.minimum_roughness != 0.01) and not getattr(pale, "SUPPORTS_HDR_TRAINING", False):
         raise RuntimeError(
             f"The pale module loaded from {pale.__file__} lacks the configured HDR and GGX training support. "
@@ -713,6 +719,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     config.output_dir.mkdir(parents=True, exist_ok=True)
     (config.output_dir / "rgb_objective.json").write_text(json.dumps({
         "objective": config.rgb_objective,
+        "denoise_forward": config.denoise_forward,
         "resolved_asinh_scale": rgb_asinh_scale,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
                          "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
@@ -725,6 +732,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     normal_consistency_start_iteration = int(config.normal_consistency_start_iteration)
     intra_slab_depth_weight = float(config.intra_slab_depth_weight)
     save_ply_files_interval = int(config.save_ply_files_interval)
+    # Skip the extra all-camera render when no iteration images are requested.
+    save_iteration_images = any((
+        config.save_snapshot_rgb, config.save_snapshot_rgb_denoised, config.save_snapshot_linear_raw,
+        config.save_snapshot_median_depth, config.save_snapshot_depth_distortion,
+        config.save_snapshot_visible_normal, config.save_snapshot_normal_from_depth, config.save_snapshot_grad,
+    ))
     mesh_extraction_interval = int(config.mesh_extraction_interval)
 
     if save_ply_files_interval < 0:
@@ -739,6 +752,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     print_status(
         "Loss terms: "
         f"rgb={config.rgb_objective} half-MSE, asinh_scale={rgb_asinh_scale:.8g}, "
+        f"denoise_forward={config.denoise_forward}, "
         f"alpha_weight={config.alpha_loss_weight:.3e}, "
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
         f"depth_distortion={use_depth_distortion} "
@@ -773,7 +787,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
     frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
     emitter_amplitudes = torch.nn.Parameter(torch.tensor(
         initial_params["emission"][initial_params["power"].reshape(-1) > 0], device=device))
-    print_status(f"Fixed emitter geometries: {frozen_surfel_count} / {int(trainable_surfel_mask.numel())}")
+    light_geometry = "trainable" if config.optimize_emitter_geometry else "fixed"
+    print_status(f"Emitter geometry {light_geometry} for {frozen_surfel_count} of {int(trainable_surfel_mask.numel())} surfels")
 
     helpers.verify_parameters_inplane(
         positions,
@@ -884,9 +899,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
         use_depth_distortion=use_depth_distortion,
         use_normal_consistency=use_normal_consistency,
         use_intra_slab_depth=use_intra_slab_depth,
+        save_rgb=config.save_snapshot_rgb,
+        save_rgb_denoised=config.save_snapshot_rgb_denoised,
         save_linear_raw=config.save_snapshot_linear_raw,
         alpha_loss_weighted=initial_alpha_loss,
         rgb_asinh_scale=rgb_asinh_scale,
+        denoise_forward=config.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         roughness=roughness,
         metalness=metalness,
@@ -1192,6 +1210,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                 if density_diagnostics:
                     density_diagnostics.begin_iteration()
                 global_iteration = resume_iteration_offset + iteration
+                if config.integrator in ("hybrid", "path_tracing"):
+                    stride = renderer_settings.training_path_sample_stride(config)
+                    offset = ((global_iteration - 1) % (2**32 // stride)) * stride
+                    renderer.set_forward_path_sampling(config.path_bounces, config.path_samples, offset)
                 if viewer_session:
                     patch = viewer_session.boundary(config, global_iteration - 1)
                     if viewer_session.stop_requested:
@@ -1711,7 +1733,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
 
                     save_interval = int(config.save_interval)
                     is_first_iteration = iteration == 1
-                    should_save_iteration_outputs = helpers.should_save_image_snapshot(
+                    should_save_iteration_outputs = save_iteration_images and helpers.should_save_image_snapshot(
                         iteration=global_iteration,
                         save_interval=save_interval,
                         final_iteration=final_global_iteration,
@@ -1729,6 +1751,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                 target_images=target_images,
                                 camera_ids=training_camera_ids,
                                 rgb_asinh_scale=rgb_asinh_scale,
+                                denoise_forward=config.denoise_forward,
                             )
 
                         helpers.save_iteration_outputs(
@@ -1741,6 +1764,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                             adjoint_images=snapshot_adjoint_images,
                             renderer_settings=renderer_settings,
                             save_rgb=config.save_snapshot_rgb,
+                            save_rgb_denoised=config.save_snapshot_rgb_denoised,
+                            target_images=target_images,
                             save_linear_raw=config.save_snapshot_linear_raw,
                             save_median_depth=config.save_snapshot_median_depth,
                             save_depth_distortion=config.save_snapshot_depth_distortion,
@@ -1905,6 +1930,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                                 betas,
                                 powers,
                                 training_camera_ids,
+                                save_rgb=config.save_snapshot_rgb,
+                                save_rgb_denoised=config.save_snapshot_rgb_denoised,
+                                target_images=target_images,
                                 densification_origins=densification_origin_np,
                                 primitive_ages=primitive_ages_from_birth_iterations(
                                     primitive_birth_iteration_np, global_iteration,
@@ -1954,6 +1982,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                     densification_relative_error=bool(config.densification_relative_error and densification_interval > 0),
                     densification_radiance_floor=float(config.densification_radiance_floor),
                     rgb_asinh_scale=rgb_asinh_scale,
+                    denoise_forward=config.denoise_forward,
                     alpha_loss_weight=active_alpha_loss_weight,
                     alpha_loss_opacity_only=bool(config.alpha_loss_opacity_only),
                     alpha_loss_absolute=bool(config.alpha_loss_absolute),
@@ -2063,6 +2092,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                 helpers.zero_frozen_surfel_gradients_np(
                     trainable_surfel_mask, grad_position_np, grad_rotation_np,
                     grad_scales_np, grad_albedos_np, grad_opacities_np, grad_betas_np,
+                    optimize_emitter_geometry=config.optimize_emitter_geometry,
                 )
 
                 helpers.assign_numpy_gradients_to_tensors(
@@ -2101,7 +2131,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                 density.apply_local_rotation_update_to_quaternions_inplace(
                     rotations,
                     rotation_delta,
-                    trainable_surfel_mask=trainable_surfel_mask,
+                    trainable_surfel_mask=None if config.optimize_emitter_geometry else trainable_surfel_mask,
                 )
 
                 if needs_pre_topology_mesh:
@@ -2381,7 +2411,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
 
                 save_interval = int(config.save_interval)
                 is_first_iteration = iteration == 1
-                should_save_iteration_outputs = helpers.should_save_image_snapshot(
+                should_save_iteration_outputs = save_iteration_images and helpers.should_save_image_snapshot(
                     iteration=global_iteration,
                     save_interval=save_interval,
                     final_iteration=final_global_iteration,
@@ -2403,6 +2433,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                             target_images=target_images,
                             camera_ids=training_camera_ids,
                             rgb_asinh_scale=rgb_asinh_scale,
+                            denoise_forward=config.denoise_forward,
                         )
 
                     helpers.save_iteration_outputs(
@@ -2415,6 +2446,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                         adjoint_images=snapshot_adjoint_images,
                         renderer_settings=renderer_settings,
                         save_rgb=config.save_snapshot_rgb,
+                        save_rgb_denoised=config.save_snapshot_rgb_denoised,
+                        target_images=target_images,
                         save_linear_raw=config.save_snapshot_linear_raw,
                         save_median_depth=config.save_snapshot_median_depth,
                         save_depth_distortion=config.save_snapshot_depth_distortion,
@@ -2553,6 +2586,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
                             betas,
                             powers,
                             training_camera_ids,
+                            save_rgb=config.save_snapshot_rgb,
+                            save_rgb_denoised=config.save_snapshot_rgb_denoised,
+                            target_images=target_images,
                             densification_origins=densification_origin_np,
                             primitive_ages=primitive_ages_from_birth_iterations(
                                 primitive_birth_iteration_np, global_iteration,
@@ -2643,19 +2679,21 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig,
 
     renders_dir = helpers.renders_output_dir(config.output_dir)
     for camera_name in training_camera_ids:
-        img_np = render.get_forward_rgb(final_images, camera_name)
         img_linear_np = render.get_forward_linear_rgb(final_images, camera_name)
         tgt_np = target_images[camera_name]
         rgb_loss_cam = losses.compute_l2_loss(
             img_linear_np,
             tgt_np[..., :3],
             rgb_asinh_scale,
+            denoise_forward=config.denoise_forward,
         )
         final_rgb_loss += rgb_loss_cam
         final_total_loss += rgb_loss_cam
-        io_utils.save_render(renders_dir / f"render_final_{camera_name}.png", img_np)
-        if config.save_snapshot_linear_raw:
-            io_utils.save_linear_raw_exr(renders_dir / f"linear_raw_final_{camera_name}.exr", img_linear_np)
+        helpers.save_rgb_snapshots(
+            renders_dir, "final", camera_name, final_images, tgt_np,
+            save_rgb=config.save_snapshot_rgb, save_rgb_denoised=config.save_snapshot_rgb_denoised,
+            save_linear_raw=config.save_snapshot_linear_raw,
+        )
 
         if use_depth_distortion:
             dist_np = render.get_forward_depth_distortion(final_images, camera_name)
