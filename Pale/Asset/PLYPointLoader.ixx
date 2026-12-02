@@ -190,6 +190,11 @@ export namespace Pale {
                 Log::PA_ERROR("PLYPointLoader: read failed: {}", e.what());
                 return {};
             }
+            // tinyply can leave the stream in a failed state without throwing.
+            if (inputFile.fail()) {
+                Log::PA_ERROR("PLYPointLoader: truncated or invalid data in '{}'", meta.path.string());
+                return {};
+            }
 
             const std::size_t vertexCount = posData ? posData->count : 0;
             if (posData && vertexCount == 0) {

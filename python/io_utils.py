@@ -449,6 +449,28 @@ def save_gaussians_to_ply(
             "positions/rotations/scales/colors/opacities/betas/powers"
         )
 
+    # Use the same ordered columns for the header and the rows. A missing
+    # scalar shifts all subsequent properties, including emitter amplitudes.
+    columns = {
+        "x": pos[:, 0], "y": pos[:, 1], "z": pos[:, 2],
+        "rot_w": rot[:, 0], "rot_x": rot[:, 1], "rot_y": rot[:, 2], "rot_z": rot[:, 3],
+        "su": sc[:, 0], "sv": sc[:, 1],
+        "albedo_r": col[:, 0], "albedo_g": col[:, 1], "albedo_b": col[:, 2],
+        "opacity": opa, "beta": beta_values, "power": power_values,
+        **material_values,
+    }
+    if origin_values is not None:
+        columns["densification_origin"] = origin_values
+    if age_values is not None:
+        columns["primitive_age"] = age_values
+    if position_signal_values is not None:
+        columns["densification_position_signal"] = position_signal_values
+        columns["densification_position_sample_count"] = position_sample_count_values
+        columns["densification_position_threshold"] = position_threshold_values
+    row_format = " ".join(
+        "%.1f" if name in ("densification_origin", "primitive_age") else "%.9g" for name in columns
+    ) + "\n"
+
     temporary_file_path: Path | None = None
     try:
         # Publish snapshots only after the complete file has been flushed and closed.
@@ -466,69 +488,11 @@ def save_gaussians_to_ply(
             f.write("format ascii 1.0\n")
             f.write("comment Quaternion surfels: position, rotation quaternion, scales, diffuse albedo, opacity\n")
             f.write(f"element vertex {num_points}\n")
-            f.write("property float x\n")
-            f.write("property float y\n")
-            f.write("property float z\n")
-            f.write("property float rot_w\n")
-            f.write("property float rot_x\n")
-            f.write("property float rot_y\n")
-            f.write("property float rot_z\n")
-            f.write("property float su\n")
-            f.write("property float sv\n")
-            f.write("property float albedo_r\n")
-            f.write("property float albedo_g\n")
-            f.write("property float albedo_b\n")
-            f.write("property float opacity\n")
-            f.write("property float beta\n")
-            f.write("property float power\n")
-            for name in material_values:
+            # The native loader expects float properties even for integer metadata.
+            for name in columns:
                 f.write(f"property float {name}\n")
-            if origin_values is not None:
-                # Stored as float for compatibility with the existing PLY float loader.
-                f.write("property float densification_origin\n")
-            if age_values is not None:
-                # Stored as float for compatibility with the existing PLY scalar loader.
-                f.write("property float primitive_age\n")
-            if position_signal_values is not None:
-                f.write("property float densification_position_signal\n")
-                f.write("property float densification_position_sample_count\n")
-                f.write("property float densification_position_threshold\n")
             f.write("end_header\n")
-
-            for i in range(num_points):
-                x, y, z = pos[i]
-                qw, qx, qy, qz = rot[i]
-                su_i, sv_i = sc[i, 0], sc[i, 1]
-                albedo_r, albedo_g, albedo_b = col[i]
-                material_suffix = "".join(f" {values[i]:.9g}" for values in material_values.values())
-
-                origin_suffix = (
-                    f" {float(origin_values[i]):.1f}"
-                    if origin_values is not None
-                    else ""
-                )
-                age_suffix = (
-                    f" {float(age_values[i]):.1f}"
-                    if age_values is not None
-                    else ""
-                )
-                position_metadata_suffix = (
-                    f" {position_signal_values[i]:.9g}"
-                    f" {float(position_sample_count_values[i]):.9g}"
-                    f" {position_threshold_values[i]:.9g}"
-                    if position_signal_values is not None
-                    and position_sample_count_values is not None
-                    and position_threshold_values is not None
-                    else ""
-                )
-                f.write(
-                    f"{x:.9g} {y:.9g} {z:.9g}  "
-                    f"{qw:.9g} {qx:.9g} {qy:.9g} {qz:.9g}  "
-                    f"{su_i:.9g} {sv_i:.9g}  "
-                    f"{albedo_r:.9g} {albedo_g:.9g} {albedo_b:.9g}  "
-                    f"{opa[i]:.9g} {beta_values[i]:.9g} {power_values[i]:.9g}"
-                    f"{material_suffix}{origin_suffix}{age_suffix}{position_metadata_suffix}\n"
-                )
+            f.writelines(row_format % row for row in zip(*columns.values(), strict=True))
 
             f.flush()
             os.fsync(f.fileno())

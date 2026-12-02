@@ -218,7 +218,7 @@
       "index": 1,
       "values": [0.26, 0.40],
       "settings": {
-        "adjoint_spp": 32,
+        "adjoint_spp": 32
       },
       "check": {
         "relative_tolerance": 0.10,
@@ -233,7 +233,7 @@
       "index": 3,
       "values": [0.55, 0.82],
       "settings": {
-        "adjoint_spp": 32,
+        "adjoint_spp": 32
       },
       "check": {
         "relative_tolerance": 0.10,
@@ -248,7 +248,7 @@
       "index": 3,
       "values": [-0.05, -0.025],
       "settings": {
-        "adjoint_spp": 32,
+        "adjoint_spp": 32
       },
       "check": {
         "relative_tolerance": 0.12,

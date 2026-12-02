@@ -228,6 +228,15 @@ def format_suffix_value(value: float) -> str:
     return f"{value:.9g}".replace("-", "m").replace(".", "p")
 
 
+def _check_vertex_width(path: Path, index: int, width: int, expected: int) -> None:
+    if width != expected:
+        raise ValueError(
+            f"{path}: vertex row {index} has {width} values, "
+            f"but the header declares {expected} vertex properties. "
+            "Re-export the point cloud before extracting a mesh."
+        )
+
+
 def write_points_with_property_overrides(points_path: Path, output_path: Path,
                                          property_values: dict[str, float]) -> Path:
     points_path = points_path.resolve()
@@ -299,11 +308,7 @@ def write_points_with_property_overrides(points_path: Path, output_path: Path,
 
     for vertex_line_index, vertex_line in enumerate(body_lines[:vertex_count]):
         values = vertex_line.strip().split()
-        if len(values) < len(vertex_property_names):
-            raise ValueError(
-                f"Vertex row {vertex_line_index} has {len(values)} values, "
-                f"but the header declares {len(vertex_property_names)} vertex properties."
-            )
+        _check_vertex_width(points_path, vertex_line_index, len(values), len(vertex_property_names))
 
         for property_name, column_index in property_column_indices.items():
             values[column_index] = formatted_property_values[property_name]
@@ -339,11 +344,13 @@ def validate_quaternion_surfel_ply(points_path: Path) -> None:
 
     current_element = None
     vertex_property_names: list[str] = []
+    vertex_count: int | None = None
+    preceding_rows = 0
     ply_format: str | None = None
 
-    with points_path.open("r", encoding="utf-8") as file:
+    with points_path.open("rb") as file:
         for line in file:
-            stripped = line.strip()
+            stripped = line.decode("utf-8").strip()
             parts = stripped.split()
 
             if not parts:
@@ -359,35 +366,52 @@ def validate_quaternion_surfel_ply(points_path: Path) -> None:
                 if len(parts) < 3:
                     raise ValueError(f"Malformed PLY element line in {points_path}: {stripped}")
                 current_element = parts[1]
+                count = int(parts[2])
+                if count < 0:
+                    raise ValueError(f"Negative PLY element count in {points_path}: {stripped}")
+                if current_element == "vertex":
+                    vertex_count = count
+                elif vertex_count is None:
+                    preceding_rows += count
                 continue
 
             if parts[0] == "property" and current_element == "vertex":
                 if len(parts) < 3:
                     raise ValueError(f"Malformed PLY property line in {points_path}: {stripped}")
+                if parts[1] == "list":
+                    raise ValueError(f"{points_path}: expected scalar surfel vertex properties")
                 vertex_property_names.append(parts[-1])
                 continue
 
             if stripped == "end_header":
                 break
+        else:
+            raise ValueError(f"Missing PLY end_header in {points_path}")
 
-    if ply_format != "ascii":
-        raise ValueError(
-            f"{points_path} is {ply_format!r}. The current quaternion surfel loader expects ASCII PLY."
-        )
+        if ply_format != "ascii":
+            raise ValueError(f"{points_path} is {ply_format!r}. Mesh extraction expects ASCII PLY.")
+        if vertex_count is None:
+            raise ValueError(f"{points_path} does not contain a vertex element.")
 
-    available = set(vertex_property_names)
-    emission = {"emission_r", "emission_g", "emission_b"}
-    if available & emission:
-        required_vertex_properties |= emission
-    elif "power" not in available:
-        required_vertex_properties.add("power")
-    missing = sorted(required_vertex_properties - available)
-    if missing:
-        raise ValueError(
-            f"{points_path} is not in the quaternion surfel format. Missing vertex properties: "
-            + ", ".join(missing)
-            + "."
-        )
+        available = set(vertex_property_names)
+        emission = {"emission_r", "emission_g", "emission_b"}
+        required_vertex_properties |= emission if available & emission else {"power"}
+        missing = sorted(required_vertex_properties - available)
+        if missing:
+            raise ValueError(
+                f"{points_path} is not in the quaternion surfel format. Missing vertex properties: "
+                + ", ".join(missing)
+                + "."
+            )
+
+        # tinyply reads whitespace-delimited tokens across line boundaries.
+        # Check each row before it can borrow values from the next surfel.
+        for _ in range(preceding_rows):
+            if not file.readline():
+                raise ValueError(f"{points_path} ends before the vertex data.")
+        expected = len(vertex_property_names)
+        for index in range(vertex_count):
+            _check_vertex_width(points_path, index, len(file.readline().split()), expected)
 
 
 def resolve_extraction_consensus(run_config: dict, override: bool | None) -> bool:

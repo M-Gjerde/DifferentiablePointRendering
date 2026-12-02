@@ -421,6 +421,9 @@ namespace Pale {
 
         for (const UUID &pointCloudID: uniquePointCloudIds) {
             const auto pointCloudAsset = assetAccess.getPointCloud(pointCloudID);
+            if (!pointCloudAsset || pointCloudAsset->points.empty()) {
+                throw std::runtime_error("Failed to load point cloud " + static_cast<std::string>(pointCloudID));
+            }
             // assuming one geometry block per asset for now
             const PointGeometry &pointGeometry = pointCloudAsset->points.front();
             // An empty editable cloud has no BLAS or TLAS instance. The scene

@@ -1,0 +1,500 @@
+"""Command-line options and sampling presets for PBdR training."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from config import OptimizationConfig
+
+ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
+
+
+def _add_typed_fields(parser, value_type, *field_names: str) -> None:
+    for field_name in field_names:
+        parser.add_argument(f"--{field_name.replace('_', '-')}", type=value_type)
+
+
+def _add_boolean_argument(parser, *flags: str, **kwargs) -> None:
+    parser.add_argument(
+        *flags,
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        **kwargs,
+    )
+
+
+def _add_sampling_arguments(parser) -> None:
+    sampling = parser.add_argument_group("sampling and work")
+    sampling.add_argument("--forward-spp", "--path-samples", dest="path_samples", type=int,
+                          help="Forward paths or direct gathers per pixel per update (1–65536).")
+    adjoint = sampling.add_mutually_exclusive_group()
+    adjoint.add_argument("--adjoint-spp", type=int, help="Independent backward samples per pixel per update.")
+    adjoint.add_argument("--adjoint-quality", choices=ADJOINT_QUALITY,
+                         help="Full-depth path replay with 1, 2, 4 or 8 independent samples per pixel.")
+    sampling.add_argument("--training-order", type=int, choices=(2, 3),
+                          help="Path tracing with matched replay depth, 1 forward and 1 adjoint SPP, "
+                               "1 light draw, 1 rim draw, no early roulette, filtered target-weighted "
+                               "loss. Explicit sampling and loss flags override these defaults.")
+    sampling.add_argument("--renderer-seed", type=int, help="Random seed for the renderer.")
+    sampling.add_argument("--path-sample-offset", type=int, help="First PRB path index. Advances each update.")
+    sampling.add_argument("--path-bounces", type=int, help="Maximum scattering vertices per camera path (1–12).")
+    sampling.add_argument("--adjoint-bounces", type=lambda v: None if v in ("full", "auto") else int(v),
+                          help="PRB scattering derivative depth. 'full' follows forward depth. Replay adds the endpoint automatically.")
+    _add_boolean_argument(sampling, "--adjoint-short-path-cache",
+                          help="Reuse vertices for orders 1–3. Disable for reference replay without rim screening.")
+    sampling.add_argument("--path-roulette-start", type=int,
+                          help="First continuation depth eligible for Russian roulette (1–13). 13 disables it.")
+    sampling.add_argument("--path-light-samples", type=int, help="Explicit light draws per traced vertex (0–256).")
+    sampling.add_argument("--emitter-samples", type=int, help="Gather draws per emitter. 0 disables the gather.")
+    sampling.add_argument("--adjoint-shadow-footprint-samples", type=int,
+                          help="Optional geometry-gradient draws near sharp surfel rims (0–256). 0 uses ordinary replay.")
+    sampling.add_argument("--max-splat-events-per-ray", type=int, help="Layer visits per ray segment (1–12).")
+    sampling.add_argument("--max-local-surfel-hits", type=int, help="Surfel hits blended per layer (1–8).")
+    sampling.add_argument("--point-hit-batch-size", type=int, help="Core BVH hits per query. 1 uses scalar traversal (1–8).")
+    _add_boolean_argument(sampling, "--point-hit-batch-lookahead", help="Fetch extra hits to finish the last layer in a batch.")
+    sampling.add_argument("--local-layer-depth-mode", choices=["symmetric_ray_depth", "normal_distance"],
+                          help="Group hits by distance along the ray or to the anchor plane.")
+    sampling.add_argument("--local-layer-depth-epsilon", type=float, help="Layer tolerance h in scene units (>1e-6).")
+    sampling.add_argument("--local-layer-normal-cosine-threshold", type=float,
+                          help="Minimum dot of ray-facing layer normals (-1 disables rejection).")
+    _add_boolean_argument(sampling, "--share-local-layer-direct-lighting",
+                          help="Approximate the gather with one lighting evaluation per layer.")
+    _add_boolean_argument(sampling, "--parallel-bvh-refit", help="Refit the BVH in parallel after moving geometry.")
+    _add_boolean_argument(sampling, "--one-camera-per-iteration",
+                          help="Use one training view per update. All views require --no-densification-diagnostics.")
+    sampling.add_argument("--camera-sampling-mode", choices=["round_robin", "random"], help="Cycle in order or shuffle each cycle.")
+    sampling.add_argument("--camera-sampling-seed", type=int, help="Seed for shuffled view order.")
+    _add_boolean_argument(sampling, "--scale-single-camera-gradients", help="Scale single-view gradients by the view count.")
+
+
+def _add_inputs_arguments(parser, config) -> None:
+    inputs = parser.add_argument_group("inputs and run")
+    inputs.add_argument("--assets-root", type=Path)
+    inputs.add_argument("--scene", "--scene-xml", dest="scene_xml", type=str)
+    inputs.add_argument("--pointcloud", "--ply", dest="pointcloud_ply", type=str)
+    inputs.add_argument("-s", "--dataset-path", type=Path)
+    inputs.add_argument(
+        "--target-color-space",
+        choices=["auto", "srgb", "linear"],
+        help=(
+            "Target image encoding (default: linear). 'auto' uses ICC metadata, "
+            "decodes untagged integer images as sRGB, and treats EXR/HDR as linear; "
+            "all targets are converted to linear sRGB for preview, optimization itself uses linear."
+        ),
+    )
+    inputs.add_argument("--output", "-o", "-m", "--output-dir", dest="output_dir", type=Path)
+    inputs.add_argument(
+        "--checkpoint",
+        type=Path,
+        nargs="?",
+        const=Path("__output__"),
+        help=(
+            "Resume the latest saved point cloud from a run directory (defaults to -o). "
+            "Restores saved settings and continues to --iterations total. The default target is "
+            f"the larger of {config.iterations} and the saved schedule's end. "
+            "Use --ply and --resume-iteration-offset together to select a specific checkpoint. "
+            "Optimizer moments restart; output defaults to a new sibling directory."
+        ),
+    )
+    inputs.add_argument(
+        "--resume-iteration-offset",
+        type=int,
+        help=(
+            "Global iteration offset for resumed schedules. Defaults to the "
+            "selected snapshot iteration; final PLYs use metrics.csv or run_config."
+        ),
+    )
+    inputs.add_argument("--device", type=str)
+    inputs.add_argument("--emitter-response-matrix", type=json.loads,
+                        help="JSON 3 by 3 matrix mapping R/G/B emitter amplitudes to linear camera channels.")
+
+
+def _add_optimizer_arguments(parser, config) -> None:
+    optimizer = parser.add_argument_group("optimizer and learning-rate schedule")
+    optimizer.add_argument(
+        "--iterations", type=int,
+        help=f"Total target iteration, including checkpoint iterations (default: {config.iterations}).",
+    )
+    optimizer.add_argument(
+        "--optimizer",
+        dest="optimizer_type",
+        type=str,
+        choices=["adam", "sgd"],
+    )
+    optimizer.add_argument(
+        "--lr",
+        "--learning-rate",
+        dest="learning_rate",
+        type=float,
+        help="Uniform multiplier applied to all component learning rates defined in config.py.",
+    )
+    for suffix, field_name in (
+        ("pos", "position"),
+        ("rot", "rotation"),
+        ("scale", "scale"),
+        ("albedo", "albedo"),
+        ("emission", "emission"),
+        ("opacity", "opacity"),
+        ("beta", "beta"),
+        ("roughness", "roughness"),
+        ("metalness", "metalness"),
+    ):
+        optimizer.add_argument(f"--lr-{suffix}", dest=f"learning_rate_{field_name}", type=float)
+    _add_boolean_argument(
+        optimizer, "--log-scale", dest="use_log_scale",
+        help=(
+            "Device optimizer: optimize log radii (default). "
+            "--no-log-scale uses additive physical-radius updates. "
+            "Retune --lr-scale when switching; host optimizer is unchanged."
+        ),
+    )
+    _add_boolean_argument(optimizer, "--global-lr-decay", dest="use_global_lr_decay")
+    _add_boolean_argument(optimizer, "--position-lr-decay", dest="use_position_lr_decay")
+    _add_boolean_argument(optimizer, "--position-lr-scene-scale", dest="use_position_lr_scene_scale")
+    _add_boolean_argument(
+        optimizer, "--position-lr-decay-exponential",
+        help="Use exponential position LR decay; --no-position-lr-decay-exponential selects linear.",
+    )
+    _add_boolean_argument(
+        optimizer,
+        "--skip-zero-gradient-surfels",
+        help="Device Adam: preserve a surfel and its moments when all enabled parameter gradients are zero; retain global bias correction.",
+    )
+    _add_boolean_argument(optimizer, "--optimize-emitter-geometry",
+                          help="Refine existing emitter positions, rotations and radii at their respective learning rates.")
+    _add_typed_fields(
+        optimizer,
+        float,
+        "global_lr_scale_init",
+        "global_lr_scale_final",
+        "position_lr_scale_init",
+        "position_lr_scale_final",
+    )
+    optimizer.add_argument(
+        "--lr-decay-start-iteration",
+        "--global-lr-start-iteration",
+        dest="lr_decay_start_iteration",
+        type=int,
+    )
+    optimizer.add_argument(
+        "--lr-decay-max-steps",
+        "--global-lr-max-steps",
+        dest="lr_decay_max_steps",
+        type=int,
+    )
+    _add_boolean_argument(
+        optimizer,
+        "--device-training-step",
+        dest="use_device_training_step",
+        help="Use the device-resident fixed-topology RGB optimizer path when compatible.",
+    )
+
+
+def _add_objective_arguments(parser) -> None:
+    objective = parser.add_argument_group("objective and regularizers")
+    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target"),
+                           help="Asinh compresses highlight residuals. Target weights linear residuals "
+                                "using the asinh slope at the reference. Linear uses radiance half-MSE.")
+    objective.add_argument("--rgb-asinh-scale", type=float,
+                           help="Positive radiance scale. By default use training luminance percentile 75.")
+    _add_boolean_argument(
+        objective, "--alpha-loss-absolute",
+        help="Use absolute alpha error instead of half squared error (zero gradient at an exact match).",
+    )
+    _add_boolean_argument(
+        objective, "--alpha-loss-opacity-only",
+        help="Apply camera alpha loss only to stored opacity; detach all footprint geometry and beta for this loss.",
+    )
+    _add_typed_fields(
+        objective,
+        float,
+        "normal_consistency_weight",
+        "depth_distort_weight",
+        "alpha_loss_weight",
+        "intra_slab_depth_weight",
+    )
+    objective.add_argument("--alpha-loss-start-iteration", type=int)
+    objective.add_argument("--depth-distort-start-iteration", type=int)
+    objective.add_argument("--normal-consistency-start-iteration", type=int)
+    _add_boolean_argument(
+        objective,
+        "--depth-distort-world-space",
+        help="Use camera-forward depth differences in scene units instead of 2DGS squared NDC differences; retune --depth-distort-weight when switching.",
+    )
+    _add_boolean_argument(
+        objective, "--depth-distort-squared",
+        help="Square world-space depth differences (NDC always uses squared differences).",
+    )
+    _add_boolean_argument(
+        objective,
+        "--normal-from-depth-use-mean-depth",
+        help="Use mean depth for the normal consistency term. The default is median depth.",
+    )
+
+
+def _add_renderer_arguments(parser, config) -> None:
+    rendering = parser.add_argument_group("rendering")
+    _add_boolean_argument(
+        rendering, "--median-depth-retain-last-hit",
+        help="Retain sub-threshold last-hit depths during training, including median-depth normal regularization.",
+    )
+    _add_boolean_argument(
+        rendering, "--surface-depth-use-slab-consensus",
+        help="Estimate surface depth from the planes in the opacity-selected layer for depth normals and mesh extraction.",
+    )
+
+    rendering.add_argument("--minimum-roughness", type=float,
+                           help="Lower bound for trainable perceptual GGX roughness.")
+    _add_boolean_argument(rendering, "--stable-ggx",
+                          help="Evaluate the GGX lobe and its directional derivatives using cross products.")
+    rendering.add_argument("--surfel-bsdf", choices=["lambertian", "ggx"],
+                           help=f"Surfel BSDF for any integrator (default {config.renderer_settings.surfel_bsdf}).")
+    rendering.add_argument("--integrator", choices=["direct", "path_tracing", "hybrid"],
+                           help="All modes use PRB. Direct lighting replays the primary gather. "
+                                f"Hybrid gathers primary direct lighting (default {config.renderer_settings.integrator}).")
+    _add_boolean_argument(rendering, "--denoise-forward",
+                          help="For the RGB loss, apply the same target-guided 3x3 filter to the render "
+                               "and the reference. Backpropagate through the render filter. Raw metrics stay unfiltered.")
+
+
+def _add_densification_arguments(parser) -> None:
+    densification_schedule = parser.add_argument_group("densification: schedule")
+    densification_schedule.add_argument("--rebuild-bvh-interval", type=int,
+        help="Minimum updates between full BVH rebuilds at densification checks. 0 skips optional rebuilds.")
+    densification_schedule.add_argument("--densification-seed", type=int,
+                                         help="Random seed for split and clone placement.")
+    _add_typed_fields(
+        densification_schedule,
+        int,
+        "densification_interval",
+        "densify_after",
+    )
+    _add_boolean_argument(
+        densification_schedule,
+        "--densification-stats-skip-interval-start",
+        dest="densification_stats_skip_interval_start",
+        help=(
+            "Ignore densification gradient stats from the first half of each "
+            "densification interval."
+        ),
+    )
+
+    densification_signal = parser.add_argument_group("densification: gradient signal")
+    _add_boolean_argument(
+        densification_signal, "--densification-relative-error",
+        help="Use a frozen per-pixel relative-MSE source for densification and disable the albedo boost.",
+    )
+    _add_boolean_argument(
+        densification_signal, "--densification-image-space",
+        help="Threshold the footprint translation gradient in normalized [-1,1] image coordinates; disable for world-space scoring.",
+    )
+    _add_boolean_argument(
+        densification_signal, "--densification-full-position",
+        help="Include all position derivatives in relative statistics; disable to retain the local footprint signal.",
+    )
+    densification_signal.add_argument(
+        "--densification-radiance-floor", type=float,
+        help="Positive linear-RGB floor in the symmetric relative-error normalizer.",
+    )
+    _add_boolean_argument(
+        densification_signal,
+        "--densification-downweight-normal-gradients",
+        help=(
+            "Downweight tangent densification statistics when position gradients "
+            "point mostly along the surfel normal. Disabled by default."
+        ),
+    )
+
+    densification_selection = parser.add_argument_group("densification: candidate selection")
+    _add_typed_fields(
+        densification_selection,
+        float,
+        "densification_grad_abs_min",
+        "densification_grad_abs_min_final",
+    )
+    densification_selection.add_argument(
+        "--densification-grad-abs-min-decay-start-iteration",
+        dest="densification_grad_abs_min_decay_start_iteration",
+        type=int,
+    )
+    densification_selection.add_argument(
+        "--densification-grad-abs-min-decay-end-iteration",
+        dest="densification_grad_abs_min_decay_end_iteration",
+        type=int,
+    )
+
+
+    densification_split = parser.add_argument_group("densification: split policy")
+    _add_typed_fields(
+        densification_split,
+        float,
+        "densification_scale_min",
+        "densification_split_scale_factor",
+        "densification_max_new_fraction",
+        "densification_clone_scale_fraction",
+    )
+    _add_boolean_argument(
+        densification_split, "--densification-use-cloning",
+        help="Sample clones of small eligible surfels within their beta footprint, using a scene-relative clone/split size boundary.",
+    )
+    densification_split.add_argument(
+        "--densification-clone-second-view-ratio", type=float,
+        help="Minimum second-largest / largest camera score for clones. Zero disables the requirement.",
+    )
+    densification_split.add_argument(
+        "--densification-clone-second-view-start-iteration", type=int,
+        help="First global densification decision subject to the second-view requirement.",
+    )
+    _add_boolean_argument(densification_split, "--densification-verbose")
+    _add_boolean_argument(
+        densification_split, "--densification-diagnostics",
+        help="Record exact per-camera density-window attribution in metrics.csv and NPZ files; requires native one-camera training.",
+    )
+
+
+def _add_pruning_arguments(parser) -> None:
+    pruning = parser.add_argument_group("pruning and topology maintenance")
+    pruning.add_argument(
+        "--min-surfel-opacity",
+        type=float,
+        help="Prune trainable surfels with stored opacity strictly below this threshold (default: 0.3); 0 disables opacity pruning.",
+    )
+    _add_typed_fields(
+        pruning,
+        int,
+        "prune_interval",
+        "prune_after",
+        "topology_freeze_last_iterations",
+    )
+    _add_typed_fields(
+        pruning,
+        float,
+        "min_surfel_area",
+        "inactive_transport_min_score",
+    )
+
+
+def _add_output_arguments(parser) -> None:
+    output = parser.add_argument_group("output and monitoring")
+    _add_boolean_argument(output, "--profile-iterations",
+                          help="Log synchronized viewer timers for each fused update to iteration_profile.jsonl.")
+    _add_boolean_argument(output, "--dataset-ground-truth", dest="auto_dataset_ground_truth",
+                          help="Use gt.ply from the selected dataset when --gt is omitted.")
+    output.add_argument("--viewer-workspace", type=Path, help=argparse.SUPPRESS)
+    output.add_argument("--viewer-session", type=Path, help=argparse.SUPPRESS)
+    output.add_argument("--viewer-live-interval", type=float, default=1.0,
+                        help="Minimum seconds between viewer live scene publications.")
+    _add_typed_fields(output, int, "log_interval", "save_interval", "save_ply_files_interval")
+    _add_boolean_argument(output, "--save-snapshot-rgb", help="Save the unfiltered forward render as PNG.")
+    _add_boolean_argument(output, "--save-snapshot-rgb-denoised",
+                          help="Save a denoised training-view PNG from the same forward samples. "
+                               "Works independently of --denoise-forward.")
+    _add_boolean_argument(
+        output, "--save-snapshot-linear-raw",
+        help="Save linear raw RGB as float32 EXR and include a denoised EXR if denoised snapshots are enabled.",
+    )
+    _add_boolean_argument(
+        output, "--save-ply-before-densification",
+        help="Save PLY one iteration before each scheduled densification instead of periodically; --save-ply-files-interval 0 disables these saves.",
+    )
+    _add_boolean_argument(
+        output,
+        "--metrics",
+        dest="enable_metrics",
+        help="Launch analyze/view_metrics_live.py alongside the optimization.",
+    )
+    _add_boolean_argument(
+        output,
+        "--image-preview",
+        dest="enable_image_preview",
+        help="Launch the live image preview helper while optimizing.",
+    )
+
+
+def _add_mesh_arguments(parser) -> None:
+    mesh = parser.add_argument_group("mesh extraction and evaluation")
+    mesh.add_argument(
+        "--mesh-extraction-interval",
+        dest="mesh_extraction_interval",
+        type=int,
+        help="Save a mesh checkpoint every N iterations. Use 0 to disable intermediate mesh checkpoints.",
+    )
+    mesh.add_argument("--mesh-extraction-depth-key", type=str, choices=["median_depth", "mean_depth"])
+    _add_boolean_argument(mesh, "--mesh-extraction-use-slab-consensus",
+                          help="Use a fitted layer depth for median-depth mesh exports. Omit to inherit the training estimator.")
+    mesh.add_argument("--mesh-tsdf-settings", type=Path, metavar="EXTRACTION_JSON",
+                      help="Reuse a reference mesh's voxel size, SDF truncation and depth cutoff for all training mesh exports.")
+    _add_boolean_argument(mesh, "--mesh-extraction-median-depth-retain-last-hit",
+                          help="Keep last-hit depths below the opacity threshold during mesh extraction.")
+    mesh.add_argument(
+        "--mesh-res", "--mesh-extraction-mesh-res",
+        dest="mesh_extraction_mesh_res",
+        type=int,
+        help="Override mesh extraction resolution (default: 2048).",
+    )
+    _add_typed_fields(mesh, int, "mesh_extraction_num_cluster",
+                      "mesh_albedo_texture_size", "mesh_uv_partitions", "mesh_uv_threads")
+    _add_boolean_argument(
+        mesh, "--mesh-export-lights",
+        help="Include beta-surfel area lights in exported reconstruction GLBs.",
+    )
+    _add_boolean_argument(
+        mesh, "--mesh-export-cameras",
+        help="Include scene cameras in exported reconstruction GLBs.",
+    )
+    _add_boolean_argument(mesh, "--save-final-mesh")
+    mesh.add_argument(
+        "--ground-truth",
+        "--gt",
+        dest="ground_truth",
+        type=Path,
+        help=(
+            "Optional ground-truth mesh or point cloud. When set, extracted mesh "
+            "checkpoints are evaluated into geometry_metrics.csv."
+        ),
+    )
+    _add_typed_fields(mesh, int, "geometry_samples", "geometry_seed")
+
+
+def build_parser(config: OptimizationConfig) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Optimize point positions using a custom differentiable renderer.",
+        argument_default=argparse.SUPPRESS,
+        allow_abbrev=False,
+    )
+    _add_inputs_arguments(parser, config)
+    _add_optimizer_arguments(parser, config)
+    _add_objective_arguments(parser)
+    _add_renderer_arguments(parser, config)
+    _add_sampling_arguments(parser)
+    _add_densification_arguments(parser)
+    _add_pruning_arguments(parser)
+    _add_output_arguments(parser)
+    _add_mesh_arguments(parser)
+    return parser
+
+
+def parse_overrides(parser: argparse.ArgumentParser, argv: list[str] | None) -> dict:
+    args = vars(parser.parse_args(argv))
+    quality = args.pop("adjoint_quality", None)
+    order = args.pop("training_order", None)
+    if quality is not None or order is not None:
+        if args.get("adjoint_bounces", None) is not None:
+            parser.error("Path training and adjoint presets require --adjoint-bounces full")
+        args["adjoint_bounces"] = None
+    if quality is not None:
+        args["adjoint_spp"] = ADJOINT_QUALITY[quality]
+    if order is not None:
+        if args.get("integrator", "path_tracing") != "path_tracing" or args.get("path_bounces", order) != order:
+            parser.error("--training-order requires path tracing at the selected depth")
+        defaults = dict(integrator="path_tracing", path_bounces=order, path_roulette_start=order,
+                        path_samples=1, adjoint_spp=ADJOINT_QUALITY["draft"],
+                        path_light_samples=1, adjoint_shadow_footprint_samples=1,
+                        share_local_layer_direct_lighting=False, denoise_forward=True, rgb_objective="target")
+        for key, value in defaults.items():
+            args.setdefault(key, value)
+    return args

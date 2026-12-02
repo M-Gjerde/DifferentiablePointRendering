@@ -1,0 +1,284 @@
+"""Configuration and transport regressions. Put the current build and python/ on PYTHONPATH."""
+
+from contextlib import redirect_stderr
+from dataclasses import asdict
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+
+from config import OptimizationConfig, RendererSettingsConfig, parse_args
+from config_checkpoint import saved_renderer_settings
+from config_presets import object_level_reconstruction, scene_level_reconstruction
+from io_utils import save_gaussians_to_ply, save_run_config
+
+
+RETIRED = {
+    "photons", "bounces", "forward_passes", "direct_roulette_start",
+    "adjoint_shadow_rays", "adjoint_shadow_path_rays", "enable_adjoint_shadow_rays",
+    "adjoint_q_reflect", "adjoint_q_null", "adjoint_opacity_sampling", "adjoint_opacity_uniform_mix",
+    "adjoint_primary_slab_cache", "adjoint_primary_sample_coalescing",
+    "primal_shadow_rays", "gather_passes", "adjoint_passes", "seed",
+}
+
+
+def parse(*args):
+    return parse_args(argv=list(args))
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_ply_header_and_rows_preserve_geometry_and_emission(self):
+        import torch
+
+        with TemporaryDirectory() as tmp:
+            ply = Path(tmp) / "checkpoint.ply"
+            save_gaussians_to_ply(
+                ply, torch.zeros(2, 3), torch.tensor([[1., 0., 0., 0.]] * 2),
+                torch.ones(2, 2), torch.zeros(2, 3),
+                torch.tensor([0.25, 0.75]), torch.tensor([-2., 1.]), torch.tensor([0., 1.]),
+                emitter_amplitudes=np.array([[10., 20., 30.]]),
+                roughness=torch.tensor([0.5, 0.125]), metalness=torch.tensor([0., 1.]),
+                densification_origins=np.array([0, 1]), primitive_ages=np.array([9, 3]))
+            header, data = ply.read_text().split("end_header\n")
+            keys = [line.split()[-1] for line in header.splitlines() if line.startswith("property ")]
+            self.assertNotIn("shape", keys)
+            rows = [dict(zip(keys, map(float, line.split()), strict=True)) for line in data.splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([rows[0][k] for k in ("opacity", "beta", "power", "emission_r")],
+                             [0.25, -2., 0., 0.])
+            self.assertEqual([rows[1][k] for k in ("opacity", "beta", "power", "emission_r", "emission_g",
+                                                   "emission_b", "roughness", "metalness", "primitive_age")],
+                             [0.75, 1., 1., 10., 20., 30., 0.125, 1., 3.])
+
+    def test_regularizers_and_rebuild_schedule_belong_to_optimization(self):
+        expected = dict(depth_distort_world_space=False, depth_distort_squared=False,
+                        normal_from_depth_use_mean_depth=True, rebuild_bvh_interval=75)
+        cfg = parse("--no-depth-distort-world-space", "--no-depth-distort-squared",
+                    "--normal-from-depth-use-mean-depth", "--rebuild-bvh-interval", "75")
+        self.assertEqual({key: getattr(cfg, key) for key in expected}, expected)
+        self.assertFalse(expected.keys() & asdict(cfg.renderer_settings).keys())
+        self.assertEqual(RendererSettingsConfig.__bases__, (object,))
+        native = cfg.renderer_settings.as_dict(cfg)
+        self.assertNotIn("rebuild_bvh_interval", native)
+        for key in expected.keys() - {"rebuild_bvh_interval"}:
+            self.assertEqual(native[key], expected[key])
+        with TemporaryDirectory() as tmp:
+            # Older checkpoints saved these training choices next to renderer options.
+            run = dict(renderer_config=expected, scene_xml="scene.xml", dataset_path=tmp)
+            (Path(tmp) / "run_config.json").write_text(json.dumps(run))
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            restored = parse("--checkpoint", tmp, "--depth-distort-squared")
+            self.assertEqual({key: getattr(restored, key) for key in expected},
+                             expected | {"depth_distort_squared": True})
+
+    def test_rebuild_only_at_densification_and_never_twice_after_edits(self):
+        from training import update_bvh_at_densification
+
+        renderer = Mock()
+        cfg = OptimizationConfig(rebuild_bvh_interval=200)
+        last = update_bvh_at_densification(renderer, cfg, 200, 0, False, False)
+        renderer.rebuild_bvh.assert_not_called()
+        last = update_bvh_at_densification(renderer, cfg, 201, last, True, False)
+        self.assertEqual(last, 201)
+        last = update_bvh_at_densification(renderer, cfg, 401, last, True, True)
+        self.assertEqual(last, 401)
+        self.assertEqual(update_bvh_at_densification(renderer, cfg, 501, last, True, False), 401)
+        cfg.rebuild_bvh_interval = 0
+        self.assertEqual(update_bvh_at_densification(renderer, cfg, 601, last, True, False), 401)
+        renderer.rebuild_bvh.assert_called_once()
+
+    def test_only_current_keys_are_accepted(self):
+        from finite_difference.fd_common import load_suite
+
+        suite = Path(__file__).resolve().parents[1] / "python/finite_difference/tests_direct.json"
+        _, cases = load_suite(suite)
+        for case in cases:
+            self.assertFalse(RETIRED.intersection(case["settings"]))
+        for key in RETIRED:
+            with self.subTest(key=key), self.assertRaises(TypeError):
+                RendererSettingsConfig(**{key: 1})
+        with self.assertRaises(TypeError):
+            OptimizationConfig(path_samples=3)
+        for flag in ("--photons", "--bounces", "--forward-passes", "--adjoint-q-reflect",
+                     "--no-adjoint-primary-slab-cache", "--direct-roulette-start"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse(flag, "1")
+
+    def test_presets_and_independent_sample_budgets(self):
+        self.assertEqual(object_level_reconstruction.OptimizationConfig().renderer_settings.adjoint_spp, 16)
+        self.assertEqual(scene_level_reconstruction.OptimizationConfig().rebuild_bvh_interval, 1000)
+        for mode in ("hybrid", "direct", "path_tracing"):
+            cfg = parse("--integrator", mode, "--forward-spp", "3", "--adjoint-quality", "final",
+                        "--renderer-seed", "53", "--emitter-samples", "2")
+            settings = cfg.renderer_settings.as_dict(cfg)
+            self.assertFalse(RETIRED.intersection(settings))
+            self.assertEqual([settings[key] for key in ("path_samples", "adjoint_spp", "renderer_seed", "emitter_samples")],
+                             [3, 8, 53, 2])
+            self.assertEqual(settings["adjoint_bounces"], settings["path_bounces"])
+            if mode == "direct":
+                self.assertEqual(settings["path_bounces"], 1)
+        cfg = parse("--training-order", "3")
+        self.assertEqual(cfg.renderer_settings.adjoint_spp, 1)
+        self.assertEqual(cfg.renderer_settings.as_dict(cfg)["adjoint_bounces"], 3)
+
+    def test_checkpoint_preserves_automatic_depth_and_cli_overrides(self):
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            cfg = parse("--integrator", "hybrid", "--path-bounces", "2", "--forward-spp", "3", "--adjoint-spp", "6")
+            save_run_config(run, cfg, "test")
+            original = (run / "run_config.json").read_text()
+            (run / "points_final.ply").write_text("ply\n")
+            resumed = parse("--checkpoint", tmp, "--iterations", str(cfg.iterations + 1),
+                            "--path-bounces", "5", "--adjoint-spp", "2")
+            self.assertIsNone(resumed.renderer_settings.adjoint_bounces)
+            self.assertEqual(resumed.renderer_settings.as_dict(resumed)["adjoint_bounces"], 5)
+            self.assertEqual(resumed.renderer_settings.adjoint_spp, 2)
+            self.assertEqual(resumed.renderer_settings.path_samples, 3)
+            self.assertEqual((run / "run_config.json").read_text(), original)
+            self.assertEqual(json.loads(original)["training_path_sample_stride"], 8)
+
+    def test_old_run_import_only_keeps_working_settings(self):
+        saved = dict(photons=100, bounces=0, forward_passes=5, path_samples=2, gather_passes=7,
+                     adjoint_passes=6, primal_shadow_rays=2, seed=19, adjoint_bounces=0,
+                     adjoint_opacity_sampling=True)
+        with TemporaryDirectory() as tmp:
+            run = dict(renderer_settings=saved, scene_xml="scene.xml", dataset_path=tmp,
+                       renderer_config={"path_samples": 2, "adjoint_spp": None})
+            settings = saved_renderer_settings(run)
+            self.assertFalse(RETIRED.intersection(settings))
+            self.assertEqual(settings["path_samples"], 7)
+            (Path(tmp) / "run_config.json").write_text(json.dumps(run))
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            restored = parse("--checkpoint", tmp)
+            self.assertEqual(restored.renderer_settings.path_samples, 7)
+            self.assertEqual(restored.renderer_settings.adjoint_spp, 6)
+            cfg = parse("--checkpoint", tmp, "--forward-spp", "3")
+            self.assertEqual(cfg.renderer_settings.path_samples, 3)
+            self.assertEqual(cfg.renderer_settings.emitter_samples, 2)
+            self.assertEqual(cfg.renderer_settings.renderer_seed, 19)
+            self.assertFalse(RETIRED.intersection(asdict(cfg.renderer_settings)))
+
+
+SCENE = """<scene version="3.0.0">
+  <sensor type="perspective" id="camera">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="near_clip" value="0.01"/><float name="far_clip" value="10"/>
+    <float name="fx" value="24"/><float name="fy" value="24"/>
+    <float name="cx" value="2"/><float name="cy" value="2"/>
+    <transform name="to_world"><lookat origin="0,0,2" target="0,0,0" up="0,1,0"/></transform>
+    <film type="hdrfilm"><integer name="width" value="5"/><integer name="height" value="5"/></film>
+  </sensor>
+</scene>"""
+
+
+def write_scene(root, old_ply=False):
+    (root / "scene.xml").write_text(SCENE)
+    fields = "x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta power emission_r emission_g emission_b".split()
+    rows = [
+        "0 0 0  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0",
+        "0.5 0 1  0 1 0 0  0.1 0.1  0 0 0  1 0  1  40 30 20",
+    ]
+    if old_ply:
+        fields.append("shape")
+        rows = [row + " 1" for row in rows]
+    header = ["ply", "format ascii 1.0", "element vertex 2",
+              *["property float " + field for field in fields], "end_header"]
+    (root / "points.ply").write_text("\n".join(header + rows) + "\n")
+
+
+class RendererTests(unittest.TestCase):
+    def test_direct_emission_gradient_matches_finite_difference(self):
+        import pale
+
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            write_scene(Path(tmp))
+            settings = dict(integrator="direct", surfel_bsdf="lambertian", logging=4,
+                            renderer_seed=137, emitter_samples=8, path_samples=64, adjoint_spp=256,
+                            emitter_response_matrix=np.eye(3).tolist())
+            try:
+                r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    raw = r.render_forward()["camera"]["raw"]
+                    source = np.zeros_like(raw)
+                    source[..., 0] = 1.0
+                    gradients, _ = r.render_backward({"camera": source})
+                    params = {k: np.ascontiguousarray(v) for k, v in r.get_point_parameters().items()}
+                    amplitude = params["emission"][1, 0]
+                    values = []
+                    for change in (-0.5, 0.5):
+                        params["emission"][1, 0] = amplitude + change
+                        r.apply_point_optimization(params)
+                        values.append(r.render_forward()["camera"]["raw"][..., 0].sum(dtype=np.float64))
+                    difference = values[1] - values[0]
+                    self.assertGreater(difference, 0.0)
+                    # Replay and the finite difference use independent area samples.
+                    np.testing.assert_allclose(gradients["emission"][1, 0], difference, rtol=0.02)
+                finally:
+                    del r
+            finally:
+                os.chdir(cwd)
+
+    def test_native_rejects_retired_keys_before_loading_scene(self):
+        import pale
+
+        for key in RETIRED:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Unknown renderer setting"):
+                pale.Renderer(".", settings={key: 1})
+
+    def test_forward_and_replay(self):
+        import pale
+
+        results = {}
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            for mode in ("direct", "hybrid", "path_tracing"):
+                with self.subTest(mode=mode):
+                    write_scene(Path(tmp), old_ply=mode == "hybrid")
+                    cfg = OptimizationConfig(renderer_settings=RendererSettingsConfig(
+                        integrator=mode, path_bounces=1, path_samples=1, adjoint_spp=128,
+                        emitter_samples=4, emitter_response_matrix=np.eye(3).tolist(), logging=4))
+                    options = cfg.renderer_settings.as_dict(cfg) | {"debug_images": True, "debug_all_surfels": True}
+                    try:
+                        r = pale.Renderer(tmp, "scene.xml", "points.ply", options)
+                        try:
+                            raw = r.render_forward()["camera"]["raw"].copy()
+                            self.assertGreater(raw[..., :3].sum(), 0)
+                            gradients, images = r.render_backward({"camera": np.ones_like(raw)})
+                            self.assertTrue(np.isfinite(gradients["position"]).all())
+                            self.assertGreater(gradients["emission"][1].sum(), 0)
+                            self.assertGreater(gradients["opacity"][0], 0)
+                            self.assertIn("camera", images["debug"])
+                            self.assertNotIn("shape", r.get_point_parameters())
+                            self.assertNotIn("shape", gradients)
+                            self.assertNotIn("power", gradients)
+                            self.assertEqual(r.get_backward_allocation_stats()["debug_image_bytes"], 25 * 11 * 4)
+                            results[mode] = (raw, gradients)
+                            r.set_forward_path_sampling(1, 2, 4)
+                            batch = r.render_forward()["camera"]["raw"].copy()
+                            self.assertTrue(np.isfinite(batch).all())
+                            if mode == "direct":
+                                camera = r.get_primal_activity_stats()["camera_surface_score"].copy()
+                                images = []
+                                for index in (4, 5):
+                                    r.set_forward_path_sampling(1, 1, index)
+                                    images.append(r.render_forward()["camera"]["raw"].copy())
+                                np.testing.assert_allclose(batch, np.mean(images, axis=0), atol=1e-6)
+                                np.testing.assert_allclose(camera, r.get_primal_activity_stats()["camera_surface_score"])
+                        finally:
+                            del r
+                    finally:
+                        os.chdir(cwd)
+        # A diffuse primary surface and a single scatter have no hybrid continuation.
+        np.testing.assert_allclose(results["direct"][0], results["hybrid"][0], atol=1e-6)
+        for key in ("albedo", "emission", "opacity", "position"):
+            np.testing.assert_allclose(results["direct"][1][key], results["hybrid"][1][key], atol=2e-5, rtol=2e-5)
+
+
+if __name__ == "__main__":
+    unittest.main()
