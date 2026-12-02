@@ -82,6 +82,65 @@ namespace viewer {
         [[nodiscard]] float latest(const std::string& key) const {
             const auto it=columns.find(key);return it==columns.end()||it->second.empty()?std::numeric_limits<float>::quiet_NaN():it->second.back();
         }
+        struct IterationRate {
+            int count;
+            double perSecond;
+        };
+
+        // Throughput is updates / elapsed time, including slow checkpoint steps.
+        // The fixed window is independent of the visible plot range.
+        [[nodiscard]] std::optional<IterationRate> recentIterationRate() const {
+            constexpr int window = 1000;
+            if (iterations.empty()) return std::nullopt;
+            const double end = iterations.back();
+            const auto times = columns.find("total_time_sec");
+            if (times != columns.end() && times->second.size() == iterations.size()) {
+                const auto& elapsed = times->second;
+                const double boundary = end - window;
+                size_t first = iterations.size() - 1;
+                if (std::isfinite(elapsed.back()) && elapsed.back() > 0) {
+                    for (size_t i = first; i-- > 0;) {
+                        if (iterations[i] > iterations[first]) break;
+                        if (iterations[i] == iterations[first] || !std::isfinite(elapsed[i])) continue;
+                        if (elapsed[i] < 0 || elapsed[i] > elapsed[first]) break; // clock restarted
+                        if (iterations[i] <= boundary) {
+                            // Interpolate only when a sparse log skips the boundary.
+                            const double f = (boundary - iterations[i]) / (iterations[first] - iterations[i]);
+                            const double start = std::lerp(double(elapsed[i]), double(elapsed[first]), f);
+                            if (elapsed.back() > start)
+                                return IterationRate{window, window / (elapsed.back() - start)};
+                            break;
+                        }
+                        first = i;
+                    }
+                    int count = int(end - iterations[first]);
+                    double seconds = double(elapsed.back()) - elapsed[first];
+                    // Include the first observed update even on a resumed run.
+                    const double duration = sample("iteration_time_sec", first);
+                    if (iterations[first] > 0 && duration > 0 && std::isfinite(duration)) {
+                        ++count;
+                        seconds += duration;
+                    } else if (iterations[first] == 1 && elapsed[first] > 0) {
+                        ++count;
+                        seconds += elapsed[first];
+                    }
+                    if (count > 0 && seconds > 0) return IterationRate{count, count / seconds};
+                }
+            }
+            // Older CSVs may have only individual durations. Use the contiguous
+            // timed suffix so missing updates never count as zero-time updates.
+            int count = 0;
+            double seconds = 0;
+            for (size_t i = iterations.size(); i-- > 0 && count < window;) {
+                if (count && iterations[i] == end - count + 1) continue;
+                const double duration = sample("iteration_time_sec", i);
+                if (iterations[i] != end - count || !std::isfinite(duration) || duration <= 0) break;
+                ++count;
+                seconds += duration;
+            }
+            if (count > 0) return IterationRate{count, count / seconds};
+            return std::nullopt;
+        }
         [[nodiscard]] double sample(const std::string& key,std::size_t index,bool cumulative=false) const {
             const auto it=columns.find(key);
             if(it==columns.end()||index>=it->second.size())return std::numeric_limits<double>::quiet_NaN();
@@ -125,8 +184,45 @@ namespace viewer {
             }
             return joined;
         }
+        void drawRecentRate(const std::optional<IterationRate>& rate, const char* plotTitle=nullptr) const {
+            if (!rate) {
+                if (plotTitle) ImGui::TextUnformatted(plotTitle);
+                return;
+            }
+            char label[80];
+            std::snprintf(label, sizeof(label), "Avg %.2f%s (last %d)",
+                          rate->perSecond, plotTitle ? "" : " it/s", rate->count);
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            if (plotTitle) {
+                const float width = ImGui::GetContentRegionAvail().x - gap;
+                if (ImGui::CalcTextSize(plotTitle).x + ImGui::CalcTextSize(label).x > width) {
+                    std::snprintf(label, sizeof(label), "Avg %.2f", rate->perSecond);
+                    const float titleWidth = width - ImGui::CalcTextSize(label).x;
+                    if (ImGui::CalcTextSize(plotTitle).x > titleWidth)
+                        plotTitle = ImGui::CalcTextSize("Rate (it/s)").x <= titleWidth ? "Rate (it/s)" : "it/s";
+                }
+                ImGui::TextUnformatted(plotTitle);
+            }
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            const float available = right - ImGui::GetItemRectMax().x - gap;
+            if (ImGui::CalcTextSize(label).x <= available) ImGui::SameLine();
+            ImGui::TextColored(ui::blue, "%s", label);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Updates per elapsed second over the last %d iterations, ending at %.0f.",
+                                  rate->count, iterations.back());
+        }
+        void plotIterationRate(const std::optional<IterationRate>& rate, bool rolling, int window) const {
+            constexpr const char* title = "Iteration rate (it/s)";
+            static const Series series{{"iterations_per_second", "Latest"}};
+            drawRecentRate(rate, title);
+            drawPlotLegend(series);
+            drawPlotArea(title, series, rolling, window);
+        }
         void drawPlotHeading(const char* label,const Series& series,bool integerCounts=false,bool cumulative=false) const {
             ImGui::TextUnformatted(label);
+            drawPlotLegend(series,integerCounts,cumulative);
+        }
+        void drawPlotLegend(const Series& series,bool integerCounts=false,bool cumulative=false) const {
             const float legendRight=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x;
             for(std::size_t i=0;i<series.size();++i) {
                 char text[160];double value=cumulative&&!iterations.empty()?

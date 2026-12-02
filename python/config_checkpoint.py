@@ -70,6 +70,9 @@ def _checkpoint_config_value(run_config: dict, key: str):
             return renderer[key]
         if key in requested:
             return requested[key]  # Including None for automatic depth.
+        if key == "denoise_adjoint_source" and value is None:
+            # Before the split, one saved switch controlled both passes.
+            return _checkpoint_config_value(run_config, "denoise_forward")
         if value is None:
             value = renderer.get(key, value)
         if key == "adjoint_bounces" and value == renderer.get("path_bounces"):

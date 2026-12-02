@@ -477,6 +477,7 @@ def make_device_training_step_options(
         "rgb_asinh_scale": rgb_asinh_scale,
         "rgb_target_scale": rgb_target_scale,
         "denoise_forward": renderer_settings.denoise_forward,
+        "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
         "use_log_scale": bool(config.use_log_scale),
         "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
@@ -583,6 +584,7 @@ def compute_iteration_gradients(
         rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
+        denoise_adjoint_source: bool = False,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -594,6 +596,7 @@ def compute_iteration_gradients(
             "rgb_asinh_scale": rgb_asinh_scale,
             "rgb_target_scale": rgb_target_scale,
             "denoise_forward": denoise_forward,
+            "denoise_adjoint_source": denoise_adjoint_source,
             "densification_relative_error": densification_relative_error,
             "densification_radiance_floor": densification_radiance_floor,
             "densification_full_position": densification_full_position,
@@ -739,8 +742,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         if not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
             raise RuntimeError(f"Fixed-target HDR requires a newer pale module than {pale.__file__}. Rebuild pale.")
         rgb_target_scale, rgb_asinh_scale = rgb_asinh_scale, 0.0
-    if (renderer_settings.denoise_forward or config.save_snapshot_rgb_denoised) and not hasattr(pale, "denoise_training_rgb"):
-        raise RuntimeError(f"Forward denoising requires a newer pale module than {pale.__file__}. Rebuild pale.")
+    needs_denoiser = (renderer_settings.denoise_forward or renderer_settings.denoise_adjoint_source
+                      or config.save_snapshot_rgb_denoised)
+    if needs_denoiser and not getattr(pale, "SUPPORTS_OIDN_TRAINING", False):
+        raise RuntimeError(
+            f"Rebuild {pale.__file__} with PALE_TRAINING_OIDN=ON for OIDN reconstruction and snapshots, "
+            "or use --no-denoise-forward --no-denoise-adjoint-source --no-save-snapshot-rgb-denoised."
+        )
     if (rgb_asinh_scale or renderer_settings.stable_ggx or renderer_settings.minimum_roughness != 0.01) and not getattr(pale, "SUPPORTS_HDR_TRAINING", False):
         raise RuntimeError(
             f"The pale module loaded from {pale.__file__} lacks the configured HDR and GGX training support. "
@@ -750,6 +758,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     (config.output_dir / "rgb_objective.json").write_text(json.dumps({
         "objective": config.rgb_objective,
         "denoise_forward": renderer_settings.denoise_forward,
+        "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
+        "denoiser": "oidn_rt_hdr" if needs_denoiser else None,
         "resolved_asinh_scale": rgb_asinh_scale,
         "resolved_target_scale": rgb_target_scale,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
@@ -783,7 +793,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     print_status(
         "Loss terms: "
         f"rgb={config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}, "
-        f"denoise_forward={renderer_settings.denoise_forward}, "
+        f"denoise_forward={renderer_settings.denoise_forward}, denoise_adjoint_source={renderer_settings.denoise_adjoint_source}, "
         f"alpha_weight={config.alpha_loss_weight:.3e}, "
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
         f"depth_distortion={use_depth_distortion} "
@@ -1793,7 +1803,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 camera_ids=training_camera_ids,
                                 rgb_asinh_scale=rgb_asinh_scale,
                                 rgb_target_scale=rgb_target_scale,
-                                denoise_forward=renderer_settings.denoise_forward,
+                                denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                             )
 
                         helpers.save_iteration_outputs(
@@ -2032,6 +2042,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_asinh_scale=rgb_asinh_scale,
                     rgb_target_scale=rgb_target_scale,
                     denoise_forward=renderer_settings.denoise_forward,
+                    denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
                     alpha_loss_opacity_only=bool(config.alpha_loss_opacity_only),
                     alpha_loss_absolute=bool(config.alpha_loss_absolute),
@@ -2482,7 +2493,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             camera_ids=training_camera_ids,
                             rgb_asinh_scale=rgb_asinh_scale,
                             rgb_target_scale=rgb_target_scale,
-                            denoise_forward=renderer_settings.denoise_forward,
+                            denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                         )
 
                     helpers.save_iteration_outputs(
@@ -2730,19 +2741,19 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     for camera_name in training_camera_ids:
         img_linear_np = render.get_forward_linear_rgb(final_images, camera_name)
         tgt_np = target_images[camera_name]
+        denoised_rgb = pale.denoise_training_rgb(img_linear_np) if renderer_settings.denoise_forward else None
         rgb_loss_cam = losses.compute_l2_loss(
-            img_linear_np,
+            denoised_rgb if denoised_rgb is not None else img_linear_np,
             tgt_np[..., :3],
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
-            denoise_forward=renderer_settings.denoise_forward,
         )
         final_rgb_loss += rgb_loss_cam
         final_total_loss += rgb_loss_cam
         helpers.save_rgb_snapshots(
             renders_dir, "final", camera_name, final_images, tgt_np,
             save_rgb=config.save_snapshot_rgb, save_rgb_denoised=config.save_snapshot_rgb_denoised,
-            save_linear_raw=config.save_snapshot_linear_raw,
+            save_linear_raw=config.save_snapshot_linear_raw, denoised_rgb=denoised_rgb,
         )
 
         if use_depth_distortion:

@@ -4,6 +4,9 @@
 #include <pybind11/stl.h>
 
 #include "Renderer/RenderPackage.h"
+#ifdef PALE_TRAINING_OIDN
+#include "Renderer/TrainingDenoiser.h"
+#endif
 #include "Renderer/Kernels/NormalConsistency.h"
 #include "Renderer/AdjointKernelProgress.h"
 #include "Renderer/SurfaceOverlapScene.h"
@@ -169,69 +172,24 @@ static inline glm::quat quaternionFromFrame(const Pale::float3& tangentUIn,
 }
 
 
-// A fixed target guides the averaging of both linear radiance images. With
-// a constant guide, interior weights are the outer product of [1, 2, 1] / 4.
-// Suppressed or out-of-bounds neighbor weights stay at the center. The resulting
-// matrix is symmetric, including at borders, so the same stencil is its transpose.
-template<class Pixels>
-static inline Pale::float4 denoiseTrainingPixel(
-    Pixels image, Pixels guide, int width, int height, size_t pixel)
-{
-    const auto center = image[pixel];
-    const auto reference = guide[pixel];
-    auto result = center;
-    const int col = static_cast<int>(pixel % width);
-    const int row = static_cast<int>(pixel / width);
-    constexpr float relativeSigma = 0.15f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            const int x = col + dx, y = row + dy;
-            if ((!dx && !dy) || x < 0 || x >= width || y < 0 || y >= height) continue;
-            const size_t j = static_cast<size_t>(y) * width + x;
-            const auto neighbor = guide[j];
-            float distance2 = 0.f, radius2 = 0.f;
-            for (int c = 0; c < 3; ++c) {
-                const float delta = reference[c] - neighbor[c];
-                distance2 += delta * delta;
-                radius2 += sycl::fmax(reference[c] * reference[c], neighbor[c] * neighbor[c]);
-            }
-            const float contrast2 = distance2 / sycl::fmax(radius2, 1e-12f);
-            const float spatial = (dx && dy) ? 1.f / 16.f : 1.f / 8.f;
-            const float weight = spatial * sycl::exp(-contrast2 / (2.f * relativeSigma * relativeSigma));
-            const auto sample = image[j];
-            for (int c = 0; c < 3; ++c) result[c] += weight * (sample[c] - center[c]);
-        }
-    }
-    return result; // Preserve the alpha value or its adjoint.
-}
-
-// Initial/final loss reports and snapshot adjoints use the same stencil on the host.
+#ifdef PALE_TRAINING_OIDN
 using PackedRgb = py::array_t<float, py::array::c_style | py::array::forcecast>;
-static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, const PackedRgb& guide)
+static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, py::object /* legacy target */)
 {
-    if (image.ndim() != 3 || image.shape(2) != 3 || guide.ndim() != 3 ||
-        !std::equal(image.shape(), image.shape() + 3, guide.shape()))
-        throw std::invalid_argument("Expected equally sized (height, width, 3) RGB arrays");
-    struct Pixels {
-        const float* data;
-        Pale::float4 operator[](size_t i) const {
-            return {data[3*i], data[3*i+1], data[3*i+2], 0.f};
-        }
-    };
-    const Pixels input{image.data()}, target{guide.data()};
+    if (image.ndim() != 3 || image.shape(2) != 3 || !image.shape(0) || !image.shape(1))
+        throw std::invalid_argument("Expected nonempty (height, width, 3) linear RGB");
     const auto height = image.shape(0), width = image.shape(1);
     py::array_t<float> output({height, width, py::ssize_t{3}});
-    float* values = output.mutable_data();
+    const auto* input = image.data();
+    auto* result = output.mutable_data();
     {
         py::gil_scoped_release release;
-        #pragma omp parallel for if (width * height >= 65536)
-        for (py::ssize_t i = 0; i < width * height; ++i) {
-            const auto filtered = denoiseTrainingPixel(input, target, width, height, i);
-            for (int c = 0; c < 3; ++c) values[3*i+c] = filtered[c];
-        }
+        thread_local Pale::TrainingDenoiser denoiser{sycl::device{}};
+        denoiser.predictHost(width, height, input, result);
     }
     return output;
 }
+#endif
 
 class PythonRenderer
 {
@@ -250,6 +208,7 @@ class PythonRenderer
         float rgbAsinhScale = 0.0f;
         float rgbTargetScale = 0.0f;
         bool denoiseForward = false;
+        bool denoiseAdjointSource = false;
         float alphaLossWeight = 0.0f;
         bool alphaLossOpacityOnly = false;
         bool alphaLossAbsolute = false;
@@ -4287,6 +4246,8 @@ private:
         RgbLossOptions options;
         options.rgbAsinhScale = get_f(optionsDictionary, "rgb_asinh_scale", 0.0f);
         options.denoiseForward = get_b(optionsDictionary, "denoise_forward", false);
+        // Older callers only supplied denoise_forward. Training always passes both.
+        options.denoiseAdjointSource = get_b(optionsDictionary, "denoise_adjoint_source", options.denoiseForward);
         if (!std::isfinite(options.rgbAsinhScale) || options.rgbAsinhScale < 0.0f)
             throw std::invalid_argument("rgb_asinh_scale must be finite and nonnegative");
         options.rgbTargetScale = get_f(optionsDictionary, "rgb_target_scale", 0.0f);
@@ -5676,9 +5637,9 @@ private:
 
     void freeTrainingTargets(sycl::queue queue)
     {
-        if (denoiseAdjoints) sycl::free(denoiseAdjoints, queue);
-        denoiseAdjoints = nullptr;
-        denoiseCapacity = 0;
+#ifdef PALE_TRAINING_OIDN
+        trainingDenoiser.reset();
+#endif
         for (auto& [cameraName, target] : trainingTargets)
         {
             freeTrainingTarget(target, queue);
@@ -5803,24 +5764,23 @@ private:
         sensor.densificationImageSpace = options.densificationImageSpace;
         const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
 
-        // The loss reads neighboring predictions. Write its source out of place
-        // until the transpose pass. The in-order queue reuses one image across cameras.
-        const bool filteredBackward = options.denoiseForward && writeAdjoints;
-        if (filteredBackward && pixelCount > denoiseCapacity) {
-            queue.wait_and_throw();
-            auto* buffer = sycl::malloc_device<Pale::float4>(pixelCount, queue);
-            if (!buffer) throw std::bad_alloc();
-            if (denoiseAdjoints) sycl::free(denoiseAdjoints, queue);
-            denoiseAdjoints = buffer;
-            denoiseCapacity = pixelCount;
+        // Estimate the camera source at OIDN(raw), then replay independent
+        // paths through the renderer. There is no denoiser Jacobian.
+        const float* denoisedRgb = nullptr;
+        if (options.denoiseForward || (writeAdjoints && options.denoiseAdjointSource)) {
+#ifdef PALE_TRAINING_OIDN
+            if (!trainingDenoiser) trainingDenoiser.emplace(queue.get_device());
+            denoisedRgb = trainingDenoiser->predict(queue, sensor);
+#else
+            throw std::runtime_error("Denoising the forward image or adjoint source requires a pale build with PALE_TRAINING_OIDN=ON.");
+#endif
         }
-        auto* source = filteredBackward ? denoiseAdjoints : sensor.framebuffer;
         queue.fill(target.loss, 0.0f, 3u);
 
         queue.parallel_for<class RgbLossAdjointKernelTag>(
             sycl::range<1>(pixelCount),
-            [framebuffer = sensor.framebuffer, source, denoise = options.denoiseForward,
-                width = sensor.width, height = sensor.height,
+            [framebuffer = sensor.framebuffer, denoisedRgb,
+                denoiseForward = options.denoiseForward, denoiseSource = options.denoiseAdjointSource,
                 densificationWeights = sensor.relativeDensificationWeightBuffer,
                 targetRgba = target.rgba,
                 lossOut = target.loss,
@@ -5833,18 +5793,14 @@ private:
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
                 const auto raw = framebuffer[pixelIndex];
-                const auto rendered = denoise
-                    ? denoiseTrainingPixel(framebuffer, targetRgba, width, height, pixelIndex)
-                    : raw;
-                const Pale::float4 targetPixel = targetRgba[pixelIndex];
-                // Compare at the same spatial bandwidth. Comparing D(I) to T
-                // produces a nonzero camera source even when I equals T.
-                const auto reference = denoise
-                    ? denoiseTrainingPixel(targetRgba, targetRgba, width, height, pixelIndex)
-                    : targetPixel;
+                auto denoised = raw;
+                if (denoisedRgb) {
+                    const auto* rgb = denoisedRgb + 3 * size_t(pixelIndex);
+                    denoised = Pale::float4{rgb[0], rgb[1], rgb[2], raw.w()};
+                }
+                const auto rendered = denoiseForward ? denoised : raw;
+                const auto reference = targetRgba[pixelIndex];
 
-                // With a fixed target weight the loss cotangent stays affine
-                // in the noisy prediction, including after the filter transpose.
                 auto weight = [rgbTargetScale](float value) {
                     return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
                 };
@@ -5869,9 +5825,9 @@ private:
                     sycl::memory_scope::device,
                     sycl::access::address_space::global_space>(lossOut[0]);
                 lossAtomic.fetch_add(l2Contribution);
-                const float rawR = raw.x() - targetPixel.x();
-                const float rawG = raw.y() - targetPixel.y();
-                const float rawB = raw.z() - targetPixel.z();
+                const float rawR = raw.x() - reference.x();
+                const float rawG = raw.y() - reference.y();
+                const float rawB = raw.z() - reference.z();
                 auto linearL2Atomic = sycl::atomic_ref<
                     float, sycl::memory_order::relaxed, sycl::memory_scope::device,
                     sycl::access::address_space::global_space>(lossOut[2]);
@@ -5884,7 +5840,7 @@ private:
                     const auto coverage = Pale::traceCameraCoverage(ray, coverageScene, coverageSettings,
                         [](const Pale::PointCloudLocalLayer &, std::uint32_t) {});
                     if (coverage.interacted && coverage.complete) {
-                        const float diffAlpha = rendered.w() - targetPixel.w();
+                        const float diffAlpha = raw.w() - reference.w();
                         // RGB is a mean over 3N elements; alpha is a mean over N rays.
                         const float alphaDerivative = alphaLossAbsolute
                             ? (diffAlpha > 0.0f ? 1.0f : (diffAlpha < 0.0f ? -1.0f : 0.0f))
@@ -5899,25 +5855,22 @@ private:
                 }
 
                 if (!writeAdjoints) return;
+                const auto prediction = denoiseSource ? denoised : raw;
                 if (densificationWeights)
                     densificationWeights[pixelIndex] = relativeDensification
-                        ? relativeDensificationWeight(rendered, reference, floorSquared) : 0.0f;
+                        ? relativeDensificationWeight(prediction, reference, floorSquared) : 0.0f;
 
-                source[pixelIndex] = Pale::float4{
-                    diffR * pullback(rendered.x(), reference.x()) * invElementCount,
-                    diffG * pullback(rendered.y(), reference.y()) * invElementCount,
-                    diffB * pullback(rendered.z(), reference.z()) * invElementCount,
+                auto source = [&](float value, float target, float forwardResidual) {
+                    const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
+                    return diff * pullback(value, target) * invElementCount;
+                };
+                framebuffer[pixelIndex] = Pale::float4{
+                    source(prediction.x(), reference.x(), diffR),
+                    source(prediction.y(), reference.y(), diffG),
+                    source(prediction.z(), reference.z(), diffB),
                     barAlpha
                 };
             });
-        if (filteredBackward) {
-            queue.parallel_for<class TrainingDenoiserTransposeTag>(
-                sycl::range<1>(pixelCount),
-                [source, guide = target.rgba, output = sensor.framebuffer,
-                 width = sensor.width, height = sensor.height](sycl::id<1> i) {
-                    output[i[0]] = denoiseTrainingPixel(source, guide, width, height, i[0]);
-                });
-        }
     }
 
     std::unique_ptr<Pale::AssetManager> assetManager{};
@@ -5942,8 +5895,9 @@ private:
     Pale::PrimalActivityStats primalActivityStats{};
     bool primalActivityTrackingEnabled{false};
     std::unordered_map<std::string, TrainingTargetDevice> trainingTargets{};
-    Pale::float4* denoiseAdjoints = nullptr;
-    size_t denoiseCapacity = 0;
+#ifdef PALE_TRAINING_OIDN
+    std::optional<Pale::TrainingDenoiser> trainingDenoiser;
+#endif
     SurfaceRegularizerScratch surfaceRegularizerScratch{};
     Pale::DensificationAccumulator densificationAccumulator{};
     DeviceAdamState deviceTrainingState{};
@@ -5973,8 +5927,13 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
-    m.def("denoise_training_rgb", &denoiseTrainingRgb, py::arg("image"), py::arg("target"),
-          "Apply the symmetric training filter to linear RGB or its adjoint.");
+#ifdef PALE_TRAINING_OIDN
+    m.attr("SUPPORTS_OIDN_TRAINING") = true;
+    m.def("denoise_training_rgb", &denoiseTrainingRgb, py::arg("image"), py::arg("target") = py::none(),
+          "Denoise linear HDR RGB with OIDN RT. The legacy target argument is ignored.");
+#else
+    m.attr("SUPPORTS_OIDN_TRAINING") = false;
+#endif
     m.attr("GGX_MIN_ROUGHNESS") = Pale::kMinimumGgxRoughness;
     m.def("emitter_spectral_basis", &Pale::spectrum::basis, py::arg("wavelength_nm"));
     m.def("default_emitter_response", &Pale::spectrum::relativeResponse);

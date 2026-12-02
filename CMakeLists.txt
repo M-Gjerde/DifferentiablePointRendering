@@ -202,6 +202,13 @@ if (BUILD_PYBIND)
     # Module target
     add_library(pale MODULE Pale/pale_bindings.cpp)
     target_link_libraries(pale PRIVATE PaleLib pybind11::module)
+    option(PALE_TRAINING_OIDN "Enable Open Image Denoise for reconstruction and snapshots" ON)
+    if(PALE_TRAINING_OIDN)
+        include("${CMAKE_CURRENT_LIST_DIR}/cmake/PaleOidn.cmake")
+        target_compile_definitions(pale PRIVATE PALE_TRAINING_OIDN=1)
+        target_link_libraries(pale PRIVATE OpenImageDenoise)
+        set_property(TARGET pale APPEND PROPERTY INSTALL_RPATH "$<TARGET_FILE_DIR:OpenImageDenoise>")
+    endif()
     target_compile_features(pale PRIVATE cxx_std_20)
     target_compile_options(pale
             PRIVATE

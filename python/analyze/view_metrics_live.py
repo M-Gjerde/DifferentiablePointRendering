@@ -659,6 +659,66 @@ def format_duration(seconds: float | None) -> str:
     return f"{seconds_part:d}s"
 
 
+def iteration_label(dataframe: pd.DataFrame, latest_iteration: int) -> str:
+    """Show throughput over the last 1000 updates, independent of the plot range."""
+    label = f"iter={latest_iteration}"
+    window = 1000
+    if "iteration" not in dataframe:
+        return label
+    steps = pd.to_numeric(dataframe["iteration"], errors="coerce").to_numpy(dtype=float)
+    ends = np.flatnonzero(steps == latest_iteration)
+    if not ends.size:
+        return label
+    end = ends[-1]
+
+    def times(column):
+        if column not in dataframe:
+            return np.full(steps.shape, np.nan)
+        return pd.to_numeric(dataframe[column], errors="coerce").to_numpy(dtype=float)
+
+    elapsed = times("total_time_sec")
+    duration = times("iteration_time_sec")
+    first = end
+    boundary = latest_iteration - window
+    count, seconds = 0, 0.0
+    if np.isfinite(elapsed[end]) and elapsed[end] > 0:
+        for i in range(end - 1, -1, -1):
+            if steps[i] > steps[first]:
+                break
+            if not np.isfinite(steps[i]) or steps[i] == steps[first] or not np.isfinite(elapsed[i]):
+                continue
+            if elapsed[i] < 0 or elapsed[i] > elapsed[first]:
+                break  # A new run restarted the clock.
+            if steps[i] <= boundary:
+                start = np.interp(boundary, steps[[i, first]], elapsed[[i, first]])
+                count, seconds = window, elapsed[end] - start
+                break
+            first = i
+        if not count:
+            count, seconds = int(latest_iteration - steps[first]), elapsed[end] - elapsed[first]
+            if steps[first] > 0 and np.isfinite(duration[first]) and duration[first] > 0:
+                count += 1
+                seconds += duration[first]
+            elif steps[first] == 1 and elapsed[first] > 0:
+                count += 1
+                seconds += elapsed[first]
+    if seconds <= 0:
+        # Without cumulative times, only consecutive timed updates are usable.
+        count, seconds = 0, 0.0
+        for i in range(end, -1, -1):
+            if count and steps[i] == latest_iteration - count + 1:
+                continue
+            if steps[i] != latest_iteration - count or not np.isfinite(duration[i]) or duration[i] <= 0:
+                break
+            seconds += duration[i]
+            count += 1
+            if count == window:
+                break
+    if count and seconds > 0:
+        label += f" | avg {count / seconds:.2f} it/s (last {count})"
+    return label
+
+
 def optimization_status_text(dataframe: pd.DataFrame, latest_iteration: int) -> str:
     total_time_sec = latest_numeric_value(dataframe, "total_time_sec")
     iteration_time_sec = latest_numeric_value(dataframe, "iteration_time_sec")
@@ -862,7 +922,7 @@ def draw_metrics_figure(
         axis.set_title(
             f"{loss_column_name} over iterations\n"
             f"{title_run_name}\n"
-            f"iter={latest_iteration} | "
+            f"{iteration_label(dataframe, latest_iteration)} | "
             f"{optimization_status_text(dataframe, latest_iteration)}"
             f"{geometry_cd_text}"
         )
@@ -1250,7 +1310,7 @@ def draw_metrics_figure(
     ax_top.set_title(
         f"Live optimization metrics\n"
         f"{shorten_middle(metrics_csv_path.parent.name, max_chars=80)}\n"
-        f"iter={latest_iteration} | loss rows={loss_row_count}{loss_average_text} | "
+        f"{iteration_label(dataframe, latest_iteration)} | loss rows={loss_row_count}{loss_average_text}\n"
         f"{optimization_status_text(dataframe, latest_iteration)}"
         f"{geometry_cd_text}"
         f"\npoints={point_count_history_label}"

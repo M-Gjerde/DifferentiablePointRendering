@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr
 from dataclasses import asdict
 from io import StringIO
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,32 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_forward_source_and_snapshot_denoising_are_independent(self):
+        self.assertTrue(RendererSettingsConfig().denoise_forward)
+        self.assertTrue(RendererSettingsConfig().denoise_adjoint_source)
+        cfg = parse("--training-order", "2", "--no-denoise-adjoint-source", "--save-snapshot-rgb-denoised")
+        self.assertTrue(cfg.renderer_settings.denoise_forward)
+        self.assertFalse(cfg.renderer_settings.denoise_adjoint_source)
+        self.assertTrue(cfg.save_snapshot_rgb_denoised)
+        self.assertNotIn("denoise_adjoint_source", cfg.renderer_settings.as_dict(cfg))
+        opposite = parse("--no-denoise-forward", "--no-save-snapshot-rgb-denoised")
+        self.assertFalse(opposite.renderer_settings.denoise_forward)
+        self.assertTrue(opposite.renderer_settings.denoise_adjoint_source)
+        self.assertFalse(opposite.save_snapshot_rgb_denoised)
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            save_run_config(run, cfg, "test")
+            (run / "points_final.ply").write_text("ply\n")
+            args = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            resumed = parse(*args)
+            self.assertTrue(resumed.renderer_settings.denoise_forward)
+            self.assertFalse(resumed.renderer_settings.denoise_adjoint_source)
+            self.assertTrue(resumed.save_snapshot_rgb_denoised)
+            legacy = dict(renderer_config={"denoise_forward": True}, scene_xml="scene.xml", dataset_path=tmp)
+            (run / "run_config.json").write_text(json.dumps(legacy))
+            self.assertTrue(parse(*args).renderer_settings.denoise_adjoint_source)
+            self.assertFalse(parse(*args, "--no-denoise-adjoint-source").renderer_settings.denoise_adjoint_source)
+
     def test_ply_header_and_rows_preserve_geometry_and_emission(self):
         import torch
 
@@ -278,6 +305,94 @@ class RendererTests(unittest.TestCase):
         np.testing.assert_allclose(results["direct"][0], results["hybrid"][0], atol=1e-6)
         for key in ("albedo", "emission", "opacity", "position"):
             np.testing.assert_allclose(results["direct"][1][key], results["hybrid"][1][key], atol=2e-5, rtol=2e-5)
+
+
+class OidnTrainingTests(unittest.TestCase):
+    def setUp(self):
+        import pale
+
+        if not pale.SUPPORTS_OIDN_TRAINING:
+            self.skipTest("pale built without training OIDN")
+
+    def test_hdr_snapshot_and_local_residual(self):
+        import pale
+        from io_utils import read_rgb_exr
+        from losses import compute_l2_grad, compute_l2_loss
+        from training_helpers import save_rgb_snapshots
+
+        raw = np.random.default_rng(731).uniform(24, 40, (64, 96, 3)).astype(np.float32)
+        pred = pale.denoise_training_rgb(raw)
+        self.assertLess(np.mean((pred - 32) ** 2), np.mean((raw - 32) ** 2))
+        self.assertGreater(float(pred.mean()), 30.)
+        target = pred.copy()
+        target[31, 47, 1] += 8.
+        expected = (pred - target) / pred.size
+        # A one-pixel reference change stays local, even at a sharp edge.
+        np.testing.assert_allclose(compute_l2_grad(raw, target, denoise_adjoint_source=True), expected)
+        self.assertAlmostEqual(compute_l2_loss(raw, target, denoise_forward=True),
+                               compute_l2_loss(pred, target))
+        # Matching the raw sample does not force the OIDN estimate to match.
+        self.assertGreater(compute_l2_loss(raw, raw, denoise_forward=True), 0.)
+        with TemporaryDirectory() as tmp:
+            save_rgb_snapshots(Path(tmp), "final", "camera", {"camera": {"raw": raw}}, target,
+                               save_rgb=False, save_rgb_denoised=True, save_linear_raw=True)
+            restored = read_rgb_exr(Path(tmp) / "linear_denoised_final_camera.exr")
+            self.assertEqual(restored.dtype, np.float32)
+            np.testing.assert_array_equal(restored, pred)
+            np.testing.assert_array_equal(read_rgb_exr(Path(tmp) / "linear_raw_final_camera.exr"), raw)
+
+    def test_native_loss_and_replay_match_explicit_source(self):
+        import pale
+        from losses import compute_l2_grad, compute_l2_loss
+
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            write_scene(Path(tmp))
+            settings = dict(integrator="path_tracing", surfel_bsdf="lambertian", logging=4,
+                            renderer_seed=137, path_bounces=2, adjoint_bounces=2,
+                            path_samples=1, adjoint_spp=1, emitter_response_matrix=np.eye(3).tolist())
+            try:
+                r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    raw = r.render_forward()["camera"]["raw"].copy()
+                    pred = pale.denoise_training_rgb(raw[..., :3])
+                    target = np.random.default_rng(24).uniform(.1, .7, raw.shape).astype(np.float32)
+                    r.upload_training_targets({"camera": target})
+                    raw_loss = compute_l2_loss(raw[..., :3], target[..., :3])
+                    alpha = raw[..., 3] - target[..., 3]
+                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2})
+                    for forward, adjoint, hdr in product((False, True), (True, False), modes):
+                        rgb = dict(denoise_forward=forward, denoise_adjoint_source=adjoint, **hdr)
+                        opts = dict(rgb, alpha_loss_weight=.25)
+                        expected = compute_l2_loss(pred if forward else raw[..., :3], target[..., :3], **hdr)
+                        self.assertAlmostEqual(compute_l2_loss(raw[..., :3], target[..., :3], **rgb), expected)
+                        r.render_forward()
+                        values = r.evaluate_loss_from_current_forward(["camera"], opts)
+                        self.assertAlmostEqual(values["rgb_loss_values"]["camera"], expected, places=6)
+                        # Evaluating a denoised loss leaves the framebuffer untouched.
+                        values = r.evaluate_loss_from_current_forward(["camera"])
+                        self.assertAlmostEqual(values["rgb_loss_values"]["camera"], raw_loss, places=6)
+                        native, info = r.render_rgb_loss_backward(["camera"], opts)
+                        self.assertAlmostEqual(info["rgb_loss_values"]["camera"], expected, places=6)
+                        self.assertAlmostEqual(info["l2_loss_values"]["camera"], raw_loss, places=6)
+                        self.assertAlmostEqual(info["alpha_loss_values"]["camera"], .125 * np.mean(alpha**2), places=6)
+                        source = np.empty_like(raw)
+                        source[..., :3] = compute_l2_grad(pred if adjoint else raw[..., :3], target[..., :3], **hdr)
+                        np.testing.assert_allclose(compute_l2_grad(raw[..., :3], target[..., :3], **rgb), source[..., :3])
+                        source[..., 3] = .25 * alpha / alpha.size
+                        explicit, _ = r.render_backward({"camera": source})
+                        for key in ("position", "rotation", "scale", "albedo", "opacity", "emission"):
+                            np.testing.assert_allclose(native[key], explicit[key], rtol=2e-4, atol=2e-7, err_msg=key)
+                        # With one lamp and identity RGB response the same-path
+                        # red emission derivative would be raw red / lamp red.
+                        same_path = np.sum(raw[..., 0] * source[..., 0]) / 40.
+                        self.assertGreater(abs(native["emission"][1, 0] - same_path), 1.e-8)
+                    step = r.render_training_step(["camera"], opts)
+                    self.assertAlmostEqual(step["rgb_loss_values"]["camera"], expected, places=6)
+                finally:
+                    del r
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

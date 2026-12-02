@@ -44,37 +44,37 @@ def _target_weight(target: np.ndarray, scale: float, asinh: float) -> np.ndarray
     return scale / np.hypot(np.asarray(target, dtype=np.float64), scale)
 
 
-def compute_l2_grad(
-    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
-    rgb_target_scale: float = 0.0,
-) -> np.ndarray:
-    """Derivative of the mean per-channel half squared error with respect to linear RGB."""
-    guide = target
-    if denoise_forward:
+def _prediction(rendered: np.ndarray, denoise: bool) -> np.ndarray:
+    if denoise:
         from pale import denoise_training_rgb
-        rendered = denoise_training_rgb(rendered, guide)
-        target = denoise_training_rgb(target, guide)
-    prediction = np.asarray(rendered, dtype=np.float64)
+        rendered = denoise_training_rgb(rendered)
+    return np.asarray(rendered, dtype=np.float64)
+
+
+def compute_l2_grad(
+    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
+    denoise_adjoint_source: bool | None = None, rgb_target_scale: float = 0.0, denoise_forward: bool = False,
+) -> np.ndarray:
+    """Camera source for independent replay. Evaluate the loss derivative at
+    the estimated linear RGB, treating OIDN as a radiance estimate only.
+    """
+    # Older callers passed only denoise_forward. Training supplies the source switch explicitly.
+    prediction = _prediction(rendered, denoise_forward if denoise_adjoint_source is None else denoise_adjoint_source)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
     if rgb_asinh_scale:
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
     if rgb_target_scale:
         diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale) ** 2
-    gradient = (diff / diff.size).astype(np.float32)
-    # The fixed, symmetric filter is its own transpose, including at the borders.
-    return denoise_training_rgb(gradient, guide) if denoise_forward else gradient
+    return (diff / diff.size).astype(np.float32)
 
 
 def compute_l2_loss(
-    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
-    rgb_target_scale: float = 0.0,
+    rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
+    denoise_forward: bool = False, rgb_target_scale: float = 0.0, denoise_adjoint_source: bool | None = None,
 ) -> float:
-    """Mean per-channel half squared error in linear or asinh-transformed RGB."""
-    if denoise_forward:
-        from pale import denoise_training_rgb
-        rendered = denoise_training_rgb(rendered, target)
-        target = denoise_training_rgb(target, target)
-    diff = _rgb_residual(np.asarray(rendered, dtype=np.float64), np.asarray(target, dtype=np.float64), rgb_asinh_scale)
+    """Forward half-MSE. The source switch in shared loss options has no effect here."""
+    prediction = _prediction(rendered, denoise_forward)
+    diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
     if rgb_target_scale:
         diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale)
     return float(0.5 * np.mean(diff ** 2))

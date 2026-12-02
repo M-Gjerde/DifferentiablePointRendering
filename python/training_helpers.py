@@ -820,8 +820,9 @@ def save_rgb_snapshots(
         save_rgb: bool,
         save_rgb_denoised: bool,
         save_linear_raw: bool,
+        denoised_rgb: np.ndarray | None = None,
 ) -> None:
-    """Save both views of one sample set. Only training cameras have a denoising guide."""
+    """Save raw and OIDN views of the same samples. Held-out views stay raw."""
     def path(kind: str, extension: str) -> Path:
         if isinstance(stage, str):
             return renders_dir / f"{kind}_{stage}_{camera_name}.{extension}"
@@ -832,10 +833,11 @@ def save_rgb_snapshots(
     if save_linear_raw:
         io_utils.save_linear_raw_exr(path("linear_raw", "exr"), render.get_forward_linear_rgb(forward_out, camera_name))
     if save_rgb_denoised and target is not None:
-        filtered = pale.denoise_training_rgb(render.get_forward_linear_rgb(forward_out, camera_name), target[..., :3])
-        io_utils.save_render(path("render_denoised", "png"), io_utils.linear_to_srgb(filtered))
+        if denoised_rgb is None:
+            denoised_rgb = pale.denoise_training_rgb(render.get_forward_linear_rgb(forward_out, camera_name))
+        io_utils.save_render(path("render_denoised", "png"), io_utils.linear_to_srgb(denoised_rgb))
         if save_linear_raw:
-            io_utils.save_linear_raw_exr(path("linear_denoised", "exr"), filtered)
+            io_utils.save_linear_raw_exr(path("linear_denoised", "exr"), denoised_rgb)
 
 
 def save_manual_snapshot(
@@ -1018,7 +1020,7 @@ def compute_snapshot_adjoint_images(
         target_images: dict[str, np.ndarray],
         camera_ids: list[str],
         rgb_asinh_scale: float = 0.0,
-        denoise_forward: bool = False,
+        denoise_adjoint_source: bool = False,
         rgb_target_scale: float = 0.0,
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
@@ -1030,7 +1032,7 @@ def compute_snapshot_adjoint_images(
         current_rgb_np = render.get_forward_linear_rgb(forward_out, camera_name)
         target_rgb_np = target_images[camera_name]
         loss_grad_images[camera_name] = losses.compute_l2_grad(
-            current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_forward=denoise_forward,
+            current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_adjoint_source=denoise_adjoint_source,
             rgb_target_scale=rgb_target_scale,
         )
 
@@ -1168,10 +1170,12 @@ def compute_initial_losses_and_save_outputs(
     renders_dir = renders_output_dir(output_dir)
     for camera_name in all_camera_ids:
         img_linear_np = render.get_forward_linear_rgb(initial_images, camera_name)
+        denoised_rgb = pale.denoise_training_rgb(img_linear_np) if denoise_forward and camera_name in target_images else None
         (renders_dir / camera_name).mkdir(parents=True, exist_ok=True)
         save_rgb_snapshots(
             renders_dir, "initial", camera_name, initial_images, target_images.get(camera_name),
             save_rgb=save_rgb, save_rgb_denoised=save_rgb_denoised, save_linear_raw=save_linear_raw,
+            denoised_rgb=denoised_rgb,
         )
 
         if camera_name not in target_images:
@@ -1180,11 +1184,10 @@ def compute_initial_losses_and_save_outputs(
 
         tgt_np = target_images[camera_name]
         rgb_loss_value = losses.compute_l2_loss(
-            img_linear_np,
+            denoised_rgb if denoised_rgb is not None else img_linear_np,
             tgt_np[..., :3],
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
-            denoise_forward=denoise_forward,
         )
         initial_rgb_loss += rgb_loss_value
         io_utils.save_render(

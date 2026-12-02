@@ -34,18 +34,9 @@ find_package(OpenGL REQUIRED)
 
 include(FetchContent)
 option(REALTIME_VIEWER_OIDN "Enable GPU viewport denoising with Open Image Denoise" ON)
+option(PALE_TRAINING_OIDN "Enable Open Image Denoise in the bundled training module" ${REALTIME_VIEWER_OIDN})
 if(REALTIME_VIEWER_OIDN)
-    find_package(OpenImageDenoise 2.3 CONFIG QUIET)
-    if(NOT OpenImageDenoise_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-            AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-        FetchContent_Declare(oidn_sdk
-            URL https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz
-            URL_HASH SHA256=743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6)
-        FetchContent_MakeAvailable(oidn_sdk)
-        find_package(OpenImageDenoise 2.3 CONFIG REQUIRED PATHS "${oidn_sdk_SOURCE_DIR}" NO_DEFAULT_PATH)
-    elseif(NOT OpenImageDenoise_FOUND)
-        message(FATAL_ERROR "Set OpenImageDenoise_DIR to an OIDN 2.3+ SDK, or set REALTIME_VIEWER_OIDN=OFF.")
-    endif()
+    include("${PALE_ROOT}/cmake/PaleOidn.cmake")
 endif()
 # Show download progress and avoid update checks on subsequent runs to reduce stalls
 set(FETCHCONTENT_QUIET OFF)
@@ -329,6 +320,7 @@ else()
     set(pale_training_module_dir "${CMAKE_CURRENT_BINARY_DIR}/pale-training")
     set(pale_training_cmake_args
         "-DBUILD_PYBIND:BOOL=ON"
+        "-DPALE_TRAINING_OIDN:BOOL=${PALE_TRAINING_OIDN}"
         "-DCMAKE_BUILD_TYPE:STRING=Release"
         "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE:PATH=${pale_training_module_dir}"
         "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
@@ -338,6 +330,9 @@ else()
         "-DOpenEXR_DIR:PATH=${OpenEXR_DIR}"
         "-DPython3_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}"
         "-DPython_EXECUTABLE:FILEPATH=${Python3_EXECUTABLE}")
+    if(PALE_TRAINING_OIDN AND OpenImageDenoise_DIR)
+        list(APPEND pale_training_cmake_args "-DOpenImageDenoise_DIR:PATH=${OpenImageDenoise_DIR}")
+    endif()
     if(CMAKE_TOOLCHAIN_FILE)
         list(APPEND pale_training_cmake_args "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
     endif()

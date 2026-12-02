@@ -43,8 +43,10 @@ viewer-owned build. Explicit runtime choices take precedence.
 GPU viewport denoising is enabled by default. CMake uses an installed Open Image
 Denoise (OIDN) 2.3+ SDK, or downloads the pinned 2.5.1 SDK on x86-64 Linux. For
 an offline build, point `OpenImageDenoise_DIR` at the SDK directory containing
-`OpenImageDenoiseConfig.cmake`. Use `-DREALTIME_VIEWER_OIDN=OFF` for a viewer
-with raw rendering only.
+`OpenImageDenoiseConfig.cmake`. The bundled training module reuses this SDK.
+On a fresh build, `-DREALTIME_VIEWER_OIDN=OFF` disables OIDN for both. Set
+`-DPALE_TRAINING_OIDN=ON` explicitly to keep it for training. Without training
+OIDN, turn off both denoising switches and select raw snapshots or neither.
 
 The AdaptiveCpp driver must use the same LLVM major version as the plugin it
 was built with. Verify this before configuring:
@@ -182,6 +184,12 @@ when starting a new reconstruction. Blank fields use `config.py`.
 Expand **Reconstruction → Lighting & gradients** to configure a new run. These choices work
 without checking **Override run settings**. **Engine** controls the viewport.
 **Metrics → Iteration rate** shows updates per second for live and saved runs.
+Beside the iteration count and the **Iteration rate (it/s)** graph title,
+**Avg** shows throughput over the last 1,000 updates or the available shorter
+history. Hover over the average to see the update count. **Latest** shows the
+single-update rate. The average divides completed updates by elapsed wall
+time, including checkpoint and preview overhead. The graph window does not
+change this average. With sparse timestamps the window boundary is interpolated.
 The CSV keeps its original durations in seconds. Missing or invalid timings
 are omitted from the rate chart.
 
@@ -194,7 +202,7 @@ are omitted from the rate chart.
 - For **Path tracing**, choose **Training preset → Order 2** or **Order 3**
   to start at 1 forward and 1 adjoint SPP. Both use one explicit light draw per
   vertex, one sharp-footprint draw, matched scattering depths, no early roulette,
-  and the filtered target-weighted RGB loss. The two SPP settings and loss stay
+  and target-weighted RGB with both denoising switches on. All three choices stay
   editable. Select **Manual** to edit the depths. On a saved run, check
   **Apply these overrides on Continue** to use the panel settings. Otherwise
   Continue uses the saved settings. The CLI equivalents are `--training-order 2`
@@ -213,16 +221,14 @@ are omitted from the rate chart.
   traces the full incident light but omits derivatives at later vertices.
 - **RGB objective → Linear** uses the mean half-squared linear RGB error.
   **Asinh** compresses high radiances before taking the difference.
-  **Target-weighted** uses weights determined by the reference. Its loss
-  derivative is affine in the noisy render, even with the fixed reference
-  filter. With independent forward and replay draws this avoids the nonlinear
-  loss-gradient bias of applying asinh to a finite-sample image.
-- **Denoise forward** filters both linear RGB images before the loss. This changes
-  the objective. The symmetric 3×3 filter uses the fixed training image to
-  preserve edges, and the RGB gradient passes through its transpose. Alpha and
-  the reported raw linear error use the original render. Viewport OIDN is separate.
+  **Target-weighted** uses fixed weights from the original reference.
+- **Denoise forward** selects the OIDN prediction for the reported RGB loss.
+  **Denoise adjoint source** independently selects that prediction for PRB.
+  Both default to on. With the first on and the second off, the reported
+  loss is denoised and PRB uses the raw residual. Alpha and the raw linear
+  metric always use the original render. Viewport OIDN is separate.
 - **Save RGB → Both** saves two display PNGs from the same samples, even with
-  **Denoise forward → Off**. For iteration snapshots, look under
+  both denoising switches off. For iteration snapshots, look under
   `renders/<camera>/render/` and `renders/<camera>/render_denoised/`.
   **Save linear EXR → On** also writes float32 `linear_raw/` and, when denoised
   output is selected, `linear_denoised/`. Initial and final images live directly
@@ -1051,26 +1057,26 @@ EXR also has a `linear_denoised` companion.
 
 ### How the denoised training image affects the camera adjoint
 
-1. Start with the predicted linear RGB. For each pixel, visit its eight
-   neighbors. The axial neighbors start with weight 1/8 each, the diagonals
-   with 1/16 each. Reduce each weight according to the relative RGB contrast
-   **in the fixed reference**. This keeps opposite sides of reference edges
-   from mixing. Give any unused weight to the center, including at image borders.
-   In the saved denoised prediction, reference colors determine the weights
-   only. All averaged radiances come from the render.
-2. With `denoise_forward=False`, the denoised prediction is for export only.
-   With `True`, filter the reference using the same weights and compare the
-   two filtered images. An exact match still gives zero loss. For the linear
-   objective the derivative at each output channel is the residual divided
-   by the number of RGB values. For asinh, use the transformed residual and
-   multiply by the derivative of the transform at the filtered prediction.
-3. A change to one raw pixel affects several filtered pixels. Sum their loss
-   derivatives with the same weights to get the camera source $p_0$ for the
-   raw render. This is multiplication by the transpose. Each neighbor pair
-   has the same weight in either direction, so one more pass of the filter
-   computes the transpose exactly. Replay uses that source unchanged.
+The training filter uses OIDN `RT` in high-quality HDR mode on rendered
+linear RGB alone. Input and output are float32 and can exceed one. OIDN's
+automatic `inputScale` leaves the output on the original radiance scale.
+The target never enters the filter. Only PNG export converts to display RGB.
 
-This chain rule differentiates the filtered objective. Use unfiltered linear
-RGB for comparisons against the original squared-error objective and for
-held-out scores. See the [interior gradient derivation](../../docs/path_replay_interior.md)
-for the transport terms, truncation and sampling limitations.
+`denoise_forward` selects the prediction used to report the RGB loss.
+`denoise_adjoint_source` selects the prediction $P$ used for the camera
+source. When both are on, the training step shares a single OIDN result.
+For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
+target and $N$ is the pixel count. Target weighting multiplies this by
+$s^2/(s^2+T^2)$ per channel. Asinh uses the transformed residual and the
+derivative of the transform at $P$. Relative densification weights follow $P$.
+
+PRB measures and replays independent paths with this source held fixed.
+There is no differentiation through OIDN or spatial filtering of the signed
+residual. Denoising can erase a thin feature, suppress a stray surfel or
+alter an emitter. Even a raw render that matches the target can yield a
+nonzero denoised residual. Use raw linear RGB for held-out scores.
+
+The CLI accepts `--[no-]denoise-forward` and `--[no-]denoise-adjoint-source`.
+`rgb_objective.json` records both choices and the denoiser. Older checkpoints
+inherit their saved `denoise_forward` value for both switches. If enabled,
+continuation uses OIDN. The old target-guided blur has been removed.

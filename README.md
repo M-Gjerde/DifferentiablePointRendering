@@ -215,6 +215,34 @@ cmake -S . -B build \
 cmake --build build -j"$(nproc)"
 ```
 
+The training module uses Open Image Denoise (OIDN) 2.3 or later. On x86-64
+Linux, CMake can fetch the same pinned SDK as the viewer. For an offline build,
+set `OpenImageDenoise_DIR` to the directory containing
+`OpenImageDenoiseConfig.cmake`. For a build without OIDN, configure with
+`-DPALE_TRAINING_OIDN=OFF` and run with `--no-denoise-forward
+--no-denoise-adjoint-source --no-save-snapshot-rgb-denoised`.
+
+### Denoise the forward prediction and adjoint source independently
+
+Both switches in `RendererSettingsConfig` in [python/config.py](python/config.py)
+default to `True`. Let $I$ be the low-sample linear RGB render, $D$ the OIDN HDR
+prediction and $T$ the original target. For the linear half-MSE on $N$ pixels,
+the choices are
+
+| `denoise_forward` | `denoise_adjoint_source` | Prediction for reported RGB loss | RGB source for PRB |
+|---|---|---|---|
+| On | On | $D$ | $(D-T)/(3N)$ |
+| On | Off | $D$ | $(I-T)/(3N)$ |
+| Off | On | $I$ | $(D-T)/(3N)$ |
+| Off | Off | $I$ | $(I-T)/(3N)$ |
+
+Use `--denoise-forward --no-denoise-adjoint-source` for a denoised forward
+loss and raw gradients. The source uses independent replay samples. OIDN
+estimates the radiance and has no backward pass. It can smooth away real
+errors or alter a bright emitter. Keep the raw linear metric for evaluation.
+The [training controls](tools/realtime_viewer/README.md#how-the-denoised-training-image-affects-the-camera-adjoint)
+describe HDR objectives and snapshot export.
+
 ### Run a geometry trial
 
 The matched geometry trial uses 10,000 iterations, four adjoint samples per pixel

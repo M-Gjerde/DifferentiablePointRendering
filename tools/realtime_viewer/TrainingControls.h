@@ -371,7 +371,8 @@ namespace viewer {
         int forwardBounces = 0, adjointBounces = -1; // Inherit Python. Adjoint 0 selects full PRB.
         int forwardSamples = 0, adjointSamples = 0; // Each zero independently inherits Python.
         int objective = DefaultObjective;
-        int denoise = DefaultSwitch, snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
+        int denoise = DefaultSwitch, denoiseAdjointSource = DefaultSwitch;
+        int snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
 
         bool multiBounce() const { return integrator == Hybrid || integrator == PathTracing; }
@@ -399,6 +400,8 @@ namespace viewer {
                 args.insert(args.end(), {"--rgb-objective", objective == Linear ? "linear" : objective == Target ? "target" : "asinh"});
             if (denoise != DefaultSwitch)
                 args.push_back(denoise == On ? "--denoise-forward" : "--no-denoise-forward");
+            if (denoiseAdjointSource != DefaultSwitch)
+                args.push_back(denoiseAdjointSource == On ? "--denoise-adjoint-source" : "--no-denoise-adjoint-source");
             if (snapshots != DefaultSnapshots) {
                 args.push_back(snapshots == Both || snapshots == Rendered
                     ? "--save-snapshot-rgb" : "--no-save-snapshot-rgb");
@@ -429,14 +432,14 @@ namespace viewer {
                 int choice = trainingOrder ? trainingOrder - 1 : 0;
                 choices("Training preset", choice, "Manual\0Order 2\0Order 3\0",
                         "Set matching bounce limits, 1 forward and 1 adjoint SPP, 1 light and 1 rim draw,\n"
-                        "no early roulette and a filtered target-weighted loss. SPP and loss stay editable.");
+                        "no early roulette and a target-weighted OIDN prediction. SPP and loss stay editable.");
                 const int order = choice ? choice + 1 : 0;
                 if (order && order != trainingOrder) {
                     forwardBounces = order;
                     adjointBounces = 0;
                     forwardSamples = adjointSamples = 1;
                     objective = Target;
-                    denoise = On;
+                    denoise = denoiseAdjointSource = On;
                 }
                 trainingOrder = order;
             } else trainingOrder = 0;
@@ -486,12 +489,15 @@ namespace viewer {
                 });
             }
             choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0",
-                    "Target weighting uses fixed HDR weights and a residual linear in the render.\n"
-                    "Asinh applies a nonlinear transform to the noisy render.");
+                    "Target weighting uses fixed HDR weights from the original reference.\n"
+                    "Asinh compresses the prediction and reference before taking their difference.");
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
-                    "Filter the render and reference using fixed reference edges. Backpropagate through the render filter.");
+                    "Use the OIDN prediction to report the forward RGB loss. The adjoint source is independent.");
+            choices("Denoise adjoint source", denoiseAdjointSource, "Python default\0Off\0On\0",
+                    "Estimate the RGB source from OIDN on the HDR render and the original target.\n"
+                    "Independent replay skips the OIDN derivative. Denoising can hide small errors.");
             choices("Save RGB", snapshots, "Python default\0Both\0Rendered only\0Denoised only\0Neither\0",
-                    "Choose PNG snapshots independently of the loss. Denoised views use the training target as a guide.");
+                    "Choose PNG snapshots independently of the loss. OIDN uses only rendered RGB.");
             choices("Save linear EXR", linearExr, "Python default\0Off\0On\0",
                     "Save raw float32 RGB. Include a filtered EXR when denoised snapshots are selected.");
             ui::property("Image interval", [&] {
@@ -544,9 +550,14 @@ namespace viewer {
                 }
             }
             const bool filtered = metadata.IsMap() && metadata["denoise_forward"].as<bool>(false);
-            if (objective == "asinh") label = filtered ? "Filtered asinh half-MSE (left)" : "Asinh half-MSE (left)";
-            if (objective == "linear") label = filtered ? "Filtered linear half-MSE (left)" : "Linear half-MSE (left)";
-            if (objective == "target") label = filtered ? "Filtered weighted half-MSE (left)" : "Weighted half-MSE (left)";
+            const bool oidn = filtered && metadata["denoiser"].as<std::string>("") == "oidn_rt_hdr";
+            const bool legacy = filtered && !oidn;
+            if (objective == "asinh") label = oidn ? "OIDN asinh half-MSE (left)" :
+                legacy ? "Filtered asinh half-MSE (left)" : "Asinh half-MSE (left)";
+            if (objective == "linear") label = oidn ? "OIDN linear half-MSE (left)" :
+                legacy ? "Filtered linear half-MSE (left)" : "Linear half-MSE (left)";
+            if (objective == "target") label = oidn ? "OIDN weighted half-MSE (left)" :
+                legacy ? "Filtered weighted half-MSE (left)" : "Weighted half-MSE (left)";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -1381,6 +1392,7 @@ namespace viewer {
                         else ImGui::TextWrapped("Start a reconstruction to track its objective here.");
                         ImGui::TableNextColumn();
                         ImGui::Text("Iteration %llu / %llu",static_cast<unsigned long long>(integer("iteration")),static_cast<unsigned long long>(integer("target_iteration")));
+                        runLoss.drawRecentRate(runLoss.recentIterationRate());
                         const float progress=integer("target_iteration") ? static_cast<float>(integer("iteration"))/integer("target_iteration") : 0;
                         ImGui::ProgressBar(progress,ImVec2(-1,7),"");
                         ImGui::TextDisabled("Viewing %llu  ·  Saved %llu",static_cast<unsigned long long>(viewedIteration),static_cast<unsigned long long>(integer("saved_iteration")));
@@ -1581,6 +1593,11 @@ namespace viewer {
             }
         }
         void drawMetrics(const TrainingMetrics& lossHistory, const TrainingMetrics& geometryHistory) {
+            const auto recentRate = lossHistory.recentIterationRate();
+            if (!lossHistory.iterations.empty()) {
+                ImGui::Text("Iteration %.0f", lossHistory.iterations.back());
+                lossHistory.drawRecentRate(recentRate);
+            }
             ImGui::Checkbox("Rolling window##metrics",&rollingMetrics);ImGui::SameLine();
             ImGui::SetNextItemWidth(100);ImGui::InputInt("Window (iterations)",&metricWindow);metricWindow=std::max(1,metricWindow);
             ImGui::SameLine();ImGui::Checkbox("Log vertical scale",&logMetrics);
@@ -1632,7 +1649,7 @@ namespace viewer {
                 if(ImGui::BeginTable("PopulationPanels",3,ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextColumn();lossHistory.plot("Primitive population",{{"num_points","Surfels"},{"densification_clone_points_active","Clones"},{"densification_split_points_active","Splits"}},rollingMetrics,metricWindow,false,120,false,true);
                     ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
-                    ImGui::TableNextColumn();lossHistory.plot("Iteration rate (it/s)",{{"iterations_per_second","it/s"}},rollingMetrics,metricWindow);
+                    ImGui::TableNextColumn();lossHistory.plotIterationRate(recentRate,rollingMetrics,metricWindow);
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();

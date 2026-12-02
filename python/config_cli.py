@@ -37,7 +37,7 @@ def _add_sampling_arguments(parser) -> None:
                          help="Full-depth path replay with 1, 2, 4 or 8 independent samples per pixel.")
     sampling.add_argument("--training-order", type=int, choices=(2, 3),
                           help="Path tracing with matched replay depth, 1 forward and 1 adjoint SPP, "
-                               "1 light draw, 1 rim draw, no early roulette, filtered target-weighted "
+                               "1 light draw, 1 rim draw, no early roulette, OIDN prediction with target-weighted "
                                "loss. Explicit sampling and loss flags override these defaults.")
     sampling.add_argument("--renderer-seed", type=int, help="Random seed for the renderer.")
     sampling.add_argument("--path-sample-offset", type=int, help="First PRB path index. Advances each update.")
@@ -257,8 +257,11 @@ def _add_renderer_arguments(parser, config) -> None:
                            help="All modes use PRB. Direct lighting replays the primary gather. "
                                 f"Hybrid gathers primary direct lighting (default {config.renderer_settings.integrator}).")
     _add_boolean_argument(rendering, "--denoise-forward",
-                          help="For the RGB loss, apply the same target-guided 3x3 filter to the render "
-                               "and the reference. Backpropagate through the render filter. Raw metrics stay unfiltered.")
+                          help="Report the forward RGB loss using the OIDN prediction and original target. "
+                               "Independent of --denoise-adjoint-source and snapshot selection.")
+    _add_boolean_argument(rendering, "--denoise-adjoint-source",
+                          help="Estimate the RGB adjoint source from OIDN on the linear HDR render and the "
+                               "original target. Independent PRB skips the OIDN derivative. Raw metrics stay unfiltered.")
 
 
 def _add_densification_arguments(parser) -> None:
@@ -391,8 +394,8 @@ def _add_output_arguments(parser) -> None:
     _add_typed_fields(output, int, "log_interval", "save_interval", "save_ply_files_interval")
     _add_boolean_argument(output, "--save-snapshot-rgb", help="Save the unfiltered forward render as PNG.")
     _add_boolean_argument(output, "--save-snapshot-rgb-denoised",
-                          help="Save a denoised training-view PNG from the same forward samples. "
-                               "Works independently of --denoise-forward.")
+                          help="Save the OIDN training-view PNG from the same forward samples. "
+                               "Works independently of --denoise-forward and --denoise-adjoint-source.")
     _add_boolean_argument(
         output, "--save-snapshot-linear-raw",
         help="Save linear raw RGB as float32 EXR and include a denoised EXR if denoised snapshots are enabled.",
@@ -494,7 +497,8 @@ def parse_overrides(parser: argparse.ArgumentParser, argv: list[str] | None) -> 
         defaults = dict(integrator="path_tracing", path_bounces=order, path_roulette_start=order,
                         path_samples=1, adjoint_spp=ADJOINT_QUALITY["draft"],
                         path_light_samples=1, adjoint_shadow_footprint_samples=1,
-                        share_local_layer_direct_lighting=False, denoise_forward=True, rgb_objective="target")
+                        share_local_layer_direct_lighting=False, denoise_forward=True,
+                        denoise_adjoint_source=True, rgb_objective="target")
         for key, value in defaults.items():
             args.setdefault(key, value)
     return args

@@ -20,10 +20,10 @@ class RendererSettingsConfig:
     surfel_bsdf: str = "ggx"
     minimum_roughness: float = 0.16  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
-    # Filter both linear RGB images before evaluating the training loss. A symmetric 3x3
-    # filter uses the fixed target to preserve edges. Its transpose acts on the RGB
-    # loss gradient. Raw EXRs, linear error metrics and alpha use the unfiltered image.
-    denoise_forward: bool = True
+    # Independently select OIDN(render) or raw linear RGB for each comparison to the
+    # original target. Alpha, raw error metrics and snapshot selection are unaffected.
+    denoise_forward: bool = True  # Prediction used to report the forward RGB loss.
+    denoise_adjoint_source: bool = True  # Prediction used for independent PRB. No OIDN derivative.
     emitter_response_matrix: list[list[float]] | None = None
 
     # Surface diagnostics and mesh extraction
@@ -145,7 +145,9 @@ class RendererSettingsConfig:
 
 
 RENDERER_FIELDS = tuple(f.name for f in fields(RendererSettingsConfig))
-NATIVE_RENDERER_FIELDS = tuple(key for key in RENDERER_FIELDS if key not in ("minimum_roughness", "denoise_forward"))
+NATIVE_RENDERER_FIELDS = tuple(
+    key for key in RENDERER_FIELDS if key not in ("minimum_roughness", "denoise_forward", "denoise_adjoint_source")
+)
 REGULARIZER_FIELDS = (
     "depth_distort_weight", "depth_distort_world_space", "depth_distort_squared",
     "normal_consistency_weight", "normal_from_depth_use_mean_depth", "intra_slab_depth_weight",
@@ -191,7 +193,7 @@ class OptimizationConfig:
     # Optimizer: base learning rates
     # Uniform multiplier applied to every component learning rate below.
     learning_rate: float = 1.0
-    learning_rate_position: float = 0.00016
+    learning_rate_position: float = 0.00012
     use_position_lr_scene_scale: bool = True  # Multiply position LR by 1.1 * training-camera radius.
     learning_rate_rotation: float = 0.005
     learning_rate_scale: float = 0.004
@@ -262,14 +264,14 @@ class OptimizationConfig:
     densification_diagnostics: bool = True
 
     # Threshold units follow densification_image_space (normalized image or world).
-    densification_grad_abs_min: float = 0.0004
-    densification_grad_abs_min_final: float = 0.0004
+    densification_grad_abs_min: float = 0.0008
+    densification_grad_abs_min_final: float = 0.0008
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
     densification_split_scale_factor: float = 1.6  # 1.6 matches 3DGS split procedure.
     densification_scale_min: float = math.sqrt(min_surfel_area / math.pi)
     densification_use_cloning: bool = True  # Split eligible surfels. Enable to clone small ones within their beta footprint.
-    densification_clone_scale_fraction: float = 0.005  # Clone when max(su,sv) <= this * training-camera extent.
+    densification_clone_scale_fraction: float = 0.004  # Clone when max(su,sv) <= this * training-camera extent.
     densification_clone_second_view_ratio: float = 0.30  # Zero disables the second-view requirement.
     densification_clone_second_view_start_iteration: int = 0
 
@@ -303,7 +305,7 @@ class OptimizationConfig:
     # densification, replacing periodic PLY saves. Interval 0 still disables saves.
     save_ply_before_densification: bool = False
     save_snapshot_rgb: bool = False  # Display PNG of the unfiltered forward render.
-    save_snapshot_rgb_denoised: bool = False  # Filtered PNG for cameras with a target, even if denoise_forward=False.
+    save_snapshot_rgb_denoised: bool = False  # OIDN prediction for training views, independent of both loss switches.
     save_snapshot_linear_raw: bool = False  # Raw float32 EXR. Also save filtered EXR if save_snapshot_rgb_denoised.
     save_snapshot_median_depth: bool = False
     save_snapshot_depth_distortion: bool = False
