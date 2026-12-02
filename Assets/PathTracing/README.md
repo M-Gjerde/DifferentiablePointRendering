@@ -1,6 +1,10 @@
 # Forward path tracing
 
-Open **File → Path tracing examples** in PBdR. Each scene opens in free orbit. **Engine → Render quality** controls the integrator, maximum path bounces, samples per pixel, light samples per hit and roulette start. **Surfel layers per ray** sets the independent traversal budget for overlapping beta footprints. **Engine → Surfel traversal** controls layer thickness, normal alignment, local hit count and BVH hit batching.
+Open **File → Path tracing examples** in PBdR. The three transport diagnostics open in free orbit. **Engine → Render quality** controls the integrator, maximum path bounces, samples per pixel, light samples per hit and roulette start. **Surfel layers per ray** sets the independent traversal budget for overlapping beta footprints. **Engine → Surfel traversal** controls layer thickness, normal alignment, local hit count and BVH hit batching.
+
+**Modern home theater** opens through its calibrated lounge camera. The room has textured furnishings, brushed metal cabinetry, and editable indoor fixtures. Install the optional scene files alongside `HomeTheater/viewer.yaml` to enable the menu item.
+
+**Living room table** opens on the dining table and pendant. A warm pendant key and two ceiling fills light the room. Install the optional `LivingRoom/` scene files and run the scene's `build_scene.py` to generate its local assets.
 
 ![One and four bounces in the same three camera views](acceptance.png)
 

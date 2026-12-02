@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -12,7 +13,7 @@ namespace viewer {
         float exposure = 1.0f;
         float gamma = 1.0f;
         bool srgb = true;
-        const BlenderAgx* agx = nullptr;
+        std::shared_ptr<const BlenderAgx> agx;
     };
 
     inline float encodeDisplay(float linear, const DisplayTransform& transform) {

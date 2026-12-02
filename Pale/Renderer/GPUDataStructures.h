@@ -223,6 +223,7 @@ namespace Pale {
 
         char name[16]{};
         uint32_t orthographic = 0;
+        float primaryNearClip = 0.0f; // Camera-space near plane for primary rays, when enabled.
     };
 
     CHECK_16(CameraGPU);

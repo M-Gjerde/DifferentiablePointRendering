@@ -833,7 +833,7 @@ namespace Pale {
             const auto offset = transformPoint(cam.invProj, ndc);
             // Start on the camera plane so forward depth still measures from cam.pos.
             return Ray{transformPoint(cam.invView, float3{offset.x(), offset.y(), 0.0f}),
-                       transformDirection(cam.invView, float3{0.0f, 0.0f, -1.0f})};
+                       transformDirection(cam.invView, float3{0.0f, 0.0f, -1.0f}), cam.primaryNearClip};
         }
 
         const bool useIntrinsics = cam.hasPinholeIntrinsics != 0u && cam.fx > 0.0f && cam.fy > 0.0f;
@@ -854,7 +854,7 @@ namespace Pale {
         const float3 dirWorld = transformDirection(cam.invView, dirCamera);
         const float3 originWorld = transformPoint(cam.invView, float3{0, 0, 0});
 
-        return Ray{originWorld, dirWorld};
+        return Ray{originWorld, dirWorld, cam.primaryNearClip / -dirCamera.z()};
     }
 
     SYCL_EXTERNAL inline float3 cameraRayOriginAtPoint(const CameraGPU &camera, const float3 &point) {

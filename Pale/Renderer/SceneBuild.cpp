@@ -647,6 +647,7 @@ namespace Pale {
 
             gpuCam.fovy = cameraComponent.fovy;
             gpuCam.orthographic = cameraComponent.projectionType == CameraComponent::Type::Orthographic;
+            gpuCam.primaryNearClip = cameraComponent.primaryNearClip;
 
             // New: pinhole intrinsics
             if (cameraComponent.pinholeIntrinsics.isValid) {

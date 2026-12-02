@@ -72,6 +72,8 @@ cmake -S tools/realtime_viewer -B build-realtime \
 
 Launching the viewer opens **The Clearing** in free orbit with **Hybrid lighting** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
+Choose **File → Path tracing examples → Modern home theater** to open an architectural interior from its calibrated lounge camera. The scene tree includes a second camera facing the projection screen and editable groups for the furnishings, windows, and fixtures. The menu item is enabled when the [optional scene preset](../../Assets/PathTracing/README.md) is installed.
+
 
 ## Start a reconstruction
 
@@ -316,12 +318,14 @@ unrelated process.
 Rendering and diagnostic kernel compilation run on a worker while the main
 thread continues drawing the full workspace and processing input. Logs, metrics,
 training commands and dataset selection stay usable during kernel compilation.
-The viewport keeps its last image and overlays. Inspector panels retain their
-last complete layout while work is in flight; clicks and scrolling are applied
-at handoff. Preview refresh waits during active inspector edits and open menus
-so controls keep their focus and layout. Reconstruction controls and logs remain
-interactive throughout. Scene replacement also runs in the
-background. OpenGL presentation remains on the main thread. Closing stops the owned training
+The viewport keeps its last image and overlays. Inspector controls stay interactive during
+Path tracing and Hybrid lighting previews, including denoising. Surfel and light drags
+update the editor immediately and rebuild the render scene once the gesture ends.
+The viewer discards any batch superseded by an edit and starts a fresh preview.
+During scene loads and diagnostic work, inspector panels can retain their last layout and
+apply clicks and scrolling when the worker hands the scene back.
+Reconstruction controls and logs remain interactive throughout. Scene replacement also runs in
+the background. OpenGL presentation remains on the main thread. Closing stops the owned training
 process before waiting for in-flight preview work to release its resources.
 
 Preview exceptions retain the last good image and retry up to three times with
@@ -392,8 +396,8 @@ Controls:
 - Left-drag over the rendered image to orbit around the pivot. Horizontal motion rotates around world `Z`, and vertical motion tilts around the camera's right axis and can pass through vertical.
 - Click a gold light marker: select a mesh area light or emissive surfel and open/scroll to its editing controls. Markers remain visible through geometry, show names on hover, and highlight the selection. Dragging a marker does not orbit or select a surfel.
 - Selected mesh lights support move/rotate/scale; selected surfels support move, rotate and tangent-axis scale in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
-- Left-click the rendered image to select the surfel under the pointer. A yellow outline follows its footprint, including in the scene camera view and with transform handles hidden. Very small surfels appear as a small yellow ring.
-- Right-click in the viewport for **Add surfel**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. New surfels face the displayed camera and land on the clicked surfel surface, or on the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
+- Left-click the rendered image to select the surfel under the pointer. When **Show gizmos** is on, a yellow outline follows its footprint, including in the scene camera view and when the individual transform handles are hidden. Very small surfels appear as a small yellow ring.
+- Right-click in the viewport for **Add surfel**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. New surfels start with a world +Z normal and land on the clicked surfel surface or on the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
 - **Space** switches to the free camera and centers its orbit on world origin.
 - **Gizmos & overlays → Camera gizmos** displays selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
 - The ground grid starts enabled; toggle it under **Gizmos & overlays → Ground grid**
@@ -414,7 +418,7 @@ Controls:
 - `Save screenshot (PNG)`: save the currently displayed render with transparent background
 - `Auto preview`: refresh after camera/control changes
 - `Median depth settings`: adjust the accumulated-opacity threshold from 0.001 to 0.999 (default 0.5). `Retain last accepted depth` keeps the last surface hit when the threshold is never reached (default on). Empty rays still produce zero depth; the existing traversal-limit fallback is unchanged. Both controls request a fresh render, including depth-derived diagnostics.
-- `Add surfel`: create a camera-facing surfel at the current viewport focus and select it for editing
+- **Add surfel** creates a Z-up surfel at the current viewport focus and selects it for editing.
 - **File → Save editable snapshot** saves the private working scene without overwriting the source PLY
 - Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
 - Drop a training run, its `points` folder, or a parent such as `output/pbdr_blade` to load its latest checkpoint and open **Run monitor → Metrics**. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
@@ -513,6 +517,17 @@ fast previews are on by default. Surfel fast preview is off by default.
 Fast preview temporarily limits viewport rendering to two splat events and uses
 shared local-layer direct lighting. After 180 ms without input, the viewer
 renders at the configured quality. Hover the viewport footer for preview timing.
+
+### Path tracing and hybrid quality
+
+Choose **Draft**, **Balanced**, or **Final** under **Engine → Render quality → Quality preset**.
+Both integrators start at Draft and remember their settings when you switch between them.
+Presets set the sample target, bounce limit, light samples per hit and roulette start.
+Hybrid presets also set direct samples per light. The selector shows **Custom** when the
+sampling settings differ from every preset.
+
+A scene YAML can set `quality_preset` to `draft`, `balanced`, or `final`.
+Explicit numeric settings in the same file override the preset.
 
 ### GPU viewport denoising
 
