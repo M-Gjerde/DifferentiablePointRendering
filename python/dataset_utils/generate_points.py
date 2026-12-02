@@ -179,7 +179,6 @@ def generate_volume_ply(
 
     defaultOpacity = opacity
     defaultBeta = -0.0
-    defaultShape = 0.0
     defaultRGB = [0.5, 0.5, 0.5]
     color_noise = 0.05
 
@@ -205,7 +204,6 @@ def generate_volume_ply(
             "property float albedo_b",
             "property float opacity",
             "property float beta",
-            "property float shape",
             "property float power",
             "property float emission_r",
             "property float emission_g",
@@ -238,7 +236,7 @@ def generate_volume_ply(
                     f"{qw:.6f} {qx:.6f} {qy:.6f} {qz:.6f} "
                     f"{scaleValue:.6f} {scaleValue:.6f} "
                     f"{r:.6f} {g:.6f} {b:.6f} "
-                    f"{defaultOpacity:.6f} {defaultBeta:.6f} {defaultShape:.6f} "
+                    f"{defaultOpacity:.6f} {defaultBeta:.6f} "
                     f"{defaultPower:.6f} 0 0 0"
                 )
 
@@ -247,7 +245,7 @@ def generate_volume_ply(
     for x, y, z, flux in lamps:
         amplitude = flux * 5 / (3 * math.pi**2 * emitter_radius**2)
         row = (x, y, z, 0, 1, 0, 0, emitter_radius, emitter_radius, 0, 0, 0,
-               1, 0, 0, 1, amplitude, amplitude, amplitude)
+               1, 0, 1, amplitude, amplitude, amplitude)
         lines.append(" ".join(f"{value:.9g}" for value in row))
 
     outputPath.parent.mkdir(parents=True, exist_ok=True)

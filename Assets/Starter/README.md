@@ -1,18 +1,18 @@
 # The Clearing
 
-![The Clearing rendered with the opening preset](preview.png)
+![The Clearing](preview.png)
 
 The Clearing contains 240,833 beta surfels. A stag and a fox stand on a moss bank above a flat floor. The hematite beside the mushrooms has a polished planar face with roughness 0.045 and metalness 0.90. It reflects the fox, nearby mushrooms and lights. The copper-bearing rocks by the fox use the same GGX material fields. Both lamps use the relative camera response with artist-chosen amplitudes.
 
 PBdR opens this scene in free orbit, framed on the animals. Right-click and choose **View through active camera** to activate the calibrated camera. **File → Restore default scene** reloads its geometry, camera and render preset. Select a figure or outcrop in the scene tree and use **Apply transform** to reposition it. Select **Warm key** or **Cool fill** to edit its emission. **Brightness** scales all three amplitudes together. **Normalize by area** preserves total emitted power when resizing. Position, rotation, ellipse radii, opacity and beta live in **Surfel properties**.
 
-**Engine → Render quality** controls path bounces, samples per pixel, light samples per hit, roulette start, surfel traversal and anti-aliasing. Moving previews use one sample per pixel, and the still image refines progressively. The ground grid is enabled on startup and can be toggled under **Gizmos & overlays**.
+**Engine → Render quality** controls path bounces, samples per pixel, light samples per hit, roulette start, surfel traversal and anti-aliasing. Moving previews use one sample per pixel. Choose **Preview**, **Balanced** or **Final** to accumulate more samples when the camera stops. The ground grid is enabled on startup and can be toggled under **Gizmos & overlays**.
 
 ## Render settings
 
-The opening preset uses four scattering bounces, one emitter sample per hit and four surfel layers per ray. It accumulates 32 camera paths per pixel. **File → Path tracing examples → Fox in hematite** places the free camera opposite the polished face and uses the same geometry, lights and materials as this scene. [Equal-time bounce comparisons and acceptance renders](../PathTracing/README.md)
+The scene opens in **Hybrid lighting** with **Draft** selected. Draft uses one continuation sample per pixel, limits paths to two bounces and starts roulette at bounce one. **File → Path tracing examples → Fox in hematite** places the free camera opposite the polished face and uses the same geometry, lights and materials as this scene. [Equal-time bounce comparisons and acceptance renders](../PathTracing/README.md)
 
-The 864 × 540 camera produced the following results on an RTX 4090. Times are medians of three warmed full renders including readback. PSNR uses clamped sRGB against an independent 256-sample image at the same four-bounce limit.
+The following measurements used a four-bounce limit and the 864 × 540 camera on an RTX 4090. Times are medians of three warmed full renders including readback. PSNR uses clamped sRGB against an independent 256-sample image at the same bounce limit.
 
 | Samples per pixel | Render time | PSNR |
 |---:|---:|---:|

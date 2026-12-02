@@ -248,6 +248,7 @@ class PythonRenderer
     struct RgbLossOptions
     {
         float rgbAsinhScale = 0.0f;
+        float rgbTargetScale = 0.0f;
         bool denoiseForward = false;
         float alphaLossWeight = 0.0f;
         bool alphaLossOpacityOnly = false;
@@ -326,24 +327,153 @@ public:
     PythonRenderer(const std::string& assetRootDir,
                    const std::string& sceneXml,
                    const std::string& pointCloudFile,
-                   const py::dict& settingsDict // <-- accept dict
+                   const py::dict& settingsDict
     )
     {
-        std::filesystem::current_path(assetRootDir);
         int level = 2;
-        if (!settingsDict.is_none())
+        bool previewRayDepth = false;
         {
-            level = (get_i(settingsDict, "logging", 2));
+            py::dict options = settingsDict.attr("copy")();
+            auto read = [&]<class T>(const char* key, T fallback) -> T {
+                if (!options.contains(key)) return fallback;
+                return options.attr("pop")(key).cast<T>();
+            };
+            level = read("logging", level);
+            previewRayDepth = read("preview_intra_slab_ray_depth", false);
+            if (options.contains("emitter_response_matrix")) {
+                auto matrix = read("emitter_response_matrix", Pale::spectrum::Response{});
+                for (const auto& channel : matrix)
+                    for (float v : channel)
+                        if (!std::isfinite(v) || v < 0.f) throw std::invalid_argument("Invalid emitter_response_matrix");
+                m_settings.emitterResponse = matrix;
+            }
+            if (options.contains("integrator")) {
+                const auto kind=read("integrator", std::string{});
+                if (kind=="path_tracing") m_settings.integratorKind=Pale::IntegratorKind::pathTracing;
+                else if (kind=="hybrid") {
+                    m_settings.integratorKind=Pale::IntegratorKind::hybrid;
+                    m_settings.emitterSamples=Pale::kDefaultHybridDirectSamplesPerLight;
+                }
+                else if (kind!="direct") throw std::invalid_argument("integrator must be direct, path_tracing or hybrid");
+            }
+            const auto pathOption = [&](const char* key, uint32_t fallback, int low, int high) {
+                const int value=read(key,static_cast<int>(fallback));
+                if (value<low || value>high) throw std::invalid_argument(std::string("Invalid ")+key);
+                return static_cast<uint32_t>(value);
+            };
+            constexpr uint32_t maxForwardDepth = 12;
+            const bool multiBounce = Pale::usesForwardPaths(m_settings.integratorKind);
+            m_settings.pathBounces = pathOption("path_bounces", multiBounce ? m_settings.pathBounces : 1u,
+                                                1, multiBounce ? maxForwardDepth : 1u);
+            m_settings.pathSamples = pathOption("path_samples", multiBounce ? 8u : 1u, 1, 65536);
+            m_settings.pathLightSamples=pathOption("path_light_samples",m_settings.pathLightSamples,0,256);
+            m_settings.adjointShadowFootprintSamples = pathOption("adjoint_shadow_footprint_samples",
+                m_settings.adjointShadowFootprintSamples, 0, 256);
+            m_settings.pathRouletteStart=pathOption("path_roulette_start",m_settings.pathRouletteStart,1,13);
+            m_settings.pathSampleOffset=pathOption("path_sample_offset",0,0,std::numeric_limits<int>::max());
+            m_settings.emitterSamples = pathOption("emitter_samples", m_settings.emitterSamples, 0, std::numeric_limits<int>::max());
+            // Replay clamps to the current forward depth, including after set_forward_path_sampling.
+            m_settings.maxAdjointBounces = pathOption("adjoint_bounces", multiBounce ? maxForwardDepth : 1u,
+                                                       1, multiBounce ? std::numeric_limits<int>::max() : 1);
+            m_settings.adjointSamplesPerPixel = pathOption("adjoint_spp", m_settings.adjointSamplesPerPixel, 1,
+                                                           std::numeric_limits<int>::max());
+            m_settings.adjointShortPathCache =
+                read("adjoint_short_path_cache", m_settings.adjointShortPathCache);
+            m_settings.seed = pathOption("renderer_seed", m_settings.seed, 0, std::numeric_limits<int>::max());
+            m_settings.renderDebugGradientImages =
+                read("debug_images", m_settings.renderDebugGradientImages);
+            m_settings.surfelIndexForDebugImages = read("debug_surfel_index", m_settings.surfelIndexForDebugImages);
+            if (read("debug_all_surfels", false)) m_settings.surfelIndexForDebugImages = Pale::kDebugGradientAllSurfels;
+            m_settings.lastSurfelIndexForDebugImages = read("debug_surfel_last_index", 0);
+            m_settings.depthDistortionWeight =
+                read("depth_distort_weight", m_settings.depthDistortionWeight);
+            m_settings.depthDistortionWorldSpace =
+                read("depth_distort_world_space", m_settings.depthDistortionWorldSpace);
+            m_settings.depthDistortionSquared =
+                read("depth_distort_squared", m_settings.depthDistortionSquared);
+            m_settings.normalConsistencyWeight =
+                read("normal_consistency_weight", m_settings.normalConsistencyWeight);
+            m_settings.surfaceDepthUseSlabConsensus = read("surface_depth_use_slab_consensus", false);
+            m_settings.normalFromDepthUseMeanDepth =
+                read("normal_from_depth_use_mean_depth", m_settings.normalFromDepthUseMeanDepth);
+            m_settings.medianDepthThreshold =
+                read("median_depth_threshold", m_settings.medianDepthThreshold);
+            if (!std::isfinite(m_settings.medianDepthThreshold) ||
+                m_settings.medianDepthThreshold <= 0.0f || m_settings.medianDepthThreshold >= 1.0f) {
+                throw std::invalid_argument("median_depth_threshold must be finite and strictly between 0 and 1");
+            }
+            m_settings.medianDepthRetainLastHit =
+                read("median_depth_retain_last_hit", m_settings.medianDepthRetainLastHit);
+
+            m_settings.intraSlabDepthRegularizerWeight =
+                read("intra_slab_depth_weight",
+                      m_settings.intraSlabDepthRegularizerWeight);
+
+            m_settings.rendererDebugShareLocalLayerDirectLighting =
+                read("share_local_layer_direct_lighting",
+                      m_settings.rendererDebugShareLocalLayerDirectLighting);
+            m_settings.stableGgx = read("stable_ggx", false);
+            if (options.contains("surfel_bsdf")) {
+                const auto bsdf = read("surfel_bsdf", std::string{});
+                if (bsdf == "ggx") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
+                else if (bsdf == "lambertian") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Lambertian;
+                else throw std::invalid_argument("surfel_bsdf must be 'lambertian' or 'ggx'");
+            }
+            parallelBvhRefit = read("parallel_bvh_refit", true);
+
+            primalActivityTrackingEnabled =
+                read("enable_primal_activity_tracking", false);
+            m_settings.surfaceOverlapNormalDistance = read("surface_overlap_normal_distance", m_settings.surfaceOverlapNormalDistance);
+            m_settings.surfaceOverlapDepthTolerance = read("surface_overlap_depth_tolerance", m_settings.surfaceOverlapDepthTolerance);
+            if (!std::isfinite(m_settings.surfaceOverlapDepthTolerance) ||
+                m_settings.surfaceOverlapDepthTolerance <= Pale::RayEpsilon)
+            {
+                throw std::invalid_argument("surface_overlap_depth_tolerance must be finite and greater than 1e-6");
+            }
+            // Finite-difference/debug controls. Exposing these through the
+            // regular settings dictionary lets tests exercise both the batched
+            // and scalar intersection paths with identical scene data.
+            m_settings.rendererDebugLocalLayerDepthEpsilon =
+                read("local_layer_depth_epsilon",
+                      m_settings.rendererDebugLocalLayerDepthEpsilon);
+            if (options.contains("local_layer_depth_mode"))
+            {
+                const std::string mode = read("local_layer_depth_mode", std::string{});
+                if (mode == "normal_distance")
+                {
+                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
+                }
+                else if (mode == "symmetric_ray_depth")
+                {
+                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
+                }
+                else
+                {
+                    throw std::invalid_argument(
+                        "local_layer_depth_mode must be 'normal_distance' or 'symmetric_ray_depth'");
+                }
+            }
+            m_settings.rendererDebugLocalLayerNormalCosineThreshold =
+                read("local_layer_normal_cosine_threshold",
+                      m_settings.rendererDebugLocalLayerNormalCosineThreshold);
+            m_settings.rendererDebugMaxSplatEventsPerRay =
+                read("max_splat_events_per_ray",
+                      m_settings.rendererDebugMaxSplatEventsPerRay);
+            m_settings.rendererDebugMaxLocalSurfelHits =
+                read("max_local_surfel_hits",
+                      m_settings.rendererDebugMaxLocalSurfelHits);
+            m_settings.rendererDebugPointHitBatchSize =
+                read("point_hit_batch_size",
+                      m_settings.rendererDebugPointHitBatchSize);
+            m_settings.rendererDebugPointHitBatchLookahead =
+                read("point_hit_batch_lookahead",
+                      m_settings.rendererDebugPointHitBatchLookahead);
+            if (!options.empty())
+                throw std::invalid_argument("Unknown renderer setting: " + py::str(options.begin()->first).cast<std::string>());
         }
 
+        std::filesystem::current_path(assetRootDir);
         Pale::Log::init(level);
-
-        m_settings.integratorKind = Pale::IntegratorKind::photonMapping;
-        m_settings.pointGeometrySupportRadius = 0.1f;
-        m_settings.pointGeometryReconstructionLength = 0.0f;
-        m_settings.pointGeometryRayOffsetMultiplier = 1.0f;
-        m_settings.pointGeometryMinimumContributors = 1u;
-        m_settings.pointGeometryCoverageScale = 1.01f;
 
         assetManager = std::make_unique<Pale::AssetManager>(256);
         assetManager->enableHotReload(true);
@@ -375,189 +505,10 @@ public:
         deviceSelector = std::make_unique<Pale::DeviceSelector>();
         Pale::AssetAccessFromManager assetAccessor(*assetManager);
 
-        // Map python keys -> engine m_settings. Adjust names to your struct.
-        // Example mappings based on your dict:
-        //   "photons": 1e6, "bounces": 6, "gather_passes": 6,
-        //   "adjoint_bounces": 1, "adjoint_passes": 6
-        if (!settingsDict.is_none())
-        {
-            if (settingsDict.contains("emitter_response_matrix")) {
-                auto matrix = settingsDict["emitter_response_matrix"].cast<Pale::spectrum::Response>();
-                for (const auto& channel : matrix)
-                    for (float v : channel)
-                        if (!std::isfinite(v) || v < 0.f) throw std::invalid_argument("Invalid emitter_response_matrix");
-                m_settings.emitterResponse = matrix;
-            }
-            // use integer types consistent with your struct
-            m_settings.photonsPerLaunch = get_u64(settingsDict, "photons", m_settings.photonsPerLaunch);
-            m_settings.maxBounces = get_i(settingsDict, "bounces", m_settings.maxBounces);
-            if (settingsDict.contains("integrator")) {
-                const auto kind=settingsDict["integrator"].cast<std::string>();
-                if (kind=="path_tracing") m_settings.integratorKind=Pale::IntegratorKind::pathTracing;
-                else if (kind=="hybrid") {
-                    m_settings.integratorKind=Pale::IntegratorKind::hybrid;
-                    m_settings.numShadowRays=Pale::kDefaultHybridDirectSamplesPerLight;
-                }
-                else if (kind!="direct") throw std::invalid_argument("integrator must be direct, path_tracing or hybrid");
-            }
-            const auto pathOption = [&](const char* key, uint32_t fallback, int low, int high) {
-                const int value=get_i(settingsDict,key,static_cast<int>(fallback));
-                if (value<low || value>high) throw std::invalid_argument(std::string("Invalid ")+key);
-                return static_cast<uint32_t>(value);
-            };
-            constexpr uint32_t maxForwardDepth = 12;
-            const bool replay = Pale::usesForwardPaths(m_settings.integratorKind);
-            m_settings.pathBounces=pathOption("path_bounces",m_settings.pathBounces,1,maxForwardDepth);
-            m_settings.pathSamples=pathOption("path_samples",m_settings.pathSamples,1,65536);
-            m_settings.pathLightSamples=pathOption("path_light_samples",m_settings.pathLightSamples,0,256);
-            m_settings.adjointShadowFootprintSamples = pathOption("adjoint_shadow_footprint_samples",
-                m_settings.adjointShadowFootprintSamples, 0, 256);
-            m_settings.pathRouletteStart=pathOption("path_roulette_start",m_settings.pathRouletteStart,1,13);
-            m_settings.pathSampleOffset=pathOption("path_sample_offset",0,0,std::numeric_limits<int>::max());
-            m_settings.numForwardPasses = get_i(settingsDict, "forward_passes", m_settings.numForwardPasses);
-            const int gatherPasses = get_i(settingsDict, "gather_passes", m_settings.numGatherPasses);
-            if (gatherPasses < 1) throw std::invalid_argument("gather_passes must be positive");
-            m_settings.numGatherPasses = gatherPasses;
-            const int primalShadowRays = get_i(settingsDict, "primal_shadow_rays", m_settings.numShadowRays);
-            if (primalShadowRays < 0) throw std::invalid_argument("primal_shadow_rays must be nonnegative");
-            m_settings.numShadowRays = primalShadowRays;
-            m_settings.numAdjointShadowRays = get_i(settingsDict, "adjoint_shadow_rays",
-                                                    m_settings.numAdjointShadowRays);
-            // Replay clamps to the current forward depth, including after set_forward_path_sampling.
-            m_settings.maxAdjointBounces = pathOption("adjoint_bounces",
-                replay ? maxForwardDepth : m_settings.maxAdjointBounces, replay ? 1 : 0,
-                std::numeric_limits<int>::max());
-            m_settings.adjointSamplesPerPixel = pathOption("adjoint_passes",m_settings.adjointSamplesPerPixel,
-                replay ? 1 : 0,std::numeric_limits<int>::max());
-            m_settings.adjointPrimarySlabCache =
-                get_b(settingsDict, "adjoint_primary_slab_cache", m_settings.adjointPrimarySlabCache);
-            m_settings.adjointPrimarySampleCoalescing =
-                get_b(settingsDict, "adjoint_primary_sample_coalescing", m_settings.adjointPrimarySampleCoalescing);
-            m_settings.random.seed = get_i(settingsDict, "seed", m_settings.random.seed);
-            m_settings.renderDebugGradientImages =
-                get_b(settingsDict, "debug_images", m_settings.renderDebugGradientImages);
-            m_settings.surfelIndexForDebugImages = get_b(settingsDict, "debug_all_surfels", false)
-                ? Pale::kDebugGradientAllSurfels
-                : get_i(settingsDict, "debug_surfel_index", m_settings.surfelIndexForDebugImages);
-            m_settings.lastSurfelIndexForDebugImages = get_i(settingsDict, "debug_surfel_last_index", 0);
-            m_settings.enableAdjointDirectLight =
-                get_b(settingsDict, "enable_adjoint_shadow_rays", m_settings.enableAdjointDirectLight);
-            const int adjointShadowRays = get_i(settingsDict, "adjoint_shadow_path_rays", m_settings.numAdjointPathShadowRays);
-            if (adjointShadowRays < 0) throw std::invalid_argument("adjoint_shadow_path_rays must be nonnegative");
-            m_settings.numAdjointPathShadowRays = adjointShadowRays;
-            m_settings.sampling.qNull =
-                get_f(settingsDict, "adjoint_q_null", m_settings.sampling.qNull);
-            m_settings.sampling.qReflect =
-                get_f(settingsDict, "adjoint_q_reflect", m_settings.sampling.qReflect);
-            m_settings.adjointOpacitySampling =
-                get_b(settingsDict, "adjoint_opacity_sampling", m_settings.adjointOpacitySampling);
-            m_settings.adjointOpacityUniformMix =
-                get_f(settingsDict, "adjoint_opacity_uniform_mix", m_settings.adjointOpacityUniformMix);
-            if (!std::isfinite(m_settings.adjointOpacityUniformMix) ||
-                m_settings.adjointOpacityUniformMix < 0.0f || m_settings.adjointOpacityUniformMix > 1.0f) {
-                throw std::invalid_argument("adjoint_opacity_uniform_mix must be finite and in [0, 1]");
-            }
-            m_settings.depthDistortionWeight =
-                get_f(settingsDict, "depth_distort_weight", m_settings.depthDistortionWeight);
-            m_settings.depthDistortionWorldSpace =
-                get_b(settingsDict, "depth_distort_world_space", m_settings.depthDistortionWorldSpace);
-            m_settings.depthDistortionSquared =
-                get_b(settingsDict, "depth_distort_squared", m_settings.depthDistortionSquared);
-            m_settings.normalConsistencyWeight =
-                get_f(settingsDict, "normal_consistency_weight", m_settings.normalConsistencyWeight);
-            m_settings.surfaceDepthUseSlabConsensus = get_b(settingsDict, "surface_depth_use_slab_consensus", false);
-            m_settings.normalFromDepthUseMeanDepth =
-                get_b(settingsDict, "normal_from_depth_use_mean_depth", m_settings.normalFromDepthUseMeanDepth);
-            m_settings.medianDepthThreshold =
-                get_f(settingsDict, "median_depth_threshold", m_settings.medianDepthThreshold);
-            if (!std::isfinite(m_settings.medianDepthThreshold) ||
-                m_settings.medianDepthThreshold <= 0.0f || m_settings.medianDepthThreshold >= 1.0f) {
-                throw std::invalid_argument("median_depth_threshold must be finite and strictly between 0 and 1");
-            }
-            m_settings.medianDepthRetainLastHit =
-                get_b(settingsDict, "median_depth_retain_last_hit", m_settings.medianDepthRetainLastHit);
-
-            m_settings.intraSlabDepthRegularizerWeight =
-                get_f(settingsDict,
-                      "intra_slab_depth_weight",
-                      m_settings.intraSlabDepthRegularizerWeight);
-
-            m_settings.rendererDebugShareLocalLayerDirectLighting =
-                get_b(settingsDict,
-                      "share_local_layer_direct_lighting",
-                      m_settings.rendererDebugShareLocalLayerDirectLighting);
-            m_settings.stableGgx = get_b(settingsDict, "stable_ggx", false);
-            if (settingsDict.contains("surfel_bsdf")) {
-                const auto bsdf = settingsDict["surfel_bsdf"].cast<std::string>();
-                if (bsdf == "ggx") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
-                else if (bsdf == "lambertian") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Lambertian;
-                else throw std::invalid_argument("surfel_bsdf must be 'lambertian' or 'ggx'");
-            }
-            parallelBvhRefit = get_b(settingsDict, "parallel_bvh_refit", true);
-
-            primalActivityTrackingEnabled =
-                get_b(settingsDict, "enable_primal_activity_tracking", false);
-            m_settings.surfaceOverlapNormalDistance = get_b(
-                settingsDict, "surface_overlap_normal_distance", m_settings.surfaceOverlapNormalDistance);
-            m_settings.surfaceOverlapDepthTolerance = get_f(
-                settingsDict, "surface_overlap_depth_tolerance", m_settings.surfaceOverlapDepthTolerance);
-            if (!std::isfinite(m_settings.surfaceOverlapDepthTolerance) ||
-                m_settings.surfaceOverlapDepthTolerance <= Pale::RayEpsilon)
-            {
-                throw std::invalid_argument("surface_overlap_depth_tolerance must be finite and greater than 1e-6");
-            }
-            // Finite-difference/debug controls. Exposing these through the
-            // regular settings dictionary lets tests exercise both the batched
-            // and scalar intersection paths with identical scene data.
-            m_settings.rendererDebugLocalLayerDepthEpsilon =
-                get_f(settingsDict,
-                      "local_layer_depth_epsilon",
-                      m_settings.rendererDebugLocalLayerDepthEpsilon);
-            if (settingsDict.contains("local_layer_depth_mode"))
-            {
-                const std::string mode = settingsDict["local_layer_depth_mode"].cast<std::string>();
-                if (mode == "normal_distance")
-                {
-                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
-                }
-                else if (mode == "symmetric_ray_depth")
-                {
-                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
-                }
-                else
-                {
-                    throw std::invalid_argument(
-                        "local_layer_depth_mode must be 'normal_distance' or 'symmetric_ray_depth'");
-                }
-            }
-            m_settings.rendererDebugLocalLayerNormalCosineThreshold =
-                get_f(settingsDict,
-                      "local_layer_normal_cosine_threshold",
-                      m_settings.rendererDebugLocalLayerNormalCosineThreshold);
-            m_settings.rendererDebugMaxSplatEventsPerRay =
-                get_i(settingsDict,
-                      "max_splat_events_per_ray",
-                      m_settings.rendererDebugMaxSplatEventsPerRay);
-            m_settings.rendererDebugMaxLocalSurfelHits =
-                get_i(settingsDict,
-                      "max_local_surfel_hits",
-                      m_settings.rendererDebugMaxLocalSurfelHits);
-            m_settings.rendererDebugPointHitBatchSize =
-                get_i(settingsDict,
-                      "point_hit_batch_size",
-                      m_settings.rendererDebugPointHitBatchSize);
-            m_settings.rendererDebugPointHitBatchLookahead =
-                get_b(settingsDict,
-                      "point_hit_batch_lookahead",
-                      m_settings.rendererDebugPointHitBatchLookahead);
-            // add other keys as needed, e.g., samplesPerPixel, exposure, etc.
-        }
-
         buildProducts = Pale::SceneBuild::build(scene, assetAccessor, Pale::SceneBuild::BuildOptions());
         sceneGpu = Pale::SceneUpload::allocateAndUpload(buildProducts, deviceSelector->getQueue());
         sensorsForward = Pale::makeSensorsForScene(deviceSelector->getQueue(), buildProducts, true, false, false);
         // Optional forward-only diagnostic; training losses and adjoints remain unchanged.
-        const bool previewRayDepth = get_b(settingsDict, "preview_intra_slab_ray_depth", false);
         if (previewRayDepth)
         {
             auto queue = deviceSelector->getQueue();
@@ -599,23 +550,15 @@ public:
 
         // Print summary
         Pale::Log::PA_INFO("=== Renderer Settings ===");
-        Pale::Log::PA_INFO("  Photons per launch        : {}", m_settings.photonsPerLaunch);
-        Pale::Log::PA_INFO("  Max bounces               : {}", m_settings.maxBounces);
-        Pale::Log::PA_INFO("  Forward passes            : {}", m_settings.numForwardPasses);
-        Pale::Log::PA_INFO("  Shadow Rays               : {}", m_settings.numShadowRays);
-        Pale::Log::PA_INFO("  Adjoint Shadow Rays       : {}", m_settings.numAdjointShadowRays);
-        Pale::Log::PA_INFO("  Adjoint bounces           : {}", m_settings.maxAdjointBounces);
+        const auto depth = Pale::usesForwardPaths(m_settings.integratorKind) ? m_settings.pathBounces : 1u;
+        Pale::Log::PA_INFO("  Forward samples per pixel : {}", m_settings.pathSamples);
         Pale::Log::PA_INFO("  Adjoint samples per pixel : {}", m_settings.adjointSamplesPerPixel);
-        Pale::Log::PA_INFO("  Using Adjoint Shadow rays : {}", m_settings.enableAdjointDirectLight);
-        Pale::Log::PA_INFO("  Adjoint Shadow ray count  : {}", m_settings.numAdjointPathShadowRays);
-        if (m_settings.adjointOpacitySampling) {
-            Pale::Log::PA_INFO("  Adjoint sampling         : slab opacity (uniform mix {})",
-                               m_settings.adjointOpacityUniformMix);
-        } else {
-            Pale::Log::PA_INFO("  Adjoint q(null/reflect)   : {}/{}",
-                               m_settings.sampling.qNull,
-                               m_settings.sampling.qReflect);
-        }
+        Pale::Log::PA_INFO("  PRB forward/adjoint depth : {}/{}", depth, std::min(depth, m_settings.maxAdjointBounces));
+        if (m_settings.integratorKind != Pale::IntegratorKind::pathTracing)
+            Pale::Log::PA_INFO("  Gather draws per emitter  : {}", m_settings.emitterSamples);
+        if (Pale::usesForwardPaths(m_settings.integratorKind))
+            Pale::Log::PA_INFO("  Path light draws          : {}", m_settings.pathLightSamples);
+        Pale::Log::PA_INFO("  Adjoint footprint draws   : {}", m_settings.adjointShadowFootprintSamples);
         Pale::Log::PA_INFO("  Depth Distortion Weight   : {}", m_settings.depthDistortionWeight);
         Pale::Log::PA_INFO("  Normal Consistency Weight : {}", m_settings.normalConsistencyWeight);
         Pale::Log::PA_INFO("  Intra-slab depth weight   : {}", m_settings.intraSlabDepthRegularizerWeight);
@@ -692,34 +635,26 @@ public:
     {
         for (auto item : options) {
             const auto key = py::cast<std::string>(item.first);
-            if (key != "adjoint_passes" && key != "max_splat_events_per_ray" &&
-                key != "adjoint_opacity_sampling" && key != "adjoint_opacity_uniform_mix")
+            if (key != "adjoint_spp" && key != "max_splat_events_per_ray")
                 throw std::invalid_argument("Unsupported traversal/sampling option: " + key);
         }
-        const bool opacity = get_b(options, "adjoint_opacity_sampling", m_settings.adjointOpacitySampling);
-        const float mix = get_f(options, "adjoint_opacity_uniform_mix", m_settings.adjointOpacityUniformMix);
-        const int spp = get_i(options, "adjoint_passes", m_settings.adjointSamplesPerPixel);
+        const int spp = get_i(options, "adjoint_spp", m_settings.adjointSamplesPerPixel);
         const int events = get_i(options, "max_splat_events_per_ray", m_settings.rendererDebugMaxSplatEventsPerRay);
-        if (!std::isfinite(mix) || mix < 0.0f || mix > 1.0f || spp < 1 ||
-            events < 1 || events > static_cast<int>(Pale::kMaxSplatEventsPerRay))
-            throw std::invalid_argument("Require uniform mix in [0, 1], positive SPP and event limit within compiled capacity");
-        // Existing passes must finish before host settings change. Scratch uses
-        // compiled capacities; the primary slab cache is refreshed at SPP zero.
+        if (spp < 1 || events < 1 || events > static_cast<int>(Pale::kMaxSplatEventsPerRay))
+            throw std::invalid_argument("Require positive SPP and event limit within compiled capacity");
         {
             py::gil_scoped_release release;
             deviceSelector->getQueue().wait_and_throw();
         }
         auto& settings = pathTracer->getSettings();
-        settings.adjointOpacitySampling = m_settings.adjointOpacitySampling = opacity;
-        settings.adjointOpacityUniformMix = m_settings.adjointOpacityUniformMix = mix;
         settings.adjointSamplesPerPixel = m_settings.adjointSamplesPerPixel = spp;
         settings.rendererDebugMaxSplatEventsPerRay = m_settings.rendererDebugMaxSplatEventsPerRay = events;
     }
 
     void set_forward_path_sampling(uint32_t bounces, uint32_t samples, uint32_t sampleOffset)
     {
-        if (!Pale::usesForwardPaths(m_settings.integratorKind))
-            throw std::invalid_argument("Forward path sampling requires path tracing or hybrid lighting");
+        if (m_settings.integratorKind == Pale::IntegratorKind::direct && bounces != 1)
+            throw std::invalid_argument("Direct lighting has one bounce");
         if (bounces < 1 || bounces > 12 || samples < 1 || samples > 65536 ||
             sampleOffset > std::numeric_limits<uint32_t>::max() - (samples - 1))
             throw std::invalid_argument("Require 1–12 bounces, 1–65536 samples and an in-range sample interval");
@@ -731,11 +666,18 @@ public:
 
     void set_direct_light_sampling(uint32_t samplesPerLight, uint32_t passOffset)
     {
-        if (m_settings.integratorKind != Pale::IntegratorKind::photonMapping)
+        if (m_settings.integratorKind != Pale::IntegratorKind::direct)
             throw std::invalid_argument("Direct light sampling requires the direct integrator");
         auto& settings = pathTracer->getSettings();
-        settings.numShadowRays = m_settings.numShadowRays = samplesPerLight;
-        settings.directSampleOffset = m_settings.directSampleOffset = passOffset;
+        settings.emitterSamples = m_settings.emitterSamples = samplesPerLight;
+        settings.pathSampleOffset = m_settings.pathSampleOffset = passOffset;
+    }
+
+    void set_path_scattering_order(int order)
+    {
+        if (!Pale::usesForwardPaths(m_settings.integratorKind) || order < -1 || order > 12)
+            throw std::invalid_argument("Select order -1 (all) or 0..12 for hybrid or path tracing.");
+        pathTracer->getSettings().pathScatteringOrder = m_settings.pathScatteringOrder = order;
     }
 
     void set_profiling_enabled(bool timers = true, bool counters = false)
@@ -825,7 +767,6 @@ public:
         counters["forwardGatherLocalLayerHits"] = values.forwardGatherLocalLayerHits;
         counters["forwardGatherObjectProfileHits"] = values.forwardGatherObjectProfileHits;
         counters["forwardGatherRegularizerHits"] = values.forwardGatherRegularizerHits;
-        counters["forwardGatherPhotonGatherCalls"] = values.forwardGatherPhotonGatherCalls;
         counters["forwardGatherDirectLightCalls"] = values.forwardGatherDirectLightCalls;
         counters["forwardGatherDirectLightLightVisits"] = values.forwardGatherDirectLightLightVisits;
         counters["forwardGatherDepthPairIterations"] = values.forwardGatherDepthPairIterations;
@@ -833,12 +774,6 @@ public:
         counters["forwardGatherNoHitTerminations"] = values.forwardGatherNoHitTerminations;
         counters["forwardGatherOpacityTerminations"] = values.forwardGatherOpacityTerminations;
         counters["forwardGatherMaxSplatTerminations"] = values.forwardGatherMaxSplatTerminations;
-        counters["adjointIntersectionRays"] = values.adjointIntersectionRays;
-        counters["adjointLocalLayers"] = values.adjointLocalLayers;
-        counters["adjointNullEvents"] = values.adjointNullEvents;
-        counters["adjointReflectEvents"] = values.adjointReflectEvents;
-        counters["adjointNoHitTerminations"] = values.adjointNoHitTerminations;
-        counters["adjointMaxSplatTerminations"] = values.adjointMaxSplatTerminations;
 
         py::list timers;
         for (const auto& record : records)
@@ -875,7 +810,7 @@ public:
                     size_t(g.gradEmission != nullptr) + size_t(g.cloneSignal != nullptr)) +
                 sizeof(Pale::float2) * size_t(g.gradScale != nullptr) +
                 sizeof(float) * (size_t(g.gradOpacity != nullptr) + size_t(g.gradBeta != nullptr) +
-                    size_t(g.gradShape != nullptr) + size_t(g.gradRoughness != nullptr) +
+                    size_t(g.gradRoughness != nullptr) +
                     size_t(g.gradMetalness != nullptr) + size_t(g.cloneSignalMeanNorm != nullptr) +
                     size_t(g.cloneSignalStd != nullptr) + size_t(g.cloneSignalCoherence != nullptr) +
                     size_t(g.cloneSignalDisagreement != nullptr)) +
@@ -904,17 +839,12 @@ public:
                     static_cast<size_t>(sensor.normalFromDepthAdjointBuffer != nullptr)));
         }
         py::dict result;
-        result["ray_queue_capacity"] = pathTracer->rayQueueCapacity();
-        result["adjoint_scratch_allocated"] = pathTracer->hasAdjointScratch();
-        result["primary_slab_cache_bytes"] =
-            static_cast<size_t>(pathTracer->adjointPrimarySlabCacheCapacity()) *
-            sizeof(Pale::AdjointPrimarySlabCacheEntry);
         result["gradient_bytes"] = std::move(gradientBytes);
         result["sensor_adjoint_bytes"] = sensorBytes;
         size_t debugBytes = 0u;
         for (const auto& debug : debugImages)
         {
-            debugBytes += debug.numPixels * (11u * sizeof(float) + 3u * sizeof(Pale::float4));
+            debugBytes += debug.numPixels * (11u * sizeof(float));
         }
         result["debug_image_bytes"] = debugBytes;
         return result;
@@ -1527,12 +1457,20 @@ public:
         {
             py::gil_scoped_release release;
             pathTracer->renderForward(batch.sensors, false);
-            if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
-            for (std::size_t i = 0; i < batch.sensors.size(); ++i)
-                launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions);
+            {
+                Pale::ScopedTimer timer("Training: loss and cotangents");
+                if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
+                for (std::size_t i = 0; i < batch.sensors.size(); ++i)
+                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions);
+                if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
+            }
             pathTracer->renderBackward(batch.sensors, gradients, batch.debugImages.data(), false,
                                        returnGradientStats);
-            accumulateDensificationStats(queue, rgbOptions);
+            {
+                Pale::ScopedTimer timer("Training: densification statistics");
+                accumulateDensificationStats(queue, rgbOptions);
+                if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
+            }
             if (hasRegularizers)
                 pathTracer->renderSurfaceRegularizersBackward(
                     batch.sensors, depthDistortionGradients, normalConsistencyGradients,
@@ -1546,6 +1484,7 @@ public:
                 regularizers.normal && regularizers.normalWeight != 0.0f ? &normalConsistencyGradients : nullptr,
                 regularizers.intra && regularizers.intraWeight != 0.0f ? &intraSlabDepthGradients : nullptr, options);
             launchPointBvhRefitKernel(queue);
+            Pale::ScopedTimer readback("Training: loss readback");
             if (hasRegularizers) enqueueSurfaceRegularizerLogging(queue, logging);
             for (std::size_t i = 0; i < batch.sensors.size(); ++i)
                 queue.memcpy(imageLosses[i].data(), batch.targets[i]->loss, sizeof(imageLosses[i]));
@@ -1862,200 +1801,11 @@ public:
             uploadSensorRGBA(syclQueue, sensor, it->second);
         }
 
-        // 2b. Run backward pass (re-enable when ready)
+        // 2b. Run backward pass
         pathTracer->renderBackward(
             availableAdjointSensors,
             gradients,
             availableDebugImages.data());
-
-        const std::size_t pointCount = gradients.numPoints;
-        const std::size_t cameraSlotCount = gradients.cameraSlotCount;
-        const std::size_t primitiveCameraCount = pointCount * cameraSlotCount;
-
-        std::vector<Pale::float3> gradPositionHost(pointCount);
-        std::vector<Pale::float3> cloneSignalHost(pointCount);
-        std::vector<Pale::float3> gradRotationHost(pointCount);
-        std::vector<Pale::float2> gradScaleHost(pointCount);
-        std::vector<Pale::float3> gradColorHost(pointCount);
-        std::vector<Pale::float3> gradEmissionHost(pointCount);
-        std::vector<float> gradOpacityHost(pointCount);
-        std::vector<float> gradBetaHost(pointCount);
-        std::vector<float> gradShapeHost(pointCount);
-        std::vector<float> gradRoughnessHost(pointCount);
-        std::vector<float> gradMetalnessHost(pointCount);
-        std::vector<float> gradPowerHost(pointCount);
-
-        std::vector<float> cloneSignalMeanNormHost(pointCount);
-        std::vector<float> cloneSignalStdHost(pointCount);
-        std::vector<float> cloneSignalCoherenceHost(pointCount);
-        std::vector<float> cloneSignalDisagreementHost(pointCount);
-        std::vector<uint32_t> cloneSignalActiveCameraCountHost(pointCount);
-
-        std::vector<Pale::float3> gradPositionPerPrimitivePerCameraHost(primitiveCameraCount);
-        std::vector<uint32_t> gradPositionRecordCountPerPrimitivePerCameraHost(primitiveCameraCount);
-        std::vector<Pale::float3> cloneSignalPerPrimitivePerCameraHost(primitiveCameraCount);
-        std::vector<Pale::float3> cloneImageSignalPerPrimitivePerCameraHost(primitiveCameraCount);
-        std::vector<uint32_t> cloneSignalRecordCountPerPrimitivePerCameraHost(primitiveCameraCount);
-
-        if (pointCount > 0)
-        {
-            if (gradients.gradPosition)
-            {
-                syclQueue.memcpy(
-                    gradPositionHost.data(),
-                    gradients.gradPosition,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-            if (gradients.cloneSignal)
-            {
-                syclQueue.memcpy(
-                    cloneSignalHost.data(),
-                    gradients.cloneSignal,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-            if (gradients.gradRotation)
-            {
-                syclQueue.memcpy(
-                    gradRotationHost.data(),
-                    gradients.gradRotation,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-
-            if (gradients.gradScale)
-            {
-                syclQueue.memcpy(
-                    gradScaleHost.data(),
-                    gradients.gradScale,
-                    pointCount * sizeof(Pale::float2)
-                );
-            }
-            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
-            if (gradients.gradAlbedo)
-            {
-                syclQueue.memcpy(
-                    gradColorHost.data(),
-                    gradients.gradAlbedo,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-            if (gradients.gradOpacity)
-            {
-                syclQueue.memcpy(
-                    gradOpacityHost.data(),
-                    gradients.gradOpacity,
-                    pointCount * sizeof(float)
-                );
-            }
-            if (gradients.gradBeta)
-            {
-                syclQueue.memcpy(
-                    gradBetaHost.data(),
-                    gradients.gradBeta,
-                    pointCount * sizeof(float)
-                );
-            }
-            if (gradients.gradShape)
-            {
-                syclQueue.memcpy(
-                    gradShapeHost.data(),
-                    gradients.gradShape,
-                    pointCount * sizeof(float)
-                );
-            }
-
-            if (gradients.gradRoughness) {
-                syclQueue.memcpy(gradRoughnessHost.data(), gradients.gradRoughness, pointCount * sizeof(float));
-            }
-            if (gradients.gradMetalness) {
-                syclQueue.memcpy(gradMetalnessHost.data(), gradients.gradMetalness, pointCount * sizeof(float));
-            }
-
-            if (gradients.cloneSignalMeanNorm)
-            {
-                syclQueue.memcpy(
-                    cloneSignalMeanNormHost.data(),
-                    gradients.cloneSignalMeanNorm,
-                    pointCount * sizeof(float));
-            }
-
-            if (gradients.cloneSignalStd)
-            {
-                syclQueue.memcpy(
-                    cloneSignalStdHost.data(),
-                    gradients.cloneSignalStd,
-                    pointCount * sizeof(float));
-            }
-
-            if (gradients.cloneSignalCoherence)
-            {
-                syclQueue.memcpy(
-                    cloneSignalCoherenceHost.data(),
-                    gradients.cloneSignalCoherence,
-                    pointCount * sizeof(float));
-            }
-
-            if (gradients.cloneSignalDisagreement)
-            {
-                syclQueue.memcpy(
-                    cloneSignalDisagreementHost.data(),
-                    gradients.cloneSignalDisagreement,
-                    pointCount * sizeof(float));
-            }
-
-            if (gradients.cloneSignalActiveCameraCount)
-            {
-                syclQueue.memcpy(
-                    cloneSignalActiveCameraCountHost.data(),
-                    gradients.cloneSignalActiveCameraCount,
-                    pointCount * sizeof(uint32_t));
-            }
-
-            if (primitiveCameraCount > 0 &&
-                gradients.gradPositionPerPrimitivePerCamera)
-            {
-                syclQueue.memcpy(
-                    gradPositionPerPrimitivePerCameraHost.data(),
-                    gradients.gradPositionPerPrimitivePerCamera,
-                    primitiveCameraCount * sizeof(Pale::float3));
-            }
-
-            if (primitiveCameraCount > 0 &&
-                gradients.gradPositionRecordCountPerPrimitivePerCamera)
-            {
-                syclQueue.memcpy(
-                    gradPositionRecordCountPerPrimitivePerCameraHost.data(),
-                    gradients.gradPositionRecordCountPerPrimitivePerCamera,
-                    primitiveCameraCount * sizeof(uint32_t));
-            }
-
-            if (primitiveCameraCount > 0 &&
-                gradients.cloneSignalPerPrimitivePerCamera)
-            {
-                syclQueue.memcpy(
-                    cloneSignalPerPrimitivePerCameraHost.data(),
-                    gradients.cloneSignalPerPrimitivePerCamera,
-                    primitiveCameraCount * sizeof(Pale::float3));
-            }
-
-            if (primitiveCameraCount > 0 && gradients.cloneImageSignalPerPrimitivePerCamera) {
-                syclQueue.memcpy(cloneImageSignalPerPrimitivePerCameraHost.data(),
-                                 gradients.cloneImageSignalPerPrimitivePerCamera,
-                                 primitiveCameraCount * sizeof(Pale::float3));
-            }
-            if (primitiveCameraCount > 0 &&
-                gradients.cloneSignalRecordCountPerPrimitivePerCamera)
-            {
-                syclQueue.memcpy(
-                    cloneSignalRecordCountPerPrimitivePerCameraHost.data(),
-                    gradients.cloneSignalRecordCountPerPrimitivePerCamera,
-                    primitiveCameraCount * sizeof(uint32_t));
-            }
-
-            syclQueue.wait_and_throw();
-        }
 
         // 2c. Download adjoint images per sensor
         for (auto& sensor : availableAdjointSensors)
@@ -2077,228 +1827,6 @@ public:
         // 3. WITH GIL: wrap gradients and images into NumPy/Python objects
         // ------------------------------------------------------------
         py::gil_scoped_acquire gilAcquire;
-
-        auto makeFloat3Array =
-            [](std::vector<Pale::float3>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float3>(std::move(hostVector));
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(elementCount),
-                3
-            };
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(sizeof(Pale::float3)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float3>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat2Array =
-            [](std::vector<Pale::float2>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float2>(std::move(hostVector));
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(elementCount),
-                2
-            };
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(sizeof(Pale::float2)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float2>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat1Array =
-            [](std::vector<float>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<float>(std::move(hostVector));
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(elementCount)
-            };
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    1,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<float>*>(pointer);
-                })
-            );
-        };
-
-        auto makeUint1Array =
-            [](std::vector<uint32_t>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<uint32_t>(std::move(hostVector));
-
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(elementCount)
-            };
-
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(sizeof(uint32_t))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(uint32_t),
-                    py::format_descriptor<uint32_t>::format(),
-                    1,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<uint32_t>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat3CameraArray =
-            [](std::vector<Pale::float3>& hostVector,
-               std::size_t pointCount,
-               std::size_t cameraSlotCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float3>(std::move(hostVector));
-
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(pointCount),
-                static_cast<ssize_t>(cameraSlotCount),
-                3
-            };
-
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(cameraSlotCount * sizeof(Pale::float3)),
-                static_cast<ssize_t>(sizeof(Pale::float3)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    3,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float3>*>(pointer);
-                })
-            );
-        };
-
-        auto makeUintCameraArray =
-            [](std::vector<uint32_t>& hostVector,
-               std::size_t pointCount,
-               std::size_t cameraSlotCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<uint32_t>(std::move(hostVector));
-
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(pointCount),
-                static_cast<ssize_t>(cameraSlotCount)
-            };
-
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(cameraSlotCount * sizeof(uint32_t)),
-                static_cast<ssize_t>(sizeof(uint32_t))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(uint32_t),
-                    py::format_descriptor<uint32_t>::format(),
-                    2,
-                    arrayShape,
-                    arrayStrides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<uint32_t>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloatCameraArray =
-            [](std::vector<float>& hostVector,
-               std::size_t pointCount,
-               std::size_t cameraSlotCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<float>(std::move(hostVector));
-            std::vector<ssize_t> arrayShape{
-                static_cast<ssize_t>(pointCount),
-                static_cast<ssize_t>(cameraSlotCount)
-            };
-            std::vector<ssize_t> arrayStrides{
-                static_cast<ssize_t>(cameraSlotCount * sizeof(float)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(), sizeof(float),
-                    py::format_descriptor<float>::format(), 2,
-                    arrayShape, arrayStrides),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<float>*>(pointer);
-                })
-            );
-        };
-
-        py::dict gradientDictionary;
-        gradientDictionary["position"] = makeFloat3Array(gradPositionHost, pointCount);
-        gradientDictionary["clone_signal"] = makeFloat3Array(cloneSignalHost, pointCount);
-        gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
-        gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
-        gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
-        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
-        gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
-        gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
-        gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
-        gradientDictionary["roughness"] = makeFloat1Array(gradRoughnessHost, pointCount);
-        gradientDictionary["metalness"] = makeFloat1Array(gradMetalnessHost, pointCount);
-        gradientDictionary["power"] = makeFloat1Array(gradPowerHost, pointCount);
 
         // Top-level container for all images
         py::dict adjointImagesDictionary;
@@ -2495,668 +2023,8 @@ public:
             adjointImagesDictionary["debug"] = std::move(debugPerCameraDict);
         }
 
-        py::dict gradientStatsDictionary;
-        gradientStatsDictionary["position_per_camera"] = makeFloat3CameraArray(
-            gradPositionPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
-        gradientStatsDictionary["position_record_count_per_camera"] = makeUintCameraArray(
-            gradPositionRecordCountPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
-        gradientStatsDictionary["clone_signal_mean_norm"] =
-            makeFloat1Array(cloneSignalMeanNormHost, pointCount);
-        gradientStatsDictionary["clone_signal_std"] =
-            makeFloat1Array(cloneSignalStdHost, pointCount);
-        gradientStatsDictionary["clone_signal_coherence"] =
-            makeFloat1Array(cloneSignalCoherenceHost, pointCount);
-        gradientStatsDictionary["clone_signal_disagreement"] =
-            makeFloat1Array(cloneSignalDisagreementHost, pointCount);
-        gradientStatsDictionary["clone_signal_active_camera_count"] =
-            makeUint1Array(cloneSignalActiveCameraCountHost, pointCount);
-        gradientStatsDictionary["clone_signal_per_camera"] = makeFloat3CameraArray(
-            cloneSignalPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
-        gradientStatsDictionary["clone_image_signal_per_camera"] = makeFloat3CameraArray(
-            cloneImageSignalPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
-        gradientStatsDictionary["clone_signal_record_count_per_camera"] = makeUintCameraArray(
-            cloneSignalRecordCountPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
-        adjointImagesDictionary["gradient_stats"] = std::move(gradientStatsDictionary);
-
-        return py::make_tuple(gradientDictionary, adjointImagesDictionary);
-    }
-
-    py::dict render_depth_distortion_backward(const py::dict& distortionGradImagesDictionary)
-    {
-        using std::int64_t;
-        using std::size_t;
-
-        auto syclQueue = deviceSelector->getQueue();
-        ensureGradientBuffers(gradients);
-        ensureDebugImages();
-
-
-        std::vector<Pale::SensorGPU> selectedCameras;
-        selectedCameras.reserve(sensorsForward.size());
-
-        std::unordered_map<std::string, std::vector<float>> distortionAdjointPerCamera;
-        distortionAdjointPerCamera.reserve(sensorsForward.size());
-
-        // ------------------------------------------------------------
-        // 1. WITH GIL: read Python dict, validate HxW float32 images
-        // ------------------------------------------------------------
-        for (std::size_t i = 0; i < sensorsForward.size(); ++i)
-        {
-            const auto& sensor = sensorsForward[i];
-            std::string cameraName(
-                sensor.name,
-                strnlen(sensor.name, sizeof(sensor.name))
-            );
-
-            if (!distortionGradImagesDictionary.contains(py::str(cameraName)))
-            {
-                continue;
-            }
-
-            py::array adjointArray =
-                distortionGradImagesDictionary[py::str(cameraName)].cast<py::array>();
-
-            py::buffer_info bufferInfo = adjointArray.request();
-
-            if (bufferInfo.ndim != 2)
-            {
-                throw std::runtime_error(
-                    "render_depth_distortion_backward: adjoint image for camera '" +
-                    cameraName + "' must be HxW float32"
-                );
-            }
-            if (bufferInfo.itemsize != sizeof(float))
-            {
-                throw std::runtime_error(
-                    "render_depth_distortion_backward: adjoint image for camera '" +
-                    cameraName + "' must have dtype float32"
-                );
-            }
-
-            const int64_t height = static_cast<int64_t>(bufferInfo.shape[0]);
-            const int64_t width = static_cast<int64_t>(bufferInfo.shape[1]);
-
-            if (static_cast<std::uint32_t>(width) != sensor.width ||
-                static_cast<std::uint32_t>(height) != sensor.height)
-            {
-                throw std::runtime_error(
-                    "render_depth_distortion_backward: resolution mismatch for camera '" +
-                    cameraName + "': adjoint image is " + std::to_string(width) +
-                    "x" + std::to_string(height) + ", but sensor is " +
-                    std::to_string(sensor.width) + "x" +
-                    std::to_string(sensor.height)
-                );
-            }
-
-            const auto* src = static_cast<const float*>(bufferInfo.ptr);
-            const std::size_t pixelCount =
-                static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-
-            std::vector<float> hostAdjoint(pixelCount);
-            std::memcpy(hostAdjoint.data(), src, pixelCount * sizeof(float));
-
-            distortionAdjointPerCamera.emplace(cameraName, std::move(hostAdjoint));
-
-            selectedCameras.push_back(sensor);
-        }
-
-        // Nothing to do
-        if (selectedCameras.empty())
-        {
-            py::dict emptyGradientDictionary;
-            return emptyGradientDictionary;
-        }
-
-        // ------------------------------------------------------------
-        // 2. WITHOUT GIL: upload adjoints, run backward pass, download gradients
-        // ------------------------------------------------------------
-        ensureSensorAdjoints(selectedCameras);
-
-        py::gil_scoped_release release;
-
-        // 2a. Upload per-camera HxW float adjoint images into storage buffers
-        for (auto& entry : selectedCameras)
-        {
-            const std::string cameraName(
-                entry.name,
-                strnlen(entry.name, sizeof(entry.name))
-            );
-
-            auto it = distortionAdjointPerCamera.find(cameraName);
-            if (it == distortionAdjointPerCamera.end())
-            {
-                continue;
-            }
-            Pale::uploadFloatImage(
-                syclQueue,
-                entry.depthDistortionAdjointBuffer,
-                it->second
-            );
-        }
-
-        // 2c. Run regularizer backward pass
-        // Replace with your actual path tracer entry point if the signature differs.
-        pathTracer->renderDepthDistortionBackward(selectedCameras, gradients);
-
-        const std::size_t pointCount = gradients.numPoints;
-
-        std::vector<Pale::float3> gradPositionHost(pointCount);
-        std::vector<Pale::float3> gradRotationHost(pointCount);
-        std::vector<Pale::float2> gradScaleHost(pointCount);
-        std::vector<Pale::float3> gradColorHost(pointCount);
-        std::vector<Pale::float3> gradEmissionHost(pointCount); // should remain zero
-        std::vector<float> gradOpacityHost(pointCount);
-        std::vector<float> gradBetaHost(pointCount);
-        std::vector<float> gradShapeHost(pointCount); // should remain zero
-        std::vector<float> gradRoughnessHost(pointCount);
-        std::vector<float> gradMetalnessHost(pointCount);
-        std::vector<float> gradPowerHost(pointCount); // should remain zero
-
-        if (pointCount > 0)
-        {
-            if (gradients.gradPosition)
-            {
-                syclQueue.memcpy(
-                    gradPositionHost.data(),
-                    gradients.gradPosition,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-            if (gradients.gradRotation)
-            {
-                syclQueue.memcpy(
-                    gradRotationHost.data(),
-                    gradients.gradRotation,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-
-            if (gradients.gradScale)
-            {
-                syclQueue.memcpy(
-                    gradScaleHost.data(),
-                    gradients.gradScale,
-                    pointCount * sizeof(Pale::float2)
-                );
-            }
-            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
-            if (gradients.gradAlbedo)
-            {
-                syclQueue.memcpy(
-                    gradColorHost.data(),
-                    gradients.gradAlbedo,
-                    pointCount * sizeof(Pale::float3)
-                );
-            }
-            if (gradients.gradOpacity)
-            {
-                syclQueue.memcpy(
-                    gradOpacityHost.data(),
-                    gradients.gradOpacity,
-                    pointCount * sizeof(float)
-                );
-            }
-            if (gradients.gradBeta)
-            {
-                syclQueue.memcpy(
-                    gradBetaHost.data(),
-                    gradients.gradBeta,
-                    pointCount * sizeof(float)
-                );
-            }
-
-            syclQueue.wait_and_throw();
-        }
-
-        // ------------------------------------------------------------
-        // 3. WITH GIL: wrap gradients into NumPy arrays
-        // ------------------------------------------------------------
-        py::gil_scoped_acquire gilAcquire;
-
-        auto makeFloat3Array =
-            [](std::vector<Pale::float3>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float3>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount),
-                3
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(Pale::float3)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float3>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat2Array =
-            [](std::vector<Pale::float2>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float2>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount),
-                2
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(Pale::float2)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float2>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat1Array =
-            [](std::vector<float>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<float>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount)
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    1,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<float>*>(pointer);
-                })
-            );
-        };
-
-        py::dict gradientDictionary;
-        gradientDictionary["position"] = makeFloat3Array(gradPositionHost, pointCount);
-        gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
-        gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
-        gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
-        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
-        gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
-        gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
-        gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
-        gradientDictionary["roughness"] = makeFloat1Array(gradRoughnessHost, pointCount);
-        gradientDictionary["metalness"] = makeFloat1Array(gradMetalnessHost, pointCount);
-        gradientDictionary["power"] = makeFloat1Array(gradPowerHost, pointCount);
-
-        return gradientDictionary;
-    }
-
-    py::dict render_normal_consistency_backward(
-        const py::dict& visibleNormalGradImagesDictionary,
-        const py::dict& normalFromDepthGradImagesDictionary)
-    {
-        using std::int64_t;
-        using std::size_t;
-
-        auto syclQueue = deviceSelector->getQueue();
-        ensureGradientBuffers(gradients);
-        ensureDebugImages();
-
-
-        std::vector<Pale::SensorGPU> selectedCameras;
-        selectedCameras.reserve(sensorsForward.size());
-
-        std::unordered_map<std::string, std::vector<float>> visibleNormalAdjointPerCamera;
-        std::unordered_map<std::string, std::vector<float>> normalFromDepthAdjointPerCamera;
-
-        auto packNormalAdjointToRGBA =
-            [](const py::array& adjointArray,
-               std::uint32_t expectedWidth,
-               std::uint32_t expectedHeight,
-               const std::string& cameraName,
-               const char* fieldName) -> std::vector<float>
-        {
-            py::buffer_info info = adjointArray.request();
-
-            if (info.itemsize != sizeof(float))
-            {
-                throw std::runtime_error(
-                    std::string("render_normal_consistency_backward: '") +
-                    fieldName + "' for camera '" + cameraName + "' must have dtype float32");
-            }
-
-            if (info.ndim != 3)
-            {
-                throw std::runtime_error(
-                    std::string("render_normal_consistency_backward: '") +
-                    fieldName + "' for camera '" + cameraName +
-                    "' must have shape HxWx3 or HxWx4");
-            }
-
-            const int64_t height = static_cast<int64_t>(info.shape[0]);
-            const int64_t width = static_cast<int64_t>(info.shape[1]);
-            const int64_t channels = static_cast<int64_t>(info.shape[2]);
-
-            if (channels != 3 && channels != 4)
-            {
-                throw std::runtime_error(
-                    std::string("render_normal_consistency_backward: '") +
-                    fieldName + "' for camera '" + cameraName +
-                    "' must have shape HxWx3 or HxWx4");
-            }
-
-            if (static_cast<std::uint32_t>(width) != expectedWidth ||
-                static_cast<std::uint32_t>(height) != expectedHeight)
-            {
-                throw std::runtime_error(
-                    std::string("render_normal_consistency_backward: resolution mismatch for '") +
-                    fieldName + "' camera '" + cameraName + "'");
-            }
-
-            const float* src = static_cast<const float*>(info.ptr);
-
-            std::vector<float> rgba(
-                static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0.0f);
-
-            for (int64_t y = 0; y < height; ++y)
-            {
-                for (int64_t x = 0; x < width; ++x)
-                {
-                    const size_t srcBase = static_cast<size_t>((y * width + x) * channels);
-                    const size_t dstBase = static_cast<size_t>((y * width + x) * 4);
-
-                    rgba[dstBase + 0] = src[srcBase + 0];
-                    rgba[dstBase + 1] = src[srcBase + 1];
-                    rgba[dstBase + 2] = src[srcBase + 2];
-                    rgba[dstBase + 3] = 0.0f;
-                }
-            }
-
-            return rgba;
-        };
-
-        for (const auto& sensor : sensorsForward)
-        {
-            std::string cameraName(
-                sensor.name,
-                strnlen(sensor.name, sizeof(sensor.name)));
-
-            const bool hasVisible =
-                visibleNormalGradImagesDictionary.contains(py::str(cameraName));
-            const bool hasDepth =
-                normalFromDepthGradImagesDictionary.contains(py::str(cameraName));
-
-            if (!hasVisible && !hasDepth)
-            {
-                continue;
-            }
-
-            if (!hasVisible || !hasDepth)
-            {
-                throw std::runtime_error(
-                    "render_normal_consistency_backward: both visible_normal and "
-                    "normal_from_depth adjoints must be provided for camera '" + cameraName + "'");
-            }
-
-            py::array visibleAdjointArray =
-                visibleNormalGradImagesDictionary[py::str(cameraName)].cast<py::array>();
-
-            py::array depthAdjointArray =
-                normalFromDepthGradImagesDictionary[py::str(cameraName)].cast<py::array>();
-
-            visibleNormalAdjointPerCamera.emplace(
-                cameraName,
-                packNormalAdjointToRGBA(
-                    visibleAdjointArray,
-                    sensor.width,
-                    sensor.height,
-                    cameraName,
-                    "visible_normal"));
-
-            normalFromDepthAdjointPerCamera.emplace(
-                cameraName,
-                packNormalAdjointToRGBA(
-                    depthAdjointArray,
-                    sensor.width,
-                    sensor.height,
-                    cameraName,
-                    "normal_from_depth"));
-
-            selectedCameras.push_back(sensor);
-        }
-
-        if (selectedCameras.empty())
-        {
-            py::dict emptyGradientDictionary;
-            return emptyGradientDictionary;
-        }
-
-        ensureSensorAdjoints(selectedCameras);
-
-        py::gil_scoped_release release;
-
-        for (auto& sensor : selectedCameras)
-        {
-            const std::string cameraName(
-                sensor.name,
-                strnlen(sensor.name, sizeof(sensor.name)));
-
-            auto visIt = visibleNormalAdjointPerCamera.find(cameraName);
-            auto depIt = normalFromDepthAdjointPerCamera.find(cameraName);
-
-            if (visIt == visibleNormalAdjointPerCamera.end() ||
-                depIt == normalFromDepthAdjointPerCamera.end())
-            {
-                continue;
-            }
-
-            const std::size_t pixelCount =
-                static_cast<std::size_t>(sensor.width) *
-                static_cast<std::size_t>(sensor.height);
-
-            syclQueue.memcpy(
-                sensor.visibleNormalAdjointBuffer,
-                visIt->second.data(),
-                pixelCount * 4 * sizeof(float));
-
-            syclQueue.memcpy(
-                sensor.normalFromDepthAdjointBuffer,
-                depIt->second.data(),
-                pixelCount * 4 * sizeof(float));
-        }
-
-        syclQueue.wait_and_throw();
-
-        pathTracer->renderNormalConsistencyBackward(selectedCameras, gradients);
-
-        const std::size_t pointCount = gradients.numPoints;
-
-        std::vector<Pale::float3> gradPositionHost(pointCount);
-        std::vector<Pale::float3> gradRotationHost(pointCount);
-        std::vector<Pale::float2> gradScaleHost(pointCount);
-        std::vector<Pale::float3> gradColorHost(pointCount);
-        std::vector<Pale::float3> gradEmissionHost(pointCount);
-        std::vector<float> gradOpacityHost(pointCount);
-        std::vector<float> gradBetaHost(pointCount);
-        std::vector<float> gradShapeHost(pointCount);
-        std::vector<float> gradRoughnessHost(pointCount);
-        std::vector<float> gradMetalnessHost(pointCount);
-        std::vector<float> gradPowerHost(pointCount);
-
-        if (pointCount > 0)
-        {
-            if (gradients.gradPosition)
-            {
-                syclQueue.memcpy(
-                    gradPositionHost.data(),
-                    gradients.gradPosition,
-                    pointCount * sizeof(Pale::float3));
-            }
-            if (gradients.gradRotation)
-            {
-                syclQueue.memcpy(
-                    gradRotationHost.data(),
-                    gradients.gradRotation,
-                    pointCount * sizeof(Pale::float3));
-            }
-
-            if (gradients.gradScale)
-            {
-                syclQueue.memcpy(
-                    gradScaleHost.data(),
-                    gradients.gradScale,
-                    pointCount * sizeof(Pale::float2));
-            }
-            if (gradients.gradEmission) syclQueue.memcpy(gradEmissionHost.data(), gradients.gradEmission, pointCount * sizeof(Pale::float3));
-            if (gradients.gradAlbedo)
-            {
-                syclQueue.memcpy(
-                    gradColorHost.data(),
-                    gradients.gradAlbedo,
-                    pointCount * sizeof(Pale::float3));
-            }
-            if (gradients.gradOpacity)
-            {
-                syclQueue.memcpy(
-                    gradOpacityHost.data(),
-                    gradients.gradOpacity,
-                    pointCount * sizeof(float));
-            }
-            if (gradients.gradBeta)
-            {
-                syclQueue.memcpy(
-                    gradBetaHost.data(),
-                    gradients.gradBeta,
-                    pointCount * sizeof(float));
-            }
-
-            syclQueue.wait_and_throw();
-        }
-
-        py::gil_scoped_acquire gilAcquire;
-
-        auto makeFloat3Array =
-            [](std::vector<Pale::float3>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float3>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount),
-                3
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(Pale::float3)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float3>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat2Array =
-            [](std::vector<Pale::float2>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<Pale::float2>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount),
-                2
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(Pale::float2)),
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    2,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<Pale::float2>*>(pointer);
-                })
-            );
-        };
-
-        auto makeFloat1Array =
-            [](std::vector<float>& hostVector, std::size_t elementCount) -> py::array
-        {
-            auto* ownedVector = new std::vector<float>(std::move(hostVector));
-            std::vector<ssize_t> shape{
-                static_cast<ssize_t>(elementCount)
-            };
-            std::vector<ssize_t> strides{
-                static_cast<ssize_t>(sizeof(float))
-            };
-
-            return py::array(
-                py::buffer_info(
-                    ownedVector->data(),
-                    sizeof(float),
-                    py::format_descriptor<float>::format(),
-                    1,
-                    shape,
-                    strides
-                ),
-                py::capsule(ownedVector, [](void* pointer)
-                {
-                    delete static_cast<std::vector<float>*>(pointer);
-                })
-            );
-        };
-
-        py::dict gradientDictionary;
-        gradientDictionary["position"] = makeFloat3Array(gradPositionHost, pointCount);
-        gradientDictionary["rotation"] = makeFloat3Array(gradRotationHost, pointCount);
-        gradientDictionary["scale"] = makeFloat2Array(gradScaleHost, pointCount);
-        gradientDictionary["albedo"] = makeFloat3Array(gradColorHost, pointCount);
-        gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
-        gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
-        gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
-        gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
-        gradientDictionary["roughness"] = makeFloat1Array(gradRoughnessHost, pointCount);
-        gradientDictionary["metalness"] = makeFloat1Array(gradMetalnessHost, pointCount);
-        gradientDictionary["power"] = makeFloat1Array(gradPowerHost, pointCount);
-
-        return gradientDictionary;
+        adjointImagesDictionary["gradient_stats"] = makeGradientStatsDictionary(gradients);
+        return py::make_tuple(makeGradientDictionary(gradients), adjointImagesDictionary);
     }
 
     py::dict makeGradientDictionary(Pale::PointGradients& sourceGradients)
@@ -3172,10 +2040,8 @@ public:
         std::vector<Pale::float3> gradEmissionHost(pointCount);
         std::vector<float> gradOpacityHost(pointCount, 0.0f);
         std::vector<float> gradBetaHost(pointCount, 0.0f);
-        std::vector<float> gradShapeHost(pointCount, 0.0f);
         std::vector<float> gradRoughnessHost(pointCount);
         std::vector<float> gradMetalnessHost(pointCount);
-        std::vector<float> gradPowerHost(pointCount, 0.0f);
 
         if (pointCount > 0)
         {
@@ -3211,11 +2077,6 @@ public:
             {
                 syclQueue.memcpy(gradBetaHost.data(), sourceGradients.gradBeta, pointCount * sizeof(float));
             }
-            if (sourceGradients.gradShape)
-            {
-                syclQueue.memcpy(gradShapeHost.data(), sourceGradients.gradShape, pointCount * sizeof(float));
-            }
-
             if (sourceGradients.gradRoughness) {
                 syclQueue.memcpy(gradRoughnessHost.data(), sourceGradients.gradRoughness, pointCount * sizeof(float));
             }
@@ -3301,10 +2162,8 @@ public:
         gradientDictionary["emission"] = makeFloat3Array(gradEmissionHost, pointCount);
         gradientDictionary["opacity"] = makeFloat1Array(gradOpacityHost, pointCount);
         gradientDictionary["beta"] = makeFloat1Array(gradBetaHost, pointCount);
-        gradientDictionary["shape"] = makeFloat1Array(gradShapeHost, pointCount);
         gradientDictionary["roughness"] = makeFloat1Array(gradRoughnessHost, pointCount);
         gradientDictionary["metalness"] = makeFloat1Array(gradMetalnessHost, pointCount);
-        gradientDictionary["power"] = makeFloat1Array(gradPowerHost, pointCount);
         return gradientDictionary;
     }
 
@@ -4055,7 +2914,6 @@ public:
         std::vector<Pale::float3> albedoHost(pointCount), emissionHost(pointCount);
         std::vector<float> opacityHost(pointCount);
         std::vector<float> betaHost(pointCount);
-        std::vector<float> shapeHost(pointCount);
         std::vector<float> roughnessHost(pointCount, Pale::kDefaultSurfelRoughness);
         std::vector<float> metalnessHost(pointCount, Pale::kDefaultSurfelMetalness);
         auto transmissionHost = pointGeometry.transmissions;
@@ -4087,7 +2945,6 @@ public:
             emissionHost[pointIndex] = pointGeometry.emission.at(pointIndex);
             opacityHost[pointIndex] = pointGeometry.opacities[pointIndex];
             betaHost[pointIndex] = pointGeometry.betas[pointIndex];
-            shapeHost[pointIndex] = pointGeometry.shapes.size() == pointCount ? pointGeometry.shapes[pointIndex] : 0.0f;
             if (pointIndex < pointGeometry.roughnesses.size())
                 roughnessHost[pointIndex] = pointGeometry.roughnesses[pointIndex];
             if (pointIndex < pointGeometry.metalnesses.size())
@@ -4164,7 +3021,6 @@ public:
         parameterDictionary["emission"] = makeFloat3Array(emissionHost, pointCount);
         parameterDictionary["opacity"] = makeFloat1Array(opacityHost, pointCount);
         parameterDictionary["beta"] = makeFloat1Array(betaHost, pointCount);
-        parameterDictionary["shape"] = makeFloat1Array(shapeHost, pointCount);
         parameterDictionary["roughness"] = makeFloat1Array(roughnessHost, pointCount);
         parameterDictionary["metalness"] = makeFloat1Array(metalnessHost, pointCount);
         parameterDictionary["transmission"] = makeFloat1Array(transmissionHost, pointCount);
@@ -4764,7 +3620,6 @@ public:
         if (!pointGeometry.diffuseTransmissions.empty()) filterVectorInPlace(pointGeometry.diffuseTransmissions);
         if (!pointGeometry.indicesOfRefraction.empty()) filterVectorInPlace(pointGeometry.indicesOfRefraction);
         filterVectorInPlace(pointGeometry.opacities);
-        filterVectorInPlace(pointGeometry.shapes);
         filterVectorInPlace(pointGeometry.betas);
         filterVectorInPlace(pointGeometry.powers);
         filterVectorInPlace(pointGeometry.emission);
@@ -4905,7 +3760,6 @@ public:
         reserveAttribute(pointGeometry.roughnesses);
         reserveAttribute(pointGeometry.metalnesses);
         reserveAttribute(pointGeometry.opacities);
-        reserveAttribute(pointGeometry.shapes);
         reserveAttribute(pointGeometry.betas);
         reserveAttribute(pointGeometry.powers);
         reserveAttribute(pointGeometry.emission);
@@ -4943,7 +3797,6 @@ public:
                 : emission[pointIndex];
             pointGeometry.emission.push_back(amplitudes);
             pointGeometry.powers.push_back(power > 0 || amplitudes != glm::vec3(0.f) ? 1.f : 0.f);
-            pointGeometry.shapes.push_back(0.0f);
             if (!pointGeometry.densificationOrigins.empty())
             {
                 pointGeometry.densificationOrigins.push_back(0u);
@@ -5436,6 +4289,10 @@ private:
         options.denoiseForward = get_b(optionsDictionary, "denoise_forward", false);
         if (!std::isfinite(options.rgbAsinhScale) || options.rgbAsinhScale < 0.0f)
             throw std::invalid_argument("rgb_asinh_scale must be finite and nonnegative");
+        options.rgbTargetScale = get_f(optionsDictionary, "rgb_target_scale", 0.0f);
+        if (!std::isfinite(options.rgbTargetScale) || options.rgbTargetScale < 0.0f ||
+            (options.rgbAsinhScale > 0.0f && options.rgbTargetScale > 0.0f))
+            throw std::invalid_argument("rgb_target_scale must be finite, nonnegative and exclusive with asinh");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
@@ -6776,7 +5633,6 @@ private:
         pointGeometry.roughnesses.resize(pointCount);
         pointGeometry.metalnesses.resize(pointCount);
         pointGeometry.opacities.resize(pointCount);
-        pointGeometry.shapes.resize(pointCount);
         pointGeometry.betas.resize(pointCount);
         pointGeometry.powers.resize(pointCount);
         pointGeometry.emission.resize(pointCount);
@@ -6793,7 +5649,6 @@ private:
             pointGeometry.opacities[pointIndex] = point.opacity;
             pointGeometry.roughnesses[pointIndex] = point.roughness;
             pointGeometry.metalnesses[pointIndex] = point.metalness;
-            pointGeometry.shapes[pointIndex] = point.shape;
             pointGeometry.betas[pointIndex] = point.beta;
             pointGeometry.powers[pointIndex] = point.isEmissive();
             pointGeometry.emission[pointIndex] = glm::vec3(point.emission.x(), point.emission.y(), point.emission.z());
@@ -6973,7 +5828,8 @@ private:
                 alphaLossWeight = options.alphaLossWeight,
                 alphaLossAbsolute = options.alphaLossAbsolute,
                 invElementCount, relativeDensification = options.relativeDensification,
-                floorSquared, rgbAsinhScale = options.rgbAsinhScale, writeAdjoints](sycl::id<1> pixelId)
+                floorSquared, rgbAsinhScale = options.rgbAsinhScale,
+                rgbTargetScale = options.rgbTargetScale, writeAdjoints](sycl::id<1> pixelId)
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
                 const auto raw = framebuffer[pixelIndex];
@@ -6987,13 +5843,18 @@ private:
                     ? denoiseTrainingPixel(targetRgba, targetRgba, width, height, pixelIndex)
                     : targetPixel;
 
-                auto residual = [rgbAsinhScale](float prediction, float reference) {
-                    if (rgbAsinhScale == 0.0f) return prediction - reference;
+                // With a fixed target weight the loss cotangent stays affine
+                // in the noisy prediction, including after the filter transpose.
+                auto weight = [rgbTargetScale](float value) {
+                    return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
+                };
+                auto residual = [rgbAsinhScale, weight](float prediction, float reference) {
+                    if (rgbAsinhScale == 0.0f) return weight(reference) * (prediction - reference);
                     return rgbAsinhScale * (sycl::asinh(prediction / rgbAsinhScale) -
                                             sycl::asinh(reference / rgbAsinhScale));
                 };
-                auto pullback = [rgbAsinhScale](float prediction) {
-                    if (rgbAsinhScale == 0.0f) return 1.0f;
+                auto pullback = [rgbAsinhScale, weight](float prediction, float reference) {
+                    if (rgbAsinhScale == 0.0f) return weight(reference);
                     return rgbAsinhScale / sycl::hypot(prediction, rgbAsinhScale);
                 };
                 const float diffR = residual(rendered.x(), reference.x());
@@ -7043,9 +5904,9 @@ private:
                         ? relativeDensificationWeight(rendered, reference, floorSquared) : 0.0f;
 
                 source[pixelIndex] = Pale::float4{
-                    diffR * pullback(rendered.x()) * invElementCount,
-                    diffG * pullback(rendered.y()) * invElementCount,
-                    diffB * pullback(rendered.z()) * invElementCount,
+                    diffR * pullback(rendered.x(), reference.x()) * invElementCount,
+                    diffG * pullback(rendered.y(), reference.y()) * invElementCount,
+                    diffB * pullback(rendered.z(), reference.z()) * invElementCount,
                     barAlpha
                 };
             });
@@ -7108,7 +5969,9 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("BETA_MIN") = Pale::kBetaMin;
+    m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
+    m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
     m.def("denoise_training_rgb", &denoiseTrainingRgb, py::arg("image"), py::arg("target"),
           "Apply the symmetric training filter to linear RGB or its adjoint.");
@@ -7132,7 +5995,7 @@ PYBIND11_MODULE(pale, m)
         .def("supports_optional_log_scale", [](const PythonRenderer&) -> bool { return true; })
         .def("set_traversal_sampling_options", &PythonRenderer::set_traversal_sampling_options,
              py::arg("options"),
-             "Synchronize and set the event limit or adjoint proposal/SPP without rebuilding the scene. "
+             "Synchronize and set the event limit or adjoint SPP without rebuilding the scene. "
              "The event limit also applies to forward rendering. Unsupported keys and out-of-capacity limits are rejected.")
         .def("set_profiling_enabled", &PythonRenderer::set_profiling_enabled,
              py::arg("timers") = true, py::arg("counters") = false,
@@ -7144,13 +6007,15 @@ PYBIND11_MODULE(pale, m)
              "Synchronize and snapshot raw viewer timer records, exact counter field names and scene counts. "
              "Reading does not reset the accumulated measurement window.")
         .def("get_backward_allocation_stats", &PythonRenderer::get_backward_allocation_stats,
-             "Report allocated backward gradient bytes, sensor adjoint bytes, and ray scratch state.")
+             "Report allocated backward gradient bytes, sensor adjoint bytes, and debug image bytes.")
         .def("set_direct_light_sampling", &PythonRenderer::set_direct_light_sampling,
              py::arg("samples_per_light"), py::arg("pass_offset") = 0,
              "Set the samples per emitter and the first direct-light pass for a resident scene.")
         .def("set_forward_path_sampling", &PythonRenderer::set_forward_path_sampling,
              py::arg("bounces"), py::arg("samples"), py::arg("sample_offset") = 0,
              "Set the bounce limit and independent sample range for subsequent forward path renders.")
+        .def("set_path_scattering_order", &PythonRenderer::set_path_scattering_order, py::arg("order") = -1,
+             "Select exactly this many scatters in primal and replay. -1 restores every order. Keep the path cap unchanged.")
         .def("render_forward", &PythonRenderer::render_forward, py::arg("camera_name") = "",
              py::arg("depth_provenance") = false,
              "Optional median_primitive_index identifies the hard surfel that selects the surface or slab. Missing and mesh owners return UINT32_MAX.")
@@ -7188,13 +6053,6 @@ PYBIND11_MODULE(pale, m)
         .def("get_training_camera_names", &PythonRenderer::getTrainingCameras)
         .def("get_camera_names", &PythonRenderer::getCameraNames)
         .def("render_backward", &PythonRenderer::render_backward, py::arg("targetRgb32f"))
-        .def("render_depth_distortion_backward",
-             &PythonRenderer::render_depth_distortion_backward,
-             py::arg("depthDistortionGrad32f"))
-        .def("render_normal_consistency_backward",
-             &PythonRenderer::render_normal_consistency_backward,
-             py::arg("visibleNormalGrad32f"),
-             py::arg("normalFromDepthGrad32f"))
         .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)
         .def("get_point_parameters", &PythonRenderer::get_point_parameters)
         .def("get_surface_overlap_stats", &PythonRenderer::get_surface_overlap_stats,

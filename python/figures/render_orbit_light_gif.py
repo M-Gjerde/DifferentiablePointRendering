@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import colorsys
 import json
 import math
@@ -12,6 +13,10 @@ from typing import Sequence
 import imageio.v2 as imageio
 import numpy as np
 from PIL import Image
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config_checkpoint import saved_renderer_settings
 
 import pale
 
@@ -522,8 +527,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--beta", type=float, default=-100.0)
     parser.add_argument("--output-subdir", type=str, default="orbit_light_animation")
     parser.add_argument("--gif-name", type=str, default="orbit_light.gif")
-    parser.add_argument("--renderer-forward-passes", type=int, default=1)
-    parser.add_argument("--renderer-primal-shadow-rays", type=int, default=1)
 
     parser.add_argument(
         "--color-variation",
@@ -678,9 +681,7 @@ def main() -> None:
 
     run_config = load_run_config(run_dir / "run_config.json")
 
-    renderer_settings = dict(run_config["renderer_settings"])
-    # renderer_settings["forward_passes"] = int(args.renderer_forward_passes)
-    # renderer_settings["primal_shadow_rays"] = int(args.renderer_primal_shadow_rays)
+    renderer_settings = saved_renderer_settings(run_config)
 
     assets_root = Path(run_config["assets_root"])
     scene_xml = args.scene_xml if args.scene_xml is not None else run_config["scene_xml"]

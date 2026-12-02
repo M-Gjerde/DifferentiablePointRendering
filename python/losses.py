@@ -11,7 +11,7 @@ def resolve_rgb_asinh_scale(
     """Calibrate the HDR loss from positive linear training luminance. Zero selects linear L2."""
     if objective == "linear":
         return 0.0
-    if objective != "asinh":
+    if objective not in ("asinh", "target"):
         raise ValueError(f"Unsupported RGB objective {objective!r}")
     if explicit_scale is not None:
         if not np.isfinite(explicit_scale) or explicit_scale <= 0.0:
@@ -38,8 +38,15 @@ def _rgb_residual(rendered: np.ndarray, target: np.ndarray, scale: float) -> np.
     return scale * (np.arcsinh(rendered / scale) - np.arcsinh(target / scale))
 
 
+def _target_weight(target: np.ndarray, scale: float, asinh: float) -> np.ndarray:
+    if not np.isfinite(scale) or scale < 0.0 or asinh:
+        raise ValueError("Fixed-target scale must be finite, nonnegative and exclusive with asinh")
+    return scale / np.hypot(np.asarray(target, dtype=np.float64), scale)
+
+
 def compute_l2_grad(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
+    rgb_target_scale: float = 0.0,
 ) -> np.ndarray:
     """Derivative of the mean per-channel half squared error with respect to linear RGB."""
     guide = target
@@ -51,6 +58,8 @@ def compute_l2_grad(
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
     if rgb_asinh_scale:
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
+    if rgb_target_scale:
+        diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale) ** 2
     gradient = (diff / diff.size).astype(np.float32)
     # The fixed, symmetric filter is its own transpose, including at the borders.
     return denoise_training_rgb(gradient, guide) if denoise_forward else gradient
@@ -58,6 +67,7 @@ def compute_l2_grad(
 
 def compute_l2_loss(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *, denoise_forward: bool = False,
+    rgb_target_scale: float = 0.0,
 ) -> float:
     """Mean per-channel half squared error in linear or asinh-transformed RGB."""
     if denoise_forward:
@@ -65,4 +75,6 @@ def compute_l2_loss(
         rendered = denoise_training_rgb(rendered, target)
         target = denoise_training_rgb(target, target)
     diff = _rgb_residual(np.asarray(rendered, dtype=np.float64), np.asarray(target, dtype=np.float64), rgb_asinh_scale)
+    if rgb_target_scale:
+        diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale)
     return float(0.5 * np.mean(diff ** 2))

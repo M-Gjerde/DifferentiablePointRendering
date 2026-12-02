@@ -21,6 +21,17 @@ namespace Pale::forward_path {
         bool mesh = false;
     };
 
+    inline Hit surfelHit(const GPUSceneBuffers& scene, const LocalSurfelLayerHit& member, uint32_t instance) {
+        const auto& point = scene.points[member.primitiveIndex];
+        const auto& transform = scene.transforms[scene.instances[instance].transformIndex];
+        return {member.hitPositionW, normalize(surfelChartNormal(point, &transform)),
+                member.primitiveIndex, instance, member.alphaGeom, false};
+    }
+
+    inline Hit meshHit(const WorldHit& world) {
+        return {world.hitPositionW, world.geometricNormalW, world.primitiveIndex, world.instanceIndex, 1.f, true};
+    }
+
     inline bool selectMember(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
                              uint32_t instanceId, rng::Xorshift128& rng, Hit& hit) {
         float u = rng.nextFloat();
@@ -31,14 +42,7 @@ namespace Pale::forward_path {
             u -= layer.weight[member];
             ++member;
         }
-        const auto& selected = layer.hits[member];
-        const auto& point = scene.points[selected.primitiveIndex];
-        const auto& transform = scene.transforms[scene.instances[instanceId].transformIndex];
-        hit.normal = normalize(surfelChartNormal(point, &transform));
-        hit.position = selected.hitPositionW;
-        hit.primitive = selected.primitiveIndex;
-        hit.profile = selected.alphaGeom;
-        hit.instance = instanceId;
+        hit = surfelHit(scene, layer.hits[member], instanceId);
         return true;
     }
 
@@ -51,26 +55,37 @@ namespace Pale::forward_path {
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
         const auto cosine = rendererDebugLocalLayerNormalCosineThreshold(settings);
         const auto mode = settings.rendererDebugLocalLayerDepthMode;
-        uint32_t instanceId;
-        if (rendererDebugPointHitBatchSize(settings) > 1 &&
-            tryGetSinglePointCloudInstance(scene, instanceId)) {
+        const uint32_t instanceId = scene.soleCloudInstance;
+        // The primary sampler must match camera gather and its coverage/guide
+        // traversal, including tie breaking at slab boundaries.
+        const bool mixedCamera = scene.triangleCount && ray.cameraRay;
+        if (rendererDebugPointHitBatchSize(settings) > 1 && instanceId != kInvalidIndex && !mixedCamera) {
+            // The ray line stays fixed through null events. Find its nearest
+            // opaque triangle once, then batch only the surfels in front of it.
+            WorldHit mesh{};
+            if (scene.triangleCount) intersectScene<true>(ray, &mesh, scene);
+            const float end = mesh.hit ? mesh.t : std::numeric_limits<float>::infinity();
+            const auto& instance = scene.instances[instanceId];
+            const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
-            for (uint32_t visits = 0; visits < layers;) {
+            uint32_t visits = 0;
+            while (visits < layers) {
                 LocalSurfelLayerHit hits[kMaxPointHitBatchWithLookahead];
-                auto count = collectScenePointHitsDirect(ray, scene, RayEpsilon,
-                                                               std::numeric_limits<float>::infinity(), hits,
-                                                               capacity, instanceId);
-                if (known && knownInstance == instanceId)
+                if (!scene.triangleCount) flushTlasProfile(scene, 1u, 0u, 0u, 0u);
+                auto count = collectBLASPointCloudLocalLayer(
+                    ray, toObjectSpace(ray, transform), instance.blasRangeIndex, transform,
+                    RayEpsilon, end, hits, capacity, scene);
+                if (known && knownInstance == instanceId && known->tWorld < end)
                     includeMaterialHit(hits, count, capacity, *known, ray);
                 if (!count)
-                    return false;
+                    break;
                 uint32_t i = 0;
                 float last = 0.f;
                 while (i < sycl::min(count, batch) && visits < layers) {
                     const auto layer = buildPointCloudLocalLayerFromHits(
                         ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode,
-                        &scene.transforms[scene.instances[instanceId].transformIndex]);
+                        &transform);
                     if (visitLayer(layer, instanceId))
                         return true;
                     ++visits;
@@ -80,13 +95,18 @@ namespace Pale::forward_path {
                     } while (i < count && hits[i].tWorld <= last + RayEpsilon);
                 }
                 if (i == count && count < capacity)
-                    return false;
+                    break;
                 advanceRayPast(ray, last, RayEpsilon);
+            }
+            if (visits < layers && mesh.hit) {
+                buildIntersectionNormal(scene, mesh);
+                visitMesh(mesh);
+                return true;
             }
         } else {
             for (uint32_t visits = 0; visits < layers; ++visits) {
                 WorldHit world{};
-                intersectScene(ray, &world, scene, SurfelIntersectMode::FirstHit);
+                intersectScene(ray, &world, scene);
                 if (known && known->tWorld > sycl::fmax(ray.minimumT, RayEpsilon) &&
                     (!world.hit || known->tWorld < world.t ||
                      (world.instanceIndex == knownInstance && world.primitiveIndex == known->primitiveIndex))) {
@@ -138,6 +158,7 @@ namespace Pale::forward_path {
 
     struct Connection : WeightProduct {
         bool connected = false;
+        bool hasLayers = false;
         float weight() const { return connected ? value() : 0.f; }
     };
 
@@ -163,6 +184,7 @@ namespace Pale::forward_path {
                     dot(layer.hits[0].hitPositionW - ray.origin, ray.direction) > distance + RayEpsilon)
                     return true;
                 const float w = member == kInvalidIndex ? layer.transmission : layer.weight[member];
+                result.hasLayers = true;
                 result.multiply(w);
                 visit(layer, instance, member, w);
                 result.connected = member != kInvalidIndex;
@@ -170,11 +192,13 @@ namespace Pale::forward_path {
             },
             [&](const WorldHit& hit) {
                 result.connected = record.lightType == LightType::Mesh &&
+                                   scene.instances[hit.instanceIndex].lightCount != 0 &&
                                    scene.instances[hit.instanceIndex].firstLight == index &&
                                    (meshTarget || hit.primitiveIndex == light.meshTriangleIndex);
                 if (result.connected && meshTarget) {
                     meshTarget->positionW = hit.hitPositionW;
                     meshTarget->normalW = hit.geometricNormalW;
+                    meshTarget->twoSided = record.twoSided;
                     meshTarget->meshTriangleIndex = hit.primitiveIndex;
                 }
             }, materialHit, materialInstance);
@@ -188,14 +212,7 @@ namespace Pale::forward_path {
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 return selectMember(scene, layer, instance, rng, hit);
             },
-            [&](const WorldHit& world) {
-                hit = {world.hitPositionW,
-                       world.geometricNormalW,
-                       world.primitiveIndex,
-                       world.instanceIndex,
-                       1.f,
-                       true};
-            });
+            [&](const WorldHit& world) { hit = meshHit(world); });
     }
 
     inline float selectPdf(const GPUSceneBuffers& scene, uint32_t index) {
@@ -236,7 +253,8 @@ namespace Pale::forward_path {
     inline float emissionMisWeight(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                    const Hit& hit, const ForwardPathRay& path, bool continuous = false) {
         const auto& instance = scene.instances[hit.instance];
-        const float cosine = dot(hit.normal, -path.ray.direction);
+        const float facing = dot(hit.normal, -path.ray.direction);
+        const float cosine = instance.twoSided ? sycl::fabs(facing) : facing;
         if (cosine <= 0.f)
             return 0.f;
         const auto& point = hit.mesh ? Point{} : scene.points[hit.primitive];

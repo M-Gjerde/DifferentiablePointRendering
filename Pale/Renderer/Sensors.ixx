@@ -255,17 +255,12 @@ export namespace Pale {
             debugImage.framebufferOpacity = sycl::malloc_device<float>(pixelCount, queue);
             debugImage.framebufferAlbedo = sycl::malloc_device<float>(pixelCount, queue);
             debugImage.framebufferBeta = sycl::malloc_device<float>(pixelCount, queue);
-            debugImage.framebufferDepthLoss = sycl::malloc_device<float4>(pixelCount, queue);
-            debugImage.framebufferDepthLossPos = sycl::malloc_device<float4>(pixelCount, queue);
-            debugImage.framebufferNormalLoss = sycl::malloc_device<float4>(pixelCount, queue);
             debugImage.numPixels = pixelCount;
             allocated = true;
 
             if (!debugImage.framebufferPosX || !debugImage.framebufferPosY || !debugImage.framebufferPosZ ||
                 !debugImage.framebufferRotX ||  !debugImage.framebufferRotY ||  !debugImage.framebufferRotZ || !debugImage.framebufferScaleU ||  !debugImage.framebufferScaleV || !debugImage.framebufferOpacity ||
-                !debugImage.framebufferAlbedo || !debugImage.framebufferBeta ||
-                !debugImage.framebufferDepthLoss || !debugImage.framebufferDepthLossPos ||
-                !debugImage.framebufferNormalLoss) {
+                !debugImage.framebufferAlbedo || !debugImage.framebufferBeta) {
                 throw std::runtime_error("makeGradientsForScene: failed to allocate one or more debug image buffers");
             }
 
@@ -280,9 +275,6 @@ export namespace Pale {
             queue.fill(debugImage.framebufferOpacity, 0.0f, pixelCount);
             queue.fill(debugImage.framebufferAlbedo, 0.0f, pixelCount);
             queue.fill(debugImage.framebufferBeta, 0.0f, pixelCount);
-            queue.fill(debugImage.framebufferDepthLoss, float4{0.0f, 0.0f, 0.0f, 0.0f}, pixelCount);
-            queue.fill(debugImage.framebufferDepthLossPos, float4{0.0f, 0.0f, 0.0f, 0.0f}, pixelCount);
-            queue.fill(debugImage.framebufferNormalLoss, float4{0.0f, 0.0f, 0.0f, 0.0f}, pixelCount);
         }
 
         if (allocated) queue.wait_and_throw();
@@ -315,7 +307,6 @@ export namespace Pale {
             out.gradAlbedo = sycl::malloc_device<float3>(numPoints, queue);
             out.gradOpacity = sycl::malloc_device<float>(numPoints, queue);
             out.gradBeta = sycl::malloc_device<float>(numPoints, queue);
-            out.gradShape = sycl::malloc_device<float>(numPoints, queue);
             out.gradRoughness = sycl::malloc_device<float>(numPoints, queue);
             out.gradMetalness = sycl::malloc_device<float>(numPoints, queue);
 
@@ -359,7 +350,7 @@ export namespace Pale {
                                          !out.cloneSignalPerPrimitivePerCamera || !out.cloneImageSignalPerPrimitivePerCamera ||
                                          !out.cloneSignalRecordCountPerPrimitivePerCamera)));
             if (!out.gradPosition || !out.gradRotation || !out.gradScale ||
-                !out.gradEmission || !out.gradAlbedo || !out.gradOpacity || !out.gradBeta || !out.gradShape ||
+                !out.gradEmission || !out.gradAlbedo || !out.gradOpacity || !out.gradBeta ||
                 !out.gradRoughness || !out.gradMetalness || missingStatistics) {
                 throw std::runtime_error("makeGradientsForScene: failed to allocate one or more gradient buffers");
             }
@@ -371,7 +362,6 @@ export namespace Pale {
             queue.fill(out.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, numPoints);
             queue.fill(out.gradOpacity, 0.0f, numPoints);
             queue.fill(out.gradBeta, 0.0f, numPoints);
-            queue.fill(out.gradShape, 0.0f, numPoints);
             queue.fill(out.gradRoughness, 0.0f, numPoints);
             queue.fill(out.gradMetalness, 0.0f, numPoints);
 
@@ -614,9 +604,6 @@ export namespace Pale {
         std::vector<float> opacity; // framebuffer_opacity
         std::vector<float> albedo; // framebuffer_albedo
         std::vector<float> beta; // framebuffer_albedo
-        std::vector<float> depthLoss; // framebuffer_albedo
-        std::vector<float> depthLossPos; // framebuffer_albedo
-        std::vector<float> normalLoss; // framebuffer_albedo
     };
 
     inline DebugGradientImagesHost downloadDebugGradientImages(
@@ -642,9 +629,6 @@ export namespace Pale {
         images.opacity.resize(rgbaFloatCount);
         images.albedo.resize(rgbaFloatCount);
         images.beta.resize(rgbaFloatCount);
-        images.depthLoss.resize(rgbaFloatCount);
-        images.depthLossPos.resize(rgbaFloatCount);
-        images.normalLoss.resize(rgbaFloatCount);
 
         auto downloadScalarImageAsGrayscaleRgba =
                 [&](std::vector<float> &hostRgbaBuffer, const float *deviceScalarBuffer) {
@@ -678,9 +662,6 @@ export namespace Pale {
         downloadScalarImageAsGrayscaleRgba(images.opacity, debugImages.framebufferOpacity);
         downloadScalarImageAsGrayscaleRgba(images.albedo, debugImages.framebufferAlbedo);
         downloadScalarImageAsGrayscaleRgba(images.beta, debugImages.framebufferBeta);
-        //downloadScalarImageAsGrayscaleRgba(images.depthLoss, debugImages.framebufferDepthLoss);
-        //downloadScalarImageAsGrayscaleRgba(images.depthLossPos, debugImages.framebufferDepthLossPos);
-        //downloadScalarImageAsGrayscaleRgba(images.normalLoss, debugImages.framebufferNormalLoss);
 
         return images;
     }
@@ -716,7 +697,6 @@ export namespace Pale {
         freeDevicePtr(gradients.gradEmission);
         freeDevicePtr(gradients.gradOpacity);
         freeDevicePtr(gradients.gradBeta);
-        freeDevicePtr(gradients.gradShape);
         freeDevicePtr(gradients.gradRoughness);
         freeDevicePtr(gradients.gradMetalness);
 
@@ -793,19 +773,6 @@ export namespace Pale {
                 sycl::free(debugImage.framebufferBeta, queue);
                 debugImage.framebufferBeta = nullptr;
             }
-            if (debugImage.framebufferDepthLoss) {
-                sycl::free(debugImage.framebufferDepthLoss, queue);
-                debugImage.framebufferDepthLoss = nullptr;
-            }
-            if (debugImage.framebufferDepthLossPos) {
-                sycl::free(debugImage.framebufferDepthLossPos, queue);
-                debugImage.framebufferDepthLossPos = nullptr;
-            }
-            if (debugImage.framebufferNormalLoss) {
-                sycl::free(debugImage.framebufferNormalLoss, queue);
-                debugImage.framebufferNormalLoss = nullptr;
-            }
-
             debugImage.numPixels = 0;
         }
 

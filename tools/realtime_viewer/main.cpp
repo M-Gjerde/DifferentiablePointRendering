@@ -653,12 +653,7 @@ namespace {
     }
 
     [[nodiscard]] bool isOuterTimerRow(const std::string& name) {
-        return name == "Rendering time" ||
-               name == "Forward Pass Total" ||
-               name == "Traced forward pass" ||
-               name == "Forward photon mapping: camera gather total" ||
-               name == "Forward photon mapping: gather pass launch+wait" ||
-               name.rfind("Forward submit:", 0) == 0;
+        return name == "Rendering time" || name == "Forward direct lighting";
     }
 
     [[nodiscard]] const TimerAggregate* firstDetailedTimer(
@@ -815,7 +810,6 @@ namespace {
         appendCounterTextRow(stream, "Local layer hits", counters.forwardGatherLocalLayerHits, pixelCount);
         appendCounterTextRow(stream, "Object-profile local hits", counters.forwardGatherObjectProfileHits, pixelCount);
         appendCounterTextRow(stream, "Regularizer hits", counters.forwardGatherRegularizerHits, pixelCount);
-        appendCounterTextRow(stream, "Photon gather calls", counters.forwardGatherPhotonGatherCalls, pixelCount);
         appendCounterTextRow(stream, "Direct-light calls", counters.forwardGatherDirectLightCalls, pixelCount);
         appendCounterTextRow(stream, "Direct-light light visits", counters.forwardGatherDirectLightLightVisits, pixelCount);
         appendCounterTextRow(stream, "Depth-pair iterations", counters.forwardGatherDepthPairIterations, pixelCount);
@@ -823,15 +817,6 @@ namespace {
         appendCounterTextRow(stream, "No-hit terminations", counters.forwardGatherNoHitTerminations, pixelCount);
         appendCounterTextRow(stream, "Opacity terminations", counters.forwardGatherOpacityTerminations, pixelCount);
         appendCounterTextRow(stream, "Max-splat terminations", counters.forwardGatherMaxSplatTerminations, pixelCount);
-
-        stream << "\nAdjoint intersection work\nCounter\tTotal\tPer ray\n";
-        const double adjointRayCount = static_cast<double>(counters.adjointIntersectionRays);
-        appendCounterTextRow(stream, "Rays", counters.adjointIntersectionRays, adjointRayCount);
-        appendCounterTextRow(stream, "Local layers", counters.adjointLocalLayers, adjointRayCount);
-        appendCounterTextRow(stream, "Null events", counters.adjointNullEvents, adjointRayCount);
-        appendCounterTextRow(stream, "Reflection events", counters.adjointReflectEvents, adjointRayCount);
-        appendCounterTextRow(stream, "No-hit terminations", counters.adjointNoHitTerminations, adjointRayCount);
-        appendCounterTextRow(stream, "Max-splat terminations", counters.adjointMaxSplatTerminations, adjointRayCount);
 
         stream << "\nForward gather rates\n";
         stream << "Metric\tValue\n";
@@ -861,6 +846,7 @@ namespace {
     }
 
     bool drawProfilingWindow(
+        viewer::TrainingControls& training,
         bool& open,
         bool& timerProfilingEnabled,
         bool& gpuCounterProfilingEnabled,
@@ -880,6 +866,8 @@ namespace {
                 "Profiling",
                 &open,
                 ImGuiWindowFlags_NoCollapse)) {
+            training.drawIterationProfile();
+            ImGui::SeparatorText("Viewport");
             settingsChanged |= ImGui::Checkbox("Timers", &timerProfilingEnabled);
             ImGui::SameLine();
             settingsChanged |= ImGui::Checkbox("GPU counters", &gpuCounterProfilingEnabled);
@@ -1048,7 +1036,6 @@ namespace {
                     drawCounterRow("Local layer hits", counters.forwardGatherLocalLayerHits, pixelCount);
                     drawCounterRow("Object-profile local hits", counters.forwardGatherObjectProfileHits, pixelCount);
                     drawCounterRow("Regularizer hits", counters.forwardGatherRegularizerHits, pixelCount);
-                    drawCounterRow("Photon gather calls", counters.forwardGatherPhotonGatherCalls, pixelCount);
                     drawCounterRow("Direct-light calls", counters.forwardGatherDirectLightCalls, pixelCount);
                     drawCounterRow("Direct-light light visits", counters.forwardGatherDirectLightLightVisits, pixelCount);
                     drawCounterRow("Depth-pair iterations", counters.forwardGatherDepthPairIterations, pixelCount);
@@ -1071,24 +1058,6 @@ namespace {
                         : 0.0;
                 ImGui::Text("Candidates/query: %.3f", candidatesPerQuery);
                 ImGui::Text("Hits/layer: %.3f", hitsPerLayer);
-            }
-
-            if (ImGui::CollapsingHeader("Adjoint intersection work", ImGuiTreeNodeFlags_DefaultOpen)) {
-                const double rayCount = static_cast<double>(counters.adjointIntersectionRays);
-                if (ImGui::BeginTable("AdjointIntersectionCounterTable", 3,
-                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable)) {
-                    ImGui::TableSetupColumn("Counter");
-                    ImGui::TableSetupColumn("Total");
-                    ImGui::TableSetupColumn("Per ray");
-                    ImGui::TableHeadersRow();
-                    drawCounterRow("Rays", counters.adjointIntersectionRays, rayCount);
-                    drawCounterRow("Local layers", counters.adjointLocalLayers, rayCount);
-                    drawCounterRow("Null events", counters.adjointNullEvents, rayCount);
-                    drawCounterRow("Reflection events", counters.adjointReflectEvents, rayCount);
-                    drawCounterRow("No-hit terminations", counters.adjointNoHitTerminations, rayCount);
-                    drawCounterRow("Max-splat terminations", counters.adjointMaxSplatTerminations, rayCount);
-                    ImGui::EndTable();
-                }
             }
 
             if (ImGui::CollapsingHeader("Raw timer events")) {
@@ -1187,7 +1156,7 @@ namespace {
             const std::size_t count = geometry.positions.size();
             if (geometry.quat.size() != count || geometry.scales.size() != count ||
                 geometry.albedos.size() != count || geometry.opacities.size() != count ||
-                geometry.betas.size() != count || geometry.shapes.size() != count ||
+                geometry.betas.size() != count ||
                 geometry.powers.size() != count || geometry.emission.size() != count) {
                 reason = "a point block has inconsistent attribute counts";
                 return false;
@@ -1218,7 +1187,7 @@ namespace {
                << "property float rot_w\nproperty float rot_x\nproperty float rot_y\nproperty float rot_z\n"
                << "property float su\nproperty float sv\n"
                << "property float albedo_r\nproperty float albedo_g\nproperty float albedo_b\n"
-               << "property float opacity\nproperty float beta\nproperty float shape\nproperty float power\n"
+               << "property float opacity\nproperty float beta\nproperty float power\n"
                << "property float emission_r\nproperty float emission_g\nproperty float emission_b\n"
                << "property float roughness\nproperty float metalness\n"
                << "property float transmission\nproperty float diffuse_transmission\nproperty float ior\n"
@@ -1226,7 +1195,7 @@ namespace {
                << "property float densification_position_signal\nproperty float densification_position_sample_count\nproperty float densification_position_threshold\n"
                << "end_header\n";
         std::vector<float> block;
-        block.reserve(8192*29);
+        block.reserve(8192*28);
         const auto flush=[&] {
             output.write(reinterpret_cast<const char*>(block.data()),static_cast<std::streamsize>(block.size()*sizeof(float)));
             block.clear();
@@ -1238,7 +1207,7 @@ namespace {
                 const glm::vec2& scale = geometry.scales[index];
                 const glm::vec3& albedo = geometry.albedos[index];
                 block.insert(block.end(),{position.x,position.y,position.z,rotation.w,rotation.x,rotation.y,rotation.z,
-                    scale.x,scale.y,albedo.r,albedo.g,albedo.b,geometry.opacities[index],geometry.betas[index],geometry.shapes[index],geometry.powers[index],
+                    scale.x,scale.y,albedo.r,albedo.g,albedo.b,geometry.opacities[index],geometry.betas[index],geometry.powers[index],
                     geometry.emission[index].x,geometry.emission[index].y,geometry.emission[index].z,
                     index<geometry.roughnesses.size()?geometry.roughnesses[index]:Pale::kDefaultSurfelRoughness,
                     index<geometry.metalnesses.size()?geometry.metalnesses[index]:Pale::kDefaultSurfelMetalness,
@@ -1250,7 +1219,7 @@ namespace {
                     index<geometry.densificationPositionSignals.size()?geometry.densificationPositionSignals[index]:0.f,
                     index<geometry.densificationPositionSampleCounts.size()?static_cast<float>(geometry.densificationPositionSampleCounts[index]):0.f,
                     index<geometry.densificationPositionThresholds.size()?geometry.densificationPositionThresholds[index]:0.f});
-                if(block.size()>=8192*29)flush();
+                if(block.size()>=8192*28)flush();
             }
         }
         if(!block.empty())flush();
@@ -2138,14 +2107,8 @@ namespace {
         }
     }
 
-    int configuredAaGrid(const Pale::PathTracerSettings& settings, int grid, bool legacySlabAa) {
-        return legacySlabAa && Pale::rendererDebugMaxLocalSurfelHits(settings) == 1u ? 1 : grid;
-    }
-
     int effectiveAaGrid(const Pale::CameraGPU& camera, const Pale::PathTracerSettings& settings, int grid) {
-        return !camera.orthographic && !settings.sharedHeightEnabled &&
-               (settings.integratorKind == Pale::IntegratorKind::photonMapping ||
-                Pale::usesForwardPaths(settings.integratorKind)) ? grid : 1;
+        return !camera.orthographic && !settings.sharedHeightEnabled ? grid : 1;
     }
 
     template<class Visit>
@@ -2439,32 +2402,40 @@ namespace {
         Pale::PathTracerSettings settings{};
         settings.integratorKind = Pale::IntegratorKind::hybrid;
         settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
-        settings.photonsPerLaunch = 65536u;
-        settings.maxBounces = 0;
-        settings.maxAdjointBounces = 0;
-        settings.numForwardPasses = 0;
         viewer::kRenderQualityPresets.front().hybrid.apply(settings);
-        settings.numAdjointShadowRays = 0;
-        settings.adjointSamplesPerPixel = 0;
-        settings.numGatherPasses = 1u;
         settings.renderDebugGradientImages = false;
         settings.depthDistortionWorldSpace = true;
         settings.medianDepthRetainLastHit = false;
-        settings.enableAdjointDirectLight = true;
         settings.rendererDebugShareLocalLayerDirectLighting = true;
-        settings.pointGeometrySupportRadius = 0.00f;
-        settings.pointGeometryReconstructionLength = 0.0f;
-        settings.pointGeometryRayOffsetMultiplier = 1.0f;
-        settings.pointGeometryCoverageScale = 1.0f;
-        settings.pointGeometryMinimumContributors = 1u;
-        settings.pointGeometryDebugShowAlbedo = false;
         return settings;
+    }
+
+    YAML::Node loadRenderPreset(const std::filesystem::path& path) {
+        // Workspace snapshots and saved runs contain other state. Validate only render presets.
+        static constexpr std::string_view keys[] = {
+            "scene", "pointcloud", "name", "scene_camera", "frame_from_scene_camera", "orbit_target",
+            "show_grid", "blender_agx_lut", "exposure", "aa_grid", "viewport_denoise", "denoise_start_sample",
+            "bvh_max_leaf_points", "surfel_bsdf", "integrator", "quality_preset", "adjoint_quality_preset",
+            "renderer_seed", "emitter_response_matrix", "emitter_samples", "path_bounces", "path_samples",
+            "path_light_samples", "path_roulette_start", "max_splat_events_per_ray", "point_hit_batch_size",
+            "point_hit_batch_lookahead", "max_local_surfel_hits", "local_layer_depth_epsilon",
+            "local_layer_normal_cosine_threshold", "local_layer_depth_mode", "share_local_layer_direct_lighting",
+            "median_depth_retain_last_hit"
+        };
+        const auto preset = YAML::LoadFile(path.string());
+        if (!preset.IsMap()) throw std::runtime_error("Expected a render preset mapping in " + path.string());
+        for (const auto& entry : preset) {
+            const auto key = entry.first.as<std::string>();
+            if (std::find(std::begin(keys), std::end(keys), key) == std::end(keys))
+                throw std::runtime_error("Unknown render preset setting '" + key + "' in " + path.string());
+        }
+        return preset;
     }
 
     void applyRenderPreset(Pale::PathTracerSettings& settings, const YAML::Node& preset) {
         if (const auto option=preset["integrator"]) {
             const auto name=option.as<std::string>();
-            if (name == "direct") settings.integratorKind = Pale::IntegratorKind::photonMapping;
+            if (name == "direct") settings.integratorKind = Pale::IntegratorKind::direct;
             else if (name == "path_tracing") settings.integratorKind = Pale::IntegratorKind::pathTracing;
             else if (name == "hybrid") settings.integratorKind = Pale::IntegratorKind::hybrid;
             else throw std::runtime_error("Unknown render integrator: "+name);
@@ -2489,7 +2460,7 @@ namespace {
             if (name != "ggx" && name != "lambertian") throw std::runtime_error("Unknown preset surfel_bsdf: " + name);
             settings.surfelBrdfKind = name == "ggx" ? Pale::SurfelBrdfKind::Ggx : Pale::SurfelBrdfKind::Lambertian;
         }
-        settings.numShadowRays = preset["primal_shadow_rays"].as<uint32_t>(settings.numShadowRays);
+        settings.emitterSamples = preset["emitter_samples"].as<uint32_t>(settings.emitterSamples);
         settings.rendererDebugMaxSplatEventsPerRay = preset["max_splat_events_per_ray"].as<uint32_t>(settings.rendererDebugMaxSplatEventsPerRay);
         settings.rendererDebugPointHitBatchSize = preset["point_hit_batch_size"].as<uint32_t>(settings.rendererDebugPointHitBatchSize);
         settings.rendererDebugPointHitBatchLookahead = preset["point_hit_batch_lookahead"].as<bool>(settings.rendererDebugPointHitBatchLookahead);
@@ -2497,10 +2468,14 @@ namespace {
         settings.rendererDebugLocalLayerDepthEpsilon = preset["local_layer_depth_epsilon"].as<float>(settings.rendererDebugLocalLayerDepthEpsilon);
         settings.rendererDebugLocalLayerNormalCosineThreshold = preset["local_layer_normal_cosine_threshold"].as<float>(settings.rendererDebugLocalLayerNormalCosineThreshold);
         settings.rendererDebugShareLocalLayerDirectLighting = preset["share_local_layer_direct_lighting"].as<bool>(settings.rendererDebugShareLocalLayerDirectLighting);
-        settings.random.seed = preset["seed"].as<uint32_t>(settings.random.seed);
-        settings.numForwardPasses = preset["forward_passes"].as<uint32_t>(settings.numForwardPasses);
-        settings.photonsPerLaunch = preset["photons"].as<uint64_t>(settings.photonsPerLaunch);
-        settings.maxBounces = preset["bounces"].as<uint32_t>(settings.maxBounces);
+        if (const auto option = preset["local_layer_depth_mode"]) {
+            const auto mode = option.as<std::string>();
+            if (mode == "normal_distance") settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
+            else if (mode == "symmetric_ray_depth") settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
+            else throw std::runtime_error("Unknown local layer depth mode: " + mode);
+        }
+        settings.medianDepthRetainLastHit = preset["median_depth_retain_last_hit"].as<bool>(settings.medianDepthRetainLastHit);
+        settings.seed = preset["renderer_seed"].as<uint32_t>(settings.seed);
     }
 
     void applyReconstructionLighting(Pale::PathTracerSettings& settings, const YAML::Node& config) {
@@ -2508,9 +2483,11 @@ namespace {
         YAML::Node preset;
         preset["integrator"] = "direct";
         preset["surfel_bsdf"] = "lambertian";
-        preset["bounces"] = 0;
-        for (const char* key : {"integrator", "surfel_bsdf", "bounces", "path_bounces", "path_samples",
-                                "path_light_samples", "path_roulette_start", "primal_shadow_rays", "seed"}) {
+        for (const char* key : {"integrator", "surfel_bsdf", "path_bounces", "path_samples",
+                                "path_light_samples", "path_roulette_start", "emitter_samples", "renderer_seed",
+                                "local_layer_depth_epsilon", "local_layer_normal_cosine_threshold", "local_layer_depth_mode",
+                                "max_splat_events_per_ray", "max_local_surfel_hits", "point_hit_batch_size",
+                                "point_hit_batch_lookahead", "share_local_layer_direct_lighting", "median_depth_retain_last_hit"}) {
             const auto value = viewer::reconstructionRendererSetting(config, key);
             if (value.IsScalar()) preset[key] = value;
         }
@@ -2525,7 +2502,7 @@ namespace {
     Pale::PathTracerSettings makeViewerDebugSettings(
         Pale::PathTracerSettings settings, ViewImageMode mode) {
         if (settings.sharedHeightEnabled) {
-            settings.integratorKind = Pale::IntegratorKind::photonMapping;
+            settings.integratorKind = Pale::IntegratorKind::direct;
         }
         settings.computeSurfaceDiagnostics =
             mode != ViewImageMode::Rendered &&
@@ -2546,8 +2523,6 @@ namespace {
         }
         settings.computeVisiblePrimitiveDiagnostics =
             requiresVisibleSlabSearch(mode);
-        // The legacy gather kernel requests depth normals through this weight.
-        settings.normalConsistencyWeight = settings.computeDepthNormalDiagnostics ? 1.0f : 0.0f;
         return settings;
     }
 
@@ -2972,7 +2947,7 @@ int main(int argc, char** argv) {
         };
         std::shared_ptr<const viewer::BlenderAgx> blenderAgx;
         if (!args.renderPreset.empty()) {
-            preset = YAML::LoadFile(args.renderPreset.string());
+            preset = loadRenderPreset(args.renderPreset);
             const auto base = args.renderPreset.parent_path();
             if (!args.sceneInputSpecified) {
                 args.scenePath = base / preset["scene"].as<std::string>();
@@ -2982,15 +2957,10 @@ int main(int argc, char** argv) {
             blenderAgx = loadBlenderAgx(preset, base);
         }
         float exposure = preset["exposure"].as<float>(1.f);
-        const auto gridSetting = preset["aa_grid"];
-        bool legacySlabAa = !gridSetting && preset["slab_aa_grid"].IsDefined();
-        int aaGrid = (gridSetting ? gridSetting : preset["slab_aa_grid"]).as<int>(1);
+        int aaGrid = preset["aa_grid"].as<int>(1);
         if (!std::isfinite(exposure) || exposure <= 0.f ||
             (aaGrid != 1 && aaGrid != 2 && aaGrid != 4))
             throw std::runtime_error("Render preset needs positive exposure and an AA grid of 1, 2 or 4");
-        const auto aaGridFor = [&](const Pale::PathTracerSettings& settings) {
-            return configuredAaGrid(settings, aaGrid, legacySlabAa);
-        };
         bool useBlenderAgx = static_cast<bool>(blenderAgx);
         const std::filesystem::path assetsDirectory =
             std::filesystem::absolute(args.assetsDir).lexically_normal();
@@ -3129,7 +3099,7 @@ int main(int argc, char** argv) {
         loadPointCloudShading(startupPointCloudPath);
         applyRenderPreset(settings, preset);
         if (args.sharedSlabs) {
-            settings.integratorKind = Pale::IntegratorKind::photonMapping;
+            settings.integratorKind = Pale::IntegratorKind::direct;
             settings.sharedHeightEnabled = true;
             settings.sharedHeightTwoSlabs = true;
             settings.sharedHeightShading = 2;
@@ -3146,13 +3116,13 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("--denoise needs a path-tracing or hybrid preset");
                     viewer::ViewportPathFilm film(queue);
                     film.resize(capture.width, capture.height);
-                    const int grid = effectiveAaGrid(capture.camera, settings, aaGridFor(settings));
+                    const int grid = effectiveAaGrid(capture.camera, settings, aaGrid);
                     film.prepareDenoiser(grid * grid);
                     renderPathFilmBatch(tracer, queue, capture, grid, 0, film, true, false);
                     raw = film.denoise();
                     Pale::Log::PA_INFO("OIDN {} denoised {} samples per pixel", film.backend(), settings.pathSamples);
                 } else {
-                    raw = renderDisplayFrame(tracer, queue, capture, aaGridFor(settings));
+                    raw = renderDisplayFrame(tracer, queue, capture, aaGrid);
                 }
                 const viewer::DisplayTransform display{exposure, 1.f, true, useBlenderAgx ? blenderAgx : nullptr};
                 const auto png = viewer::straightAlphaScreenshot(raw, display);
@@ -3298,8 +3268,15 @@ int main(int argc, char** argv) {
         renderFrameTimeHistory.reserve(kFrameTimeHistoryCapacity);
         bool runAdjointEveryRender = false;
         bool runAdjointNextRender = false;
-        bool viewerAdjointDirectLight = true;
         int viewerAdjointSamplesPerPixel = 1;
+        if (const auto option = preset["adjoint_quality_preset"]) {
+            const auto name = option.as<std::string>();
+            const auto& presets = viewer::kAdjointQualityPresets;
+            const auto selected = std::find_if(presets.begin(), presets.end(),
+                [&](const auto& quality) { return quality.key == name; });
+            if (selected == presets.end()) throw std::runtime_error("Unknown adjoint quality preset: " + name);
+            viewerAdjointSamplesPerPixel = selected->samples;
+        }
         int viewerAdjointBounces = 1;
         bool viewerAdjointMatchPathDepth = true;
         viewer::AdjointTarget viewerAdjointTarget;
@@ -3865,7 +3842,6 @@ int main(int argc, char** argv) {
             if (!pointGeometry.indicesOfRefraction.empty()) pointGeometry.indicesOfRefraction.push_back(1.5f);
             pointGeometry.opacities.push_back(0.9f);
             pointGeometry.betas.push_back(-1.0f);
-            pointGeometry.shapes.push_back(0.0f);
             pointGeometry.powers.push_back(0.0f);
             pointGeometry.emission.emplace_back(0.0f);
 
@@ -3916,7 +3892,7 @@ int main(int argc, char** argv) {
                 std::tie(geometry.positions, geometry.quat, geometry.scales, geometry.albedos,
                          geometry.roughnesses, geometry.metalnesses, geometry.transmissions,
                          geometry.diffuseTransmissions, geometry.indicesOfRefraction, geometry.opacities, geometry.betas,
-                         geometry.shapes, geometry.powers, geometry.emission, geometry.densificationOrigins,
+                         geometry.powers, geometry.emission, geometry.densificationOrigins,
                          geometry.primitiveAges, geometry.densificationPositionSignals,
                          geometry.densificationPositionSampleCounts, geometry.densificationPositionThresholds));
             for (auto& group : geometry.groups) {
@@ -3961,11 +3937,12 @@ int main(int argc, char** argv) {
                 state["surfel_bsdf"] = settings.surfelBrdfKind == Pale::SurfelBrdfKind::Ggx ? "ggx" : "lambertian";
                 if (settings.integratorKind == Pale::IntegratorKind::hybrid)
                     state["integrator"] = "hybrid";
-                else if (settings.integratorKind == Pale::IntegratorKind::pathTracing ||
-                    settings.integratorKind == Pale::IntegratorKind::photonMapping)
+                else
                     state["integrator"] = settings.integratorKind == Pale::IntegratorKind::pathTracing ? "path_tracing" : "direct";
-                state["primal_shadow_rays"] = viewer::jsonNumber(settings.numShadowRays);
-                state["path_bounces"] = viewer::jsonNumber(settings.pathBounces);
+                state["renderer_seed"] = viewer::jsonNumber(settings.seed);
+                state["emitter_samples"] = viewer::jsonNumber(settings.emitterSamples);
+                state["path_bounces"] = viewer::jsonNumber(Pale::usesForwardPaths(settings.integratorKind)
+                    ? settings.pathBounces : 1u);
                 state["path_samples"] = viewer::jsonNumber(settings.pathSamples);
                 state["path_light_samples"] = viewer::jsonNumber(settings.pathLightSamples);
                 state["path_roulette_start"] = viewer::jsonNumber(settings.pathRouletteStart);
@@ -4192,32 +4169,11 @@ int main(int argc, char** argv) {
             if (!modelReadOnly() || training.view == viewer::TrainingView::Frozen) return;
             const auto& savedRun = training.recordedConfig();
             if (previewSettingsRun != training.runIdentity() && savedRun.IsMap()) {
-                const auto saved = savedRun["renderer_settings"];
-                if (saved && saved.IsMap()) {
-                    settings = Pale::PathTracerSettings{};
-                    settings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
-                    settings.pointGeometrySupportRadius = 0.1f;
-                    settings.pointGeometryReconstructionLength = 0.0f;
-                    settings.pointGeometryCoverageScale = 1.01f;
-#define VIEWER_RUN_SETTING(key, member, type) if (saved[key]) settings.member = saved[key].as<type>()
-                    VIEWER_RUN_SETTING("local_layer_depth_epsilon", rendererDebugLocalLayerDepthEpsilon, float);
-                    VIEWER_RUN_SETTING("local_layer_normal_cosine_threshold", rendererDebugLocalLayerNormalCosineThreshold, float);
-                    VIEWER_RUN_SETTING("share_local_layer_direct_lighting", rendererDebugShareLocalLayerDirectLighting, bool);
-                    VIEWER_RUN_SETTING("gather_passes", numGatherPasses, uint32_t);
-                    VIEWER_RUN_SETTING("forward_passes", numForwardPasses, uint32_t);
-                    VIEWER_RUN_SETTING("max_splat_events_per_ray", rendererDebugMaxSplatEventsPerRay, int);
-                    VIEWER_RUN_SETTING("max_local_surfel_hits", rendererDebugMaxLocalSurfelHits, int);
-                    VIEWER_RUN_SETTING("point_hit_batch_size", rendererDebugPointHitBatchSize, int);
-                    VIEWER_RUN_SETTING("point_hit_batch_lookahead", rendererDebugPointHitBatchLookahead, bool);
-                    VIEWER_RUN_SETTING("median_depth_retain_last_hit", medianDepthRetainLastHit, bool);
-#undef VIEWER_RUN_SETTING
-                    if (saved["photons"]) settings.photonsPerLaunch = static_cast<uint32_t>(saved["photons"].as<double>());
-                    if (saved["local_layer_depth_mode"])
-                        settings.rendererDebugLocalLayerDepthMode = saved["local_layer_depth_mode"].as<std::string>() == "normal_distance"
-                            ? Pale::LocalLayerDepthMode::NormalDistance : Pale::LocalLayerDepthMode::SymmetricRayDepth;
-                }
+                settings = Pale::PathTracerSettings{};
                 applyReconstructionLighting(settings, savedRun);
                 const int maxDepth = Pale::usesForwardPaths(settings.integratorKind) ? int(settings.pathBounces) : 1;
+                viewerAdjointSamplesPerPixel = std::clamp(
+                    viewer::reconstructionRendererSetting(savedRun, "adjoint_spp").as<int>(1), 1, 256);
                 viewerAdjointBounces = std::clamp(
                     viewer::reconstructionRendererSetting(savedRun, "adjoint_bounces").as<int>(maxDepth), 1, maxDepth);
                 viewerAdjointMatchPathDepth = viewerAdjointBounces == maxDepth;
@@ -4577,10 +4533,8 @@ int main(int argc, char** argv) {
             targetLossWorst.clear();
             const auto start = std::chrono::steady_clock::now();
             try {
-                if (settings.sharedHeightEnabled ||
-                    settings.integratorKind != Pale::IntegratorKind::photonMapping ||
-                    settings.cameraGatherKernelKind != Pale::CameraGatherKernelKind::CameraGatherKernel2)
-                    throw std::runtime_error("Target projection requires photon mapping / CameraGatherKernel2 with Shared surface experiment off");
+                if (settings.sharedHeightEnabled || settings.integratorKind != Pale::IntegratorKind::direct)
+                    throw std::runtime_error("Target projection requires Direct lighting with Shared surface experiment off");
                 if (buildProducts.cameraGPUs.empty()) throw std::runtime_error("No scene cameras to match to target images");
                 if (!targetDatasetManual) {
                     std::filesystem::path dataset;
@@ -4696,42 +4650,17 @@ int main(int argc, char** argv) {
                     auto directory = currentPointCloudPath.parent_path();
                     for (int level = 0; level < 3 && !directory.empty(); ++level, directory = directory.parent_path()) {
                         const auto path = directory / "run_config.json";
-                        if (std::filesystem::is_regular_file(path)) { saved = YAML::LoadFile(path.string())["renderer_settings"]; break; }
+                        if (std::filesystem::is_regular_file(path)) { saved = YAML::LoadFile(path.string()); break; }
                     }
                     if (!saved || !saved.IsMap()) throw std::runtime_error("No saved renderer settings found. Load a run with R, or disable Use saved run settings.");
                     // Start from the same native defaults as the Python renderer.
                     scoreSettings = makeViewerDebugSettings(Pale::PathTracerSettings{}, ViewImageMode::Rendered);
-                    scoreSettings.pointGeometrySupportRadius = 0.1f;
-                    scoreSettings.pointGeometryReconstructionLength = 0.0f;
-                    scoreSettings.pointGeometryRayOffsetMultiplier = 1.0f;
-                    scoreSettings.pointGeometryMinimumContributors = 1u;
-                    scoreSettings.pointGeometryCoverageScale = 1.01f;
-#define LOAD_SCORE_SETTING(key, member, type) if (saved[key]) scoreSettings.member = saved[key].as<type>()
-                    LOAD_SCORE_SETTING("local_layer_depth_epsilon", rendererDebugLocalLayerDepthEpsilon, float);
-                    LOAD_SCORE_SETTING("local_layer_normal_cosine_threshold", rendererDebugLocalLayerNormalCosineThreshold, float);
-                    LOAD_SCORE_SETTING("max_splat_events_per_ray", rendererDebugMaxSplatEventsPerRay, int);
-                    LOAD_SCORE_SETTING("max_local_surfel_hits", rendererDebugMaxLocalSurfelHits, int);
-                    LOAD_SCORE_SETTING("point_hit_batch_size", rendererDebugPointHitBatchSize, int);
-                    LOAD_SCORE_SETTING("point_hit_batch_lookahead", rendererDebugPointHitBatchLookahead, bool);
-                    LOAD_SCORE_SETTING("share_local_layer_direct_lighting", rendererDebugShareLocalLayerDirectLighting, bool);
-                    LOAD_SCORE_SETTING("primal_shadow_rays", numShadowRays, uint32_t);
-                    LOAD_SCORE_SETTING("seed", random.seed, uint32_t);
-                    LOAD_SCORE_SETTING("gather_passes", numGatherPasses, uint32_t);
-                    scoreSettings.emitterResponse = reconstructionEmitterResponse(saved);
-#undef LOAD_SCORE_SETTING
-                    if (saved["local_layer_depth_mode"]) {
-                        const auto mode = saved["local_layer_depth_mode"].as<std::string>();
-                        if (mode == "normal_distance") scoreSettings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
-                        else if (mode == "symmetric_ray_depth") scoreSettings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
-                        else throw std::runtime_error("Unsupported saved local layer depth mode");
-                    }
+                    applyReconstructionLighting(scoreSettings, saved);
                 }
                 if (scoreSettings.sharedHeightEnabled) throw std::runtime_error("Contribution analysis requires Shared surface experiment off.");
-                scoreSettings.integratorKind = Pale::IntegratorKind::photonMapping;
-                scoreSettings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
-                scoreSettings.photonsPerLaunch = 1;
-                scoreSettings.maxBounces = 0;
-                scoreSettings.numForwardPasses = 0;
+                // Analyze one primary gather, without multiplying support by the path budget.
+                scoreSettings.pathSamples = 1;
+                scoreSettings.integratorKind = Pale::IntegratorKind::direct;
 
                 Pale::PathTracer scoreTracer(queue, scoreSettings);
                 auto activity = Pale::makePrimalActivityStatsForScene(queue, buildProducts);
@@ -4879,7 +4808,7 @@ int main(int argc, char** argv) {
                             camera, static_cast<float>(pixel % camera.width),
                             static_cast<float>(pixel / camera.width), 0.0f, 0.0f);
                         Pale::WorldHit hit{};
-                        Pale::intersectScene(ray, &hit, previewScene, Pale::SurfelIntersectMode::FirstHit);
+                        Pale::intersectScene(ray, &hit, previewScene);
                         output[id[0]] = hit.hit &&
                             previewScene.instances[hit.instanceIndex].geometryType == Pale::GeometryType::PointCloud
                             ? sycl::uint2{hit.primitiveIndex, hit.instanceIndex}
@@ -5785,9 +5714,6 @@ int main(int argc, char** argv) {
 
         const auto adjointUnavailable = [](const Pale::PathTracerSettings& settings, uint32_t pointCount) -> const char* {
             if (settings.sharedHeightEnabled) return "Disable the shared surface experiment to compute derivatives.";
-            if (!Pale::usesForwardPaths(settings.integratorKind) &&
-                settings.integratorKind != Pale::IntegratorKind::photonMapping)
-                return "Choose Direct lighting, Path tracing or Hybrid lighting.";
             if (!pointCount) return "Load a point cloud to compute derivatives.";
             return nullptr;
         };
@@ -5815,16 +5741,13 @@ int main(int argc, char** argv) {
                 adjointSettings.surfelIndexForDebugImages = target->first;
                 adjointSettings.lastSurfelIndexForDebugImages = target->last;
             }
-            const bool replay = Pale::usesForwardPaths(adjointSettings.integratorKind);
-            adjointSettings.maxAdjointBounces = replay && viewerAdjointMatchPathDepth
-                ? adjointSettings.pathBounces
-                : std::min(static_cast<uint32_t>(viewerAdjointBounces), replay ? adjointSettings.pathBounces : 8u);
+            const auto depth = Pale::usesForwardPaths(adjointSettings.integratorKind) ? adjointSettings.pathBounces : 1u;
+            adjointSettings.maxAdjointBounces = viewerAdjointMatchPathDepth ? depth
+                : std::min(static_cast<uint32_t>(viewerAdjointBounces), depth);
             adjointSettings.adjointSamplesPerPixel = interactivePreview ? 1u
                 : static_cast<uint32_t>(viewerAdjointSamplesPerPixel);
-            adjointSettings.enableAdjointDirectLight = viewerAdjointDirectLight;
             adjointSettings.renderDebugGradientImages = derivativeView;
-            adjointSettings.random.seed = static_cast<uint64_t>(viewerAdjointSeed);
-            adjointSettings.numAdjointPathShadowRays = std::max(adjointSettings.numAdjointPathShadowRays, 1u);
+            adjointSettings.seed = static_cast<uint64_t>(viewerAdjointSeed);
             const auto start = std::chrono::steady_clock::now();
             {
                 Pale::ScopedTimer timer("Viewer adjoint source setup", spdlog::level::debug);
@@ -5927,7 +5850,7 @@ int main(int argc, char** argv) {
             active.pathBounces = std::min(active.pathBounces, static_cast<uint32_t>(bounces));
             active.pathSamples = 1;
             active.pathLightSamples = std::min(active.pathLightSamples, 1u);
-            active.numShadowRays = std::min(active.numShadowRays, 1u);
+            active.emitterSamples = std::min(active.emitterSamples, 1u);
             active.rendererDebugMaxSplatEventsPerRay = std::min(
                 Pale::rendererDebugMaxSplatEventsPerRay(active), static_cast<uint32_t>(layers));
             active.rendererDebugShareLocalLayerDirectLighting = true;
@@ -6035,15 +5958,13 @@ int main(int argc, char** argv) {
             const auto start = std::chrono::steady_clock::now();
             // Deleting the last primitive leaves a transparent canvas with no rays to trace.
             const bool hasPrimitives = sceneGpu.pointCount != 0u || sceneGpu.triangleCount != 0u;
-            const bool readGroundDepth = viewImageMode == ViewImageMode::Rendered &&
-                (activeTracerSettings.integratorKind == Pale::IntegratorKind::photonMapping ||
-                 Pale::usesForwardPaths(activeTracerSettings.integratorKind));
+            const bool readGroundDepth = viewImageMode == ViewImageMode::Rendered;
             // Loss/adjoint passes overwrite this buffer. Keep the completed primal
             // and its display settings together, even during diagnostic views.
             displayedPathGeneration = 0;
             if (progressivePath && hasPrimitives) {
                 const auto batch = activeTracerSettings.pathSamples;
-                const int grid = effectiveAaGrid(camera, activeTracerSettings, aaGridFor(activeTracerSettings));
+                const int grid = effectiveAaGrid(camera, activeTracerSettings, aaGrid);
                 const bool wantGuides = viewportDenoise && accumulatedPathSamples > 0 && accumulatedPathSamples + batch >=
                     std::min(settings.pathSamples, static_cast<uint32_t>(denoiseStartSample)) && !desiredProfilingCounters;
                 accumulateViewportPaths(sensor, grid, accumulatedPathSamples, wantGuides, true, pathGuidesReady, denoiseError);
@@ -6053,7 +5974,7 @@ int main(int argc, char** argv) {
                 displayedPathGeneration = pathGeneration;
             } else {
                 auto aa = hasPrimitives && viewImageMode == ViewImageMode::Rendered && !interactivePreview
-                    ? renderSurfelAa(tracer, queue, sensor, aaGridFor(activeTracerSettings)) : std::vector<float>{};
+                    ? renderSurfelAa(tracer, queue, sensor, aaGrid) : std::vector<float>{};
                 clearSensor(queue, sensor);
                 if (readGroundDepth) tracer.getSettings().computeSurfaceDiagnostics = true;
                 if (hasPrimitives) tracer.renderForward(renderSensors);
@@ -6879,12 +6800,11 @@ int main(int argc, char** argv) {
                 viewer::IntegratorRenderQuality integratorQuality;
                 Pale::SceneBuild::BuildOptions buildOptions;
                 int aaGrid;
-                bool legacySlabAa;
                 bool viewportDenoise;
                 int denoiseStartSample;
                 viewer::InteractionPreview interactionPreview;
                 int movingPathBounces, movingSurfelLayers;
-                bool runAdjointEveryRender, viewerAdjointDirectLight;
+                bool runAdjointEveryRender;
                 int viewerAdjointSamplesPerPixel, viewerAdjointBounces;
                 bool matchPathDepth;
                 int seed, property;
@@ -6936,9 +6856,9 @@ int main(int argc, char** argv) {
                  sceneSelectionKind == viewer::SceneItemKind::SurfelEmitter)
                 ? cloud.globalRange(selectedSurfelEditorIndex, 1) : std::nullopt;
             return EngineInspector{
-                .controls = {settings, integratorQuality, buildOptions, aaGrid, legacySlabAa,
+                .controls = {settings, integratorQuality, buildOptions, aaGrid,
                              viewportDenoise, denoiseStartSample, interactionPreview, movingPathBounces,
-                             movingSurfelLayers, runAdjointEveryRender, viewerAdjointDirectLight,
+                             movingSurfelLayers, runAdjointEveryRender,
                              viewerAdjointSamplesPerPixel, viewerAdjointBounces, viewerAdjointMatchPathDepth,
                              viewerAdjointSeed, viewerAdjointProperty, viewerAdjointTarget, viewerAdjointColorMaximum},
                 .status = {viewImageMode, renderRequested ? 0u : accumulatedPathSamples,
@@ -6961,7 +6881,6 @@ int main(int argc, char** argv) {
             }
             if (edits.antiAliasing) {
                 aaGrid = controls.aaGrid;
-                legacySlabAa = controls.legacySlabAa;
             }
             if (edits.interaction) {
                 interactionPreview.camera = controls.interactionPreview.camera;
@@ -6973,7 +6892,6 @@ int main(int argc, char** argv) {
             if (edits.denoiseStartSample) denoiseStartSample = controls.denoiseStartSample;
             if (edits.adjointControls) {
                 runAdjointEveryRender = controls.runAdjointEveryRender;
-                viewerAdjointDirectLight = controls.viewerAdjointDirectLight;
                 viewerAdjointSamplesPerPixel = controls.viewerAdjointSamplesPerPixel;
                 viewerAdjointBounces = controls.viewerAdjointBounces;
                 viewerAdjointMatchPathDepth = controls.matchPathDepth;
@@ -7027,9 +6945,8 @@ int main(int argc, char** argv) {
             const auto& status = engine.status;
             if (viewer::ui::section("Render quality", ImGuiTreeNodeFlags_DefaultOpen)) {
                 const ScopedSectionIndent sectionIndent;
-                constexpr Pale::IntegratorKind modes[]{Pale::IntegratorKind::photonMapping, Pale::IntegratorKind::pathTracing, Pale::IntegratorKind::hybrid,
-                                                       Pale::IntegratorKind::lightTracing, Pale::IntegratorKind::lightTracingCylinderRay};
-                const char* names[]{"Direct lighting", "Path tracing", "Hybrid lighting", "Light tracing", "Cylinder ray"};
+                constexpr Pale::IntegratorKind modes[]{Pale::IntegratorKind::direct, Pale::IntegratorKind::pathTracing, Pale::IntegratorKind::hybrid};
+                const char* names[]{"Direct lighting", "Path tracing", "Hybrid lighting"};
                 int activeMode=static_cast<int>(std::find(std::begin(modes),std::end(modes),settings.integratorKind)-std::begin(modes));
                 if (viewer::ui::property("Integrator", [&] { return ImGui::Combo("##integrator",&activeMode,names,IM_ARRAYSIZE(names)); })) {
                     controls.integratorQuality.switchIntegrator(settings, modes[activeMode]);
@@ -7092,6 +7009,15 @@ int main(int argc, char** argv) {
                     pathControl("Roulette from bounce",settings.pathRouletteStart,1,13);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("13 keeps every path until the bounce limit.");
                 }
+                if (settings.integratorKind == Pale::IntegratorKind::direct) {
+                    int spp = static_cast<int>(settings.pathSamples);
+                    if (viewer::ui::property("Samples per pixel", [&] {
+                        return ImGui::SliderInt("##spp", &spp, 1, 512, "%d", ImGuiSliderFlags_AlwaysClamp);
+                    })) {
+                        settings.pathSamples = static_cast<uint32_t>(spp);
+                        edits.settings = true;
+                    }
+                }
                 int surfelBrdf = settings.surfelBrdfKind == Pale::SurfelBrdfKind::Ggx ? 1 : 0;
                 if (viewer::ui::property("Surfel BSDF", [&] { return ImGui::Combo("##bsdf", &surfelBrdf, "Lambertian\0GGX\0"); })) {
                     settings.surfelBrdfKind = surfelBrdf == 1
@@ -7099,18 +7025,17 @@ int main(int argc, char** argv) {
                     edits.tracer = edits.settings = true;
                 }
 
-                const int currentGrid = configuredAaGrid(settings, controls.aaGrid, controls.legacySlabAa);
+                const int currentGrid = controls.aaGrid;
                 int aaIndex = currentGrid == 4 ? 2 : (currentGrid == 2 ? 1 : 0);
                 if (viewer::ui::property("Anti-aliasing", [&] { return ImGui::Combo("##aa", &aaIndex, "Off\0" "4 rays/pixel\0" "16 rays/pixel\0"); })) {
                     controls.aaGrid = 1 << aaIndex;
-                    controls.legacySlabAa = false;
                     edits.antiAliasing = true;
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Average subpixel rays in linear light for depth-ordered and slab compositing.");
-                int samples = static_cast<int>(settings.numShadowRays);
+                int samples = static_cast<int>(settings.emitterSamples);
                 if ((!pathTracing || hybrid) && viewer::ui::property(hybrid ? "Direct samples per light" : "Samples per light", [&] { return ImGui::SliderInt("##samples", &samples, 1, 256, "%d", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp); })) {
-                    settings.numShadowRays = static_cast<uint32_t>(samples);
+                    settings.emitterSamples = static_cast<uint32_t>(samples);
                     edits.tracer = edits.settings = true;
                 }
                 if ((!pathTracing || hybrid) && ImGui::IsItemHovered()) ImGui::SetTooltip("More samples resolve soft shadows across each area emitter.");
@@ -7243,8 +7168,7 @@ int main(int argc, char** argv) {
                 const ScopedSectionIndent sectionIndent;
                 if (ImGui::Checkbox("Shared surface experiment", &settings.sharedHeightEnabled)) {
                     if (settings.sharedHeightEnabled) {
-                        controls.integratorQuality.switchIntegrator(settings, Pale::IntegratorKind::photonMapping);
-                        settings.cameraGatherKernelKind = Pale::CameraGatherKernelKind::CameraGatherKernel2;
+                        controls.integratorQuality.switchIntegrator(settings, Pale::IntegratorKind::direct);
                         edits.view = ViewImageMode::Rendered;
                     }
                     edits.tracer = true;
@@ -7303,19 +7227,6 @@ int main(int argc, char** argv) {
                     ImGui::TextWrapped("Forward experiment: cubic footprint blend. Two-slab mode blends geometry before intersection; h controls smooth depth support. Beta is unused for joined members. No shadows, indirect lighting, or adjoint. Use Rendered and Height shading to inspect it. Other surfels remain separate.");
                     ImGui::Separator();
                 }
-                int cameraGatherKernelIndex =
-                    settings.cameraGatherKernelKind == Pale::CameraGatherKernelKind::CameraGatherKernel2 ? 1 : 0;
-
-                if (ImGui::RadioButton("launchCameraGatherKernel", &cameraGatherKernelIndex, 0) ||
-                    ImGui::RadioButton("launchCameraGatherKernel2", &cameraGatherKernelIndex, 1)) {
-                    settings.cameraGatherKernelKind =
-                        cameraGatherKernelIndex == 1
-                            ? Pale::CameraGatherKernelKind::CameraGatherKernel2
-                            : Pale::CameraGatherKernelKind::CameraGatherKernel;
-
-                    edits.settings = true;
-                }
-
                 ImGui::TextDisabled("Debug maps are computed only for the selected Display view");
                 if (isRegularizerGradientView(edits.view.value_or(status.viewMode))) {
                     ImGui::Text(
@@ -7323,9 +7234,6 @@ int main(int argc, char** argv) {
                         status.regularizerGradientMs);
                 }
 
-                if (ImGui::Checkbox("Show point albedo", &settings.pointGeometryDebugShowAlbedo)) {
-                    edits.settings = true;
-                }
             }
             if (revealAdjointControls) ImGui::SetNextItemOpen(true);
             if (viewer::ui::section("Adjoint profiling")) {
@@ -7363,17 +7271,22 @@ int main(int argc, char** argv) {
                     "surfels change by the same amount. Rotations use local radians.");
 
                 ImGui::SeparatorText("Sampling");
-                bool changed = viewer::ui::property("Adjoint SPP", [&] {
+                const bool multiBounce = Pale::usesForwardPaths(settings.integratorKind);
+                bool changed = viewer::drawAdjointQuality(controls.viewerAdjointSamplesPerPixel,
+                                                           !multiBounce || controls.matchPathDepth);
+                if (changed) controls.matchPathDepth = true;
+                changed |= viewer::ui::property("Adjoint SPP", [&] {
                     return ImGui::SliderInt("##spp", &controls.viewerAdjointSamplesPerPixel, 1, 256, "%d",
                         ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
                 });
-                const bool replay = Pale::usesForwardPaths(settings.integratorKind);
-                if (replay)
+                if (multiBounce)
                     changed |= ImGui::Checkbox("Match path bounces", &controls.matchPathDepth);
-                if (replay && controls.matchPathDepth) {
+                if (!multiBounce) {
+                    ImGui::TextDisabled("Adjoint bounces  1");
+                } else if (controls.matchPathDepth) {
                     ImGui::TextDisabled("Adjoint bounces  %u", settings.pathBounces);
                 } else {
-                    const int limit = replay ? static_cast<int>(settings.pathBounces) : 8;
+                    const int limit = static_cast<int>(settings.pathBounces);
                     int depth = std::min(controls.viewerAdjointBounces, limit);
                     if (viewer::ui::property("Adjoint bounces", [&] {
                         return ImGui::SliderInt("##depth", &depth, 1, limit, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -7381,10 +7294,6 @@ int main(int argc, char** argv) {
                         controls.viewerAdjointBounces = depth;
                         changed = true;
                     }
-                }
-                if (!replay) {
-                    changed |= ImGui::Checkbox("Adjoint direct light", &controls.viewerAdjointDirectLight);
-                    ImGui::TextDisabled("qNull %.3f  ·  qReflect %.3f", settings.sampling.qNull, settings.sampling.qReflect);
                 }
                 changed |= viewer::ui::property("Adjoint seed", [&] {
                     return ImGui::InputInt("##seed", &controls.seed);
@@ -7415,11 +7324,8 @@ int main(int argc, char** argv) {
                     ImGui::TextWrapped("Red positive, blue negative, white zero, magenta non-finite. "
                         "Hover for the signed value. A new target or property fits colors to the "
                         "98th percentile of nonzero magnitudes.");
-                    if (replay) ImGui::TextWrapped("Path replay differentiates continuous changes along sampled paths. "
+                    ImGui::TextWrapped("Path replay differentiates continuous changes along sampled paths. "
                         "Visibility boundary terms are omitted.");
-                    if (settings.rendererDebugShareLocalLayerDirectLighting &&
-                        settings.integratorKind == Pale::IntegratorKind::photonMapping)
-                        ImGui::TextWrapped("The shared lighting position is held fixed.");
                 } else {
                     ImGui::SeparatorText("RGB loss");
                     if (ImGui::Button("Run adjoint once")) edits.adjointOnce = edits.render = true;
@@ -7524,7 +7430,7 @@ int main(int argc, char** argv) {
                 active.pathSamples = std::min(settings.pathSamples - previousSamples, std::clamp(previousSamples, 1u, 4u));
             }
             const auto samples = moving ? 0u : previousSamples + active.pathSamples;
-            const int grid = moving ? 1 : effectiveAaGrid(camera, active, aaGridFor(active));
+            const int grid = moving ? 1 : effectiveAaGrid(camera, active, aaGrid);
             const auto display = makeDisplayTransform();
             const std::shared_ptr<const Pale::SceneBuild::BuildProducts> products = renderBuildProducts;
             const auto profilingCounters = gpuCounterProfilingEnabled ? deviceProfilingCounters : nullptr;
@@ -7644,7 +7550,7 @@ int main(int argc, char** argv) {
             const auto revision = sceneRevision;
             const auto denoiseRevision = viewportDenoiseRevision;
             const auto guideSettings = makeViewerDebugSettings(settings, ViewImageMode::Rendered);
-            const int grid = effectiveAaGrid(camera, guideSettings, aaGridFor(guideSettings));
+            const int grid = effectiveAaGrid(camera, guideSettings, aaGrid);
             const bool needsRaw = filtered.generation == pathGeneration && filtered.input == rawRenderPixels &&
                                   filtered.samples < accumulatedPathSamples;
             startLiveViewportJob([result, camera, sceneBuffers, guideSettings, grid, needsRaw, &queue, &pathFilm] {
@@ -7869,7 +7775,7 @@ int main(int argc, char** argv) {
             orbitVideoStatus.clear();
             orbitVideoFrames.store(0);
             cancelOrbitVideo.store(false);
-            startPreviewJob([&, directory, width, height, fps, frameCount, elevation, initialOffset, camera = camera, grid = aaGridFor(renderSettings),
+            startPreviewJob([&, directory, width, height, fps, frameCount, elevation, initialOffset, camera = camera, grid = aaGrid,
                     modelBounds, renderSettings, display, background, forceOpacity, result]() mutable {
                 try {
                     viewer::OrbitVideoEncoder encoder(cancelOrbitVideo);
@@ -8135,7 +8041,7 @@ int main(int argc, char** argv) {
             training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
             viewerConsole->draw(showConsole);
             training.drawReconstructionBrowser();
-            if(drawProfilingWindow(showProfilingWindow,busyTimerProfilingEnabled,busyGpuCounterProfilingEnabled,
+            if(drawProfilingWindow(training,showProfilingWindow,busyTimerProfilingEnabled,busyGpuCounterProfilingEnabled,
                 busyRenderMs,busyFrameTimes,busyCamera.width,busyCamera.height,busyProfilingScene,busyProfilingCounters,busyTimerRecords))
                 queuedProfilingSettings=true;
             if(meshExport.draw(showMeshExport,displayedExportMetadata.IsMap(),displayedOverlayPointCloud.filename().string()))meshExportRequested=true;
@@ -8342,7 +8248,7 @@ int main(int argc, char** argv) {
             if (requestedExamplePreset) {
                 const auto selectedPreset = *std::exchange(requestedExamplePreset, std::nullopt);
                 try {
-                    const auto defaults = YAML::LoadFile(selectedPreset.string());
+                    const auto defaults = loadRenderPreset(selectedPreset);
                     const auto directory = selectedPreset.parent_path();
                     const auto starterScene = directory / defaults["scene"].as<std::string>();
                     const auto starterCloud = directory / defaults["pointcloud"].as<std::string>();
@@ -8373,7 +8279,7 @@ int main(int argc, char** argv) {
 #endif
                     if (defaults["denoise_start_sample"])
                         denoiseStartSample = std::clamp(defaults["denoise_start_sample"].as<int>(), 1, 512);
-                    legacySlabAa = forceRenderOpacity = false;
+                    forceRenderOpacity = false;
                     blenderAgx = std::move(nextAgx);
                     useBlenderAgx = static_cast<bool>(blenderAgx);
                     gamma = 1.f;
@@ -9331,14 +9237,20 @@ int main(int argc, char** argv) {
 
                     glm::vec3 emissionColor = lightMaterial ? lightMaterial->baseColor : areaLight.radiance;
                     float emissionPower = lightMaterial ? lightMaterial->power : areaLight.flux;
-                    if (viewer::ui::color3("Color", &emissionColor.x)) {
+                    if (areaLight.radianceSpecified) {
+                        ImGui::Text("Linear RGB radiance  %.6g  %.6g  %.6g",
+                                    emissionColor.r, emissionColor.g, emissionColor.b);
+                        ImGui::TextDisabled("%s, %s, fixed during optimization",
+                            areaLight.twoSided ? "Two-sided" : "One-sided",
+                            areaLight.cameraVisible ? "camera-visible" : "hidden from camera");
+                    } else if (viewer::ui::color3("Color", &emissionColor.x)) {
                         areaLight.radiance = emissionColor;
                         if (lightMaterial) {
                             lightMaterial->baseColor = emissionColor;
                         }
                         lightChanged = true;
                     }
-                    if (viewer::ui::scalar("Power", &emissionPower, 0.1f, 0.0f, 1000000.0f, "%.3f")) {
+                    if (!areaLight.radianceSpecified && viewer::ui::scalar("Power", &emissionPower, 0.1f, 0.0f, 1000000.0f, "%.3f")) {
                         emissionPower = std::max(emissionPower, 0.0f);
                         areaLight.flux = emissionPower;
                         if (lightMaterial) {
@@ -9346,7 +9258,7 @@ int main(int argc, char** argv) {
                         }
                         lightChanged = true;
                     }
-                    if (!lightMaterial) {
+                    if (!lightMaterial && !areaLight.radianceSpecified) {
                         ImGui::TextWrapped("Selected light has no editable emissive material");
                     }
 
@@ -9953,6 +9865,7 @@ int main(int argc, char** argv) {
 
             const bool previousGpuCounterProfilingEnabled = gpuCounterProfilingEnabled;
             const bool profilingSettingsChanged = drawProfilingWindow(
+                training,
                 showProfilingWindow,
                 timerProfilingEnabled,
                 gpuCounterProfilingEnabled,

@@ -150,6 +150,9 @@ export namespace Pale {
     struct AreaLightComponent {
         float flux = 100.0f; // total radiant flux Φ in watts
         glm::vec3 radiance = glm::vec3(0.0f);
+        bool radianceSpecified = false;
+        bool twoSided = false;
+        bool cameraVisible = true;
     };
 
     struct VisibleComponent {

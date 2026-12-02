@@ -1,23 +1,22 @@
 """Object level reconstruction defaults; parsing and validation live in config."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import (
     OptimizationConfig as BaseOptimizationConfig,
     RendererSettingsConfig as BaseRendererSettingsConfig,
-    configure_checkpoint,
     parse_args as parse_config_args,
-    resolve_learning_rates,
 )
 
 
-@dataclass
+@dataclass(kw_only=True)
 class RendererSettingsConfig(BaseRendererSettingsConfig):
-    adjoint_passes: int = 16
+    adjoint_spp: int = 16
 
 
 @dataclass
 class OptimizationConfig(BaseOptimizationConfig):
+    renderer_settings: BaseRendererSettingsConfig = field(default_factory=RendererSettingsConfig, kw_only=True)
     iterations: int = 20000
     learning_rate_position: float = 0.0005
     learning_rate_scale: float = 0.0035

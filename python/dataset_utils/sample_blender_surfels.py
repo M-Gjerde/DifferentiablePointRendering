@@ -344,7 +344,7 @@ def write_group(file, group, count, rng, radius_factor, beta, planes):
             ix = slice(start, min(start + 100_000, count))
             tri, b = faces[ix], weights[ix]
             local = interp(surface.triangles, tri, b)
-            data = np.zeros((len(b), 21), dtype='<f4')
+            data = np.zeros((len(b), 20), dtype='<f4')
             data[:, :3] = local @ surface.matrix[:3, :3].T + surface.matrix[:3, 3]
             if np.min(data[:, :3] @ planes[:, :3].T + planes[:, 3]) < -1e-6:
                 raise ValueError(f"{surface.name}: stored center outside the camera frustum")
@@ -364,7 +364,7 @@ def write_group(file, group, count, rng, radius_factor, beta, planes):
                 raise ValueError(f"{group.material.name}: non-finite material data")
             np.clip(channels, 0.0, 1.0, out=channels)
             data[:, 9:12] = channels[:, :3]
-            data[:, 16:18] = channels[:, 3:]
+            data[:, 15:17] = channels[:, 3:]
             minima = np.minimum(minima, channels.min(axis=0))
             maxima = np.maximum(maxima, channels.max(axis=0))
             file.write(data.tobytes())
@@ -403,7 +403,7 @@ def beta_emitter_row(light, beta, material_defaults):
     light.update(surfel_rotation_wxyz=list(rotation), surfel_scale=radii.tolist(),
                  emission_amplitudes=amplitudes.tolist(), beta=beta,
                  surfel_approximation="One-sided Lambertian beta ellipse with RGB-basis flux fractions")
-    return [*light['position'], *rotation, *radii, 0, 0, 0, 1, beta, 0, 1,
+    return [*light['position'], *rotation, *radii, 0, 0, 0, 1, beta, 1,
             *material_defaults.values(), *amplitudes]
 
 
@@ -417,8 +417,8 @@ def main(args):
     from blender_export import camera_records, light_records, render_objects
     from common import SURFEL_PLY_FIELDS, SURFEL_MATERIAL_DEFAULTS, write_scene_xml
 
-    expected = 'x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta shape power roughness metalness'.split()
-    if tuple(expected) != tuple(SURFEL_PLY_FIELDS):
+    expected = 'x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta power roughness metalness'.split()
+    if tuple(expected) != tuple(key for key in SURFEL_PLY_FIELDS if key != 'shape'):
         raise ValueError("PBdR's dataset schema differs from this PALE binary layout")
     expected += ['emission_r', 'emission_g', 'emission_b']
     if not scene.camera or scene.render.use_border:
@@ -476,7 +476,7 @@ def main(args):
         report = dict(source=str(source), source_sha256=source_hash, blender=bpy.app.version_string,
                       frame=scene.frame_current, camera=frames[0], world_to_clip=clip_matrix.tolist(),
                       surface_count=args.count, emitter_count=len(lights), seed=args.seed, beta=args.beta,
-                      opacity=1, shape=0, radius_factor=args.radius_factor, clipped_area=sum(g.area for g in groups),
+                      opacity=1, radius_factor=args.radius_factor, clipped_area=sum(g.area for g in groups),
                       sampling='World-area stratified over six-plane-clipped evaluated triangles. Includes occluded surfaces.',
                       normals='Interpolated split/corner normals, without shader bump or normal maps.',
                       shading='Scene-linear Principled Base Color, Roughness, Metallic. PALE GGX uses these channels.',

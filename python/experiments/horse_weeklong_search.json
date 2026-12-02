@@ -473,16 +473,11 @@
       "resume_iteration_offset": 0
     },
     "renderer": {
-      "photons": 1000000.0,
-      "bounces": 0,
+      "integrator": "direct",
       "adjoint_bounces": 1,
-      "forward_passes": 1,
-      "primal_shadow_rays": 1,
-      "adjoint_shadow_rays": 1,
-      "gather_passes": 1,
-      "adjoint_passes": 8,
-      "enable_adjoint_shadow_rays": true,
-      "adjoint_shadow_path_rays": 1,
+      "emitter_samples": 1,
+      "path_samples": 1,
+      "adjoint_spp": 8,
       "logging": 3
     }
   },

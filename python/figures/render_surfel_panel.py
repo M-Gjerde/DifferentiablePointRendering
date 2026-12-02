@@ -48,7 +48,7 @@ def render_panel(dataset, grid, hits):
     width, height = [int(sensor.find(f"film/integer[@name='{axis}']").attrib['value'])
                      for axis in ('width', 'height')]
     camera_name = sensor.attrib['id']
-    settings = dict(surfel_bsdf='ggx', seed=42, forward_passes=1, bounces=1, photons=1,
+    settings = dict(surfel_bsdf='ggx', renderer_seed=42,
                     max_local_surfel_hits=hits, local_layer_depth_epsilon=0.0002,
                     local_layer_normal_cosine_threshold=0.9, share_local_layer_direct_lighting=False)
     panel = np.empty((height, width, 3), dtype=np.float32)

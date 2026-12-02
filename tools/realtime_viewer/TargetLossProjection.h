@@ -84,7 +84,7 @@ namespace viewer {
         }
         for (uint32_t event = 0; event < Pale::rendererDebugMaxSplatEventsPerRay(settings); ++event) {
             Pale::WorldHit hit{};
-            Pale::intersectScene(ray, &hit, scene, Pale::SurfelIntersectMode::FirstHit);
+            Pale::intersectScene(ray, &hit, scene);
             if (!hit.hit) break;
             const auto& instance = scene.instances[hit.instanceIndex];
             if (instance.geometryType != Pale::GeometryType::PointCloud) break;

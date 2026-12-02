@@ -24,36 +24,7 @@ namespace Pale::rng {
         }
     };
 
-    // ---------- Xorshift32 (Marsaglia) ----------
-    struct Xorshift32 {
-        uint32_t currentState;
-
-        explicit Xorshift32(uint32_t seed) : currentState(seed ? seed : 0xA341316Cu) {
-        }
-
-        inline uint32_t nextUint32() {
-            uint32_t x = currentState;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            currentState = x;
-            return x;
-        }
-
-        inline float nextFloat01() {
-            // [0,1)
-            // Use top 24 bits to avoid denorms and keep uniform mantissa fill
-            return static_cast<float>(nextUint32() >> 8) * 0x1.0p-24f;
-        }
-    };
-
-    static constexpr uint32_t kStreamRayGen = 10u;
     static constexpr uint32_t kStreamTraversal = 1u;
-    static constexpr uint32_t kStreamEvent = 2u;
-    static constexpr uint32_t kStreamDirection = 3u;
-    static constexpr uint32_t kStreamRoulette = 4u;
-    static constexpr uint32_t kStreamDeposit = 5u;
-    static constexpr uint32_t kStreamGather = 6u;
     static constexpr uint32_t kStreamDirectLight = 7u;
     static constexpr uint32_t kStreamShadowRim = 8u;
     static constexpr uint32_t kStreamContinuationRim = 9u;
@@ -126,7 +97,6 @@ namespace Pale::rng {
 
 namespace Pale {
 
-    inline constexpr float kCameraTransmittanceCutoff = 1.0e-8f;
 
     struct SurfelBrdfMaterialDerivatives {
         float3 baseColor{0.0f};
@@ -286,36 +256,6 @@ namespace Pale {
     static constexpr uint32_t kMaxCameraOccluderRecords =
         kMaxSplatEventsPerRay * kMaxLocalSurfelHits;
 
-    static constexpr uint32_t kMeasurementGradientRecordsPerEvent =
-        kMaxLocalSurfelHits + kMaxCameraOccluderRecords;
-
-    static constexpr uint32_t kMaxShadowOccluderRecords =
-        kMaxSplatEventsPerRay * kMaxLocalSurfelHits;
-
-    static constexpr uint32_t kMeasurementXYGradientRecordsPerEvent =
-        (1u + kMaxShadowOccluderRecords);
-
-    struct DebugPixel {
-        uint32_t pixelX;
-        uint32_t pixelY;
-    };
-
-    static DebugPixel kDebugPixels[] = {
-        {300, 225},
-    };
-
-    static bool isWatchedPixel(uint32_t pixelX, uint32_t pixelY) {
-        bool isMatch = false;
-
-        for (uint32_t i = 0; i < 1; ++i) {
-            const DebugPixel &debugPixel = kDebugPixels[i];
-            if (pixelY == debugPixel.pixelY && pixelX == debugPixel.pixelX) {
-                isMatch = true;
-            }
-        }
-        return isMatch;
-    }
-
     SYCL_EXTERNAL inline float3 safeInvDir(const float3 &dir) {
         constexpr float HUGE = 1e20f; // 2^100 ≃ 1.27e30 still fits in float
         float3 inv;
@@ -445,65 +385,33 @@ namespace Pale {
     SYCL_EXTERNAL inline bool intersectTriangle(const Ray &ray, const float3 v0, const float3 v1, const float3 v2,
                                                 float &outT, float &outU,
                                                 float &outV, float tMin) {
-        const float3 e1 = v1 - v0;
-        const float3 e2 = v2 - v0;
-        const float3 h = cross(ray.direction, e2);
-        const float a = dot(e1, h);
-        // 1. Parallel?
-        if (abs(a) < 1.0e-4f) return false;
-        const float f = 1.0f / a;
-        const float3 s = ray.origin - v0;
-        const float u = f * dot(s, h);
-        if (u < 0.0f || u > 1.0f) return false;
-        const float3 q = cross(s, e1);
-        const float v = f * dot(ray.direction, q);
-        if (v < 0.0f || u + v > 1.0f) return false;
-        const float t = f * dot(e2, q);
-        if (t <= tMin) return false; // behind the ray or farther than a previous hit
-        outT = t;
-        outU = u;
-        outV = v;
-
-        return true;
-    }
-
-    inline float3 buildTangentFrisvad(const float3 &unitNormal) {
-        // Frisvad 2012: "Building an Orthonormal Basis, Revisited"
-        // Handles all normals without branching issues.
-        const float sign = std::copysign(1.0f, unitNormal.z());
-        const float a = -1.0f / (sign + unitNormal.z());
-        const float b = unitNormal.x() * unitNormal.y() * a;
-
-        float3 tangent{
-            1.0f + sign * unitNormal.x() * unitNormal.x() * a,
-            sign * b,
-            -sign * unitNormal.x()
+        // Project along the dominant ray axis (Woop, Benthin & Wald 2013).
+        // Adjacent triangles evaluate the same edge from the same projected
+        // endpoints. A fixed determinant tolerance would erase small lights.
+        const auto d = ray.direction;
+        int z = sycl::fabs(d.x()) > sycl::fabs(d.y()) ? 0 : 1;
+        if (sycl::fabs(d.z()) > sycl::fabs(d[z])) z = 2;
+        const int x = (z + 1) % 3, y = (x + 1) % 3;
+        const float sx = -d[x] / d[z], sy = -d[y] / d[z];
+        const auto project = [&](float3 v) {
+            v -= ray.origin;
+            return float3{sycl::fma(sx, v[z], v[x]), sycl::fma(sy, v[z], v[y]), v[z]};
         };
-        return normalize(tangent);
+        const auto edge = [](float3 p, float3 q) {
+            // Compensate the rounded product even if the other one is fused.
+            const float pq = p.y() * q.x();
+            return sycl::fma(p.x(), q.y(), -pq) + sycl::fma(-p.y(), q.x(), pq);
+        };
+        const auto a = project(v0), b = project(v1), c = project(v2);
+        const float w = edge(b,c), u = edge(c,a), v = edge(a,b);
+        if ((w < 0 || u < 0 || v < 0) && (w > 0 || u > 0 || v > 0)) return false;
+        const float det = w + u + v;
+        if (det == 0.f) return false;
+        outT = (w * a.z() + u * b.z() + v * c.z()) / (det * d[z]);
+        outU = u / det;
+        outV = v / det;
+        return outT > tMin;
     }
-
-
-    inline void buildOrthonormalBasis(const float3 &unitNormal, float3 &tangent, float3 &bitangent) {
-        tangent = buildTangentFrisvad(unitNormal);
-        bitangent = cross(unitNormal, tangent);
-    }
-
-    SYCL_EXTERNAL inline uint32_t sampleTriangleByCdf(
-        const GPUEmissiveTriangle *emissive_triangles,
-        uint32_t offset,
-        uint32_t count,
-        float u) {
-        // binary search first cdf >= u
-        uint32_t lo = 0, hi = count - 1;
-        while (lo < hi) {
-            uint32_t mid = (lo + hi) >> 1;
-            float c = emissive_triangles[offset + mid].cdf;
-            if (u <= c) hi = mid;
-            else lo = mid + 1;
-        }
-        return lo;
-    }
-
 
     inline float3 phiMapping(const Point &surfel, float u, float v) {
         return surfel.position + surfel.scale.x() * surfel.tanU * u + surfel.scale.y() * surfel.tanV * v;
@@ -625,77 +533,6 @@ namespace Pale {
         uv[0] = dot(surfel.invScaleTanU(), r);
         uv[1] = dot(surfel.invScaleTanV(), r);
         return uv;
-    }
-
-    SYCL_EXTERNAL inline void buildOrthonormalBasisFromNormal(
-        const float3 &unitNormal,
-        float3 &outTangent,
-        float3 &outBitangent
-    ) {
-        // Robust ONB construction (Frisvad-style branchless variant)
-        // Assumes unitNormal is normalized.
-        const float sign = sycl::copysign(1.0f, unitNormal.z());
-        const float a = -1.0f / (sign + unitNormal.z());
-        const float b = unitNormal.x() * unitNormal.y() * a;
-
-        outTangent = float3{
-            1.0f + sign * unitNormal.x() * unitNormal.x() * a,
-            sign * b,
-            -sign * unitNormal.x()
-        };
-
-        outBitangent = float3{
-            b,
-            sign + unitNormal.y() * unitNormal.y() * a,
-            -unitNormal.y()
-        };
-    }
-
-    SYCL_EXTERNAL inline void sampleUniformHemisphereAroundNormal(
-        rng::Xorshift128 &randomNumberGenerator,
-        const float3 &normal,
-        float3 &outDirectionWorld,
-        float &outPdf
-    ) {
-        // Ensure a valid unit normal
-        const float3 unitNormal = normalize(normal);
-
-        // Sample in local frame: +Z hemisphere
-        float3 localDirection; {
-            const float uniformRandomOne = randomNumberGenerator.nextFloat();
-            const float uniformRandomTwo = randomNumberGenerator.nextFloat();
-
-            const float zCoordinate = uniformRandomOne; // [0,1]
-            const float azimuthAngle = 2.0f * M_PIf * uniformRandomTwo;
-
-            const float radialComponent =
-                    sycl::sqrt(sycl::fmax(0.0f, 1.0f - zCoordinate * zCoordinate));
-
-            const float xCoordinate = radialComponent * sycl::cos(azimuthAngle);
-            const float yCoordinate = radialComponent * sycl::sin(azimuthAngle);
-
-            localDirection = float3{xCoordinate, yCoordinate, zCoordinate};
-        }
-
-        // Build basis (tangent, bitangent, normal)
-        float3 tangent;
-        float3 bitangent;
-        buildOrthonormalBasisFromNormal(unitNormal, tangent, bitangent);
-
-        // Transform to world
-        outDirectionWorld =
-                tangent * localDirection.x() +
-                bitangent * localDirection.y() +
-                unitNormal * localDirection.z();
-
-        // Numerical safety
-        outDirectionWorld = normalize(outDirectionWorld);
-
-        // Uniform hemisphere PDF (in solid angle)
-        outPdf = 1.0f / (2.0f * M_PIf);
-
-        // Optional: enforce hemisphere (should already be true)
-        if (dot(outDirectionWorld, unitNormal) < 0.0f) outDirectionWorld = -outDirectionWorld;
     }
 
     SYCL_EXTERNAL static bool opacityGaussian(float u, float v, float *outOpacity, float kSigmas = 2.2f) {
@@ -833,7 +670,7 @@ namespace Pale {
             const auto offset = transformPoint(cam.invProj, ndc);
             // Start on the camera plane so forward depth still measures from cam.pos.
             return Ray{transformPoint(cam.invView, float3{offset.x(), offset.y(), 0.0f}),
-                       transformDirection(cam.invView, float3{0.0f, 0.0f, -1.0f}), cam.primaryNearClip};
+                       transformDirection(cam.invView, float3{0.0f, 0.0f, -1.0f}), cam.primaryNearClip, true};
         }
 
         const bool useIntrinsics = cam.hasPinholeIntrinsics != 0u && cam.fx > 0.0f && cam.fy > 0.0f;
@@ -854,419 +691,7 @@ namespace Pale {
         const float3 dirWorld = transformDirection(cam.invView, dirCamera);
         const float3 originWorld = transformPoint(cam.invView, float3{0, 0, 0});
 
-        return Ray{originWorld, dirWorld, cam.primaryNearClip / -dirCamera.z()};
-    }
-
-    SYCL_EXTERNAL inline float3 cameraRayOriginAtPoint(const CameraGPU &camera, const float3 &point) {
-        if (!camera.orthographic) return camera.pos;
-        return point - camera.forward * dot(point - camera.pos, camera.forward);
-    }
-
-    inline sycl::int3 worldToCell(const float3 &positionWorld, const DeviceSurfacePhotonMapGrid &grid) {
-        const float3 local = (positionWorld - grid.gridOriginWorld);
-        const float3 cellFloat = float3{
-            local.x() / grid.cellSizeWorld.x(),
-            local.y() / grid.cellSizeWorld.y(),
-            local.z() / grid.cellSizeWorld.z()
-        };
-
-        sycl::int3 cell = sycl::int3{
-            static_cast<int>(sycl::floor(cellFloat.x())),
-            static_cast<int>(sycl::floor(cellFloat.y())),
-            static_cast<int>(sycl::floor(cellFloat.z()))
-        };
-
-        // Clamp
-        cell.x() = sycl::clamp(cell.x(), 0, grid.gridResolution.x() - 1);
-        cell.y() = sycl::clamp(cell.y(), 0, grid.gridResolution.y() - 1);
-        cell.z() = sycl::clamp(cell.z(), 0, grid.gridResolution.z() - 1);
-        return cell;
-    }
-
-    inline std::uint32_t linearCellIndex(const sycl::int3 &cell, const sycl::int3 &gridResolution) {
-        // x fastest
-        return static_cast<std::uint32_t>(
-            (cell.z() * gridResolution.y() + cell.y()) * gridResolution.x() + cell.x()
-        );
-    }
-
-
-    inline int signNonZero(float x) { return (x >= 0.0f) ? 1 : -1; }
-
-    inline sycl::int3 worldToCellClamped(const float3 &positionWorld, const DeviceSurfacePhotonMapGrid &grid) {
-        const float3 local = positionWorld - grid.gridOriginWorld;
-        const float3 cellFloat = local / grid.cellSizeWorld;
-
-        sycl::int3 cell{
-            static_cast<int>(sycl::floor(cellFloat.x())),
-            static_cast<int>(sycl::floor(cellFloat.y())),
-            static_cast<int>(sycl::floor(cellFloat.z()))
-        };
-
-        cell.x() = sycl::clamp(cell.x(), 0, grid.gridResolution.x() - 1);
-        cell.y() = sycl::clamp(cell.y(), 0, grid.gridResolution.y() - 1);
-        cell.z() = sycl::clamp(cell.z(), 0, grid.gridResolution.z() - 1);
-        return cell;
-    }
-
-
-    inline void atomicAddFloat3ToImage(float4 *dst, const float3 &v) {
-        for (int c = 0; c < 3; ++c) {
-            sycl::atomic_ref<float, sycl::memory_order::relaxed,
-                        sycl::memory_scope::device,
-                        sycl::access::address_space::global_space>
-                    a(reinterpret_cast<float *>(dst)[c]);
-            a.fetch_add(v[c]);
-        }
-        sycl::atomic_ref<float, sycl::memory_order::relaxed,
-                    sycl::memory_scope::device,
-                    sycl::access::address_space::global_space>
-                a(reinterpret_cast<float *>(dst)[3]);
-        a.store(1.0f);
-    }
-
-
-    SYCL_EXTERNAL inline bool applyRussianRoulette(
-        rng::Xorshift128 &rng128,
-        uint32_t bounceIndex,
-        float3 &pathThroughput,
-        uint32_t rrStartBounce,
-        float rrMinProbability = 0.00f,
-        float rrMaxProbability = 0.99f,
-        float maxCompensationFactor = 10.0f) // set <= 0 to disable capping
-    {
-        if (bounceIndex < rrStartBounce) {
-            return true;
-        }
-
-        // Reject invalid throughput early (prevents NaN fireflies).
-        const float tx = pathThroughput.x();
-        const float ty = pathThroughput.y();
-        const float tz = pathThroughput.z();
-
-        const bool throughputIsFinite =
-                sycl::isfinite(tx) && sycl::isfinite(ty) && sycl::isfinite(tz);
-
-        if (!throughputIsFinite) {
-            return false;
-        }
-
-        // Luminance-based continuation probability (more stable than max).
-        // Clamp also prevents huge 1/p factors.
-        const float luminance =
-                0.2126f * tx + 0.7152f * ty + 0.0722f * tz;
-
-        float continuationProbability = sycl::clamp(luminance, rrMinProbability, rrMaxProbability);
-
-        if (rng128.nextFloat() > continuationProbability) {
-            return false;
-        }
-
-        float compensationFactor = 1.0f / continuationProbability;
-
-        // Optional biased clamp to prevent rare massive weights.
-        if (maxCompensationFactor > 0.0f) {
-            compensationFactor = sycl::fmin(compensationFactor, maxCompensationFactor);
-        }
-
-        pathThroughput *= compensationFactor;
-        return true;
-    }
-
-    SYCL_EXTERNAL inline void appendContributionAtomic(
-        uint32_t *globalContributionCounter,
-        HitInfoContribution *globalContributionBuffer,
-        uint32_t maxContributionCapacity,
-        const HitInfoContribution &contributionValue) {
-        sycl::atomic_ref<
-            uint32_t,
-            sycl::memory_order::relaxed,
-            sycl::memory_scope::device,
-            sycl::access::address_space::global_space
-        > contributionsCounter(*globalContributionCounter);
-
-        const uint32_t insertionIndex = contributionsCounter.fetch_add(1);
-
-        if (insertionIndex >= maxContributionCapacity) {
-            // Counter may now exceed capacity; caller can reset each frame/pass if desired.
-            return;
-        }
-
-        globalContributionBuffer[insertionIndex] = contributionValue;
-    }
-
-    SYCL_EXTERNAL inline PointCloudSurfaceRecord makePointCloudSurfaceRecord(
-        const LocalSurfelLayerHit &localHit,
-        const RayState &rayState,
-        const GPUSceneBuffers &scene) {
-        PointCloudSurfaceRecord surfaceRecord{};
-        surfaceRecord.primitiveIndex = localHit.primitiveIndex;
-        surfaceRecord.emitterFrontFacing = localHit.emitterFrontFacing;
-        surfaceRecord.alphaGeom = localHit.alphaGeom;
-        surfaceRecord.hitPositionW = localHit.hitPositionW;
-        surfaceRecord.pathId = rayState.pathId;
-        surfaceRecord.incomingDirection = rayState.ray.direction;
-
-        const Point &surfel = scene.points[localHit.primitiveIndex];
-        surfaceRecord.uv = localHit.uv;
-
-        const float3 tangentUWorld = surfel.scale.x() * surfel.tanU;
-        const float3 tangentVWorld = surfel.scale.y() * surfel.tanV;
-        const float3 canonicalNormal = normalize(cross(tangentUWorld, tangentVWorld));
-
-        const float signedCosineIncident = dot(canonicalNormal, -rayState.ray.direction);
-        surfaceRecord.sideSign = signNonZero(signedCosineIncident);
-
-        return surfaceRecord;
-    }
-
-    SYCL_EXTERNAL inline ReconstructedSurfelState reconstructSurfelState(
-        const Point &surfel,
-        const PointCloudSurfaceRecord &surfaceRecord) {
-        ReconstructedSurfelState reconstructedState{};
-        const bool hasStoredHitPosition =
-                sycl::isfinite(surfaceRecord.hitPositionW.x()) &&
-                sycl::isfinite(surfaceRecord.hitPositionW.y()) &&
-                sycl::isfinite(surfaceRecord.hitPositionW.z());
-        reconstructedState.position =
-                hasStoredHitPosition
-                    ? surfaceRecord.hitPositionW
-                    : phiMapping(surfel, surfaceRecord.uv.x(), surfaceRecord.uv.y());
-        reconstructedState.tangentUWorld = surfel.scale.x() * surfel.tanU;
-        reconstructedState.tangentVWorld = surfel.scale.y() * surfel.tanV;
-
-        const float3 scaledCross = cross(reconstructedState.tangentUWorld, reconstructedState.tangentVWorld);
-        reconstructedState.canonicalNormal = normalize(scaledCross);
-        reconstructedState.orientedNormal = static_cast<float>(surfaceRecord.sideSign) * reconstructedState.
-                                            canonicalNormal;
-        reconstructedState.areaWorld = M_PIf * length(scaledCross);
-        return reconstructedState;
-    }
-
-    template<typename EventType>
-    SYCL_EXTERNAL inline void appendEventAtomic(
-        uint32_t *countBuffer,
-        EventType *eventBuffer,
-        uint32_t maxEventCount,
-        const EventType &eventRecord) {
-        auto eventCounter = sycl::atomic_ref<uint32_t,
-            sycl::memory_order::relaxed,
-            sycl::memory_scope::device,
-            sycl::access::address_space::global_space>(*countBuffer);
-
-        const uint32_t eventIndex = eventCounter.fetch_add(1);
-        if (eventIndex < maxEventCount) {
-            eventBuffer[eventIndex] = eventRecord;
-        }
-    }
-
-    inline float3 gatherDiffuseIrradianceAtPoint(
-        const float3 &queryPositionWorld,
-        const float3 &queryNormal,
-        const DeviceSurfacePhotonMapGrid &grid) {
-        if (grid.photons == nullptr || grid.cellStart == nullptr || grid.cellEnd == nullptr ||
-            grid.sortedPhotonIndex == nullptr || grid.totalCellCount == 0u) {
-            return float3{0.0f};
-        }
-
-        const float3 normalizedQueryNormal = normalize(queryNormal);
-
-        const float radius = grid.minimumGatherRadiusWorld;
-        const float radiusSquared = radius * radius;
-
-        const float slabHalfThickness = sycl::fmax(1e-5f, 0.001f * radius);
-
-        // 2D Epanechnikov-style normalization over the tangent disk.
-        //const float kernelNormalization = 2.0f / (M_PIf * radiusSquared);
-
-        // Uniform 2D disk normalization over the tangent plane.
-        const float kernelNormalization = 1.0f / (M_PIf * radiusSquared);
-        const float supportExtent = radius + slabHalfThickness;
-        const float3 supportOffset = float3{supportExtent, supportExtent, supportExtent};
-
-        const sycl::int3 minCell = worldToCellClamped(queryPositionWorld - supportOffset, grid);
-        const sycl::int3 maxCell = worldToCellClamped(queryPositionWorld + supportOffset, grid);
-
-        float3 irradiance = float3{0.0f};
-
-        for (int cellZ = minCell.z(); cellZ <= maxCell.z(); ++cellZ) {
-            for (int cellY = minCell.y(); cellY <= maxCell.y(); ++cellY) {
-                for (int cellX = minCell.x(); cellX <= maxCell.x(); ++cellX) {
-                    const uint32_t cellId = linearCellIndex(sycl::int3{cellX, cellY, cellZ}, grid.gridResolution);
-
-                    const uint32_t start = grid.cellStart[cellId];
-                    if (start == kInvalidIndex) {
-                        continue;
-                    }
-
-                    const uint32_t end = grid.cellEnd[cellId];
-                    for (uint32_t sortedIndex = start; sortedIndex < end; ++sortedIndex) {
-                        const uint32_t photonIndex = grid.sortedPhotonIndex[sortedIndex];
-                        const DevicePhotonSurface photon = grid.photons[photonIndex];
-
-                        if (dot(normalizedQueryNormal, -photon.incomingDirection) <= 0.0f) {
-                            continue;
-                        }
-
-                        const float3 offsetWorld = photon.position - queryPositionWorld;
-
-                        const float planeDistance = dot(offsetWorld, normalizedQueryNormal);
-                        const float absolutePlaneDistance = sycl::fabs(planeDistance);
-
-                        if (absolutePlaneDistance > slabHalfThickness) {
-                            continue;
-                        }
-
-                        const float3 tangentialOffset = offsetWorld - planeDistance * normalizedQueryNormal;
-                        const float tangentialDistanceSquared = dot(tangentialOffset, tangentialOffset);
-
-                        if (tangentialDistanceSquared > radiusSquared) {
-                            continue;
-                        }
-
-                        irradiance += photon.flux * kernelNormalization;
-                    }
-                }
-            }
-        }
-
-        return irradiance;
-    }
-
-    SYCL_EXTERNAL inline void depositPhotonSurface(
-        const WorldHit &worldHit,
-        const float3 &incomingDirection,
-        const float3 &normal,
-        const float3 &flux,
-        const DeviceSurfacePhotonMapGrid &photonMap) {
-        // Atomic counter for photon slots
-        auto photonCounter = sycl::atomic_ref<uint32_t,
-            sycl::memory_order::relaxed,
-            sycl::memory_scope::device,
-            sycl::access::address_space::global_space>(
-            *photonMap.photonCountDevicePtr);
-
-        const uint32_t slot = photonCounter.fetch_add(1u);
-        if (slot >= photonMap.photonCapacity) {
-            return;
-        }
-        if (length(flux) <= 0.0)
-            return;
-
-
-        DevicePhotonSurface photonEntry{};
-        photonEntry.position = worldHit.hitPositionW;
-
-        // Geometric normal (unoriented by design)
-        photonEntry.incomingDirection = incomingDirection;
-
-        // Incoming direction (towards surface)
-        //photonEntry.normal = normal;
-
-        // Power carried by the photon
-        photonEntry.flux = flux;
-
-        photonEntry.isValid = 1u;
-
-        photonMap.photons[slot] = photonEntry;
-    }
-
-
-    SYCL_EXTERNAL inline void clearPendingAdjointVertex(PendingAdjointVertex &v) {
-        v.surface = {};
-        v.bounceIndex = UINT32_MAX;
-        v.pathThroughput = float3{FLT_MAX, FLT_MAX, FLT_MAX};
-        v.transmission = FLT_MAX;
-        v.geometryFromPrevious = FLT_MAX;
-        v.areaPdfFromPrevious = FLT_MAX;
-        v.bsdf = float3{FLT_MAX, FLT_MAX, FLT_MAX};
-        v.alpha = FLT_MAX;
-        v.cosineFromPrevious = FLT_MAX;
-    }
-
-    SYCL_EXTERNAL inline void clearPendingAdjointStageX(PendingAdjointStageX &s) {
-        s.valid = false;
-        s.pathId = 0u;
-        s.pixelIndex = UINT32_MAX;
-        s.useImplicitRayHitJacobian = false;
-        s.hasPrevious = false;
-        clearPendingAdjointVertex(s.previous);
-        clearPendingAdjointVertex(s.current);
-    }
-
-    SYCL_EXTERNAL inline PendingAdjointVertex makePendingAdjointVertex(
-        const PointCloudSurfaceRecord &surface,
-        uint32_t bounceIndex,
-        const float3 &pathThroughput,
-        float transmissionFromPrevious,
-        float geometryFromPrevious,
-        float areaPdfFromPrevious,
-        const float3 &bsdf,
-        const float alpha,
-        float cosineFromPrevious) {
-        PendingAdjointVertex v{};
-        v.surface = surface;
-        v.bounceIndex = bounceIndex;
-        v.pathThroughput = pathThroughput;
-        v.transmission = transmissionFromPrevious;
-        v.geometryFromPrevious = geometryFromPrevious;
-        v.areaPdfFromPrevious = areaPdfFromPrevious;
-        v.bsdf = bsdf;
-        v.alpha = alpha;
-        v.cosineFromPrevious = cosineFromPrevious;
-        return v;
-    }
-
-    SYCL_EXTERNAL inline void pushPendingAdjointVertex(
-        PendingAdjointStageX &stage,
-        uint32_t pathId,
-        uint32_t pixelIndex,
-        bool useImplicitRayHitJacobian,
-        const PendingAdjointVertex &newCurrent) {
-        if (stage.valid) {
-            stage.hasPrevious = true;
-            stage.previous = stage.current;
-        } else {
-            stage.hasPrevious = false;
-            clearPendingAdjointVertex(stage.previous);
-        }
-
-        stage.valid = true;
-        stage.pathId = pathId;
-        stage.pixelIndex = pixelIndex;
-        stage.useImplicitRayHitJacobian = useImplicitRayHitJacobian;
-        stage.current = newCurrent;
-    }
-
-    inline float3 computePointCloudOrientedNormal(
-        const Point &surfel,
-        const float3 &rayDirectionWorld) {
-        const float3 canonicalNormal = normalize(cross(
-            surfel.scale.x() * surfel.tanU,
-            surfel.scale.y() * surfel.tanV));
-
-        const float signedCosineIncident =
-                dot(canonicalNormal, -rayDirectionWorld);
-        const int sideSign = signNonZero(signedCosineIncident);
-
-        return static_cast<float>(sideSign) * canonicalNormal;
-    }
-
-    inline float computeSegmentAreaPdfFromUniformHemisphere(
-        const ReconstructedSurfelState &fromState,
-        const ReconstructedSurfelState &toState,
-        float hemispherePdf) {
-        const float3 vectorFromTo = toState.position - fromState.position;
-        const float distanceSquared = dot(vectorFromTo, vectorFromTo);
-        const float distance = sycl::sqrt(distanceSquared);
-        const float3 directionFromTo = vectorFromTo / distance;
-        const float cosineAtTo = dot(toState.orientedNormal, -directionFromTo);
-        return hemispherePdf * cosineAtTo / distanceSquared;
-    }
-
-    inline void storeGatherSample(float4& pixel, const float4& value, uint32_t pass) {
-        if (pass == 0) pixel = value;
-        else pixel.v += (value.v - pixel.v) / float(pass + 1);
+        return Ray{originWorld, dirWorld, cam.primaryNearClip / -dirCamera.z(), true};
     }
 
     inline float3 projectEmission(const spectrum::Response& response, const float3& amplitudes) {
@@ -1289,8 +714,7 @@ namespace Pale {
 
     inline float3 meshEmitterRadiance(const GPUSceneBuffers& scene, const InstanceRecord& instance) {
         if (!instance.lightCount) return float3{0.f};
-        const auto& light = scene.lights[instance.firstLight];
-        return light.color * (light.flux / (M_PIf * light.totalAreaWorld));
+        return scene.lights[instance.firstLight].radiance;
     }
 
     // Conditional sample on a specified light. All PDFs are per unit world area.
@@ -1299,24 +723,22 @@ namespace Pale {
                                                  uint32_t stratum = 0, uint32_t strata = 1) {
         AreaLightSample sample{};
         const auto& light = scene.lights[lightIndex];
-        sample.lightIndex = lightIndex;
-        sample.pdfSelectLight = 1.0f;
         if (light.lightType == LightType::Mesh) {
             if (light.triangleCount == 0u || light.totalAreaWorld <= 0.0f)
                 return sample;
 
             // 2) Pick a triangle proportional to WORLD area using the precomputed CDF
-            const float u_tri = rng128.nextFloat();
+            const double u_tri = double(rng128.nextUint()) * 0x1.0p-32;
 
             uint32_t tri_rel = 0u; {
-                // Binary search first cdf >= u_tri (CDF is inclusive and last entry is exactly 1)
+                // Upper bound skips any zero-area entries, also when u_tri == 0.
                 uint32_t lo = 0u;
                 uint32_t hi = light.triangleCount - 1u;
 
                 while (lo < hi) {
                     const uint32_t mid = (lo + hi) >> 1u;
-                    const float cdf_mid = scene.emissiveTriangles[light.triangleOffset + mid].cdf;
-                    if (u_tri <= cdf_mid) {
+                    const double cdf_mid = scene.emissiveTriangles[light.triangleOffset + mid].cdf;
+                    if (u_tri < cdf_mid) {
                         hi = mid;
                     } else {
                         lo = mid + 1u;
@@ -1371,7 +793,8 @@ namespace Pale {
             sample.normalW = normalWorld;
             sample.meshTriangleIndex = emissive_triangle.globalTriangleIndex;
             sample.pdfArea = 1.0f / light.totalAreaWorld;
-            sample.radianceOverPdf = light.flux * light.color * M_1_PIf;
+            sample.radianceOverPdf = light.radiance * light.totalAreaWorld;
+            sample.twoSided = light.twoSided;
         } else {
             const Point& p = scene.points[light.primitiveIndex];
             const Transform& transform = scene.transforms[light.transformIndex];
@@ -1387,7 +810,7 @@ namespace Pale {
             const float radialSample = sycl::fmin((stratum + rng128.nextFloat()) / strata, 0x1.fffffep-1f);
             float angularSample = rng128.nextFloat();
             // Randomly shifted Hammersley points in the radial CDF and azimuth.
-            // Each direct-light batch shares the shifts. A photon uses one independent sample.
+            // Each direct-light batch shares the shifts.
             float digitWeight = 0.5f;
             for (uint32_t bits = stratum; bits; bits >>= 1u) {
                 angularSample += (bits & 1u) * digitWeight;
@@ -1402,12 +825,9 @@ namespace Pale {
             sample.positionW = toWorldPoint(p.position, transform) + x*u + y*v;
             sample.normalW = areaVector / jacobian;
             sample.pdfArea = profile / effectiveArea;
-            sample.opacityOverPdf = sycl::clamp(p.opacity, 0.0f, 1.0f) * effectiveArea;
-            sample.radianceOverPdf = projectEmission(settings.emitterResponse, p.emission) * sample.opacityOverPdf;
-            sample.surface.primitiveIndex = light.primitiveIndex;
-            sample.surface.alphaGeom = profile;
-            sample.surface.uv = {x, y};
-            sample.surface.hitPositionW = sample.positionW;
+            const float opacityOverPdf = sycl::clamp(p.opacity, 0.0f, 1.0f) * effectiveArea;
+            sample.radianceOverPdf = projectEmission(settings.emitterResponse, p.emission) * opacityOverPdf;
+            sample.uv = {x, y};
         }
         sample.valid = true;
         return sample;
@@ -1417,24 +837,20 @@ namespace Pale {
                                                   uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex,
                                                   uint32_t samplePass) {
         const bool betaSurfel = scene.lights[lightIndex].lightType != LightType::Mesh;
-        const uint32_t pass = betaSurfel ? samplePass : sampleIndex + samplePass * settings.numShadowRays;
-        rng::Xorshift128 rng(rng::makeSeed(settings.random.seed, pixel, lightIndex, rng::kStreamDirectLight, pass));
+        const uint32_t pass = betaSurfel ? samplePass : sampleIndex + samplePass * settings.emitterSamples;
+        rng::Xorshift128 rng(rng::makeSeed(settings.seed, pixel, lightIndex, rng::kStreamDirectLight, pass));
         return sampleAreaLightByIndex(scene, settings, lightIndex, rng,
-                                      betaSurfel ? sampleIndex : 0u, betaSurfel ? settings.numShadowRays : 1u);
+                                      betaSurfel ? sampleIndex : 0u, betaSurfel ? settings.emitterSamples : 1u);
     }
 
-    inline AreaLightSample sampleDirectEmitter(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                               uint32_t pixel, uint32_t lightIndex, uint32_t sampleIndex) {
-        return sampleDirectEmitterPass(scene, settings, pixel, lightIndex, sampleIndex,
-                                      settings.directSampleOffset + settings.emitterSamplePass);
-    }
-
-    // Narrow GGX highlights benefit from sampling the reflection direction. The camera
-    // gather also lacks a transmission BSDF. Give the entire primary light estimate
-    // on these materials to the path sampler, including its complementary emitter hits.
+    // Choose the lighting estimator, never camera visibility. Keep opaque GGX
+    // at the default optimization roughness floor in the direct gather. Sharper
+    // highlights and transmission need the complementary BSDF-sampled lamp hits.
     inline bool traceHybridPrimaryLighting(const PathTracerSettings& settings, const Point& point, SurfelBrdfKind kind) {
-        constexpr float glossyRoughness = 0.2f;
-        return !settings.numShadowRays || point.alpha_t * (1.f - point.metalness) > 0.f ||
+        constexpr float glossyRoughness = 0.12f;
+        // Keep the same path family at metalness=1. The transmission
+        // fraction vanishes there but d/dmetalness is still -alpha_t.
+        return !settings.emitterSamples || point.alpha_t > 0.f ||
                (kind == SurfelBrdfKind::Ggx && point.roughness < glossyRoughness);
     }
 
@@ -1452,29 +868,26 @@ namespace Pale {
         // Address groups by absolute sample index so splitting a progressive batch
         // gives the same radiance, including at the first and last partial groups.
         static constexpr uint32_t pathsPerGroup = 4;
-        uint32_t count, firstGroup = 0, groups = 1;
+        uint32_t count, firstGroup, groups;
         static uint32_t groupCount(const PathTracerSettings& settings) {
+            if (settings.integratorKind != IntegratorKind::hybrid) return settings.pathSamples;
             const uint64_t leading = settings.pathSampleOffset % pathsPerGroup;
             return uint32_t(1 + (leading + settings.pathSamples - 1) / pathsPerGroup);
         }
-        explicit CameraLightSamples(const PathTracerSettings& settings) : count(settings.numShadowRays) {
-            if (settings.integratorKind == IntegratorKind::hybrid) {
-                firstGroup = settings.pathSampleOffset / pathsPerGroup;
-                groups = groupCount(settings);
-                count *= groups;
-            }
+        explicit CameraLightSamples(const PathTracerSettings& settings) {
+            firstGroup = settings.integratorKind == IntegratorKind::hybrid
+                ? settings.pathSampleOffset / pathsPerGroup : settings.pathSampleOffset;
+            groups = groupCount(settings);
+            count = groups * settings.emitterSamples;
         }
 
         AreaLightSample sample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                uint32_t pixel, uint32_t light, uint32_t index) const {
-            if (settings.integratorKind != IntegratorKind::hybrid)
-                return sampleDirectEmitter(scene, settings, pixel, light, index);
-            const uint32_t group = firstGroup + index / settings.numShadowRays;
-            auto value = sampleDirectEmitterPass(scene, settings, pixel, light, index % settings.numShadowRays,
-                                                 settings.directSampleOffset + group);
+            const uint32_t group = firstGroup + index / settings.emitterSamples;
+            auto value = sampleDirectEmitterPass(scene, settings, pixel, light, index % settings.emitterSamples, group);
             if (!value.valid || !(value.pdfArea > 0.f)) { value.valid = false; return value; }
             value.radianceOverPdf = emitterRadianceOverAreaPdf(scene, settings, light, value);
-            if (groups > 1) {
+            if (settings.integratorKind == IntegratorKind::hybrid && groups > 1) {
                 const uint64_t start = uint64_t(group) * pathsPerGroup;
                 const uint64_t first = settings.pathSampleOffset;
                 const auto overlap = sycl::min(start + pathsPerGroup, first + settings.pathSamples) - sycl::max(start, first);
@@ -1483,104 +896,6 @@ namespace Pale {
             return value;
         }
     };
-
-    inline AreaLightSample sampleEmitterPhoton(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                              rng::Xorshift128& rng) {
-        const uint32_t index = sycl::min(uint32_t(rng.nextFloat()*scene.lightCount), scene.lightCount-1);
-        auto sample = sampleAreaLightByIndex(scene, settings, index, rng);
-        if (sample.valid) {
-            float pdfDir;
-            sampleCosineHemisphere(rng, sample.normalW, sample.direction, pdfDir);
-            sample.pdfSelectLight = 1.0f / scene.lightCount;
-        }
-        return sample;
-    }
-
-    SYCL_EXTERNAL inline GradientRecordRanges makeGradientRecordRanges(
-    uint32_t measurementEventCount,
-    uint32_t measurementTwoPointEventCount,
-    uint32_t materialVertexEventCount,
-    uint32_t materialEndEdgeEventCount,
-    uint32_t materialStartEdgeEventCount) {
-
-    GradientRecordRanges ranges{};
-
-
-
-    static constexpr uint32_t materialVertexRecordsPerEvent = 1u;
-    static constexpr uint32_t materialEndEdgeRecordsPerEvent = 1u + kMaxSplatEventsPerRay;
-    static constexpr uint32_t materialStartEdgeRecordsPerEvent = 1u + kMaxSplatEventsPerRay;
-
-    ranges.measurementOffset = 0u;
-    ranges.measurementCount = kMeasurementGradientRecordsPerEvent * measurementEventCount;
-
-    ranges.measurementTwoPointOffset = ranges.measurementOffset + ranges.measurementCount;
-    ranges.measurementTwoPointCount = kMeasurementXYGradientRecordsPerEvent * measurementTwoPointEventCount;
-
-    ranges.materialVertexOffset = ranges.measurementTwoPointOffset + ranges.measurementTwoPointCount;
-    ranges.materialVertexCount = materialVertexRecordsPerEvent * materialVertexEventCount;
-
-    ranges.materialEndEdgeOffset = ranges.materialVertexOffset + ranges.materialVertexCount;
-    ranges.materialEndEdgeCount = materialEndEdgeRecordsPerEvent * materialEndEdgeEventCount;
-
-    ranges.materialStartEdgeOffset = ranges.materialEndEdgeOffset + ranges.materialEndEdgeCount;
-    ranges.materialStartEdgeCount = materialStartEdgeRecordsPerEvent * materialStartEdgeEventCount;
-
-    ranges.totalCount = ranges.materialStartEdgeOffset + ranges.materialStartEdgeCount;
-
-    return ranges;
-}
-    SYCL_EXTERNAL inline bool appendGradientRecordBounded(
-        uint32_t *gradientRecordCounter,
-        SurfelGradientRecord *gradientRecords,
-        uint32_t gradientRecordCapacity,
-        const SurfelGradientRecord &gradientRecord) {
-
-        auto atomicCounter = sycl::atomic_ref<
-            uint32_t,
-            sycl::memory_order::relaxed,
-            sycl::memory_scope::device,
-            sycl::access::address_space::global_space>(*gradientRecordCounter);
-
-        const uint32_t recordIndex = atomicCounter.fetch_add(1u);
-
-        if (recordIndex >= gradientRecordCapacity) {
-            return false;
-        }
-
-        gradientRecords[recordIndex] = gradientRecord;
-        return true;
-    }
-    inline void clearPendingCameraSegment(PendingCameraSegment &pendingCameraSegment) {
-        pendingCameraSegment.valid = false;
-        pendingCameraSegment.pathId = 0u;
-        pendingCameraSegment.pixelIndex = 0u;
-        pendingCameraSegment.cameraPathThroughput = float3{0.0f, 0.0f, 0.0f};
-        pendingCameraSegment.cameraOriginWorld = float3{0.0f, 0.0f, 0.0f};
-        pendingCameraSegment.cameraDirectionWorld = float3{0.0f, 0.0f, 0.0f};
-    }
-
-
-    inline float computeGeometricTermValue(
-        const float3 &x_position,
-        const float3 &y_position,
-        const float3 &x_normal,
-        const float3 &y_normal) {
-        const float3 vector_from_x_to_y = y_position - x_position;
-        const float squared_distance = dot(vector_from_x_to_y, vector_from_x_to_y);
-
-        if (squared_distance <= 1e-12f) {
-            return 0.0f;
-        }
-
-        const float inverse_distance = sycl::rsqrt(squared_distance);
-        const float3 direction_from_x_to_y = vector_from_x_to_y * inverse_distance;
-
-        const float cosine_at_x = fmax(0.0f, dot(x_normal, direction_from_x_to_y));
-        const float cosine_at_y = fmax(0.0f, dot(y_normal, -direction_from_x_to_y));
-
-        return cosine_at_x * cosine_at_y * inverse_distance * inverse_distance;
-    }
 
     static inline float3 reconstructWorldPositionFromDepthCenter(
         const CameraGPU &camera,

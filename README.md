@@ -143,10 +143,45 @@ cmake --build build -j"$(nproc)"
 cd build
 ./DifferentiablePointRendering points.ply cbox.xml
 ```
-You should end up with two rendered images like this:
+The executable writes a direct-light render and surface diagnostics.
 
-(Left: Light tracing rendering. Right: Photon mapping)
-<p align="center"> <img src="docs/image1.png" alt="Light tracing test scene" width="49%" /> <img src="docs/image2.png" alt="Photon mapped test scene" width="49%" /> </p> ```
+### Renderer configuration
+
+Training and the viewer support `direct`, `hybrid` and `path_tracing`. All use
+path replay for RGB gradients. Direct lighting evaluates only the primary
+gather. Hybrid adds traced continuations. Path tracing samples scattering at
+every vertex. The training default is hybrid.
+
+Set Python renderer options on `renderer_settings`.
+
+```python
+from config import OptimizationConfig, RendererSettingsConfig
+
+config = OptimizationConfig(renderer_settings=RendererSettingsConfig(
+    integrator="hybrid", path_bounces=3, path_samples=2, adjoint_spp=4,
+    emitter_samples=1, renderer_seed=137,
+))
+```
+
+`path_samples` sets the forward samples per pixel. `adjoint_spp` sets an
+independent replay budget. `emitter_samples` controls direct samples per
+emitter in the primary gather. The equivalent CLI options are
+`--forward-spp`, `--adjoint-spp`, `--emitter-samples` and `--renderer-seed`.
+
+In `OptimizationConfig`, `depth_distort_world_space` and `depth_distort_squared`
+control the depth-distortion term. `normal_from_depth_use_mean_depth` selects
+mean depth for the normal consistency term. Its default is median depth.
+
+Training refits the BVH after geometry updates. At densification checks,
+`rebuild_bvh_interval` specifies the minimum number of updates since the last
+full rebuild. Zero disables scheduled rebuilds. Adding
+or removing surfels always rebuilds the tree immediately.
+
+Rebuild the engine, Python module and viewer together. New settings reject
+retired options. When opening older reconstructions, PBdR reads the saved
+sample counts and seed and skips retired options. Old PLYs may have an extra
+`shape` property. New exports omit it. Direct-light gradients and sample
+sequences can differ from earlier runs.
 
 ### Troubleshooting
 
@@ -323,12 +358,9 @@ terminate coverage at one. The framebuffer's physical alpha is unchanged.
 
 The deterministic alpha adjoint differentiates the same camera slab transmission
 product through stored opacity, position, local rotation, both scales, and the
-`beta` footprint profile. The unused `shape` field has no forward dependence and
-therefore no derivative. Hit membership, slab membership, and traversal decisions
-are discrete; no boundary derivatives are introduced. This is a primary-camera
-term only, evaluated once regardless of adjoint sample or bounce counts. It
-requires photon mapping with `CameraGatherKernel2`; unsupported integrators fail
-explicitly when alpha adjoints are requested.
+`beta` footprint profile. Hit membership, slab membership and traversal
+decisions are discrete. All three integrators evaluate this primary-camera
+term once, independently of adjoint sample and bounce counts.
 
 Set `alpha_loss_opacity_only=True` (CLI `--alpha-loss-opacity-only`) to detach
 position, rotation, both scales, and beta **for the alpha term only**. The forward

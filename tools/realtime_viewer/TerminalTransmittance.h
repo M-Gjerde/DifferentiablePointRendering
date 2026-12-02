@@ -19,7 +19,7 @@ namespace viewer {
         const auto maxEvents = Pale::rendererDebugMaxSplatEventsPerRay(settings);
         for (uint32_t event = 0; ; ++event) {
             Pale::WorldHit hit{};
-            Pale::intersectScene(ray, &hit, scene, Pale::SurfelIntersectMode::FirstHit);
+            Pale::intersectScene(ray, &hit, scene);
             if (!hit.hit) return terminalTransmittanceLoss(transmission, targetAttenuation);
             const auto& instance = scene.instances[hit.instanceIndex];
             // Meshes terminate the camera ray opaquely in the renderer.

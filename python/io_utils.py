@@ -318,7 +318,6 @@ def save_gaussians_to_ply(
         opacities: torch.Tensor,
         betas: torch.Tensor,
         powers: torch.Tensor,
-        shape_default: float = 0.0,
         densification_origins: np.ndarray | None = None,
         primitive_ages: np.ndarray | None = None,
         densification_position_signals: np.ndarray | None = None,
@@ -481,7 +480,6 @@ def save_gaussians_to_ply(
             f.write("property float albedo_b\n")
             f.write("property float opacity\n")
             f.write("property float beta\n")
-            f.write("property float shape\n")
             f.write("property float power\n")
             for name in material_values:
                 f.write(f"property float {name}\n")
@@ -528,7 +526,7 @@ def save_gaussians_to_ply(
                     f"{qw:.9g} {qx:.9g} {qy:.9g} {qz:.9g}  "
                     f"{su_i:.9g} {sv_i:.9g}  "
                     f"{albedo_r:.9g} {albedo_g:.9g} {albedo_b:.9g}  "
-                    f"{opa[i]:.9g} {beta_values[i]:.9g} {shape_default:.9g} {power_values[i]:.9g}"
+                    f"{opa[i]:.9g} {beta_values[i]:.9g} {power_values[i]:.9g}"
                     f"{material_suffix}{origin_suffix}{age_suffix}{position_metadata_suffix}\n"
                 )
 
@@ -617,16 +615,14 @@ def resolve_output_dir(output_dir: Path, output_dir_is_explicit: bool) -> Path:
 def save_run_config(
     output_dir: Path,
     config,
-    renderer_settings,
     run_folder_name: str,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     optimization_config_dict = asdict(config) if is_dataclass(config) else dict(config)
+    renderer_settings = config.renderer_settings
     renderer_settings_dict = renderer_settings.as_dict(config)
-    # Persist the actual renderer value, rather than the optional input
-    # override's None sentinel. Leave the caller's defaults untouched.
-    optimization_config_dict["adjoint_spp"] = renderer_settings_dict["adjoint_passes"]
+    optimization_config_dict.pop("renderer_settings", None)
 
     run_config = {
         "run_folder_name": run_folder_name,
@@ -636,11 +632,11 @@ def save_run_config(
         "dataset_path": str(config.dataset_path),
         "output_dir": str(Path(config.output_dir).resolve()),
         "optimization_config": _jsonify_value(optimization_config_dict),
+        "renderer_config": _jsonify_value(asdict(renderer_settings)),
         "renderer_settings": _jsonify_value(renderer_settings_dict),
     }
 
-    if config.integrator in ("hybrid", "path_tracing"):
-        run_config["training_path_sample_stride"] = renderer_settings.training_path_sample_stride(config)
+    run_config["training_path_sample_stride"] = renderer_settings.path_stride()
     run_config_path = output_dir / "run_config.json"
     with open(run_config_path, "w", encoding="utf-8") as json_file:
         json.dump(run_config, json_file, indent=2)

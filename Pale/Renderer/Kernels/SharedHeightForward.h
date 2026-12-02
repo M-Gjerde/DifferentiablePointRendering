@@ -148,18 +148,19 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
             if (settings.sharedHeightShading == 1 || settings.sharedHeightShading == 3) outgoing = albedo;
             else if (settings.sharedHeightShading == 2) outgoing = 0.5f * (normal + float3{1.0f});
             else {
-                // Geometry-only forward experiment: no old-plane photon lookup
-                // or shadow query, which would reintroduce the removed surfaces.
+                // Shadow queries would reintroduce the removed surfaces.
                 for (uint32_t lightIndex = 0; lightIndex < scene.lightCount; ++lightIndex) {
-                    for (uint32_t j = 0; j < settings.numShadowRays; ++j) {
-                        const auto sample = sampleDirectEmitter(scene, settings, pixel, lightIndex, j);
+                    const auto count = settings.pathSamples * settings.emitterSamples;
+                    for (uint32_t j = 0; j < count; ++j) {
+                        const auto sample = sampleDirectEmitterPass(scene, settings, pixel, lightIndex,
+                            j % settings.emitterSamples, settings.pathSampleOffset + j / settings.emitterSamples);
                         if (!sample.valid) continue;
                         const auto delta = sample.positionW - position;
                         const float d2 = dot(delta, delta);
                         if (d2 <= 1.0e-12f) continue;
                         const auto wi = delta / sycl::sqrt(d2);
-                        const float g = sycl::fmax(0.f,dot(normal,wi)) * sycl::fmax(0.f,dot(sample.normalW,-wi));
-                        outgoing += albedo * sample.radianceOverPdf * (g / (M_PIf * d2 * settings.numShadowRays));
+                        const float g = sycl::fmax(0.f,dot(normal,wi)) * sycl::fmax(0.f,sample.cosine(-wi));
+                        outgoing += albedo * sample.radianceOverPdf * (g / (M_PIf * d2 * count));
                     }
                 }
             }
@@ -177,7 +178,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
             transmission *= 1.0f - alpha;
             tMin = closest + sycl::fmax(RayEpsilon, 2.0e-6f * sceneExtent);
         }
-        storeGatherSample(sensor.framebuffer[pixel], float4{rgb, sycl::clamp(weightSum, 0.0f, 1.0f)}, settings.emitterSamplePass);
+        sensor.framebuffer[pixel] = float4{rgb, sycl::clamp(weightSum, 0.0f, 1.0f)};
         sensor.meanDepthBuffer[pixel] = weightSum > 0.0f ? weightedDepth / weightSum : 0.0f;
         if (!medianFound && !settings.medianDepthRetainLastHit) {
             medianDepth = 0.0f;

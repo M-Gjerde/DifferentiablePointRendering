@@ -26,13 +26,15 @@ Each entry gives **linear RGB RMSE** and the median completed samples per pixel 
 | Colored wall and floor | 0.004986 (2,624) | **0.001079** (2,176) | 0.001104 (1,856) | 0.001082 (2,010) |
 | Cornell box | 0.03192 (750) | **0.01784** (517) | 0.01924 (384) | 0.02187 (294) |
 
-The viewer defaults to **4 bounces**. At this budget it gives the lowest median error in the fox close-up, reduces Cornell error by 44% compared with two bounces, and resolves nearly all of the wall’s color spill. The room still gains light at higher bounce limits, which are available up to 12.
+These three example scenes use the **Preview** settings with **4 bounces**. In the equal-time comparison, four bounces give the lowest median error in the fox close-up, reduce Cornell error by 44% compared with two bounces, and resolve nearly all of the wall’s color spill. The room still gains light at higher bounce limits, which are available up to 12.
 
 ## Transport and materials
 
 The forward integrator launches one stochastic camera path per sample. Each scattering vertex samples the area emitters and sends one BSDF continuation into the scene. The emitter estimator selects a lamp by estimated power and samples the beta footprint in world area. The BSDF and emitter estimators use the power heuristic with matching solid-angle PDFs. The GPU compacts surviving rays between bounces and retains a bounded tile of path state. The viewport combines independent batches in linear light and resets accumulation when the camera, scene or settings change.
 
-Surfel opacity gives the probability of interacting within a footprint. Crossing an unoccupied layer consumes traversal budget. A material interaction consumes a path bounce. GGX reflection uses the existing roughness and metallic parameters. **Transmission** sets the transmitted-material fraction, and **Diffuse fraction** blends thin diffuse transmission with dielectric scattering. Smooth dielectric surfaces use Fresnel reflection and Snell refraction, including total internal reflection. Rough dielectrics sample visible GGX normals. Closed dielectric surfaces need consistently oriented normals for entering and exiting the medium. PLY properties are `transmission`, `diffuse_transmission` and `ior`, with defaults of 0, 0 and 1.5. The integrator computes forward radiance. [GGX sampling](https://jcgt.org/published/0007/04/01/), [Dielectric scattering](https://pbr-book.org/4ed/Reflection_Models/Dielectric_BSDF)
+**Hybrid lighting** composites the camera ray deterministically. Each visible surfel contributes its slab weight multiplied by the transmission of earlier slabs. This weight applies to visible emission, direct lighting and the path starting at that surfel. The camera gather handles direct reflection for opaque GGX surfels of roughness **0.12** or greater. Sharper GGX highlights and transmission use path sampling. A continuation omits the direct lamp contribution already counted by the gather. Setting `emitter_samples` to zero delegates all direct reflection to path sampling.
+
+On secondary rays and in **Path tracing**, surfel opacity gives the probability of interacting within a footprint. Crossing an unoccupied layer consumes traversal budget. A material interaction consumes a path bounce. GGX reflection uses the existing roughness and metallic parameters. **Transmission** sets the transmitted-material fraction, and **Diffuse fraction** blends thin diffuse transmission with dielectric scattering. Smooth dielectric surfaces use Fresnel reflection and Snell refraction, including total internal reflection. Rough dielectrics sample visible GGX normals. Closed dielectric surfaces need consistently oriented normals for entering and exiting the medium. PLY properties are `transmission`, `diffuse_transmission` and `ior`, with defaults of 0, 0 and 1.5. The integrator computes forward radiance. [GGX sampling](https://jcgt.org/published/0007/04/01/), [Dielectric scattering](https://pbr-book.org/4ed/Reflection_Models/Dielectric_BSDF)
 
 ## Fireflies from a planar mirror
 
@@ -63,14 +65,14 @@ With the built `pale` module and the repository’s `python` directory on `PYTHO
 
 ```bash
 python -m unittest -v test.test_forward_path_tracing
-python -m unittest -v test.test_hybrid_lighting
+python -m unittest -v test.test_hybrid_camera test.test_hybrid_lighting
 python -m test.benchmark_forward_paths --out /tmp/pbdr-bounces --reference-spp 8192
 python -m test.benchmark_hybrid_lighting --out output/hybrid_lighting --reference-spp 8192
 python -m test.render_path_evidence --out /tmp/pbdr-bounces
 ```
 
-The Python renderer accepts `integrator="path_tracing"` or `integrator="hybrid"`, with `path_bounces`, `path_samples`, `path_light_samples` and `path_roulette_start`. Hybrid also uses `primal_shadow_rays` for direct samples per emitter. For progressive rendering, `set_forward_path_sampling(bounces, samples, sample_offset)` reuses the loaded scene and BVH. Advance the offset by the completed sample count and weight each batch by its number of samples.
+The Python renderer accepts `integrator="path_tracing"` or `integrator="hybrid"`, with `path_bounces`, `path_samples`, `path_light_samples` and `path_roulette_start`. Hybrid also uses `emitter_samples` for direct samples per emitter. For progressive rendering, `set_forward_path_sampling(bounces, samples, sample_offset)` reuses the loaded scene and BVH. Advance the offset by the completed sample count and weight each batch by its number of samples.
 
-The hybrid benchmark compares direct lighting, four-bounce path tracing and two- and four-bounce hybrid lighting at equal frame time. It also measures four-bounce hybrid with four direct samples per emitter. Images use the median-error trial of three and the same display exposure. Error is measured in raw linear RGB against an independent 12-bounce reference. [Rendered comparison](../../output/hybrid_lighting/comparison.png) · [Trial measurements](../../output/hybrid_lighting/benchmark.json)
+The hybrid benchmark compares direct lighting, four-bounce path tracing and two- and four-bounce hybrid lighting at equal frame time. It also measures four-bounce hybrid with four direct samples per emitter. Images use the median-error trial of three and the same display exposure. Error is measured in raw linear RGB against an independent 12-bounce reference. The linked measurements and results below predate deterministic camera weighting of the continuations. [Rendered comparison](../../output/hybrid_lighting/comparison.png) · [Trial measurements](../../output/hybrid_lighting/benchmark.json)
 
 At 192 pixels wide and 1.5 seconds on a shared RTX 4090, four-bounce hybrid with one direct sample per emitter reduced Cornell-box RMSE from 0.01431 to 0.00897. Four-bounce path tracing had the lowest median error on the fox and colored-wall views. The fox trial ranges overlapped. Raising the hybrid direct budget to four samples per emitter brought the colored-wall error down from 0.00120 to 0.000993 and raised the fox error from 0.02261 to 0.03199.

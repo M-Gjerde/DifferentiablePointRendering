@@ -27,7 +27,7 @@ namespace Pale::replay {
             return {};
         const float r = sycl::sqrt(r2);
         const auto wi = delta / r;
-        const float ci = dot(m.n, wi), ce = dot(light.normalW, -wi);
+        const float ci = dot(m.n, wi), ce = light.cosine(-wi);
         if (ce <= 0.f || ci * side <= 0.f)
             return {};
 
@@ -61,8 +61,10 @@ namespace Pale::replay {
                                        useMis || settings.stableGgx);
             bar.outgoing += g.outgoing;
             bar.normal += g.normal + (barLog / ci) * wi;
+            // d log |n . (-wi)| uses the signed cosine, also on the back of a mesh.
             const auto barDelta =
-                (projectTangent(g.incoming + (barLog / ci) * m.n - (barLog / ce) * light.normalW, wi) -
+                (projectTangent(g.incoming + (barLog / ci) * m.n -
+                                (barLog / dot(light.normalW, -wi)) * light.normalW, wi) -
                  2.f * barLog * wi) /
                 r;
             GeometryAdjoint lamp;
@@ -71,7 +73,7 @@ namespace Pale::replay {
             float3 barStart{}, barEnd{};
             const float barWeight = dot(barValue, bsdf.f * radianceOverPdf) * geometry;
             const bool separateRim = supportsShadowRim(sink.scene, settings);
-            if (barWeight != 0.f)
+            if (barWeight != 0.f && connection.hasLayers)
                 forward_path::connectLight(
                     sink.scene, settings, shadowRay, lightIndex, light,
                     [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
@@ -91,7 +93,7 @@ namespace Pale::replay {
                 Vertex y;
                 y.position = light.positionW;
                 y.normal = light.normalW;
-                y.uv = light.surface.uv;
+                y.uv = light.uv;
                 y.primitive = record.primitiveIndex;
                 y.transform = record.transformIndex;
                 accumulateEmissionGradient(sink.gradients.gradEmission, y.primitive, settings.emitterResponse,

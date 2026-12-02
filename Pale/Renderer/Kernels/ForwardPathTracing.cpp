@@ -1,4 +1,5 @@
 #include "ForwardPathTracing.h"
+#include "Core/ScopedTimer.h"
 #include "PrimalKernels.h"
 #include "PostprocessKernel.h"
 #include "PathTransport.h"
@@ -21,7 +22,7 @@ namespace Pale::forward_path {
             const float distance2=dot(displacement,displacement);
             if (distance2<=0.f || light.pdfArea<=0.f) continue;
             const auto wi=displacement/sycl::sqrt(distance2);
-            const float emitterCos=dot(light.normalW,-wi), ci=dot(m.n,wi);
+            const float emitterCos=light.cosine(-wi), ci=dot(m.n,wi);
             if (emitterCos<=0.f || ci*side<=0.f) continue;
             const auto bsdf=evaluate(m,wi,guide);
             if (peak(bsdf.f)<=0.f) continue;
@@ -37,11 +38,8 @@ namespace Pale::forward_path {
     }
 
     inline bool bounce(const GPUSceneBuffers& scene,const PathTracerSettings& settings,const PlanarLightGuide& lights,
-                       uint32_t depth,
-                       ForwardPathRay& path,float3& radiance,rng::Xorshift128& rng) {
-        Hit hit;
-        if (!intersect(scene,settings,path.ray,rng,hit)) return false;
-        if (path.includeHitEmission)
+                       const Hit& hit, uint32_t depth, ForwardPathRay& path,float3& radiance,rng::Xorshift128& rng) {
+        if (path.includeHitEmission && settings.includesScatteringOrder(depth))
             radiance+=path.throughput*emitted(scene,settings,hit,path);
         // The BSDF ray also samples direct emission for MIS. Integrate that term before
         // roulette, which only thins the subsequent scattering contribution at this hit.
@@ -65,14 +63,16 @@ namespace Pale::forward_path {
         const bool gatheredDirect = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
                                     !traceHybridPrimaryLighting(settings, point, material.kind);
         if (gatheredDirect && settings.pathBounces == 1) return false;
-        const float eps=hit.mesh ? 2.f*RayEpsilon :
-            sycl::fmax(2.f*RayEpsilon,rendererDebugLocalLayerDepthEpsilon(settings));
+        const float eps=material.rayOffset(hit.mesh, rendererDebugLocalLayerDepthEpsilon(settings));
         DiffuseGuide guide;
         if (settings.surfelBrdfKind==SurfelBrdfKind::Ggx && settings.pathLightSamples &&
             depth+1<settings.pathBounces && material.opaque*(1.f-material.opaqueSpec)>0.f)
             guide=reflectedLightDirections(lights,hit.position,normal);
-        if (!gatheredDirect)
-            radiance+=path.throughput*direct(scene,settings,hit,material,guide,rng,eps);
+        if (!gatheredDirect && !material.idealConductor()) {
+            // Consume the same random numbers even for a suppressed source.
+            const auto light=direct(scene,settings,hit,material,guide,rng,eps);
+            if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
+        }
         // A scatter straight to a lamp is also direct light. Later scatters can
         // still shade this same hit, even when the hit is itself emissive.
         path.includeHitEmission = !gatheredDirect;
@@ -98,6 +98,58 @@ namespace Pale::forward_path {
         path.previousVertex=path.ray.origin;
         return true;
     }
+
+    // Start at a known camera hit. Its compositing weight is applied outside
+    // the path so that low coverage cannot thin it again through roulette.
+    [[gnu::noinline]] inline float3 hybridMember(
+        const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
+        Ray cameraRay, Hit hit, uint64_t pathId, uint32_t sampleIndex) {
+        ForwardPathRay path;
+        path.ray = cameraRay;
+        path.includeHitEmission = false; // Camera gather already owns visible emission.
+        float3 radiance{};
+        for (uint32_t depth = 0; depth <= settings.pathBounces; ++depth) {
+            rng::Xorshift128 rng(rng::makeSeed(settings.seed, pathId, depth, rng::kStreamTraversal, sampleIndex));
+            if (depth == 0) {
+                // Reserve the path tracer's layer draw to keep scattering samples
+                // identical on a single opaque surfel. No visibility test here.
+                if (!hit.mesh) rng.nextUint();
+            } else if (!intersect(scene, settings, path.ray, rng, hit)) {
+                break;
+            }
+            if (!bounce(scene, settings, lights, hit, depth, path, radiance, rng)) break;
+            if (!path.includeHitEmission && path.nextScatterWeight == 0.f) break;
+        }
+        return radiance;
+    }
+
+    // Enumerate the same members and transmission prefixes as the camera
+    // gather. Only rays leaving those members sample opacity.
+    inline float3 hybridSample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                               const PlanarLightGuide& lights, Ray ray, uint32_t pixel, uint32_t sampleIndex) {
+        float3 radiance{};
+        float transmission = 1.f;
+        uint32_t branch = 0;
+        const auto add = [&](const Hit& hit, float weight, uint32_t index) {
+            const uint64_t pathId = (uint64_t(index) << 32) | pixel;
+            radiance += weight * hybridMember(scene, settings, lights, ray, hit, pathId, sampleIndex);
+        };
+        walkLayers(scene, settings, ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                for (uint32_t i = 0; i < layer.hitCount; ++i, ++branch) {
+                    const float weight = transmission * layer.weight[i];
+                    if (weight <= 0.f) continue;
+                    const auto& member = layer.hits[i];
+                    if (settings.pathBounces == 1 && !traceHybridPrimaryLighting(
+                            settings, scene.points[member.primitiveIndex], settings.surfelBrdfKind)) continue;
+                    add(surfelHit(scene, member, instance), weight, branch);
+                }
+                transmission *= layer.transmission;
+                return transmission == 0.f;
+            },
+            [&](const WorldHit& world) { add(meshHit(world), transmission, branch); });
+        return radiance;
+    }
 }
 
 namespace Pale {
@@ -119,20 +171,27 @@ namespace Pale {
             throw std::invalid_argument("Path sample interval exceeds the index range");
         if (hybrid && settings.sharedHeightEnabled)
             throw std::invalid_argument("Hybrid lighting requires the standard surfel traversal");
-        if (hybrid && uint64_t(CameraLightSamples::groupCount(settings)) * settings.numShadowRays > UINT32_MAX)
+        if (hybrid && uint64_t(CameraLightSamples::groupCount(settings)) * settings.emitterSamples > UINT32_MAX)
             throw std::invalid_argument("Hybrid direct-light sample count exceeds the index range");
         for (const auto& sensor : pkg.sensors) {
             const uint32_t pixels=sensor.width*sensor.height;
             if (!pixels) continue;
-            const uint32_t capacity=static_cast<uint32_t>(std::min<uint64_t>(131072,uint64_t(pixels)*settings.pathSamples));
-            if (capacity>w.capacity) {
+            // A full 500x500 training camera fits in one wavefront. Each
+            // sample keeps its pixel, RNG key and accumulation order.
+            const uint32_t limit = hybrid ? 131072u : 262144u;
+            const uint32_t capacity = static_cast<uint32_t>(
+                std::min<uint64_t>(limit, uint64_t(pixels) * settings.pathSamples));
+            if (capacity>w.capacity || (!hybrid && !w.counts)) {
                 queue.wait_and_throw();
                 freeForwardPaths(queue,w);
                 try {
-                    for (auto& ptr : w.rays) ptr=sycl::malloc_device<ForwardPathRay>(capacity,queue);
                     w.samples=sycl::malloc_device<float3>(capacity,queue);
-                    w.counts=sycl::malloc_device<uint32_t>(2,queue);
-                    if (!w.rays[0] || !w.rays[1] || !w.samples || !w.counts) throw std::bad_alloc();
+                    if (!w.samples) throw std::bad_alloc();
+                    if (!hybrid) {
+                        for (auto& ptr : w.rays) ptr=sycl::malloc_device<ForwardPathRay>(capacity,queue);
+                        w.counts=sycl::malloc_device<uint32_t>(2,queue);
+                        if (!w.rays[0] || !w.rays[1] || !w.counts) throw std::bad_alloc();
+                    }
                     w.capacity=capacity;
                 } catch (...) { freeForwardPaths(queue,w); throw; }
             }
@@ -143,45 +202,63 @@ namespace Pale {
             if (!pixels) continue;
             // Keep deterministic primary coverage and the existing depth/picking outputs.
             auto coverage=pkg;
-            if (!hybrid) coverage.settings.numShadowRays=0;
-            coverage.settings.emitterSamplePass=0;
-            launchCameraGatherKernel2(coverage,cameraIndex,0);
+            if (!hybrid || !settings.includesScatteringOrder(1u)) coverage.settings.emitterSamples=0;
+            {
+                ScopedTimer gather("Forward paths: coverage and gather");
+                launchCameraGatherKernel(coverage,cameraIndex);
+                if (ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
+            }
+            ScopedTimer paths(hybrid ? "Forward paths: hybrid continuation" : "Forward paths: transport");
             for (uint32_t first=0;first<pixels;) {
                 const uint32_t tile=std::min(pixels-first,w.capacity);
                 for (uint32_t base=0;base<settings.pathSamples;) {
                     const uint32_t batch=std::min(settings.pathSamples-base,w.capacity/tile);
                     const uint32_t count=tile*batch;
                     auto* samples=w.samples;
-                    auto* initial=w.rays[0];
-                    queue.fill(w.counts,count,1);
-                    queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
-                        const uint32_t slot=id[0], pixel=first+slot%tile;
-                        ForwardPathRay ray;
-                        ray.sampleSlot=slot;
-                        ray.includeHitEmission = !hybrid;
-                        ray.ray=makePrimaryRayFromPixelJitteredFov(sensor.camera,float(pixel%sensor.width),
-                                                                  float(pixel/sensor.width),0.f,0.f);
-                        initial[slot]=ray;
-                        samples[slot]=float3{0.f};
-                    });
-                    for (uint32_t d=0;d<=settings.pathBounces;++d) {
-                        auto* in=w.rays[d%2]; auto* out=w.rays[(d+1)%2];
-                        auto* active=w.counts+d%2; auto* next=w.counts+(d+1)%2;
-                        queue.fill(next,0u,1);
-                        queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
-                            if (id[0]>=*active) return;
-                            auto ray=in[id[0]];
-                            const uint32_t pixel=first+ray.sampleSlot%tile;
-                            const uint32_t sample=settings.pathSampleOffset+base+ray.sampleSlot/tile;
-                            rng::Xorshift128 rng(rng::makeSeed(settings.random.seed,pixel,d,rng::kStreamTraversal,sample));
-                            auto color=samples[ray.sampleSlot];
-                            if (forward_path::bounce(scene,settings,guide,d,ray,color,rng)) {
-                                sycl::atomic_ref<uint32_t,sycl::memory_order::relaxed,sycl::memory_scope::device,
-                                    sycl::access::address_space::global_space> counter(*next);
-                                out[counter.fetch_add(1)]=ray;
-                            }
-                            samples[ray.sampleSlot]=color;
+                    const auto cameraRay = [=](uint32_t pixel) {
+                        return makePrimaryRayFromPixelJitteredFov(sensor.camera, float(pixel % sensor.width),
+                                                                  float(pixel / sensor.width), 0.f, 0.f);
+                    };
+                    if (hybrid) {
+                        queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+                            const uint32_t slot = id[0], pixel = first + slot % tile;
+                            const uint32_t sample = settings.pathSampleOffset + base + slot / tile;
+                            samples[slot] = sensor.framebuffer[pixel].w() > 0.f
+                                ? forward_path::hybridSample(scene, settings, guide, cameraRay(pixel), pixel, sample)
+                                : float3{0.f};
                         });
+                    } else {
+                        auto* initial=w.rays[0];
+                        queue.fill(w.counts,count,1);
+                        queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
+                            const uint32_t slot=id[0], pixel=first+slot%tile;
+                            ForwardPathRay ray;
+                            ray.sampleSlot=slot;
+                            ray.ray=cameraRay(pixel);
+                            initial[slot]=ray;
+                            samples[slot]=float3{0.f};
+                        });
+                        for (uint32_t d=0;d<=settings.pathBounces;++d) {
+                            auto* in=w.rays[d%2]; auto* out=w.rays[(d+1)%2];
+                            auto* active=w.counts+d%2; auto* next=w.counts+(d+1)%2;
+                            queue.fill(next,0u,1);
+                            queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
+                                if (id[0]>=*active) return;
+                                auto ray=in[id[0]];
+                                const uint32_t pixel=first+ray.sampleSlot%tile;
+                                const uint32_t sample=settings.pathSampleOffset+base+ray.sampleSlot/tile;
+                                rng::Xorshift128 rng(rng::makeSeed(settings.seed,pixel,d,rng::kStreamTraversal,sample));
+                                auto color=samples[ray.sampleSlot];
+                                forward_path::Hit hit;
+                                if (forward_path::intersect(scene,settings,ray.ray,rng,hit) &&
+                                    forward_path::bounce(scene,settings,guide,hit,d,ray,color,rng)) {
+                                    sycl::atomic_ref<uint32_t,sycl::memory_order::relaxed,sycl::memory_scope::device,
+                                        sycl::access::address_space::global_space> counter(*next);
+                                    out[counter.fetch_add(1)]=ray;
+                                }
+                                samples[ray.sampleSlot]=color;
+                            });
+                        }
                     }
                     queue.parallel_for(sycl::range<1>(tile),[=](sycl::id<1> id) {
                         const auto pixel=first+id[0];
@@ -196,7 +273,10 @@ namespace Pale {
                 }
                 first+=tile;
             }
+            if (ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
         }
+        ScopedTimer postprocess("Forward paths: postprocess");
         launchPostProcessKernel(pkg);
+        if (ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
     }
 }

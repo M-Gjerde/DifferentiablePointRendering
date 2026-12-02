@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "description": "Progressive deterministic direct area-light adjoint finite-difference suite.",
+  "description": "Progressive direct area-light path replay finite-difference suite.",
   "defaults": {
     "scene": "fd_direct",
     "camera": "camera",
@@ -10,20 +10,13 @@
     },
     "epsilons": [0.001, 0.0003],
     "settings": {
-      "photons": 1,
-      "bounces": 1,
-      "forward_passes": 1,
-      "primal_shadow_rays": 1,
-      "adjoint_shadow_rays": 1,
-      "gather_passes": 1,
+      "integrator": "direct",
+      "emitter_samples": 1,
+      "path_samples": 1,
       "adjoint_bounces": 1,
-      "adjoint_passes": 8,
+      "adjoint_spp": 8,
       "logging": 4,
-      "seed": 42,
-      "enable_adjoint_shadow_rays": true,
-      "adjoint_shadow_path_rays": 1,
-      "adjoint_q_null": 0.0,
-      "adjoint_q_reflect": 1.0,
+      "renderer_seed": 42,
       "share_local_layer_direct_lighting": false,
       "local_layer_depth_epsilon": 0.02,
       "local_layer_normal_cosine_threshold": 0.5,
@@ -156,7 +149,6 @@
       "index": 1,
       "values": [0.24, 0.50],
       "settings": {
-        "enable_adjoint_shadow_rays": false
       }
     },
 
@@ -226,9 +218,7 @@
       "index": 1,
       "values": [0.26, 0.40],
       "settings": {
-        "adjoint_passes": 32,
-        "adjoint_q_null": 0.5,
-        "adjoint_q_reflect": 0.5
+        "adjoint_spp": 32,
       },
       "check": {
         "relative_tolerance": 0.10,
@@ -243,9 +233,7 @@
       "index": 3,
       "values": [0.55, 0.82],
       "settings": {
-        "adjoint_passes": 32,
-        "adjoint_q_null": 0.5,
-        "adjoint_q_reflect": 0.5
+        "adjoint_spp": 32,
       },
       "check": {
         "relative_tolerance": 0.10,
@@ -260,9 +248,7 @@
       "index": 3,
       "values": [-0.05, -0.025],
       "settings": {
-        "adjoint_passes": 32,
-        "adjoint_q_null": 0.5,
-        "adjoint_q_reflect": 0.5
+        "adjoint_spp": 32,
       },
       "check": {
         "relative_tolerance": 0.12,

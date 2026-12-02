@@ -298,8 +298,18 @@ namespace Pale {
 
             auto resolveMeshFromShape = [&](const pugi::xml_node &s) -> std::optional<Pale::AssetHandle> {
                 auto filenameNode = s.find_child_by_attribute("string", "name", "filename");
+                if (attrs(s, "pbdr_generated") == "mesh_emitter") {
+                    const auto file = xmlPath.parent_path() / filenameNode.attribute("value").as_string();
+                    if (!std::filesystem::is_regular_file(file))
+                        throw std::runtime_error("Missing fixed emitter mesh for " + name + " in " +
+                                                 xmlPath.string() + ": " + file.string());
+                }
                 if (filenameNode) {
                     std::filesystem::path path = filenameNode.attribute("value").as_string();
+                    // Portable datasets keep their meshes beside the scene. Older
+                    // hand-authored scenes use paths relative to the asset root.
+                    if (path.is_relative() && std::filesystem::is_regular_file(xmlPath.parent_path() / path))
+                        path = std::filesystem::absolute(xmlPath.parent_path() / path).lexically_normal();
                     if (auto id = m_assets.findByPath(path)) return *id;
                     return m_assets.importPath(path, Pale::AssetType::Mesh);
                 }
@@ -335,6 +345,23 @@ namespace Pale {
 
                     auto &areaLightComponent = entity.addComponent<AreaLightComponent>();
                     areaLightComponent.radiance = radianceRgb;
+                    areaLightComponent.twoSided = emitterNode.find_child_by_attribute(
+                        "boolean", "name", "two_sided").attribute("value").as_bool(false);
+                    areaLightComponent.cameraVisible = shape.find_child_by_attribute(
+                        "boolean", "name", "visible_camera").attribute("value").as_bool(true);
+                    // Older viewer snapshots write both power and radiance.
+                    // Explicit power keeps its original total-flux interpretation.
+                    const auto rgb = emitterNode.find_child_by_attribute("rgb", "name", "radiance");
+                    if (rgb && !emitterNode.find_child_by_attribute("float", "name", "power")) {
+                        const auto value = parse_csv_vec3(attrs(rgb, "value"), glm::vec3(-1.f));
+                        for (int c = 0; c < 3; ++c)
+                            if (!std::isfinite(value[c]) || value[c] < 0.f)
+                                throw std::runtime_error("Invalid area-emitter RGB radiance in " + xmlPath.string());
+                        areaLightComponent.radianceSpecified = true;
+                        // The per-instance RGB is already scene-linear. Do not
+                        // bake it into a shared reflectance/flux material.
+                        continue;
+                    }
 
                     AssetHandle bakedEmissiveHandle =
                             bakeFromMitsuba(emitterNode, xmlPath, m_assets,

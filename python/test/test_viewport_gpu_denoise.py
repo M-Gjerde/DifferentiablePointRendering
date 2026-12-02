@@ -19,7 +19,7 @@ VIEWER = os.environ.get("PALE_DENOISE_VIEWER")
 class ViewportGpuDenoise(unittest.TestCase):
     def render(self, work, preset, spp, seed, denoise=False):
         config = work / "viewer.yaml"
-        config.write_text(yaml.safe_dump(dict(preset, path_samples=spp, seed=seed)))
+        config.write_text(yaml.safe_dump(dict(preset, path_samples=spp, renderer_seed=seed)))
         image = work / "capture.png"
         args = [Path(VIEWER).resolve(), "--assets", work, "--render-preset", config, "--render-png", image]
         if denoise:

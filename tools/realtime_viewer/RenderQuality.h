@@ -17,7 +17,7 @@ namespace viewer {
         static RenderQuality from(const Pale::PathTracerSettings& settings) {
             return {settings.pathSamples, settings.pathBounces, settings.pathLightSamples,
                     settings.pathRouletteStart,
-                    settings.integratorKind == Pale::IntegratorKind::hybrid ? settings.numShadowRays : 0u};
+                    settings.integratorKind == Pale::IntegratorKind::hybrid ? settings.emitterSamples : 0u};
         }
 
         void apply(Pale::PathTracerSettings& settings) const {
@@ -25,7 +25,7 @@ namespace viewer {
             settings.pathBounces = bounces;
             settings.pathLightSamples = lightSamples;
             settings.pathRouletteStart = rouletteStart;
-            if (settings.integratorKind == Pale::IntegratorKind::hybrid) settings.numShadowRays = directSamples;
+            if (settings.integratorKind == Pale::IntegratorKind::hybrid) settings.emitterSamples = directSamples;
         }
 
         bool operator==(const RenderQuality&) const = default;
@@ -42,8 +42,9 @@ namespace viewer {
         }
     };
 
-    inline constexpr std::array<RenderQualityPreset, 3> kRenderQualityPresets{{
-        {"draft", "Draft", {8, 4, 2, 2}, {8, 4, 2, 2, Pale::kDefaultHybridDirectSamplesPerLight}},
+    inline constexpr std::array<RenderQualityPreset, 4> kRenderQualityPresets{{
+        {"draft", "Draft", {1, 2, 2, 1}, {1, 2, 2, 1, Pale::kDefaultHybridDirectSamplesPerLight}},
+        {"preview", "Preview", {8, 4, 2, 2}, {8, 4, 2, 2, Pale::kDefaultHybridDirectSamplesPerLight}},
         {"balanced", "Balanced", {32, 6, 2, 3}, {24, 6, 2, 3, 8}},
         {"final", "Final", {128, 8, 4, 4}, {96, 8, 4, 4, 16}},
     }};
@@ -55,17 +56,24 @@ namespace viewer {
             const auto previous = settings.integratorKind;
             if (Pale::usesForwardPaths(previous))
                 (previous == IntegratorKind::hybrid ? hybrid_ : path_) = RenderQuality::from(settings);
-            if (previous != IntegratorKind::hybrid) directSamples_ = settings.numShadowRays;
+            if (previous == IntegratorKind::direct) {
+                directSamples_ = settings.emitterSamples;
+                directSpp_ = settings.pathSamples;
+            }
 
             settings.integratorKind = next;
             if (Pale::usesForwardPaths(next))
                 (next == IntegratorKind::hybrid ? hybrid_ : path_).apply(settings);
-            if (next != IntegratorKind::hybrid) settings.numShadowRays = directSamples_;
+            if (next == IntegratorKind::direct) {
+                settings.emitterSamples = directSamples_;
+                settings.pathSamples = directSpp_;
+            }
         }
 
     private:
         RenderQuality path_ = kRenderQualityPresets.front().path;
         RenderQuality hybrid_ = kRenderQualityPresets.front().hybrid;
+        uint32_t directSpp_ = 1;
         uint32_t directSamples_ = Pale::kDefaultHybridDirectSamplesPerLight;
     };
 }

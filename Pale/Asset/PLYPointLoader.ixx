@@ -111,7 +111,7 @@ export namespace Pale {
 
             const auto vertexProps = ply_detail::collectVertexPropertyNames(plyFile);
             const bool looksQuaternionSurfel = ply_detail::hasAll(vertexProps, {
-                "x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv", "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "shape"
+                "x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv", "albedo_r", "albedo_g", "albedo_b", "opacity", "beta"
             });
             const bool hasEmission = ply_detail::hasAll(vertexProps, {"emission_r", "emission_g", "emission_b"});
             if (!hasEmission && (vertexProps.contains("emission_r") || vertexProps.contains("emission_g") ||
@@ -141,7 +141,7 @@ export namespace Pale {
                 return {};
             }
             if (!looksQuaternionSurfel) {
-                Log::PA_ERROR("PLYPointLoader: unsupported vertex schema. Expected quaternion surfel format: x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta shape power.");
+                Log::PA_ERROR("PLYPointLoader: unsupported vertex schema. Expected quaternion surfel format: x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta plus emission or power.");
                 return {};
             }
 
@@ -151,7 +151,6 @@ export namespace Pale {
             std::shared_ptr<tinyply::PlyData> colorData = plyFile.request_properties_from_element("vertex", {"albedo_r", "albedo_g", "albedo_b"});
             std::shared_ptr<tinyply::PlyData> opacityData = plyFile.request_properties_from_element("vertex", {"opacity"});
             std::shared_ptr<tinyply::PlyData> betaData = plyFile.request_properties_from_element("vertex", {"beta"});
-            std::shared_ptr<tinyply::PlyData> shapeData = plyFile.request_properties_from_element("vertex", {"shape"});
             std::shared_ptr<tinyply::PlyData> powerData = vertexProps.contains("power")
                 ? plyFile.request_properties_from_element("vertex", {"power"}) : nullptr;
             const auto emissionData = hasEmission ? plyFile.request_properties_from_element("vertex", {"emission_r", "emission_g", "emission_b"}) : nullptr;
@@ -205,7 +204,7 @@ export namespace Pale {
                 }
                 return true;
             };
-            if (!(sameCount("rot_*", rotData) && sameCount("su,sv", scaleData) && sameCount("albedo_*", colorData) && sameCount("opacity", opacityData) && sameCount("beta", betaData) && sameCount("shape", shapeData) && (!powerData || sameCount("power", powerData)))) return {};
+            if (!(sameCount("rot_*", rotData) && sameCount("su,sv", scaleData) && sameCount("albedo_*", colorData) && sameCount("opacity", opacityData) && sameCount("beta", betaData) && (!powerData || sameCount("power", powerData)))) return {};
             if (hasDensificationOrigin && !sameCount("densification_origin", densificationOriginData)) return {};
             if (hasPrimitiveAge && !sameCount("primitive_age", primitiveAgeData)) return {};
             if (hasPositionDensificationMetadata &&
@@ -214,7 +213,7 @@ export namespace Pale {
                   sameCount("densification_position_threshold", positionDensificationThresholdData))) return {};
 
             std::vector<float> posFloats, rotFloats, scaleFloats, colorFloats, opacityFloats,
-                betaFloats, shapeFloats, powerFloats, densificationOriginFloats,
+                betaFloats, powerFloats, densificationOriginFloats,
                 primitiveAgeFloats, positionDensificationSignalFloats,
                 positionDensificationSampleCountFloats, positionDensificationThresholdFloats;
             bool ok = true;
@@ -233,7 +232,6 @@ export namespace Pale {
             ok &= ply_detail::copyScalarsToFloatVector(*colorData, colorFloats, 3);
             ok &= ply_detail::copyScalarsToFloatVector(*opacityData, opacityFloats, 1);
             ok &= ply_detail::copyScalarsToFloatVector(*betaData, betaFloats, 1);
-            ok &= ply_detail::copyScalarsToFloatVector(*shapeData, shapeFloats, 1);
             powerFloats.assign(vertexCount, 0.0f);
             if (powerData) ok &= ply_detail::copyScalarsToFloatVector(*powerData, powerFloats, 1);
             std::vector<float> amplitudes;
@@ -316,7 +314,6 @@ export namespace Pale {
                 !loadMaterialField(iorData, geometry.indicesOfRefraction, 1.f, 4.f, 1.5f)) return {};
             geometry.opacities.resize(vertexCount);
             geometry.betas.resize(vertexCount);
-            geometry.shapes.resize(vertexCount);
             geometry.powers.resize(vertexCount);
             geometry.emission.resize(vertexCount);
             geometry.densificationOrigins.resize(vertexCount, 0u);
@@ -343,7 +340,6 @@ export namespace Pale {
                     ? std::clamp(metalness, 0.0f, 1.0f) : kDefaultSurfelMetalness;
                 geometry.opacities[i] = opacityFloats[i];
                 geometry.betas[i] = betaFloats[i];
-                geometry.shapes[i] = shapeFloats[i];
                 if (!hasEmission && powerFloats[i] > 0 &&
                     !(geometry.scales[i].x > 0 && geometry.scales[i].y > 0)) {
                     const auto delta = target - geometry.positions[i];

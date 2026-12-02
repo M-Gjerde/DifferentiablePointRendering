@@ -178,7 +178,7 @@ def quaternions_to_tangent_frame(quats_wxyz: np.ndarray) -> Tuple[np.ndarray, np
 
 
 # ======================================================================================
-# Beta/shape initialization
+# Beta initialization
 # ======================================================================================
 def compute_beta(
     su: np.ndarray,
@@ -218,7 +218,6 @@ class BetaSurfelVolumeLayout:
     albedo: np.ndarray      # (N,3)
     opacity: np.ndarray     # (N,)
     beta: np.ndarray        # (N,)
-    shape: np.ndarray       # (N,)
 
 
 def convert_2dgs_to_volume_layout(
@@ -232,7 +231,6 @@ def convert_2dgs_to_volume_layout(
     beta_mode: str,
     beta_constant: float,
     beta_scale_factor: float,
-    shape_constant: float,
 ) -> Tuple[BetaSurfelVolumeLayout, Path]:
     ply_path = find_latest_2dgs_ply(input_path)
     positions, albedo01, opacity01, scales_uv, quats_wxyz = parse_2dgs_binary_little_endian(ply_path)
@@ -282,7 +280,7 @@ def convert_2dgs_to_volume_layout(
     # opacity (after multiplier)
     opacity01 = np.clip(opacity01 * float(opacity_mult), 0.0, 1.0).astype(np.float32)
 
-    # beta + shape
+    # beta
     beta = compute_beta(
         su=su,
         sv=sv,
@@ -290,7 +288,6 @@ def convert_2dgs_to_volume_layout(
         beta_constant=beta_constant,
         beta_scale_factor=beta_scale_factor,
     ).astype(np.float32)
-    shape = np.full_like(beta, float(shape_constant), dtype=np.float32)
 
     out = BetaSurfelVolumeLayout(
         positions=positions.astype(np.float32),
@@ -301,7 +298,6 @@ def convert_2dgs_to_volume_layout(
         albedo=albedo01.astype(np.float32),
         opacity=opacity01,
         beta=beta,
-        shape=shape,
     )
     return out, ply_path
 
@@ -318,7 +314,7 @@ def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSur
       albedo_r albedo_g albedo_b
       opacity
       beta
-      shape
+      power (zero for nonemitters)
     """
     n = int(cloud.positions.shape[0])
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,7 +342,7 @@ def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSur
             "property float albedo_b",
             "property float opacity",
             "property float beta",
-            "property float shape",
+            "property float power",
             "end_header",
         ]
     )
@@ -361,7 +357,6 @@ def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSur
         r, g, b = cloud.albedo[i].tolist()
         opacity = float(cloud.opacity[i])
         beta = float(cloud.beta[i])
-        shape = float(cloud.shape[i])
 
         lines.append(
             f"{x:.6f} {y:.6f} {z:.6f} "
@@ -369,7 +364,7 @@ def write_beta_surfels_ascii_ply_volume_layout(output_path: Path, cloud: BetaSur
             f"{tv_x:.6f} {tv_y:.6f} {tv_z:.6f} "
             f"{su:.6f} {sv:.6f} "
             f"{r:.6f} {g:.6f} {b:.6f} "
-            f"{opacity:.6f} {beta:.6f} {shape:.6f}"
+            f"{opacity:.6f} {beta:.6f} 0"
         )
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -395,11 +390,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--scale-mult", type=float, default=1.0)
     parser.add_argument("--opacity-mult", type=float, default=1.0)
 
-    # Beta/shape
+    # Beta
     parser.add_argument("--beta-mode", type=str, default="constant", help="constant|from_scale")
     parser.add_argument("--beta-constant", type=float, default=0.0)
     parser.add_argument("--beta-scale-factor", type=float, default=1.0)
-    parser.add_argument("--shape-constant", type=float, default=0.0)
 
     return parser.parse_args()
 
@@ -418,7 +412,6 @@ def main() -> None:
         beta_mode=str(args.beta_mode),
         beta_constant=float(args.beta_constant),
         beta_scale_factor=float(args.beta_scale_factor),
-        shape_constant=float(args.shape_constant),
     )
 
     write_beta_surfels_ascii_ply_volume_layout(args.output, cloud)
@@ -429,8 +422,7 @@ def main() -> None:
         f"Count: {cloud.positions.shape[0]}\n"
         f"Filters: opacity>={args.opacity_threshold}, z>={args.z_min}, area>={args.area_threshold}\n"
         f"Multipliers: scale_mult={args.scale_mult}, opacity_mult={args.opacity_mult}\n"
-        f"Beta: mode={args.beta_mode}, constant={args.beta_constant}, scale_factor={args.beta_scale_factor}\n"
-        f"Shape: constant={args.shape_constant}"
+        f"Beta: mode={args.beta_mode}, constant={args.beta_constant}, scale_factor={args.beta_scale_factor}"
     )
 
 

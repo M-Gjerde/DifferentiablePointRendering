@@ -374,7 +374,6 @@ static void savePointGradientsAsCsv(Pale::DeviceSelector& deviceSelector, const 
     std::vector<Pale::float3> gradAlbedoHost(pointCount);
     std::vector<float> gradOpacityHost(pointCount, 0.0f);
     std::vector<float> gradBetaHost(pointCount, 0.0f);
-    std::vector<float> gradShapeHost(pointCount, 0.0f);
 
     if (pointCount > 0) {
         if (gradients.gradPosition)
@@ -393,7 +392,6 @@ static void savePointGradientsAsCsv(Pale::DeviceSelector& deviceSelector, const 
             queue.memcpy(gradOpacityHost.data(), gradients.gradOpacity,
                          pointCount * sizeof(float));
         if (gradients.gradBeta) queue.memcpy(gradBetaHost.data(), gradients.gradBeta, pointCount * sizeof(float));
-        if (gradients.gradShape) queue.memcpy(gradShapeHost.data(), gradients.gradShape, pointCount * sizeof(float));
         queue.wait();
     }
 
@@ -402,7 +400,7 @@ static void savePointGradientsAsCsv(Pale::DeviceSelector& deviceSelector, const 
     if (!file.is_open()) throw std::runtime_error("Could not open gradient CSV for writing: " + path.string());
 
     file <<
-        "index,grad_position_x,grad_position_y,grad_position_z,grad_rotation_x,grad_rotation_y,grad_rotation_z,grad_scale_u,grad_scale_v,grad_albedo_r,grad_albedo_g,grad_albedo_b,grad_opacity,grad_beta,grad_shape\n";
+        "index,grad_position_x,grad_position_y,grad_position_z,grad_rotation_x,grad_rotation_y,grad_rotation_z,grad_scale_u,grad_scale_v,grad_albedo_r,grad_albedo_g,grad_albedo_b,grad_opacity,grad_beta\n";
     for (std::size_t pointIndex = 0; pointIndex < pointCount; ++pointIndex) {
         const Pale::float3& gradPosition = gradPositionHost[pointIndex];
         const Pale::float3& gradRotation = gradRotationHost[pointIndex];
@@ -412,7 +410,7 @@ static void savePointGradientsAsCsv(Pale::DeviceSelector& deviceSelector, const 
             << gradRotation.x() << "," << gradRotation.y() << "," << gradRotation.z() << ","
             << gradScale.x() << "," << gradScale.y() << ","
             << gradAlbedo.x() << "," << gradAlbedo.y() << "," << gradAlbedo.z() << ","
-            << gradOpacityHost[pointIndex] << "," << gradBetaHost[pointIndex] << "," << gradShapeHost[pointIndex] <<
+            << gradOpacityHost[pointIndex] << "," << gradBetaHost[pointIndex] <<
             "\n";
     }
 
@@ -815,70 +813,19 @@ int main(int argc, char** argv) {
     auto buildProducts = Pale::SceneBuild::build(scene, assetAccessor, options);
     auto sceneGpu = Pale::SceneUpload::allocateAndUpload(buildProducts, deviceSelector.getQueue());
 
-    bool renderCylinderRay = !true;
-    bool renderPhotonMapping = true;
-
-    if (renderCylinderRay) {
-        const float depthDistortionWeight = 500.0f;
-        const float normalConsistencyWeight = 0.05f;
-        Pale::PathTracerSettings settings{};
-        settings.integratorKind = Pale::IntegratorKind::lightTracingCylinderRay;
-        settings.photonsPerLaunch = 1e6;
-        settings.maxBounces = 0;
-        settings.maxAdjointBounces = 1;
-        settings.numForwardPasses = 1;
-        settings.numShadowRays = 1;
-        settings.numAdjointShadowRays = 1;
-        settings.adjointSamplesPerPixel = 4;
-        settings.numGatherPasses = 1;
-        settings.renderDebugGradientImages = true;
-        settings.enableAdjointDirectLight = true;
-        settings.surfelIndexForDebugImages = 35;
-        settings.depthDistortionWeight = depthDistortionWeight;
-        settings.normalConsistencyWeight = normalConsistencyWeight;
-        settings.normalFromDepthUseMeanDepth = true;
-
-
-        settings.pointGeometrySupportRadius = 0.01f;
-        settings.pointGeometryReconstructionLength = 0.0f;
-        settings.pointGeometryRayOffsetMultiplier = 1.0f;
-        settings.pointGeometryMinimumContributors = 1u;
-        settings.pointGeometryCoverageScale = 1.00f;
-
-
-        Pale::PathTracer tracer(deviceSelector.getQueue(), settings);
-        tracer.setScene(sceneGpu, buildProducts);
-
-        const std::filesystem::path outputRoot =
-            std::filesystem::path("Output") / sceneName.parent_path() / "cylinder_debug";
-
-        Pale::Log::PA_INFO("Forward Render Pass...");
-        std::vector<Pale::SensorGPU> sensors =
-            Pale::makeSensorsForScene(deviceSelector.getQueue(), buildProducts);
-
-        tracer.renderForward(sensors);
-        saveForwardImagesAndAuxiliaryBuffers(deviceSelector, sensors, outputRoot);
-    }
-
-
-    if (renderPhotonMapping) {
+    {
         const float depthDistortionWeight = 500.0f;
         const float normalConsistencyWeight = 0.05f;
 
         Pale::PathTracerSettings settings{};
-        settings.integratorKind = Pale::IntegratorKind::photonMapping;
-        settings.photonsPerLaunch = 1e6;
-        settings.maxBounces = 0;
+        settings.integratorKind = Pale::IntegratorKind::direct;
         settings.maxAdjointBounces = 1;
 
-        settings.numForwardPasses = 1;
-        settings.numShadowRays = 1;
-        settings.numAdjointShadowRays = 1;
+        settings.emitterSamples = 1;
         settings.adjointSamplesPerPixel = 16;
-        settings.numGatherPasses = 1;
+        settings.pathSamples = 1;
 
         settings.renderDebugGradientImages = true;
-        settings.enableAdjointDirectLight = true;
         settings.surfelIndexForDebugImages = 2;
 
         settings.depthDistortionWeight = depthDistortionWeight;

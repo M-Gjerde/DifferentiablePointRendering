@@ -344,7 +344,15 @@ namespace Pale {
             // material de-dup
             uint32_t materialIndex;
             Entity entity(entityId, scene.get());
-            if (!entity.hasComponent<MaterialComponent>()) {
+            const auto* area = entity.hasComponent<AreaLightComponent>() ?
+                               &entity.getComponent<AreaLightComponent>() : nullptr;
+            if (area && area->radianceSpecified) {
+                GPUMaterial material{};
+                material.baseColor = float3{area->radiance.x, area->radiance.y, area->radiance.z};
+                material.power = 1.f; // terminal emitter, including a black lamp
+                materialIndex = static_cast<uint32_t>(outBuildProducts.materials.size());
+                outBuildProducts.materials.push_back(material);
+            } else if (!entity.hasComponent<MaterialComponent>()) {
                 materialIndex = getDefaultMaterialIndex();
             } else {
                 const MaterialComponent &materialComponent = entity.getComponent<MaterialComponent>();
@@ -383,6 +391,9 @@ namespace Pale {
                 .geometryIndex = geometryIndex,
                 .materialIndex = materialIndex,
                 .transformIndex = transformIndex,
+                .radianceSpecified = area && area->radianceSpecified,
+                .twoSided = area && area->twoSided,
+                .cameraVisible = !area || area->cameraVisible,
             };
             copyName(record.name, tagComponent.tag);
 
@@ -443,7 +454,6 @@ namespace Pale {
                 if (i < pointGeometry.diffuseTransmissions.size()) gpuPoint.diffuseTransmission = pointGeometry.diffuseTransmissions[i];
                 if (i < pointGeometry.indicesOfRefraction.size()) gpuPoint.ior = pointGeometry.indicesOfRefraction[i];
                 gpuPoint.beta = pointGeometry.betas[i];
-                gpuPoint.shape = glm::clamp(pointGeometry.shapes[i], -5.0f, 5.0f);
                 gpuPoint.emitter = pointGeometry.powers[i] > 0;
                 gpuPoint.emission = pointGeometry.emission.at(i);
 
@@ -520,7 +530,7 @@ namespace Pale {
             out.emissiveTriangles.reserve(out.emissiveTriangles.size() + meshRange.triCount);
 
             // Compute WORLD-space triangle areas and total WORLD area
-            float totalAreaWorld = 0.0f;
+            double totalAreaWorld = 0.0;
 
             for (uint32_t localTri = 0; localTri < meshRange.triCount; ++localTri) {
                 const uint32_t globalTriIndex = meshRange.firstTri + localTri;
@@ -551,7 +561,7 @@ namespace Pale {
             }
 
             // Build per-light CDF over WORLD areas (inclusive CDF in [0,1])
-            float runningArea = 0.0f;
+            double runningArea = 0.0;
             for (uint32_t localTri = 0; localTri < meshRange.triCount; ++localTri) {
                 GPUEmissiveTriangle &emissiveTriangle = out.emissiveTriangles[triangleOffset + localTri];
                 runningArea += emissiveTriangle.worldArea;
@@ -568,8 +578,9 @@ namespace Pale {
             light.triangleOffset = triangleOffset;
             light.triangleCount = meshRange.triCount;
 
-            light.flux = gpuMaterial.power;
-            light.color = gpuMaterial.baseColor;
+            light.twoSided = instanceRecord.twoSided;
+            light.radiance = instanceRecord.radianceSpecified ? gpuMaterial.baseColor :
+                gpuMaterial.baseColor * float(gpuMaterial.power / (M_PI * totalAreaWorld * (light.twoSided ? 2.0 : 1.0)));
 
             // IMPORTANT: WORLD area, not object area.
             light.totalAreaWorld = totalAreaWorld;
@@ -597,7 +608,8 @@ namespace Pale {
         // preserves support when an editable lamp changes between scene builds.
         double sum = 0.0;
         for (auto& light : out.lights) {
-            double power = light.flux * (light.color.x() + light.color.y() + light.color.z());
+            double power = M_PI * light.totalAreaWorld * (light.twoSided ? 2.0 : 1.0) *
+                           (double(light.radiance.x()) + light.radiance.y() + light.radiance.z());
             if (light.lightType == LightType::Surfel) {
                 const auto& p = out.points[light.primitiveIndex];
                 const auto& transform = out.transforms[light.transformIndex].objectToWorld;

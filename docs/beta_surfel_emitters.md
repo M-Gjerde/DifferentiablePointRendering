@@ -31,8 +31,7 @@ import pale
 
 # wavelengths_nm has N elements. sensitivity_rgb has shape (N, 3).
 response = pale.integrate_emitter_response(wavelengths_nm, sensitivity_rgb)
-settings = {"emitter_response_matrix": response, "primal_shadow_rays": 8,
-            "enable_adjoint_shadow_rays": True, "adjoint_shadow_path_rays": 8}
+settings = {"integrator": "direct", "emitter_response_matrix": response, "emitter_samples": 8}
 renderer = pale.Renderer(assets_root, scene_xml, surfel_ply, settings)
 ```
 
@@ -48,8 +47,8 @@ Use `--emitter-response-matrix` followed by a quoted JSON array of three rows to
 
 ## Sampling and existing data
 
-For direct illumination, each pixel uses a randomly shifted Hammersley pattern in radial cumulative probability and azimuth for each lamp. The forward and amplitude-gradient passes replay the same positions. Increasing the per-light sample count resolves penumbrae, while gather passes use fresh random shifts.
+For direct illumination, each pixel uses a randomly shifted Hammersley pattern in radial cumulative probability and azimuth for each lamp. The adjoint uses its own random shifts and replays those samples. Increasing the per-light sample count resolves penumbrae, and increasing forward SPP averages fresh random shifts.
 
-For world-space semi-axis vectors $U,V$, the beta-weighted area is $A_\beta=\pi\lVert U\times V\rVert/(k+1)$. The area sampler uses density $(1-r^2)^k/A_\beta$. It samples azimuth uniformly and draws $r^2=1-(1-\xi)^{1/(k+1)}$ for uniform $\xi$. Shadow rays end at the sampled positions. Photon directions follow the Lambertian cosine density over the front hemisphere. The total flux in band $j$ is $\pi A_\beta\,\mathrm{opacity}\,a_j$.
+For world-space semi-axis vectors $U,V$, the beta-weighted area is $A_\beta=\pi\lVert U\times V\rVert/(k+1)$. The area sampler uses density $(1-r^2)^k/A_\beta$. It samples azimuth uniformly and draws $r^2=1-(1-\xi)^{1/(k+1)}$ for uniform $\xi$. Shadow rays end at the sampled positions. The total flux in band $j$ is $\pi A_\beta\,\mathrm{opacity}\,a_j$.
 
 The loader converts older scalar-power PLY lights once, using their albedo tint and surface dimensions to derive amplitudes. Old zero-radius placeholders receive a circular radius equal to 1% of their distance to the scene's receiver-bounds center, with a fallback of 0.01 scene units at zero distance. The loader reports this inference. These dimensions and the resulting radiance are an initialization for old data. Use measured dimensions when fitting a real lamp. GLB export writes a one-sided emissive mesh with tessellated beta coverage and includes the three original amplitudes in its node metadata.

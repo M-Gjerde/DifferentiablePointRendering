@@ -56,17 +56,16 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     has_age="primitive_age" in metadata
     material_names = ("roughness", "metalness") if materials else ()
     emission_names = ("emission_r", "emission_g", "emission_b") if "emitter_amplitudes" in metadata else ()
-    origin_column = 16 + len(material_names) + len(emission_names)
+    origin_column = 15 + len(material_names) + len(emission_names)
     data = np.empty((count, origin_column + 1 + has_age), dtype="<f4")
     data[:, :3] = positions
     # Training quaternions use w,x,y,z; the loader reads these names explicitly.
     data[:, 3:7] = rotations
     data[:, 7:9] = scales
     data[:, 9:12] = colors
-    for column, values in [(12, opacity), (13, beta), (15, power)]:
+    for column, values in [(12, opacity), (13, beta), (14, power)]:
         data[:, column] = np.asarray(values).reshape(-1)
-    data[:, 14] = 0.0  # shape
-    for column, values in enumerate(materials, start=16):
+    for column, values in enumerate(materials, start=15):
         data[:, column] = np.asarray(values).reshape(-1)
     if emission_names:
         values = data[:, origin_column-3:origin_column]
@@ -76,7 +75,7 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     if has_age:
         data[:, origin_column + 1] = metadata["primitive_age"]
     names = ("x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv",
-             "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "shape", "power",
+             "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "power",
              *material_names, *emission_names, "densification_origin")
     if has_age:
         names+=("primitive_age",)
@@ -300,6 +299,9 @@ def materialize_workspace(workspace: Path, destination: Path) -> dict:
                 continue
             shape = ET.SubElement(root, "shape", type="ply", id=entity["name"])
             ET.SubElement(shape, "string", name="filename", value=entity["mesh_file"])
+        elif entity.get("mesh_file") and shape.get("pbdr_generated") == "mesh_emitter":
+            # The viewer may have copied the source XML into its seed directory.
+            shape.find("string[@name='filename']").set("value", entity["mesh_file"])
         for old in list(shape.findall("transform")):
             shape.remove(old)
         transform = ET.SubElement(shape, "transform", name="to_world")
@@ -319,6 +321,10 @@ def materialize_workspace(workspace: Path, destination: Path) -> dict:
             emitter = shape.find("emitter")
             if emitter is None:
                 emitter = ET.SubElement(shape, "emitter", type="area")
+            radiance = emitter.find("rgb[@name='radiance']")
+            if radiance is not None and emitter.find("float[@name='power']") is None:
+                radiance.set("value", ", ".join(map(str, entity["emitter"]["color"])))
+                continue  # Preserve radiance units, sidedness and ray visibility.
             for old in list(emitter):
                 if old.get("name") in {"color", "radiance", "power"}:
                     emitter.remove(old)

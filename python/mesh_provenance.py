@@ -213,7 +213,8 @@ def main():
         raise ValueError('Exact per-surfel attribution requires a hard-median mesh. '
                          'Use extract_mesh.py --no-surface-depth-use-slab-consensus for that extraction.')
     points_path = run/f'mesh_inputs/iter_{args.iteration:05d}_before_topology_update.ply'
-    settings = config['renderer_settings'] | {'median_depth_retain_last_hit': metadata['median_depth_retain_last_hit'],
+    from config_checkpoint import saved_renderer_settings
+    settings = saved_renderer_settings(config) | {'median_depth_retain_last_hit': metadata['median_depth_retain_last_hit'],
                                                'surface_depth_use_slab_consensus': False}
     assets = out/'renderer_assets'; assets.mkdir(exist_ok=True)
     os.chdir(out)

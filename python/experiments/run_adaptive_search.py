@@ -1259,7 +1259,7 @@ def optimization_config_from_run(run_dir: Path) -> dict[str, Any]:
     optimization_config = run_config.get("optimization_config", run_config)
     if not isinstance(optimization_config, dict):
         raise TypeError(f"Invalid optimization config in {config_path}")
-    return optimization_config
+    return optimization_config | run_config.get("renderer_config", {})
 
 
 def configuration_values_match(expected: Any, actual: Any) -> bool:

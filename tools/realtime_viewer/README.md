@@ -172,23 +172,51 @@ A failed optimizer opens **Run monitor → Log** with the exit code, error messa
 A viewer crash also triggers cleanup. Existing logs and completed checkpoints
 remain on disk; closing is not a request to finish another training update.
 
-Each new reconstruction reads the current `python/config.py` defaults. **Override run settings
-from config.py** overrides iterations, checkpoint cadence and adjoint sampling.
+Each new reconstruction reads the current `python/config.py` defaults.
+To reproduce the measured order-3 training budget, select **Order 3**
+and **Draft** in **Lighting & gradients**. **Override run settings
+from config.py** overrides iterations and checkpoint cadence.
 Enter a learning rate or loss weight directly under **Hyperparameters** to use it
 when starting a new reconstruction. Blank fields use `config.py`.
 
-Use **Reconstruction → Lighting & gradients** for a new run. These choices work
+Expand **Reconstruction → Lighting & gradients** to configure a new run. These choices work
 without checking **Override run settings**. **Engine** controls the viewport.
+**Metrics → Iteration rate** shows updates per second for live and saved runs.
+The CSV keeps its original durations in seconds. Missing or invalid timings
+are omitted from the rate chart.
 
-- For the original diffuse method, choose **Direct lighting** and **Lambertian**.
+- For direct diffuse illumination, choose **Direct lighting** and **Lambertian**.
   The launcher sets the roughness and metalness learning rates to zero.
-- For Path Replay Backpropagation, choose **Hybrid (PRB)** or **Path tracing (PRB)**.
+- Set **Forward SPP** and **Adjoint SPP** independently for any integrator.
+  Each field shows **Python default** at zero. Changing one leaves the other
+  alone. The default values and the layer traversal, light sampling and
+  roulette settings live in `RendererSettingsConfig` at the top of `python/config.py`.
+- For **Path tracing**, choose **Training preset → Order 2** or **Order 3**
+  to start at 1 forward and 1 adjoint SPP. Both use one explicit light draw per
+  vertex, one sharp-footprint draw, matched scattering depths, no early roulette,
+  and the filtered target-weighted RGB loss. The two SPP settings and loss stay
+  editable. Select **Manual** to edit the depths. On a saved run, check
+  **Apply these overrides on Continue** to use the panel settings. Otherwise
+  Continue uses the saved settings. The CLI equivalents are `--training-order 2`
+  and `--training-order 3`. Explicit sample counts and loss flags take precedence.
+- **Adjoint quality** works independently in the training and Engine panels.
+  **Draft**, **Preview**, **Balanced** and **Final** select 1, 2, 4 and 8 adjoint
+  samples per pixel and match the forward depth. They leave forward SPP, light
+  sampling, BSDF and loss unchanged. Use `--adjoint-quality preview` in training
+  or `adjoint_quality_preset: preview` in a viewport startup preset. Saved runs
+  record the resolved numbers. Use `--adjoint-spp` to set a custom budget.
+- All three modes use path replay backpropagation. In **Hybrid lighting** and **Path tracing**,
   **Forward bounces** limits the number of scattering vertices. **Full** differentiates
-  all of them. To compare adjoint depths, keep the forward depth and sample counts
+  all of them. Replay visits the next hit automatically for the final connection.
+  To compare adjoint depths, keep the forward depth and sample counts
   fixed and select 1, 2, etc. under **Adjoint bounces**. A shorter adjoint still
   traces the full incident light but omits derivatives at later vertices.
 - **RGB objective → Linear** uses the mean half-squared linear RGB error.
   **Asinh** compresses high radiances before taking the difference.
+  **Target-weighted** uses weights determined by the reference. Its loss
+  derivative is affine in the noisy render, even with the fixed reference
+  filter. With independent forward and replay draws this avoids the nonlinear
+  loss-gradient bias of applying asinh to a finite-sample image.
 - **Denoise forward** filters both linear RGB images before the loss. This changes
   the objective. The symmetric 3×3 filter uses the fixed training image to
   preserve edges, and the RGB gradient passes through its transpose. Alpha and
@@ -361,8 +389,20 @@ uses Blender 5.3's `AgX_Base_sRGB.cube`, the base look and the sRGB display. Exp
 is a linear multiplier before the view transform. Under **Display → Appearance**,
 **Surfel anti-aliasing** sets the same sampling grid for depth ordering and slab
 compositing. In a preset, `aa_grid: 4` averages 16 perspective rays per pixel in
-linear light. Use `aa_grid: 2` for four rays or `aa_grid: 1` for one. Older
-presets with only `slab_aa_grid` retain their slab-only setting.
+linear light. Use `aa_grid: 2` for four rays or `aa_grid: 1` for one. Unknown preset keys are rejected.
+
+For known synthetic lighting, use `--mesh-emitters` in the Blender dataset
+generator, then open the dataset as usual. The scene references triangle PLY
+files in `emitters/`. An area emitter with `rgb name="radiance"` supplies
+linear RGB per emitting side. The Blender exporter sets `two_sided` and
+preserves `visible_camera`. Older scenes with an explicit `power` keep their
+total-flux convention. In path tracing and hybrid replay, fixed meshes
+contribute visible emission, direct illumination, secondary hits and shadows.
+Surfel geometry, material and visibility receive derivatives. Mesh vertices
+and radiance have no optimizer parameters, even with emitter optimization
+enabled. Training runs copy the generated meshes beside the saved scene XML.
+Checkpoint resume uses that copy unless you override it with `--scene`.
+Training images and unrelated assets still need to be accessible.
 
 **Scene Tree** groups surfel geometry, mesh materials, emitters and
 calibrated cameras. Search by name and click a row to select it. Selecting a
@@ -378,8 +418,8 @@ and Lambertian reflection.
 The Properties rail opens six tabs.
 
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
-- **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting** alongside the light-tracing modes. Hybrid composites camera-visible emission and ordinary direct reflection across the surfel layers. It traces continuations for reflected objects and color bleed. Transmitting surfels and GGX surfels below 0.2 roughness use path tracing for their lamp highlights as well.
-- Both path modes default to eight samples per pixel, two **Light samples per hit**, roulette from bounce two and up to 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
+- **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting**. Hybrid composites every visible camera layer up to the traversal limit. It weights each surfel’s direct light, emission and bounced light by its coverage and the transmission through earlier layers. Reflected objects and diffuse color bleeding can still look noisy at one sample per pixel.
+- Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and default to a limit of 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera** contains orbit and calibrated camera settings and orbit video export.
@@ -389,7 +429,7 @@ Open renderer profiling from **Window → Profiling** or **Engine → Scene stat
 
 Controls:
 
-- Default render mode: photon mapping
+- The starter scene uses hybrid lighting.
 - Default camera source: viewport camera only
 - Viewport camera convention: world `Z` is up; camera local forward remains `-Z`
 - `Camera source`: switch between the orbit viewport camera and one selected `scene.xml` camera
@@ -520,13 +560,27 @@ renders at the configured quality. Hover the viewport footer for preview timing.
 
 ### Path tracing and hybrid quality
 
-Choose **Draft**, **Balanced**, or **Final** under **Engine → Render quality → Quality preset**.
-Both integrators start at Draft and remember their settings when you switch between them.
-Presets set the sample target, bounce limit, light samples per hit and roulette start.
-Hybrid presets also set direct samples per light. The selector shows **Custom** when the
-sampling settings differ from every preset.
+Choose a preset under **Engine → Render quality → Quality preset**.
+Both integrators default to **Draft** unless the scene specifies other settings.
+The starter scene selects **Draft** on launch and after **File → Restore default scene**.
+**Preview** keeps the former eight-sample Draft settings.
+Each integrator remembers its settings when you switch. The selector shows **Custom**
+when the sampling settings differ from every preset.
 
-A scene YAML can set `quality_preset` to `draft`, `balanced`, or `final`.
+In **Hybrid lighting**, opaque GGX surfels at or above the default optimization
+roughness floor of **0.12** use the camera’s direct-light gather. Sharper GGX
+highlights and transmitting materials use path sampling for lamp connections.
+Both use deterministic camera weights. Each continuation sample traces from
+every contributing camera hit, so overlapping layers increase render time.
+
+| Preset | Samples per pixel (path / hybrid) | Max path bounces | Roulette from bounce | Light samples per hit | Direct samples per light (hybrid) |
+|---|---:|---:|---:|---:|---:|
+| Draft | 1 / 1 | 2 | 1 | 2 | 4 |
+| Preview | 8 / 8 | 4 | 2 | 2 | 4 |
+| Balanced | 32 / 24 | 6 | 3 | 2 | 8 |
+| Final | 128 / 96 | 8 | 4 | 4 | 16 |
+
+A scene YAML can set `quality_preset` to `draft`, `preview`, `balanced`, or `final`.
 Explicit numeric settings in the same file override the preset.
 
 ### GPU viewport denoising
@@ -679,8 +733,7 @@ colormap color. Colors remain fixed while orbiting. **Loss color maximum**,
 The first projection renders all matching targets and may take a while. It is
 cached until geometry or renderer settings change; **Reproject target loss**
 refreshes targets edited on disk. Switching back to **Rendered** stops diagnostic
-work. This view requires photon mapping with **CameraGatherKernel2** and the
-shared surface experiment disabled. It uses current geometry and lighting, so
+work. Disable the shared surface experiment for this view. It uses current geometry and lighting, so
 matching the saved training renderer settings matters when comparing losses.
 
 This is image-error attribution, not a geometric loss or a position gradient.
@@ -772,6 +825,50 @@ intersection, and coverage is applied once to the common surface hit.
 
 ## Profiling the training workload
 
+In **Window → Profiling**, check **Log training iterations on next launch**.
+The window shows disjoint stage times and shares from the latest training
+update. The native training step also writes `iteration_profile.jsonl` in the
+new run. Each line records the camera names, scene counts, raw nested timers,
+fused-step time and iteration time. The CLI flag is `--profile-iterations`.
+The setting is opt-in on every launch. Use a separate run with profiling off
+to measure sustained throughput from elapsed time in `metrics.csv`.
+
+From the repository root, with the viewer's Release `pale-training` directory
+and `python` on `PYTHONPATH`, these commands summarize a session and profile
+all four factory forward presets on a frozen checkpoint.
+
+```bash
+python python/iteration_profile.py "$RUN/iteration_profile.jsonl" --skip 8
+python python/iteration_profile.py "$UNPROFILED_RUN/metrics.csv" --skip 8 --window 32
+python python/test/benchmark_path_iterations.py "$RUN" "$PLY" /tmp/path-presets \
+  --profile --steps 8 --adjoint-quality balanced --objective target_weighted
+python python/iteration_profile.py /tmp/path-presets/*.jsonl
+```
+
+The benchmark reads linear EXR datasets and requires a fresh output directory.
+Add `--mode hybrid` for the four hybrid presets. For a fixed-topology fit with
+the same initial Adam state in every trial, use the following two custom budgets.
+The seven fields specify forward SPP, adjoint SPP, scattering depth, light
+draws, roulette start, gather draws and rim draws. `--fit` scales the base
+learning rates. `--score` evaluates median-depth TSDF mesh Chamfer against
+`gt.ply` using the specified number of surface queries per direction. Ground
+truth enters only the evaluation.
+
+```bash
+python python/test/benchmark_path_iterations.py "$RUN" "$PLY" /tmp/path-fit \
+  --quality 1:1:2:1:2:1:1 1:1:3:1:3:1:1 --steps 320 --fit 0.4 \
+  --objective target_weighted --score 500000
+```
+
+For an estimator comparison, omit `--fit` and add `--verify` to save raw RGB
+and every gradient field for a fixed signed RGB cotangent. Repeat in another
+directory with `--reference-replay`. In production, `--no-adjoint-short-path-cache`
+selects reference replay. The default caches at most four vertices for orders
+1–3. Longer paths use measurement and replay. An on-device test skips
+sharp-footprint sampling only if no exponent is eligible. It runs again at
+each backward pass. See the [performance study](../../docs/path_iteration_performance.md)
+for measurements and limits.
+
 For headless timing of the viewer's normal RGB path, explicitly build
 `PaleSplatEventsBenchmark` in the viewer build directory. Its source and the
 alternating-build controller are in `python/test/benchmark_splat_events.cpp` and
@@ -848,16 +945,6 @@ API call can be waiting for prior kernels; it is not evidence of slow PCIe
 transfers. Hardware counters are needed to distinguish arithmetic limits from
 GPU-memory stalls inside a kernel.
 
-The native renderer's `adjoint_primary_slab_cache` setting defaults to true.
-For a single point-cloud instance with batched hits, one adjoint bounce and
-multiple samples, it reuses the exact first slab from sample zero. Every camera
-and backward call overwrites hits and misses before reuse; later null-event
-traversals and random samples are unchanged. The cache uses 512 bytes per pixel
-in the current build (122.1 MiB at 500×500), reported by
-`get_backward_allocation_stats()["primary_slab_cache_bytes"]`. Set the native
-constructor setting to false to compare against recomputation. Unsupported
-paths retain recomputation automatically.
-
 ### Adjoint radiance derivative
 
 Open **Properties → Engine → Adjoint profiling**, choose a target and a
@@ -879,11 +966,10 @@ Local rotations are in radians about each surfel's own frame. **Albedo R**
 varies only the red albedo component. A unit RGB source excludes loss weighting,
 pixel-count normalization, display transforms and regularizers.
 
-**Path tracing** and **Hybrid lighting** use path replay. Leave **Match path
+All three integrators use path replay. Leave **Match path
 bounces** on to include contributions from later vertices, such as the fox
 seen in the polished hematite. Replay estimates interior derivatives and omits
-visibility boundary terms. **Direct lighting** uses its existing adjoint
-scattering probabilities and lighting settings. **Adjoint SPP** averages 1–256
+visibility boundary terms. **Direct lighting** replays the primary gather at depth one. **Adjoint SPP** averages 1–256
 samples per pixel. **Resample adjoint** changes the seed.
 
 Red is positive, blue negative, white zero and magenta non-finite. Hover over
@@ -898,30 +984,6 @@ For Python diagnostics, enable `debug_images=True` and set
 `debug_surfel_index=first` and `debug_surfel_last_index=last` for an inclusive
 range. Omit the last ID for a single surfel or use `debug_all_surfels=True`.
 Pass a unit RGB image to `render_backward` to obtain these sensitivities.
-
-### Opacity-based adjoint scattering in training
-
-In `python/config.py`, `RendererSettingsConfig.adjoint_opacity_sampling` enables
-opacity-based sampling (default `True`). Set it to `False` to restore the fixed
-`adjoint_q_null` / `adjoint_q_reflect` proposal. Native callers, including the
-viewer, retain fixed sampling unless they explicitly enable the option.
-
-The enabled sampler makes one decision for the complete local slab, using its
-combined opacity, including each member's radial footprint. With
-`adjoint_opacity_uniform_mix = m`, reflection has probability
-`(1 - m) * slab_opacity + m / 2`; transmission uses the complement. The option
-`m = 0.2` keeps both probabilities at least 0.1, retaining opacity derivatives at
-fully transparent or opaque surfaces. Training currently uses `m = 0.0` for pure
-opacity sampling, which can lose derivative support at those endpoints. `m = 1.0` reproduces fixed
-0.5/0.5 sampling, including the same seeded choices.
-
-Probabilities are detached sampling choices; the estimator retains their inverse
-weights. The primary-slab cache and sample coalescing use the same choices as
-ordinary traversal. Forward rendering and regularizer evaluation are unchanged.
-The enabled mode ignores fixed `adjoint_q_null` / `adjoint_q_reflect` values.
-Python callers can also switch modes on an existing renderer through
-`set_traversal_sampling_options({"adjoint_opacity_sampling": True,
-"adjoint_opacity_uniform_mix": 0.2})`.
 
 ## Transport contribution inspection
 
@@ -1006,7 +1068,7 @@ EXR also has a `linear_denoised` companion.
    derivatives with the same weights to get the camera source $p_0$ for the
    raw render. This is multiplication by the transpose. Each neighbor pair
    has the same weight in either direction, so one more pass of the filter
-   computes the transpose exactly. Direct and PRB use that source unchanged.
+   computes the transpose exactly. Replay uses that source unchanged.
 
 This chain rule differentiates the filtered objective. Use unfiltered linear
 RGB for comparisons against the original squared-error objective and for

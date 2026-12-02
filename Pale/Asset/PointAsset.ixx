@@ -33,7 +33,6 @@ export namespace Pale {
         std::vector<float>     transmissions{}, diffuseTransmissions{}, indicesOfRefraction{};
         std::vector<float>     opacities{};
         std::vector<float>     betas{};
-        std::vector<float>     shapes{};
         std::vector<float>     powers{}; // positive designates an emitter
         std::vector<glm::vec3> emission{}; // R, G, B spectral basis amplitudes
         std::set<std::size_t> areaNormalizedEmitters{}; // Preserve flux when resizing these surfels in the editor.

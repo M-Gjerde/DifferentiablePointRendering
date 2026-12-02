@@ -41,15 +41,7 @@ BOUNDED_PARAMETERS: dict[str, tuple[float, float]] = {
 
 OBJECTIVE_TYPES = {"linear", "l2"}
 
-REQUIRED_SETTINGS = {
-    "bounces",
-    "forward_passes",
-    "adjoint_bounces",
-    "adjoint_passes",
-    "enable_adjoint_shadow_rays",
-    "adjoint_shadow_path_rays",
-    "share_local_layer_direct_lighting",
-}
+REQUIRED_SETTINGS = {"integrator", "path_samples", "adjoint_spp", "emitter_samples"}
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -130,18 +122,10 @@ def validate_case(case: dict[str, Any], source: Path | None = None) -> None:
     missing_settings = REQUIRED_SETTINGS - settings.keys()
     if missing_settings:
         raise ValueError(f"{origin}{name}: settings missing {sorted(missing_settings)}")
-    if int(settings["forward_passes"]) <= 0 or int(settings["adjoint_passes"]) <= 0:
-        raise ValueError(f"{origin}{name}: forward_passes and adjoint_passes must be positive")
-    if int(settings["adjoint_shadow_path_rays"]) <= 0:
-        raise ValueError(f"{origin}{name}: adjoint_shadow_path_rays must be positive")
-    q_null = float(settings.get("adjoint_q_null", 0.5))
-    q_reflect = float(settings.get("adjoint_q_reflect", 0.5))
-    if not (0.0 <= q_null < 1.0 and 0.0 < q_reflect <= 1.0):
-        raise ValueError(f"{origin}{name}: adjoint q probabilities must be in their open sampling ranges")
-    if not math.isclose(q_null + q_reflect, 1.0, rel_tol=0.0, abs_tol=1.0e-7):
-        raise ValueError(
-            f"{origin}{name}: current null/reflect sampler requires q_null + q_reflect = 1"
-        )
+    if int(settings["path_samples"]) <= 0 or int(settings["adjoint_spp"]) <= 0:
+        raise ValueError(f"{origin}{name}: path_samples and adjoint_spp must be positive")
+    if int(settings["emitter_samples"]) < 0:
+        raise ValueError(f"{origin}{name}: emitter_samples must be nonnegative")
 
     objective = case.get("objective", {})
     if str(objective.get("type", "linear")) not in OBJECTIVE_TYPES:

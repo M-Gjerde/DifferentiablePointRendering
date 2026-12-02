@@ -67,15 +67,15 @@ difference preview. The batch runner writes a revision-stamped `summary.json`.
 
 - `share_local_layer_direct_lighting=false`: individual surfel-to-light
   connections and shadow traversals;
-- `share_local_layer_direct_lighting=true`: one detached consensus light
+- `share_local_layer_direct_lighting=true`: one shared consensus light
   connection per slab;
 - batched point-hit traversal and the scalar traversal (`point_hit_batch_size=1`);
 - lookahead enabled/disabled while gathering a visible slab;
-- deterministic first-slab selection and stochastic traversal of separated
-  slabs with validated null/reflect probabilities.
+- replay through separated layers with deterministic camera coverage.
 
-The older sweep JSON files are retained as historical experiments, but they
-use the superseded schema and are not consumed by the new batch runner.
+The suite requires the `fd_direct` scene assets. For a self-contained test
+with a calibrated emitter, run `test/test_pbdr_settings.py` from the repository
+root with the current build and `python/` on `PYTHONPATH`.
 
 ## Renderer correctness regressions
 
@@ -128,34 +128,14 @@ membership, and traversal capacities are unchanged. Performance comparisons
 should use the same frozen checkpoint and camera, warm JIT caches, and avoid
 concurrent builds or test runs on the host.
 
-## Direct-light gradient accumulation
+## Direct-light gradients
 
-Individual surfel lighting is the default in the renderer, viewer, and Python
-presets. Slab-to-light XY gradients accumulate through the existing atomic
-gradient accumulator in both lighting modes. The individual mode retains each
-member's own lighting and shadow derivatives; it no longer batches XY work by
-worst-case scratch-record capacity or reads a record count back after each batch.
-
-Camera-to-slab events compute target and camera-visibility gradients in one
-kernel, reusing the same per-member lighting evaluation. These events also use
-the existing atomic accumulator, including per-camera densification statistics.
-The timer `measurementGradientEvent` covers both calculations; separate target,
-visibility, and scratch-reduction timers are no longer emitted for these events.
-Adjoint rays and intersections remain independent of forward rendering.
-
-Run from the repository root to check finite differences, full slabs, camera-event
-equivalence, many-light and sample-count invariance, defaults, and relative
-densification:
-
-```bash
-PYTHONPATH=/path/to/build:python python -m unittest discover -s test \
-  -p 'test_direct_light_gradients.py' -v
-```
-
-The camera-visible shadow-occluder cases use a nonzero null-path
-proposal so rays can reach the receiver behind the occluder.
-`test/benchmark_direct_light.py --help` describes the frozen-checkpoint comparison
-of warmed timings, images, gradients, and per-camera statistics between builds.
+Direct lighting uses depth-one path replay. Forward renders use the same seed
+and offset for both sides of each finite difference. Replay uses an independent
+sample stream and estimates interior derivatives. Increase the forward and
+adjoint sample counts when sampling noise affects the comparison.
+Visibility boundaries and changes in layer membership can invalidate a
+finite-difference stencil.
 
 ## Relative densification
 

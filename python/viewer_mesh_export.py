@@ -104,7 +104,9 @@ def prepare_export(workspace: Path, destination: Path, source_config: Path | Non
     materialize_workspace(prepared_workspace, scene)
     points = ascii_surfel_copy(Path(state["pointcloud"]), destination / "points.ply")
     if source_config and source_config.is_file():
+        from config_checkpoint import saved_renderer_settings
         config = json.loads(source_config.read_text())
+        config["renderer_settings"] = saved_renderer_settings(config)
     else:
         from config import OptimizationConfig, RendererSettingsConfig
         config = dict(renderer_settings=RendererSettingsConfig().as_dict(OptimizationConfig()))

@@ -1,4 +1,6 @@
-# Experimental fixed slab membership
+# Archived experiment in fixed slab membership
+
+These notes and commands refer to the separate experimental build. The current PBdR engine and training CLI do not include this mode.
 
 For the newer experiment with hard geometric containment, joined curved
 patches, and training from the horse dataset's five surface seeds, see

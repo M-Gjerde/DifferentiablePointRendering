@@ -6,11 +6,6 @@ namespace Pale {
                                         float3 position, float3 shadowNormal, uint32_t lightIndex,
                                         const AreaLightSample& light, float eps, uint32_t* occluderHits,
                                         size_t pointCount, float* occluderScore, float receiverWeight) {
-        if (settings.integratorKind != IntegratorKind::hybrid)
-            return traceShadowTransmissionToPoint(scene, settings, position, shadowNormal, light.positionW,
-                                                  eps, occluderHits, pointCount, occluderScore,
-                                                  receiverWeight, light.surface.primitiveIndex,
-                                                  scene.lights[lightIndex].transformIndex);
         Ray ray;
         if (makeEmitterShadowRay(position, shadowNormal, light.positionW, eps, ray) == 0.f)
             return 0.f;
@@ -41,11 +36,8 @@ namespace Pale {
                                            uint32_t* occluderHits = nullptr, size_t pointCount = 0,
                                            float* occluderScore = nullptr, float receiverWeight = 1.0f,
                                            const Point* surfel = nullptr,
-                                           const float3& outgoing = float3{0.0f},
-                                           SurfelBrdfMaterialDerivatives* material = nullptr) {
+                                           const float3& outgoing = float3{0.0f}) {
         float3 radiance{0.0f};
-        if (material)
-            *material = {};
         const CameraLightSamples samples(settings);
         for (uint32_t l = 0; l < scene.lightCount; ++l) {
             for (uint32_t j = 0; j < samples.count; ++j) {
@@ -57,24 +49,18 @@ namespace Pale {
                 if (d2 <= 1.0e-12f)
                     continue;
                 const auto wi = delta / sycl::sqrt(d2);
-                const float cosX = dot(normal, wi), cosY = dot(sample.normalW, -wi);
+                const float cosX = dot(normal, wi), cosY = sample.cosine(-wi);
                 if (cosX <= 0 || cosY <= 0)
                     continue;
                 const float tau =
                     cameraLightPropagation(scene, settings, position, normal, l, sample, eps, occluderHits,
                                            pointCount, occluderScore, receiverWeight / samples.count);
                 const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * samples.count));
-                SurfelBrdfMaterialDerivatives derivatives{};
                 const auto brdf =
                     surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind, *surfel, normal,
-                                                wi, outgoing, material ? &derivatives : nullptr)
+                                                wi, outgoing, nullptr)
                            : diffuseAlbedo * M_1_PIf;
                 radiance += incident * brdf;
-                if (material) {
-                    material->baseColor += derivatives.baseColor * incident;
-                    material->roughness += derivatives.roughness * incident;
-                    material->metalness += derivatives.metalness * incident;
-                }
             }
         }
         return radiance;
@@ -86,11 +72,10 @@ namespace Pale {
                                                  const Point& surfel, const float3& outgoing,
                                                  float eps = RayEpsilon, uint32_t* occluderHits = nullptr,
                                                  size_t pointCount = 0, float* occluderScore = nullptr,
-                                                 float receiverWeight = 1.0f,
-                                                 SurfelBrdfMaterialDerivatives* material = nullptr) {
+                                                 float receiverWeight = 1.0f) {
         return estimateDirectAreaLights(scene, settings, pixel, position, normal, surfel.albedo, eps,
                                         occluderHits, pointCount, occluderScore, receiverWeight, &surfel,
-                                        outgoing, material);
+                                        outgoing);
     }
 
 } // namespace Pale

@@ -68,7 +68,6 @@ namespace Pale {
         float3 *gradEmission = nullptr;
         float *gradOpacity = nullptr;
         float *gradBeta = nullptr;
-        float *gradShape = nullptr;
         float *gradRoughness = nullptr;
         float *gradMetalness = nullptr;
 
@@ -105,12 +104,6 @@ namespace Pale {
         size_t numPoints{0};
     };
 
-    struct Storage {
-        float *distortionBuffer = nullptr;
-        float pixelCount;
-        char name[16];
-    };
-
     struct DebugImages {
         // debug
         float *framebufferPosX = nullptr; // gradient image
@@ -125,26 +118,14 @@ namespace Pale {
         float *framebufferAlbedo = nullptr; // gradient image
         float *framebufferBeta = nullptr; // gradient image
 
-        float4 * framebufferDepthLoss = nullptr;
-        float4 * framebufferNormalLoss = nullptr;
-        float4 * framebufferDepthLossPos = nullptr;
         uint32_t numPixels = 0;
     };
-
-    struct AdjointGPU {
-        float4 *framebuffer = nullptr; // input adjoint image
-        float4 *framebufferGrad = nullptr; // ouput gradient image
-        uint32_t width{}, height{};
-        float3 *gradient_pk = nullptr;
-    };
-
 
     struct RenderPackage {
         sycl::queue queue;
         PathTracerSettings settings{};
-        Random random;
         GPUSceneBuffers scene{};
-        RenderIntermediatesGPU intermediates{};
+        uint32_t* hasShadowRims = nullptr;
         PointGradients gradients{}; // photometric
         PointGradients depthDistortionGradients{};
         PointGradients normalConsistencyGradients{};
@@ -153,9 +134,6 @@ namespace Pale {
         std::vector<SensorGPU> sensors{};
         DebugImages* debugImages{};
         uint32_t numSensors{};
-        // Host-side equivalent of tryGetSinglePointCloudInstance, refreshed
-        // with the scene. Allows separate kernels with bounded private storage.
-        bool singlePointCloudInstance = false;
 
     };
 

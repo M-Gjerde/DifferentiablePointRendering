@@ -913,7 +913,6 @@ def save_manual_snapshot(
         opacities,
         betas,
         powers,
-        shape_default=0.0,
         emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
@@ -1001,7 +1000,6 @@ def save_iteration_point_cloud_snapshot(
         opacities,
         betas,
         powers,
-        shape_default=0.0,
         emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
@@ -1021,6 +1019,7 @@ def compute_snapshot_adjoint_images(
         camera_ids: list[str],
         rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
+        rgb_target_scale: float = 0.0,
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
 
@@ -1032,6 +1031,7 @@ def compute_snapshot_adjoint_images(
         target_rgb_np = target_images[camera_name]
         loss_grad_images[camera_name] = losses.compute_l2_grad(
             current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_forward=denoise_forward,
+            rgb_target_scale=rgb_target_scale,
         )
 
     if not loss_grad_images:
@@ -1139,6 +1139,7 @@ def compute_initial_losses_and_save_outputs(
         save_rgb_denoised: bool = False,
         rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
+        rgb_target_scale: float = 0.0,
         emitter_amplitudes: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
@@ -1153,7 +1154,6 @@ def compute_initial_losses_and_save_outputs(
         opacities,
         betas,
         powers,
-        shape_default=0.0,
         emitter_amplitudes=emitter_amplitudes,
         roughness=roughness,
         metalness=metalness,
@@ -1183,6 +1183,7 @@ def compute_initial_losses_and_save_outputs(
             img_linear_np,
             tgt_np[..., :3],
             rgb_asinh_scale,
+            rgb_target_scale=rgb_target_scale,
             denoise_forward=denoise_forward,
         )
         initial_rgb_loss += rgb_loss_value
@@ -1790,7 +1791,7 @@ def save_iteration_outputs(
                 io_utils.save_gradient_sign_png_py(
                     camera_grad_dir / f"{iteration:04d}_grad_099.png",
                     grad_img_np,
-                    adjoint_spp=renderer_settings.adjoint_passes,
+                    adjoint_spp=renderer_settings.adjoint_spp,
                     abs_quantile=0.999,
                     flip_y=False,
                 )

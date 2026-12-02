@@ -37,6 +37,14 @@ namespace viewer {
     public:
         using Series = std::vector<std::pair<const char*,const char*>>;
 
+        static float iterationsPerSecond(float seconds) {
+            if (seconds > 0.f && std::isfinite(seconds)) {
+                const float rate = 1.f / seconds;
+                if (std::isfinite(rate)) return rate;
+            }
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+
         std::vector<float> iterations;
         std::map<std::string,std::vector<float>> columns;
         std::map<std::string,std::string> latestText;
@@ -66,6 +74,8 @@ namespace viewer {
                 const float step=number(row[it-header_.begin()]);if(!std::isfinite(step))continue;
                 iterations.push_back(step);
                 for(std::size_t i=0;i<row.size();++i)if(!header_[i].empty()) {columns[header_[i]].push_back(number(row[i]));latestText[header_[i]]=row[i];}
+                if (columns.contains("iteration_time_sec") && !latestText.contains("iterations_per_second"))
+                    columns["iterations_per_second"].push_back(iterationsPerSecond(latest("iteration_time_sec")));
             }
             partial_.erase(0,begin);return true;
         }

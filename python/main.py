@@ -4,22 +4,22 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pale
-from config import OptimizationConfig, RendererSettingsConfig, parse_args
+from config import OptimizationConfig, parse_args
 from render_hooks import get_training_camera_names
 from run_setup import prepare_run, print_run_configuration, start_companions, stop_companions
 from training import run_optimization
 from viewer_session import ViewerSession, materialize_workspace
 
 
-def main(config: OptimizationConfig | None = None,
-         renderer_settings: RendererSettingsConfig | None = None) -> None:
-    """Train with CLI defaults or supplied, already-resolved configuration objects."""
+def main(config: OptimizationConfig | None = None) -> None:
+    """Train with CLI defaults or an already-resolved configuration."""
     if config is None:
         config = parse_args()
-    if renderer_settings is None:
-        renderer_settings = RendererSettingsConfig()
-    if config.adjoint_spp is not None:
-        renderer_settings.adjoint_passes = config.adjoint_spp
+    config.validate()
+    renderer_settings = config.renderer_settings
+    if not getattr(pale, "UNIFIED_SAMPLING", False):
+        raise RuntimeError(f"Training requires the current pale build. Loaded {pale.__file__}. "
+                           "Put the project's pale module directory first on PYTHONPATH.")
     session = ViewerSession(config.viewer_session, config.viewer_live_interval) if config.viewer_session else None
     try:
         if config.viewer_workspace:
@@ -31,7 +31,7 @@ def main(config: OptimizationConfig | None = None,
             config.pointcloud_ply = state["pointcloud"]
             config.pointcloud_ply_is_explicit = True
             config.assets_root = Path(state["asset_root"])
-        prepare_run(config, renderer_settings)
+        prepare_run(config)
 
         if session:
             session.configure(config)
@@ -52,7 +52,7 @@ def main(config: OptimizationConfig | None = None,
 
         try:
             with session.monitor_adjoint_kernels(pale) if session else nullcontext():
-                run_optimization(renderer, config, renderer_settings, viewer_session=session)
+                run_optimization(renderer, config, viewer_session=session)
         finally:
             stop_companions(companions)
 

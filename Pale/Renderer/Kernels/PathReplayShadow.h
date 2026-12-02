@@ -156,7 +156,7 @@ namespace Pale::replay {
         if (!light && !(record.totalAreaWorld > 0.f))
             return;
         const auto radiance = light ? projectEmission(settings.emitterResponse, light->emission)
-                                    : record.color * (record.flux / (M_PIf * record.totalAreaWorld));
+                                    : record.radiance;
         if (radiance == float3{})
             return;
         float3 center{}, surfelNormal{};
@@ -187,9 +187,9 @@ namespace Pale::replay {
                         continue;
                     target.positionW = start + t * ray.direction;
                     target.normalW = surfelNormal;
-                    target.surface.uv = phiInverse(transformPoint(tf.worldToObject, target.positionW), *light);
+                    target.uv = phiInverse(transformPoint(tf.worldToObject, target.positionW), *light);
                     float profile;
-                    if (!opacityBeta(target.surface.uv, *light, &profile) || profile <= 0.f)
+                    if (!opacityBeta(target.uv, *light, &profile) || profile <= 0.f)
                         continue;
                 }
                 // dW/d(alpha_b) includes all other members and null layers.
@@ -213,7 +213,7 @@ namespace Pale::replay {
                 if (!(r2 > (useMis ? 0.f : 1.e-12f)))
                     continue;
                 const auto wi = delta / sycl::sqrt(r2);
-                const float ci = dot(m.n, wi), ce = dot(target.normalW, -wi);
+                const float ci = dot(m.n, wi), ce = target.cosine(-wi);
                 const float lampCos = dot(target.normalW, -ray.direction);
                 const float t = dot(target.positionW - start, ray.direction);
                 if (side * ci <= 0.f || ce <= 0.f || lampCos == 0.f || !(t > RayEpsilon) ||
@@ -239,7 +239,7 @@ namespace Pale::replay {
                 Vertex lamp;
                 lamp.position = target.positionW;
                 lamp.normal = target.normalW;
-                lamp.uv = target.surface.uv;
+                lamp.uv = target.uv;
                 lamp.transform = record.transformIndex;
                 lamp.primitive = record.primitiveIndex;
                 GeometryAdjoint endpoint;

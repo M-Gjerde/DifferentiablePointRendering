@@ -19,7 +19,7 @@ import trimesh
 
 
 FIELDS = ('x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b '
-          'opacity beta shape power emission_r emission_g emission_b').split()
+          'opacity beta power emission_r emission_g emission_b').split()
 
 
 def srgb_to_linear(value):
@@ -318,7 +318,7 @@ def overhead_lights(meshes, power):
     beta = -8.
     amplitude = power * (1 + 4*np.exp(beta)) / (3*np.pi**2 * radius**2)
     return np.column_stack((positions, quaternions(normals), np.full((3, 2), radius),
-                            np.zeros((3, 3)), np.ones(3), np.full(3, beta), np.zeros(3),
+                            np.zeros((3, 3)), np.ones(3), np.full(3, beta),
                             np.ones(3), np.full((3, 3), amplitude)))
 
 
@@ -349,7 +349,7 @@ def convert(args):
                                args.multiply_texture_kd)
         data = np.column_stack((points, quaternions(normals), radii, radii, colors,
                                 np.ones(count), np.full(count, args.beta),
-                                np.zeros(count), np.zeros(count), np.zeros((count, 3))))
+                                np.zeros((count, 4))))
         if not np.isfinite(data).all() or not np.isfinite(data.astype(np.float32)).all():
             raise ValueError('Output exceeds finite float32 range; rescale the mesh or adjust parameters.')
         rows.append(data)

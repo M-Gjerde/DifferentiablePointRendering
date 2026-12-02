@@ -26,12 +26,50 @@ namespace Pale::forward_path {
             alpha = square(sycl::fmax(p.roughness, kMinimumGgxRoughness));
         }
         bool smoothGlass() const { return point.roughness <= .001f || sycl::fabs(eta - 1.f) < 1.e-6f; }
+        // The exact zero-roughness, opaque metal endpoint is an atomic
+        // reflector. Nonzero roughness retains the finite GGX lobe.
+        bool idealConductor() const {
+            return kind == SurfelBrdfKind::Ggx && point.alpha_t == 0.f &&
+                   point.metalness == 1.f && point.roughness == 0.f;
+        }
+        float rayOffset(bool mesh, float slabWidth) const {
+            // The offset of a planar mirror shifts the virtual camera.
+            // Use just the intersection tolerance for an ideal interface.
+            return mesh || idealConductor() ? 2.f*RayEpsilon : sycl::fmax(2.f*RayEpsilon, slabWidth);
+        }
     };
 
-    inline float fresnel(float cosI, float eta, float& cosT) {
-        const float sinT2 = sycl::fmax(0.f, 1.f - square(cosI)) / square(eta);
-        if (sinT2 >= 1.f) { cosT = 0.f; return 1.f; }
-        cosT = sycl::sqrt(1.f - sinT2);
+    enum class FresnelAngle { Normal, Reflection, Transmission };
+
+    inline double unitDot64(float3 a, float3 b) {
+        auto inner = [](float3 x, float3 y) {
+            return double(x.x())*y.x() + double(x.y())*y.y() + double(x.z())*y.z();
+        };
+        return inner(a,b) / sycl::sqrt(inner(a,a) * inner(b,b));
+    }
+
+    inline float fresnel(float cosI, float eta, float& cosT, float3 wo, float3 other,
+                         FresnelAngle angle = FresnelAngle::Normal) {
+        if (eta == 1.f) { cosT = cosI; return 0.f; }
+        float discriminant = 1.f - sycl::fmax(0.f, 1.f - square(cosI)) / square(eta);
+        // Near critical incidence, dF/dcosI contains 1/cosT. A single
+        // rounded dot product can even put the ray on the wrong side of TIR.
+        // Recover the half-angle from the original unit directions here only.
+        if (sycl::fabs(discriminant) < .01f) {
+            const double c = unitDot64(wo, other);
+            const double e = eta;
+            double ct2;
+            if (angle == FresnelAngle::Transmission) {
+                // For h = normalize(wo + eta*wi), cosT = |wi.h|.
+                ct2 = (c + e)*(c + e) / ((1.-e)*(1.-e) + 2.*e*(1.+c));
+            } else {
+                const double ci2 = angle == FresnelAngle::Reflection ? .5*(1.+c) : c*c;
+                ct2 = (e*e - 1. + ci2) / (e*e);
+            }
+            discriminant = float(ct2);
+        }
+        if (discriminant <= 0.f) { cosT = 0.f; return 1.f; }
+        cosT = sycl::sqrt(discriminant);
         const float parallel = (eta*cosI - cosT) / (eta*cosI + cosT);
         const float perpendicular = (cosI - eta*cosT) / (cosI + eta*cosT);
         return .5f * (square(parallel) + square(perpendicular));
@@ -61,6 +99,7 @@ namespace Pale::forward_path {
     inline Density evaluate(const Material& m, float3 wi, const DiffuseGuide& guide,
                             TransmissionEvent event = TransmissionEvent::Both) {
         Density result;
+        if (m.idealConductor()) return result;
         const float ci = dot(m.n,wi), co = dot(m.n,m.wo), absI = sycl::fabs(ci);
         if (absI < 1.e-7f || co < 1.e-7f) return result;
         const bool reflection = ci > 0.f;
@@ -85,7 +124,8 @@ namespace Pale::forward_path {
         const float D = square(m.alpha)*M_1_PIf / square(dot(sine,sine) + square(m.alpha*nh));
         const float Gout = g1(co,m.alpha), normalPdf = D*Gout*oh/co;
         float cosT = 0.f;
-        const float F = fresnel(oh,m.eta,cosT);
+        const float F = fresnel(oh,m.eta,cosT,m.wo,wi,
+                                reflection ? FresnelAngle::Reflection : FresnelAngle::Transmission);
         const float dielectric = m.smoothGlass() ? 0.f : m.glass;
         if (reflection) {
             result.pdf += (m.opaque*m.opaqueSpec + dielectric*F)*normalPdf/(4.f*oh);
@@ -107,11 +147,21 @@ namespace Pale::forward_path {
         bool refracted=false, delta=false;
     };
 
+    inline Scatter sampleConductor(const Material& m) {
+        const float c = dot(m.n,m.wo);
+        const float x = sycl::clamp(1.f-c,0.f,1.f);
+        Scatter s;
+        s.delta = true;
+        s.wi = 2.f*c*m.n - m.wo;
+        s.weight = m.point.alpha_r * (m.point.albedo + (float3{1.f}-m.point.albedo)*(x*square(square(x))));
+        return s;
+    }
+
     inline Scatter sampleDielectric(const Material& m, float3 h, rng::Xorshift128& rng) {
         Scatter s;
         const float oh=sycl::clamp(dot(m.wo,h),0.f,1.f);
         float cosT;
-        const float F=fresnel(oh,m.eta,cosT);
+        const float F=fresnel(oh,m.eta,cosT,m.wo,h);
         s.refracted = rng.nextFloat() >= F;
         s.wi = s.refracted ? (-m.wo/m.eta + (oh/m.eta-cosT)*h) : (2.f*oh*h-m.wo);
         if ((dot(s.wi,m.n)<0.f) != s.refracted) return {};
@@ -127,6 +177,7 @@ namespace Pale::forward_path {
     }
 
     inline Scatter sample(const Material& m, rng::Xorshift128& rng, const DiffuseGuide& guide) {
+        if (m.idealConductor()) return sampleConductor(m);
         Scatter s;
         const float choice=rng.nextFloat();
         if (choice < m.opaque) {

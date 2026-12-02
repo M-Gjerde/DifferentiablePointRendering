@@ -145,7 +145,6 @@ def fetch_parameters(renderer: pale.Renderer) -> dict[str, np.ndarray]:
         "albedo"   : (N,3)
         "opacity"  : (N,)
         "beta"     : (N,)
-        "shape"    : (N,)
         "power"    : (N,)
         "roughness": (N,)
         "metalness": (N,)
@@ -489,14 +488,8 @@ def remove_points(renderer: pale.Renderer, indices_to_remove: np.ndarray) -> Non
 
     renderer.remove_points({"indices": indices_np})
 
-def rebuild_bvh(renderer: pale.Renderer) -> None:
-    """
-    Rebuild the renderer BVH/GPU buffers after point-cloud topology changes.
-    """
-    renderer.rebuild_bvh()
-
 def get_training_camera_names(renderer: pale.Renderer) -> dict:
-    return renderer.get_training_camera_names()  # C++ binding you implement
+    return renderer.get_training_camera_names()
 
 def get_all_camera_names(renderer: pale.Renderer) -> dict:
-    return renderer.get_camera_names()  # C++ binding you implement
+    return renderer.get_camera_names()

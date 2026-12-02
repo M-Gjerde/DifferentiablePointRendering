@@ -22,11 +22,11 @@ the height field on the next render. The original scene data is not rewritten.
 Use **Display → Rendered** and **Height shading → Surface normals** to inspect
 the reconstructed geometry, **Albedo** to see the color blend, or **Area lights
 (unshadowed)** to see direct lighting. Disable the checkbox to return to the
-original renderer. The toggle overrides the legacy camera-kernel selector.
+selected integrator.
 
 Invalid indices, duplicate indices, emissive members, degenerate axes, or an
 unsupported scene render blank; they do not silently fall back to plane hits.
-The initial mode has no shadows, photon gathering, or adjoint. Both photometric
+This mode has no shadows or adjoint. Both photometric
 and regularizer backward entry points reject it.
 
 ## Reconstruction

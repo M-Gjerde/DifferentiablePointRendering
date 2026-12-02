@@ -28,7 +28,7 @@ namespace Pale {
         const float tolerance = 8.0f * std::numeric_limits<float>::epsilon() * sycl::fmax(1.0f, ownerDepth);
         for (uint32_t event = 0; event < rendererDebugMaxSplatEventsPerRay(settings); ++event) {
             WorldHit first{};
-            intersectScene(ray, &first, scene, SurfelIntersectMode::FirstHit);
+            intersectScene(ray, &first, scene);
             if (!first.hit || dot(first.hitPositionW - camera.pos, camera.forward) > ownerDepth + tolerance) return false;
             const auto &instance = scene.instances[first.instanceIndex];
             if (instance.geometryType != GeometryType::PointCloud) return false;

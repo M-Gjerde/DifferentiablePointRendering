@@ -68,7 +68,9 @@ namespace Pale::replay {
                     const float ri = sycl::sqrt(alpha2 + (1.f - alpha2) * ai * ai);
                     const float ro = sycl::sqrt(alpha2 + (1.f - alpha2) * co * co);
                     float ct;
-                    const float F = forward_path::fresnel(oh, m.eta, ct);
+                    using forward_path::FresnelAngle;
+                    const float F = forward_path::fresnel(oh, m.eta, ct, m.wo, wi,
+                        reflection ? FresnelAngle::Reflection : FresnelAngle::Transmission);
                     const float Fp = fresnelSlope(oh, m.eta, ct);
                     const float base = alpha2 * M_1_PIf / (dd * dd * (ai + ri) * (co + ro));
                     const float refract =
@@ -115,8 +117,19 @@ namespace Pale::replay {
                                                 bool refracted, float3 barWeight, float glassProposal) {
         ScatteringAdjoint out;
         const float oh = dot(m.wo, m.n);
+        if (m.idealConductor()) {
+            // Deterministic delta mass. The ray-direction pullback is
+            // accumulated separately by deltaDirectionAdjoint.
+            const float x = sycl::clamp(1.f - oh, 0.f, 1.f);
+            const float x4 = forward_path::square(forward_path::square(x));
+            const float g = -5.f * x4 * m.point.alpha_r * dot(barWeight, float3{1.f}-m.point.albedo);
+            sink.albedo(v.primitive, (m.point.alpha_r*(1.f-x*x4)) * barWeight);
+            out.normal = g * m.wo;
+            out.outgoing = g * m.n;
+            return out;
+        }
         float ct;
-        const float F = forward_path::fresnel(oh, m.eta, ct);
+        const float F = forward_path::fresnel(oh, m.eta, ct, m.wo, m.n);
         const float probability = refracted ? 1.f - F : F;
         if (probability <= 0.f || glassProposal <= 0.f)
             return out;
@@ -139,7 +152,7 @@ namespace Pale::replay {
         const float oh = dot(wo, n);
         if (refracted) {
             float ct;
-            forward_path::fresnel(oh, eta, ct);
+            forward_path::fresnel(oh, eta, ct, wo, n);
             if (ct <= 0.f)
                 return out;
             const float barOh = dot(barWi, n) * (1.f / eta - oh / (eta * eta * ct));

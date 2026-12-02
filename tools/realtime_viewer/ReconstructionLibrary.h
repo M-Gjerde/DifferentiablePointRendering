@@ -7,6 +7,7 @@
 #include <fstream>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 
 namespace viewer {
     struct ReconstructionEntry {
@@ -31,8 +32,18 @@ namespace viewer {
     inline YAML::Node reconstructionRendererSetting(const YAML::Node& config, const char* name) {
         if (config.IsMap()) {
             const auto renderer = config["renderer_settings"];
-            if (renderer && renderer.IsMap() && renderer[name] && !renderer[name].IsNull())
-                return renderer[name];
+            if (renderer && renderer.IsMap()) {
+                // Translate sample counts only when opening an existing run.
+                const std::string_view key{name};
+                if (key == "path_samples" && renderer["integrator"].as<std::string>("direct") == "direct" &&
+                    renderer["gather_passes"])
+                    return renderer["gather_passes"];
+                if (renderer[name] && !renderer[name].IsNull()) return renderer[name];
+                const char* old = key == "renderer_seed" ? "seed" :
+                                  key == "emitter_samples" ? "primal_shadow_rays" :
+                                  key == "adjoint_spp" ? "adjoint_passes" : nullptr;
+                if (old && renderer[old]) return renderer[old];
+            }
             const auto value = reconstructionSetting(config, name);
             if (value && !value.IsNull()) return value;
         }

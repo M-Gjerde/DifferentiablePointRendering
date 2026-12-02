@@ -1,5 +1,6 @@
 #pragma once
 #include "TrainingSession.h"
+#include "AdjointQuality.h"
 #include "OptimizationSnapshots.h"
 #include "DatasetLibrary.h"
 #include "DatasetBrowser.h"
@@ -16,6 +17,7 @@
 #include <iterator>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 namespace viewer {
     template<class Number> YAML::Node jsonNumber(Number value) {
@@ -339,33 +341,54 @@ namespace viewer {
         }
     };
 
-    // These apply to new runs. The Engine panel controls the viewport.
+    inline bool drawAdjointQuality(int& samples, bool fullDepth) {
+        const auto* current = adjointQuality(samples, fullDepth);
+        return ui::property("Adjoint quality", [&] {
+            bool selected = false;
+            if (ImGui::BeginCombo("##quality", current ? current->label : (samples ? "Custom" : "Inherited"))) {
+                for (const auto& preset : kAdjointQualityPresets)
+                    if (ImGui::Selectable(preset.label, &preset == current)) {
+                        samples = preset.samples;
+                        selected = true;
+                    }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Match the forward bounce limit and set adjoint SPP independently.");
+            return selected;
+        });
+    }
+
+    // Training settings are independent of the Engine panel's viewport controls.
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
-        enum { DefaultObjective, Linear, Asinh };
+        enum { DefaultObjective, Linear, Asinh, Target };
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
-        int forwardBounces = 2, adjointBounces = 0; // Zero follows the forward limit.
-        int forwardSamples = 1, replaySamples = 4;
+        int trainingOrder = 0;
+        int forwardBounces = 0, adjointBounces = -1; // Inherit Python. Adjoint 0 selects full PRB.
+        int forwardSamples = 0, adjointSamples = 0; // Each zero independently inherits Python.
         int objective = DefaultObjective;
         int denoise = DefaultSwitch, snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
 
-        bool replay() const { return integrator == Hybrid || integrator == PathTracing; }
+        bool multiBounce() const { return integrator == Hybrid || integrator == PathTracing; }
 
         void appendArguments(std::vector<std::string>& args, const std::string& snapshotBsdf) const {
             constexpr std::array names{"", "direct", "hybrid", "path_tracing"};
             if (integrator != Inherit) args.insert(args.end(), {"--integrator", names.at(integrator)});
-            if (replay()) {
-                const int depth = adjointBounces ? std::min(adjointBounces, forwardBounces) : forwardBounces;
-                args.insert(args.end(), {"--path-bounces", std::to_string(forwardBounces),
-                    "--adjoint-bounces", std::to_string(depth), "--path-samples", std::to_string(forwardSamples),
-                    "--adjoint-spp", std::to_string(replaySamples)});
-            } else if (integrator == Direct) {
-                args.insert(args.end(), {"--adjoint-bounces", "1"});
+            if (integrator == PathTracing && trainingOrder) {
+                args.insert(args.end(), {"--training-order", std::to_string(trainingOrder)});
+            } else if (multiBounce()) {
+                if (forwardBounces > 0)
+                    args.insert(args.end(), {"--path-bounces", std::to_string(forwardBounces)});
+                if (adjointBounces >= 0)
+                    args.insert(args.end(), {"--adjoint-bounces", adjointBounces == 0 ? "full" : std::to_string(adjointBounces)});
             }
+            if (forwardSamples > 0) args.insert(args.end(), {"--forward-spp", std::to_string(forwardSamples)});
+            if (adjointSamples > 0) args.insert(args.end(), {"--adjoint-spp", std::to_string(adjointSamples)});
             std::string material = snapshotBsdf;
             if (bsdf == Lambertian) material = "lambertian";
             if (bsdf == Ggx) material = "ggx";
@@ -373,7 +396,7 @@ namespace viewer {
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
             if (objective != DefaultObjective)
-                args.insert(args.end(), {"--rgb-objective", objective == Linear ? "linear" : "asinh"});
+                args.insert(args.end(), {"--rgb-objective", objective == Linear ? "linear" : objective == Target ? "target" : "asinh"});
             if (denoise != DefaultSwitch)
                 args.push_back(denoise == On ? "--denoise-forward" : "--no-denoise-forward");
             if (snapshots != DefaultSnapshots) {
@@ -400,40 +423,71 @@ namespace viewer {
                     return changed;
                 });
             };
-            choices("Integrator", integrator, "Python default\0Direct lighting\0Hybrid (PRB)\0Path tracing (PRB)\0",
-                    "Choose a PRB mode to set training depths. Hybrid gathers direct light and traces continuations.");
+            choices("Integrator", integrator, "Python default\0Direct lighting\0Hybrid lighting\0Path tracing\0",
+                    "Direct uses one bounce. Hybrid gathers direct light and traces continuations.");
+            if (integrator == PathTracing) {
+                int choice = trainingOrder ? trainingOrder - 1 : 0;
+                choices("Training preset", choice, "Manual\0Order 2\0Order 3\0",
+                        "Set matching bounce limits, 1 forward and 1 adjoint SPP, 1 light and 1 rim draw,\n"
+                        "no early roulette and a filtered target-weighted loss. SPP and loss stay editable.");
+                const int order = choice ? choice + 1 : 0;
+                if (order && order != trainingOrder) {
+                    forwardBounces = order;
+                    adjointBounces = 0;
+                    forwardSamples = adjointSamples = 1;
+                    objective = Target;
+                    denoise = On;
+                }
+                trainingOrder = order;
+            } else trainingOrder = 0;
             choices("Surfel BSDF", bsdf, fromSnapshot ? "Snapshot\0Lambertian\0GGX\0" : "Python default\0Lambertian\0GGX\0",
                     "Lambertian uses diffuse reflection and freezes roughness and metalness.");
-            if (replay()) {
-                ui::property("Forward bounces", [&] {
-                    return ImGui::SliderInt("##depth", &forwardBounces, 1, 12, "%d", ImGuiSliderFlags_AlwaysClamp);
+            const auto samples = [](const char* label, int& count, const char* help) {
+                ui::property(label, [&] {
+                    const bool changed = ImGui::DragInt("##count", &count, .2f, 0, 65536,
+                        count == 0 ? "Python default" : "%d", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n0 inherits config.py.", help);
+                    return changed;
                 });
-                adjointBounces = std::min(adjointBounces, forwardBounces);
-                const auto full = "Full (" + std::to_string(forwardBounces) + ")";
-                const auto current = adjointBounces ? std::to_string(adjointBounces) : full;
+            };
+            samples("Forward SPP", forwardSamples, "Camera paths or direct gathers per pixel per update.");
+            if (integrator != Inherit && drawAdjointQuality(adjointSamples, !multiBounce() || adjointBounces == 0))
+                adjointBounces = 0;
+            samples("Adjoint SPP", adjointSamples, "Gradient samples per pixel per update, independent of forward SPP.");
+            if (trainingOrder) {
+                ImGui::TextDisabled("Max bounces   Forward %d   Adjoint %d", trainingOrder, trainingOrder);
+                ImGui::TextWrapped("Inherited values use this preset. Select Manual to edit bounce limits.");
+            } else if (multiBounce()) {
+                ui::property("Forward bounces", [&] {
+                    const bool changed = ImGui::SliderInt("##depth", &forwardBounces, 0, 12,
+                        forwardBounces == 0 ? "Python default" : "%d", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Maximum scattering events per path. 0 inherits config.py.\n"
+                                          "1 includes direct lighting. 2 adds one indirect bounce.");
+                    return changed;
+                });
+                const int cap = forwardBounces ? forwardBounces : 12;
+                adjointBounces = std::min(adjointBounces, cap);
+                const auto full = forwardBounces ? "Full (" + std::to_string(forwardBounces) + ")" : "Full";
+                const auto current = adjointBounces < 0 ? "Python default" :
+                                     adjointBounces == 0 ? full : std::to_string(adjointBounces);
                 ui::property("Adjoint bounces", [&] {
                     if (ImGui::BeginCombo("##depth", current.c_str())) {
+                        if (ImGui::Selectable("Python default", adjointBounces < 0)) adjointBounces = -1;
                         if (ImGui::Selectable(full.c_str(), adjointBounces == 0)) adjointBounces = 0;
-                        for (int n = 1; n <= forwardBounces; ++n)
+                        for (int n = 1; n <= cap; ++n)
                             if (ImGui::Selectable(std::to_string(n).c_str(), adjointBounces == n)) adjointBounces = n;
                         ImGui::EndCombo();
                     }
                     if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Full follows the forward depth. A smaller cap omits later derivatives.");
+                        ImGui::SetTooltip("Full matches the forward bounce limit. Replay includes the next hit automatically.\n"
+                                          "A smaller cap omits later scattering derivatives.");
                     return false;
                 });
-                const auto samples = [](const char* label, int& count) {
-                    ui::property(label, [&] {
-                        const bool changed = ImGui::DragInt("##count", &count, .2f, 1, 65536, "%d", ImGuiSliderFlags_AlwaysClamp);
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Paths per pixel per optimizer step.");
-                        return changed;
-                    });
-                };
-                samples("Forward SPP", forwardSamples);
-                samples("Replay SPP", replaySamples);
             }
-            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0",
-                    "Both use linear HDR input. Asinh reduces the influence of bright pixels in the loss.");
+            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0",
+                    "Target weighting uses fixed HDR weights and a residual linear in the render.\n"
+                    "Asinh applies a nonlinear transform to the noisy render.");
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
                     "Filter the render and reference using fixed reference edges. Backpropagate through the render filter.");
             choices("Save RGB", snapshots, "Python default\0Both\0Rendered only\0Denoised only\0Neither\0",
@@ -459,13 +513,14 @@ namespace viewer {
         bool datasetChanged=false;
         std::optional<std::filesystem::path> initializedPointCloudRequest;
         bool loadingInitializer=false;
-        int iterations = 30000, snapshotInterval = 100, samples = 1;
+        int iterations = 30000, snapshotInterval = 100;
         float liveInterval = 1.0f;
         bool useWorkingSnapshot = false;
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
         DensificationControls densification;
         ReconstructionLighting lighting;
+        bool overrideSavedLighting = false;
         bool rollingMetrics=false,logMetrics=true;
         int metricWindow=5'000;
         int requestedMonitorTab=-1;
@@ -491,6 +546,7 @@ namespace viewer {
             const bool filtered = metadata.IsMap() && metadata["denoise_forward"].as<bool>(false);
             if (objective == "asinh") label = filtered ? "Filtered asinh half-MSE (left)" : "Asinh half-MSE (left)";
             if (objective == "linear") label = filtered ? "Filtered linear half-MSE (left)" : "Linear half-MSE (left)";
+            if (objective == "target") label = filtered ? "Filtered weighted half-MSE (left)" : "Weighted half-MSE (left)";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -587,6 +643,34 @@ namespace viewer {
         std::optional<ParameterValues> appliedParameters;
         TrainingView view = TrainingView::Snapshot;
         YAML::Node status, live, runConfig;
+        bool profileIterations = false;
+
+        void drawIterationProfile() {
+            ImGui::Checkbox("Log training iterations on next launch", &profileIterations);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Synchronizes training stages and writes iteration_profile.jsonl in the run directory.\n"
+                                  "Turn this off for throughput measurements.");
+            if (!status.IsMap()) return;
+            const auto stages = std::as_const(status)["profile_ms"];
+            if (!stages || !stages.IsMap()) return;
+            const auto total = status["iteration_ms"].as<double>(0.);
+            ImGui::Text("Training iteration %llu  |  %.2f ms",
+                        static_cast<unsigned long long>(integer("iteration")), total);
+            if (total > 0. && ImGui::BeginTable("Training stages", 3, ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("Stage");
+                ImGui::TableSetupColumn("Time (ms)", ImGuiTableColumnFlags_WidthFixed);
+                ImGui::TableSetupColumn("Share", ImGuiTableColumnFlags_WidthFixed);
+                ImGui::TableHeadersRow();
+                for (const auto& stage : stages) {
+                    const auto ms = stage.second.as<double>(0.);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextUnformatted(stage.first.as<std::string>().c_str());
+                    ImGui::TableNextColumn(); ImGui::Text("%.2f", ms);
+                    ImGui::TableNextColumn(); ImGui::Text("%.1f%%", 100. * ms / total);
+                }
+                ImGui::EndTable();
+            }
+        }
         std::string message, log, selectableLog;
         std::string stopRequestError;
         std::string failureNotice;
@@ -782,6 +866,7 @@ namespace viewer {
             }catch(const std::exception& error) {message=error.what();}
         }
         void requestOpenReconstruction(const std::filesystem::path& folder) {
+            overrideSavedLighting = false;
             if(process.active())throw std::runtime_error("Stop the current reconstruction before opening a saved run");
             if(openingSaved())throw std::runtime_error("A saved reconstruction is already loading");
             reconstructionLoad=std::async(std::launch::async,[folder] {return loadSavedReconstruction(folder);});
@@ -908,6 +993,8 @@ namespace viewer {
                         statusLossMetrics.iterations.push_back(static_cast<float>(integer("iteration")));
                         statusLossMetrics.columns["loss_rgb_mean"].push_back(status["rgb_loss"].as<float>(std::numeric_limits<float>::quiet_NaN()));
                         statusLossMetrics.columns["loss_total_mean"].push_back(loss);
+                        statusLossMetrics.columns["iterations_per_second"].push_back(
+                            TrainingMetrics::iterationsPerSecond(status["iteration_ms"].as<float>(0.f) * 0.001f));
                     }
                 } catch (...) {}
                 plottedIteration = integer("iteration");
@@ -978,6 +1065,7 @@ namespace viewer {
             args.insert(args.end(), {"-u", (cwd / "main.py").string(),
                 "--viewer-live-interval", std::to_string(liveInterval),
                 "--no-metrics", "--no-image-preview"});
+            if (profileIterations) args.emplace_back("--profile-iterations");
             return args;
         }
         void addNewRunArguments(std::vector<std::string>& args,const std::filesystem::path& cwd,
@@ -987,8 +1075,8 @@ namespace viewer {
             if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
                                       !std::filesystem::is_regular_file(input / "points.ply")))
                 throw std::runtime_error("Dataset needs scene.xml and points.ply");
-            if (overrideRunSettings && (iterations < 1 || snapshotInterval < 1 || (!lighting.replay() && samples < 1)))
-                throw std::runtime_error("Iterations, snapshot interval and samples must be positive");
+            if (overrideRunSettings && (iterations < 1 || snapshotInterval < 1))
+                throw std::runtime_error("Iterations and snapshot interval must be positive");
             args.insert(args.end(), {"-s", input.string()});
             densification.appendArguments(args);
             for (std::size_t i = 0; i < launchParameters.size(); ++i) {
@@ -1005,7 +1093,6 @@ namespace viewer {
             if (overrideRunSettings) {
                 args.insert(args.end(), {"--iterations", std::to_string(iterations),
                                          "--save-ply-files-interval", std::to_string(snapshotInterval)});
-                if (!lighting.replay()) args.insert(args.end(), {"--adjoint-spp", std::to_string(samples)});
             }
             if(!evaluateGroundTruth)args.push_back("--no-dataset-ground-truth");
             if (evaluateGroundTruth && groundTruth[0]) {
@@ -1064,6 +1151,7 @@ namespace viewer {
                 args.insert(args.end(),{"--checkpoint",runDirectory().string(),"--scene",saved.scene.string(),
                     "--ply",checkpoint.path.string(),"--resume-iteration-offset",std::to_string(checkpoint.iteration),
                     "--iterations",std::to_string(reconstructionCompletionIteration)});
+                if (overrideSavedLighting) lighting.appendArguments(args, {});
             } else addNewRunArguments(args,cwd,workspace);
             process.launch(expandedPath(output.data(), cwd), cwd, args);
             failureNotice.clear();revealFailure=false;
@@ -1184,19 +1272,26 @@ namespace viewer {
             if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
             }
             if (!hasWorkspace) useWorkingSnapshot = false;
-            if (ui::section("Lighting & gradients", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (ui::section("Lighting & gradients")) {
                 const auto& config = recordedConfig();
                 if (hasCurrentRun() && config.IsMap()) {
                     const auto method = reconstructionRendererSetting(config, "integrator").as<std::string>("direct");
                     const auto material = reconstructionRendererSetting(config, "surfel_bsdf").as<std::string>("lambertian");
                     ImGui::TextWrapped("%s uses %s with %s.", openedReconstruction ? "Saved run" : "Current run",
                                        method.c_str(), material.c_str());
+                    const auto primal = reconstructionRendererSetting(config, "path_samples");
+                    const auto adjointSpp = reconstructionRendererSetting(config, "adjoint_spp");
+                    if (primal.IsScalar() && adjointSpp.IsScalar())
+                        ImGui::Text("SPP   Forward %d   Adjoint %d", primal.as<int>(), adjointSpp.as<int>());
                     if (method != "direct") {
                         const int forward = reconstructionRendererSetting(config, "path_bounces").as<int>(4);
                         const int adjoint = reconstructionRendererSetting(config, "adjoint_bounces").as<int>(forward);
-                        ImGui::Text("Forward %d   Adjoint %d", forward, std::min(adjoint, forward));
+                        ImGui::Text("Max bounces   Forward %d   Adjoint %d", forward, std::min(adjoint, forward));
                     }
-                    ImGui::TextDisabled("New run settings");
+                    if (continuesSavedRun())
+                        ImGui::Checkbox("Apply these overrides on Continue", &overrideSavedLighting);
+                    ImGui::TextDisabled(continuesSavedRun() && overrideSavedLighting ?
+                        "Unset fields inherit the saved run." : "New run settings");
                 }
                 lighting.draw(useWorkingSnapshot);
             }
@@ -1213,7 +1308,6 @@ namespace viewer {
             if(ui::section("Run options")) {
                 if (overrideRunSettings) {
                     ImGui::InputInt("PLY interval", &snapshotInterval);
-                    if (!lighting.replay()) ImGui::InputInt("Adjoint samples", &samples);
                 }
                 ImGui::DragFloat("Live interval (s)", &liveInterval, .1f, .1f, 60.f, "%.1f");
                 ui::pathInput("Output root",output);
@@ -1227,7 +1321,8 @@ namespace viewer {
                 process.active() ? "Current run values" : "Last run values";
             if (densification.draw(recordedConfig(), recordedTitle)) saveDensificationPreferences();
             if(continuesSavedRun())
-                ImGui::TextWrapped("Continue %s to 30,000 iterations using its saved settings.",openedReconstruction->entry.label.c_str());
+                ImGui::TextWrapped("Continue %s to 30,000 iterations %s.",openedReconstruction->entry.label.c_str(),
+                                   overrideSavedLighting ? "with lighting and gradient overrides" : "using saved settings");
             start=drawRunButtons(ImVec2(-1,32),previewBusy&&useWorkingSnapshot);
             if(continuesSavedRun()) {
                 if(openingSaved())ImGui::BeginDisabled();
@@ -1308,7 +1403,7 @@ namespace viewer {
                             try {
                                 const float milliseconds=status["iteration_ms"].as<float>();
                                 if(std::isfinite(milliseconds)&&milliseconds>0)
-                                    ImGui::TextDisabled("Update %.1f ms  ·  %.2f iter/s",milliseconds,1000.f/milliseconds);
+                                    ImGui::TextDisabled("Update %.1f ms  ·  %.2f it/s",milliseconds,1000.f/milliseconds);
                             }catch(...){}
                         }
                         ImGui::EndTable();
@@ -1537,7 +1632,7 @@ namespace viewer {
                 if(ImGui::BeginTable("PopulationPanels",3,ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextColumn();lossHistory.plot("Primitive population",{{"num_points","Surfels"},{"densification_clone_points_active","Clones"},{"densification_split_points_active","Splits"}},rollingMetrics,metricWindow,false,120,false,true);
                     ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
-                    ImGui::TableNextColumn();lossHistory.plot("Iteration runtime (seconds)",{{"iteration_time_sec","Update"}},rollingMetrics,metricWindow);
+                    ImGui::TableNextColumn();lossHistory.plot("Iteration rate (it/s)",{{"iterations_per_second","it/s"}},rollingMetrics,metricWindow);
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();

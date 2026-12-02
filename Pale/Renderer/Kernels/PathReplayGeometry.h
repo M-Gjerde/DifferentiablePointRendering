@@ -21,6 +21,7 @@ namespace Pale::replay {
         const SensorGPU& sensor;
         DebugImages debug;
         uint32_t pixel, cameraSlot, firstDebug, lastDebug;
+        bool sampleRims;
 
         bool selected(uint32_t id) const {
             return debugGradientSelects(firstDebug, lastDebug, id);
@@ -149,16 +150,21 @@ namespace Pale::replay {
         const auto& p = sink.scene.points[v.primitive];
         const float u = v.uv.x(), w = v.uv.y();
         const auto& tf = sink.scene.transforms[v.transform];
-        const auto localOffset = transformPoint(tf.worldToObject, v.position) - p.position;
         const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
         const auto localHitForce = ru * p.tanU + rv * p.tanV;
+        // From o + t*d = X(u,w), remove the unknown dt along d. Combining
+        // the plane and footprint terms before the atomic sum avoids adding
+        // large, nearly opposite translations (and rotations) separately.
+        // cross(d,cross(F,n))/(d.n) = F - n*(F.d)/(n.d).
+        const float cosine = dot(v.normal, direction);
+        if (cosine == 0.f)
+            return;
+        const auto force = transpose(linearPart(tf.worldToObject)) * localHitForce;
+        const auto free = cross(direction, cross(force, v.normal)) / cosine;
+        const auto centerForce = -(transpose(linearPart(tf.objectToWorld)) * free);
         const auto rotation = computeLocalRotationGradientFromTangentGradients(
-            p.tanU, p.tanV, ru * localOffset, rv * localOffset);
-        sink.geometry(v.primitive, -localHitForce, rotation, {-ru * u, -rv * w}, v.transform);
-        GeometryAdjoint plane;
-        plane.position = transpose(linearPart(tf.worldToObject)) * localHitForce;
-        const auto free = intersectPlaneAdjoint(sink.scene, v, direction, plane);
-        writeVertex(sink, v, plane, false);
+            p.tanU, p.tanV, (u * p.scale.x()) * centerForce, (w * p.scale.y()) * centerForce);
+        sink.geometry(v.primitive, centerForce, rotation, {-ru * u, -rv * w}, v.transform);
         if (cameraFootprint &&
             !(sink.sensor.relativeDensification && sink.sensor.densificationFullPosition)) {
             // The plane and footprint translation terms together give -free in world space.

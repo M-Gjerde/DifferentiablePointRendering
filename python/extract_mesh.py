@@ -334,7 +334,7 @@ def validate_quaternion_surfel_ply(points_path: Path) -> None:
         "rot_w", "rot_x", "rot_y", "rot_z",
         "su", "sv",
         "albedo_r", "albedo_g", "albedo_b",
-        "opacity", "beta", "shape",
+        "opacity", "beta",
     }
 
     current_element = None
@@ -411,7 +411,8 @@ def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_
 
     assets_root = Path(run_config["assets_root"]).resolve()
     scene_xml = run_config["scene_xml"]
-    renderer_settings = dict(run_config["renderer_settings"])
+    from config_checkpoint import saved_renderer_settings
+    renderer_settings = saved_renderer_settings(run_config)
     # Saved runs predating material selection used diffuse surfels.
     renderer_settings.setdefault("surfel_bsdf", "lambertian")
     # Extraction has its own policy; keep saved training/normal-map settings intact.

@@ -21,6 +21,10 @@ import imageio.v2 as imageio
 import numpy as np
 from PIL import Image
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config_checkpoint import saved_renderer_settings
+
 if __package__:
     from .orbit_maps import depth_display_range, geometry_video_path, save_geometry_frame, write_geometry_metadata
 else:
@@ -318,7 +322,7 @@ def render_pose_batch(
         str(assets_root),
         str(scene_path),
         str(points_path),
-        dict(run_config["renderer_settings"]),
+        saved_renderer_settings(run_config),
     )
     available = set(renderer.get_camera_names())
     missing = [name for name in camera_names if name not in available]

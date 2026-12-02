@@ -87,6 +87,7 @@ export namespace Pale {
             gpuSceneBuffers.pointQbvhNodeCount = 0;
             gpuSceneBuffers.pointQbvhRangeCount = 0;
             gpuSceneBuffers.triangleCount = 0;
+            gpuSceneBuffers.soleCloudInstance = kInvalidIndex;
             gpuSceneBuffers.blasNodeCount = 0;
             gpuSceneBuffers.tlasNodeCount = 0;
             gpuSceneBuffers.lightCount = 0;
@@ -429,6 +430,15 @@ export namespace Pale {
                     buildProducts.materials.size() * sizeof(GPUMaterial));
             }
 
+            gpuSceneBuffers.soleCloudInstance = kInvalidIndex;
+            for (uint32_t i = 0; i < buildProducts.instances.size(); ++i) {
+                if (buildProducts.instances[i].geometryType != GeometryType::PointCloud) continue;
+                if (gpuSceneBuffers.soleCloudInstance != kInvalidIndex) {
+                    gpuSceneBuffers.soleCloudInstance = kInvalidIndex;
+                    break;
+                }
+                gpuSceneBuffers.soleCloudInstance = i;
+            }
             if (gpuSceneBuffers.instances != nullptr &&
                 !buildProducts.instances.empty()) {
                 queue.memcpy(

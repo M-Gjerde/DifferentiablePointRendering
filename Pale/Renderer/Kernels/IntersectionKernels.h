@@ -6,7 +6,6 @@
 
 #include <Renderer/GPUDataStructures.h>
 #include "KernelHelpers.h"
-#include "Utils.h"
 
 namespace Pale {
     // -----------------------------------------------------------------------------
@@ -124,19 +123,6 @@ namespace Pale {
 
         bool empty() const { return sp == 0; }
     };
-
-    template<typename StackT>
-    SYCL_EXTERNAL inline void pushNearFar(StackT &traversalStack,
-                                          int leftIndex, float leftTEntry,
-                                          int rightIndex, float rightTEntry) {
-        if (leftTEntry <= rightTEntry) {
-            traversalStack.push(rightIndex);
-            traversalStack.push(leftIndex);
-        } else {
-            traversalStack.push(leftIndex);
-            traversalStack.push(rightIndex);
-        }
-    }
 
     template<int MaxN>
     SYCL_EXTERNAL inline void pushNearFarEntries(TraversalEntryStack<MaxN> &traversalStack,
@@ -365,13 +351,12 @@ namespace Pale {
 
                 float t = FLT_MAX, u = 0.0f, v = 0.0f;
                 if (profileEnabled) ++profileTriangleTests;
-                if (intersectTriangle(rayObject, A, B, C, t, u, v, 1e-4f) && t < bestTHit && t > tMin) {
+                if (intersectTriangle(rayObject, A, B, C, t, u, v, tMin) && t < bestTHit) {
                     if (profileEnabled) ++profileTriangleHits;
                     bestTHit = t;
                     hitAnyTriangle = true;
                     localHitOut.t = t;
                     localHitOut.primitiveIndex = triangleIndex;
-                    localHitOut.transmissivity = 0.0f; // opaque triangle
 
                     localHitOut.worldHit = toWorldPoint(rayObject.origin + t * rayObject.direction, transform);
                 }
@@ -432,8 +417,8 @@ namespace Pale {
                     if (profileEnabled) {
                         ++profilePlaneTests;
                     }
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                                                RayEpsilon2)) {
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon, bestTHit, tHitLocal,
+                                                                RayEpsilon)) {
                         continue;
                     }
 
@@ -530,7 +515,6 @@ namespace Pale {
 
             localHitOut.t = bestTHit;
             localHitOut.primitiveIndex = bestSurfelIndex;
-            localHitOut.transmissivity = 1.0f;
             localHitOut.alpha = bestAlphaGeomAtHit;
             localHitOut.worldHit = bestHitLocal;
 
@@ -562,8 +546,8 @@ namespace Pale {
                     if (profileEnabled) {
                         ++profilePlaneTests;
                     }
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                                                RayEpsilon2)) {
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon, bestTHit, tHitLocal,
+                                                                RayEpsilon)) {
                         continue;
                     }
 
@@ -643,7 +627,6 @@ namespace Pale {
 
             localHitOut.t = bestTHit;
             localHitOut.primitiveIndex = bestSurfelIndex;
-            localHitOut.transmissivity = 1.0f;
             localHitOut.alpha = bestAlphaGeomAtHit;
             localHitOut.worldHit = bestHitLocal;
 
@@ -713,8 +696,8 @@ namespace Pale {
                 if (profileEnabled) {
                     ++profilePlaneTests;
                 }
-                if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                                            RayEpsilon2))
+                if (!intersectSurfel(rayObject, surfel, RayEpsilon, bestTHit, tHitLocal,
+                                                            RayEpsilon))
                     continue;
 
                 float3 hitLocal = rayObject.origin + tHitLocal * rayObject.direction;
@@ -753,7 +736,6 @@ namespace Pale {
 
         // For this "first hit" query there is no prior absorption handled here.
         // If you want per-ray compositing, use alphaGeom at the caller.
-        localHitOut.transmissivity = 1.0f;
         localHitOut.alpha = bestAlphaGeomAtHit;
 
         localHitOut.worldHit = bestHitLocal;
@@ -822,8 +804,8 @@ namespace Pale {
 
                     float tHitObject = 0.0f;
                     if (profileEnabled) ++profilePlaneTests;
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, objectTMaxLimit, tHitObject,
-                                         RayEpsilon2)) {
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon, objectTMaxLimit, tHitObject,
+                                         RayEpsilon)) {
                         continue;
                     }
 
@@ -962,8 +944,8 @@ namespace Pale {
 
                     float tHitObject = 0.0f;
                     if (profileEnabled) ++profilePlaneTests;
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, objectTMaxLimit, tHitObject,
-                                         RayEpsilon2)) {
+                    if (!intersectSurfel(rayObject, surfel, RayEpsilon, objectTMaxLimit, tHitObject,
+                                         RayEpsilon)) {
                         continue;
                     }
 
@@ -1127,8 +1109,8 @@ namespace Pale {
                 float tHitObject = 0.0f;
                 float3 hitPositionObject(0.0f);
                 if (profileEnabled) ++profilePlaneTests;
-                if (!intersectSurfel(rayObject, surfel, RayEpsilon2, objectTMaxLimit, tHitObject,
-                                     RayEpsilon2)) {
+                if (!intersectSurfel(rayObject, surfel, RayEpsilon, objectTMaxLimit, tHitObject,
+                                     RayEpsilon)) {
                     continue;
                 }
 
@@ -1545,387 +1527,10 @@ namespace Pale {
             depthMode, chartTransform);
     }
 
-    // Transmit and only attenuate the ray.
-    SYCL_EXTERNAL static bool intersectBLASPointCloudTransmit(
-        const Ray &rayObject,
-        uint32_t blasRangeIndex,
-        LocalHit &localHitOut,
-        const GPUSceneBuffers &scene) {
-        const BLASRange &blasRange = scene.blasRanges[blasRangeIndex];
-        const BVHNode *bvhNodes = scene.blasNodes + blasRange.firstNode;
-        if (scene.pointTraversalData == nullptr) {
-            return false;
-        }
-
-        float cumulativeTransmittance = 1.0f;
-
-        // Find next closest surfel hit with t in (tMin, tMax).
-        auto findNextClosestSurfel = [&](float tMin,
-                                         float tMax,
-                                         float &outTHit,
-                                         uint32_t &outSurfelIndex,
-                                         float &outAlphaGeomAtHit) -> bool {
-            bool hitAny = false;
-            float bestTHit = tMax;
-
-            const float3 inverseDirection = safeInvDir(rayObject.direction);
-            const bool profileEnabled = scene.profileCounters != nullptr;
-            uint64_t profileNodeTests = 0u;
-            uint64_t profileNodeHits = 0u;
-            uint64_t profilePrimitiveTests = 0u;
-            uint64_t profilePlaneTests = 0u;
-            uint64_t profileProfileTests = 0u;
-            uint64_t profileAcceptedHits = 0u;
-
-            BLASRange qbvhRange{};
-            if (tryGetPointQbvhRange(scene, blasRangeIndex, qbvhRange)) {
-                const PackedPointQBVHNode *qbvhNodes = scene.pointQbvhNodes + qbvhRange.firstNode;
-
-                auto processQbvhLeaf = [&](uint32_t firstTraversalIndex, uint32_t traversalCount) {
-                    for (uint32_t primitiveOffset = 0; primitiveOffset < traversalCount; ++primitiveOffset) {
-                        const uint32_t traversalIndex = firstTraversalIndex + primitiveOffset;
-                        const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                        const uint32_t primitiveIndex = surfel.primitiveIndex;
-
-                        if (profileEnabled) ++profilePrimitiveTests;
-
-                        float tHitLocal = 0.0f;
-                        float alphaGeom = 0.0f;
-                        if (profileEnabled) ++profilePlaneTests;
-                        if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                             RayEpsilon2)) {
-                            continue;
-                        }
-
-                        const float3 hitLocal = rayObject.origin + tHitLocal * rayObject.direction;
-                        const float2 uv = phiInverse(hitLocal, surfel);
-                        if (profileEnabled) ++profileProfileTests;
-                        if (!opacityBeta(uv[0], uv[1], surfel, &alphaGeom) || alphaGeom <= 0.0f) {
-                            continue;
-                        }
-
-                        if (tHitLocal <= tMin) {
-                            continue;
-                        }
-
-                        if (profileEnabled) ++profileAcceptedHits;
-                        bestTHit = tHitLocal;
-                        outSurfelIndex = primitiveIndex;
-                        outAlphaGeomAtHit = alphaGeom;
-                        hitAny = true;
-                    }
-                };
-
-                PointQBVHTraversalStack<64> traversalStack;
-                traversalStack.push(0u, 0u, 0.0f);
-
-                while (!traversalStack.empty()) {
-                    const PointQBVHTraversalEntry stackEntry = traversalStack.pop();
-                    if (stackEntry.tEntry > bestTHit) {
-                        continue;
-                    }
-
-                    if (stackEntry.childCount > 0u) {
-                        processQbvhLeaf(stackEntry.childIndex, stackEntry.childCount);
-                        continue;
-                    }
-
-                    const PackedPointQBVHNode &node = qbvhNodes[stackEntry.childIndex];
-                    uint32_t hitChildIndices[4]{0u, 0u, 0u, 0u};
-                    uint32_t hitChildCounts[4]{0u, 0u, 0u, 0u};
-                    float hitTEntries[4]{
-                        std::numeric_limits<float>::infinity(),
-                        std::numeric_limits<float>::infinity(),
-                        std::numeric_limits<float>::infinity(),
-                        std::numeric_limits<float>::infinity()
-                    };
-                    uint32_t hitCount = 0u;
-
-                    for (uint32_t slot = 0u; slot < 4u; ++slot) {
-                        if (!pointQbvhChildValid(node, slot)) {
-                            continue;
-                        }
-                        if (profileEnabled) ++profileNodeTests;
-
-                        float childTEntry = std::numeric_limits<float>::infinity();
-                        const bool hitChild = slabIntersectAABB(
-                            rayObject,
-                            float3{node.minX[slot], node.minY[slot], node.minZ[slot]},
-                            float3{node.maxX[slot], node.maxY[slot], node.maxZ[slot]},
-                            inverseDirection,
-                            bestTHit,
-                            childTEntry);
-
-                        if (!hitChild) {
-                            continue;
-                        }
-
-                        if (profileEnabled) ++profileNodeHits;
-                        insertPointQbvhHitSorted(
-                            hitChildIndices,
-                            hitChildCounts,
-                            hitTEntries,
-                            hitCount,
-                            node.childIndex[slot],
-                            node.childCount[slot],
-                            childTEntry);
-                    }
-
-                    pushPointQbvhHitsNearFirst(
-                        traversalStack,
-                        hitChildIndices,
-                        hitChildCounts,
-                        hitTEntries,
-                        hitCount);
-                }
-
-                flushPointBvhProfile(
-                    scene,
-                    profileNodeTests,
-                    profileNodeHits,
-                    profilePrimitiveTests,
-                    profilePlaneTests,
-                    profileProfileTests,
-                    profileAcceptedHits);
-
-                if (!hitAny) {
-                    return false;
-                }
-
-                outTHit = bestTHit;
-                return true;
-            }
-
-            BLASRange packedRange{};
-            if (tryGetPackedPointBvhRange(scene, blasRangeIndex, packedRange)) {
-                const PackedPointBVHNode *packedNodes = scene.pointPackedBvhNodes + packedRange.firstNode;
-
-                auto processPackedLeaf = [&](uint32_t firstTraversalIndex, uint32_t traversalCount) {
-                    for (uint32_t primitiveOffset = 0; primitiveOffset < traversalCount; ++primitiveOffset) {
-                        const uint32_t traversalIndex = firstTraversalIndex + primitiveOffset;
-                        const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                        const uint32_t primitiveIndex = surfel.primitiveIndex;
-
-                        if (profileEnabled) ++profilePrimitiveTests;
-
-                        float tHitLocal = 0.0f;
-                        float alphaGeom = 0.0f;
-                        if (profileEnabled) ++profilePlaneTests;
-                        if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                             RayEpsilon2)) {
-                            continue;
-                        }
-
-                        const float3 hitLocal = rayObject.origin + tHitLocal * rayObject.direction;
-                        const float2 uv = phiInverse(hitLocal, surfel);
-                        if (profileEnabled) ++profileProfileTests;
-                        if (!opacityBeta(uv[0], uv[1], surfel, &alphaGeom) || alphaGeom <= 0.0f) {
-                            continue;
-                        }
-
-                        if (tHitLocal <= tMin) {
-                            continue;
-                        }
-
-                        if (profileEnabled) ++profileAcceptedHits;
-                        bestTHit = tHitLocal;
-                        outSurfelIndex = primitiveIndex;
-                        outAlphaGeomAtHit = alphaGeom;
-                        hitAny = true;
-                    }
-                };
-
-                TraversalEntryStack<64> traversalStack;
-                traversalStack.push(0u, 0.0f);
-
-                while (!traversalStack.empty()) {
-                    const ChildEntry stackEntry = traversalStack.pop();
-                    if (stackEntry.tEntry > bestTHit) {
-                        continue;
-                    }
-
-                    const PackedPointBVHNode &node = packedNodes[stackEntry.nodeIndex];
-                    const bool leftValid = packedPointBvhSideValid(node.leftIndex, node.leftCount);
-                    const bool rightValid = packedPointBvhSideValid(node.rightIndex, node.rightCount);
-
-                    float leftTEntry = std::numeric_limits<float>::infinity();
-                    float rightTEntry = std::numeric_limits<float>::infinity();
-                    if (profileEnabled) {
-                        profileNodeTests += static_cast<uint64_t>(leftValid) + static_cast<uint64_t>(rightValid);
-                    }
-
-                    const bool hitLeft = leftValid && slabIntersectAABB(
-                        rayObject, node.leftAabbMin, node.leftAabbMax, inverseDirection, bestTHit, leftTEntry);
-                    const bool hitRight = rightValid && slabIntersectAABB(
-                        rayObject, node.rightAabbMin, node.rightAabbMax, inverseDirection, bestTHit, rightTEntry);
-
-                    if (profileEnabled) {
-                        profileNodeHits += static_cast<uint64_t>(hitLeft) + static_cast<uint64_t>(hitRight);
-                    }
-
-                    if (hitLeft && node.leftCount > 0u) {
-                        processPackedLeaf(node.leftIndex, node.leftCount);
-                    }
-                    if (hitRight && node.rightCount > 0u) {
-                        processPackedLeaf(node.rightIndex, node.rightCount);
-                    }
-
-                    const bool pushLeft = hitLeft && node.leftCount == 0u;
-                    const bool pushRight = hitRight && node.rightCount == 0u;
-                    if (pushLeft && pushRight) {
-                        pushNearFarEntries(traversalStack, node.leftIndex, leftTEntry, node.rightIndex, rightTEntry);
-                    } else if (pushLeft) {
-                        traversalStack.push(node.leftIndex, leftTEntry);
-                    } else if (pushRight) {
-                        traversalStack.push(node.rightIndex, rightTEntry);
-                    }
-                }
-
-                flushPointBvhProfile(
-                    scene,
-                    profileNodeTests,
-                    profileNodeHits,
-                    profilePrimitiveTests,
-                    profilePlaneTests,
-                    profileProfileTests,
-                    profileAcceptedHits);
-
-                if (!hitAny) {
-                    return false;
-                }
-
-                outTHit = bestTHit;
-                return true;
-            }
-
-            TraversalEntryStack<64> traversalStack;
-            float rootTEntry = 0.0f;
-            if (profileEnabled) ++profileNodeTests;
-            if (slabIntersectAABB(rayObject, bvhNodes[0], inverseDirection, bestTHit, rootTEntry)) {
-                if (profileEnabled) ++profileNodeHits;
-                traversalStack.push(0u, rootTEntry);
-            }
-
-            while (!traversalStack.empty()) {
-                const ChildEntry stackEntry = traversalStack.pop();
-                if (stackEntry.tEntry > bestTHit) {
-                    continue;
-                }
-                const uint32_t nodeIndex = stackEntry.nodeIndex;
-                const BVHNode &node = bvhNodes[nodeIndex];
-
-                if (node.triCount == 0) {
-                    const uint32_t leftIndex = node.leftFirst;
-                    const uint32_t rightIndex = node.leftFirst + 1;
-
-                    float leftTEntry = std::numeric_limits<float>::infinity();
-                    float rightTEntry = std::numeric_limits<float>::infinity();
-
-                    if (profileEnabled) profileNodeTests += 2u;
-                    const bool hitLeft = slabIntersectAABB(rayObject, bvhNodes[leftIndex], inverseDirection, bestTHit,
-                                                           leftTEntry);
-                    const bool hitRight = slabIntersectAABB(rayObject, bvhNodes[rightIndex], inverseDirection, bestTHit,
-                                                            rightTEntry);
-                    if (profileEnabled) {
-                        profileNodeHits += static_cast<uint64_t>(hitLeft) + static_cast<uint64_t>(hitRight);
-                    }
-
-                    if (hitLeft && hitRight)
-                        pushNearFarEntries(traversalStack, leftIndex, leftTEntry, rightIndex, rightTEntry);
-                    else if (hitLeft) traversalStack.push(leftIndex, leftTEntry);
-                    else if (hitRight) traversalStack.push(rightIndex, rightTEntry);
-                    continue;
-                }
-
-                // Leaf: test surfels
-                for (uint32_t primitiveOffset = 0; primitiveOffset < node.triCount; ++primitiveOffset) {
-                    const uint32_t traversalIndex = node.leftFirst + primitiveOffset;
-                    const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                    const uint32_t primitiveIndex = surfel.primitiveIndex;
-
-                    if (profileEnabled) ++profilePrimitiveTests;
-
-                    float tHitLocal = 0.0f;
-                    float alphaGeom = 0.0f;
-                    float3 hitLocal{};
-                    if (profileEnabled) ++profilePlaneTests;
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon2, bestTHit, tHitLocal,
-                                         RayEpsilon2))
-                        continue;
-
-                    hitLocal = rayObject.origin + tHitLocal * rayObject.direction;
-                    const float2 uv = phiInverse(hitLocal, surfel);
-                    if (profileEnabled) ++profileProfileTests;
-                    if (!opacityBeta(uv[0], uv[1], surfel, &alphaGeom) || alphaGeom <= 0.0f) {
-                        continue;
-                    }
-
-                    if (tHitLocal <= tMin)
-                        continue;
-
-                    // Keep closest
-                    if (profileEnabled) ++profileAcceptedHits;
-                    bestTHit = tHitLocal;
-                    outSurfelIndex = primitiveIndex;
-                    outAlphaGeomAtHit = alphaGeom;
-                    hitAny = true;
-                }
-            }
-
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
-
-            if (!hitAny)
-                return false;
-
-            outTHit = bestTHit;
-            return true;
-        };
-
-
-        // Stochastic accept/reject loop over successive closest hits
-        float tMin = RayEpsilon2;
-        while (true) {
-            float tHit = 0.0f;
-            uint32_t surfelIndex = UINT32_MAX;
-            float alphaGeomAtHit = 0.0f;
-
-            if (!findNextClosestSurfel(tMin, std::numeric_limits<float>::infinity(), tHit, surfelIndex,
-                                       alphaGeomAtHit)) {
-                // No more candidates: pure transmission through this BLAS
-                localHitOut.transmissivity = cumulativeTransmittance;
-                break;
-            }
-
-            float alphaEff = scene.points[surfelIndex].opacity * alphaGeomAtHit;
-            float tau = 1.0f - alphaEff;
-            cumulativeTransmittance *= tau;
-            tMin = tHit + RayEpsilon2;
-
-            // stop early if we reach 0 transmittance
-            if ((cumulativeTransmittance) <= 0.001f) {
-                break;
-            }
-        }
-
-        localHitOut.transmissivity = cumulativeTransmittance;
-        return false;
-    }
-
-
-    // -----------------------------------------------------------------------------
-    // TLAS traversal with near-to-far ordering and multiplicative transmittance
-    // -----------------------------------------------------------------------------
+    template <bool MeshesOnly = false>
     SYCL_EXTERNAL static bool intersectScene(const Ray &rayWorld,
                                              WorldHit *worldHitOut,
-                                             const GPUSceneBuffers &scene,
-                                             SurfelIntersectMode rayIntersectMode = SurfelIntersectMode::FirstHit) {
+                                             const GPUSceneBuffers &scene) {
         const TLASNode *tlasNodes = scene.tlasNodes;
         const InstanceRecord *instanceRecords = scene.instances;
         const Transform *transforms = scene.transforms;
@@ -1936,7 +1541,6 @@ namespace Pale {
         worldHitOut->t = FLT_MAX;
 
         float bestWorldTHit = std::numeric_limits<float>::infinity();
-        float transmittanceProduct = 1.0f; // accumulate product over visited splat instances in front of the first hit
         const bool profileEnabled = scene.profileCounters != nullptr;
         uint64_t profileNodeTests = 0u;
         uint64_t profileNodeHits = 0u;
@@ -1985,6 +1589,10 @@ namespace Pale {
             if (profileEnabled) ++profileLeafInstances;
             const uint32_t instanceIndex = node.leftChild;
             const InstanceRecord &instance = instanceRecords[instanceIndex];
+            if (rayWorld.cameraRay && !instance.cameraVisible) continue;
+            if constexpr (MeshesOnly) {
+                if (instance.geometryType != GeometryType::Mesh) continue;
+            }
             const Transform &transform = transforms[instance.transformIndex];
             Ray rayObject = toObjectSpace(rayWorld, transform);
             LocalHit localHit{};
@@ -1993,32 +1601,22 @@ namespace Pale {
                 acceptedHitInInstance = intersectBLASMesh(rayObject, instance.blasRangeIndex, localHit, scene,
                                                           transform, rayObject.minimumT);
             } else {
-                switch (rayIntersectMode) {
-                    case SurfelIntersectMode::Transmit:
-                        acceptedHitInInstance = intersectBLASPointCloudTransmit(
-                            rayObject, instance.blasRangeIndex, localHit, scene);
-                        break;
-                    case SurfelIntersectMode::FirstHit:
-                        if (rayWorld.minimumT == 0.0f) {
-                            acceptedHitInInstance = intersectBLASPointCloudFirstHit(
-                                rayObject, instance.blasRangeIndex, localHit, scene);
-                        } else {
-                            // Filter in world-ray depth, using the same fixed
-                            // origin as preceding batches/slabs.
-                            LocalSurfelLayerHit hit{};
-                            acceptedHitInInstance = collectBLASPointCloudLocalLayer(
-                                rayWorld, rayObject, instance.blasRangeIndex, transform,
-                                rayWorld.minimumT, bestWorldTHit, &hit, 1u, scene) != 0u;
-                            if (acceptedHitInInstance) {
-                                localHit.t = hit.tWorld;
-                                localHit.worldHit = hit.hitPositionW;
-                                localHit.primitiveIndex = hit.primitiveIndex;
-                                localHit.alpha = hit.alphaGeom;
-                                localHit.transmissivity = 1.0f;
-                            }
-                        }
-                        break;
-                    default: ;
+                if (rayWorld.minimumT == 0.0f) {
+                    acceptedHitInInstance = intersectBLASPointCloudFirstHit(
+                        rayObject, instance.blasRangeIndex, localHit, scene);
+                } else {
+                    // Filter in world-ray depth, using the same fixed
+                    // origin as preceding batches/slabs.
+                    LocalSurfelLayerHit hit{};
+                    acceptedHitInInstance = collectBLASPointCloudLocalLayer(
+                        rayWorld, rayObject, instance.blasRangeIndex, transform,
+                        rayWorld.minimumT, bestWorldTHit, &hit, 1u, scene) != 0u;
+                    if (acceptedHitInInstance) {
+                        localHit.t = hit.tWorld;
+                        localHit.worldHit = hit.hitPositionW;
+                        localHit.primitiveIndex = hit.primitiveIndex;
+                        localHit.alpha = hit.alphaGeom;
+                    }
                 }
             }
 
@@ -2036,21 +1634,10 @@ namespace Pale {
                     worldHitOut->instanceIndex = instanceIndex;
                     worldHitOut->primitiveIndex = localHit.primitiveIndex;
                     worldHitOut->alphaGeom = localHit.alpha;
-                    if (instance.geometryType == GeometryType::PointCloud) {
-                        transmittanceProduct *= localHit.transmissivity;
-                    }
                 }
             }
-            // No accepted hit, but if this was a splat field we may have partial transmission through it
-            if (!acceptedHitInInstance && instance.geometryType == GeometryType::PointCloud) {
-                transmittanceProduct *= localHit.transmissivity;
-            }
         }
-        // If no surface hit at all, expose total transmission accumulated
-        if (!foundAnySurfaceHit) {
-            worldHitOut->hit = false;
-        }
-        worldHitOut->transmissivity = transmittanceProduct;
+        worldHitOut->hit = foundAnySurfaceHit;
         flushTlasProfile(scene, 1u, profileNodeTests, profileNodeHits, profileLeafInstances);
         return foundAnySurfaceHit;
     }
@@ -2064,787 +1651,4 @@ namespace Pale {
         ray.direction = segment / distance;
         return distance;
     }
-
-    SYCL_EXTERNAL inline float traceShadowTransmissionToPoint(
-        const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings,
-        const float3 &shadingPositionW,
-        const float3 &shadingNormalW,
-        const float3 &lightPositionW,
-        const float eps,
-        uint32_t *shadowOccluderHitCount = nullptr,
-        size_t shadowActivityPointCount = 0u,
-        float *shadowOccluderScore = nullptr,
-        float shadowReceiverWeight = 1.0f, uint32_t emitterIndex = kInvalidIndex,
-        uint32_t emitterTransform = kInvalidIndex) {
-        const uint32_t maxSplatEventsPerRay =
-                rendererDebugMaxSplatEventsPerRay(settings);
-        const uint32_t maxLocalSurfelHits =
-                rendererDebugMaxLocalSurfelHits(settings);
-        Ray shadowRay{};
-        if (makeEmitterShadowRay(shadingPositionW, shadingNormalW, lightPositionW, eps, shadowRay) == 0.f)
-            return 0.f;
-
-        float shadowTransmission = 1.0f;
-        const uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
-        uint32_t directPointInstanceIndex = kInvalidIndex;
-
-        if (pointHitBatchSize > 1u &&
-            tryGetSinglePointCloudInstance(scene, directPointInstanceIndex)) {
-            for (uint32_t hitIndex = 0u; hitIndex < maxSplatEventsPerRay;) {
-                const float remainingLightDistance = dot(
-                    lightPositionW - shadowRay.origin,
-                    shadowRay.direction);
-
-                if (remainingLightDistance <= eps) {
-                    break;
-                }
-
-                LocalSurfelLayerHit pointHits[kMaxPointHitBatch];
-                uint32_t pointInstanceIndex = kInvalidIndex;
-                const uint32_t remainingHitBudget = maxSplatEventsPerRay - hitIndex;
-                const uint32_t batchCapacity =
-                    pointHitBatchSize < remainingHitBudget ? pointHitBatchSize : remainingHitBudget;
-                const uint32_t hitCount = collectScenePointHitsDirect(
-                    shadowRay,
-                    scene,
-                    eps,
-                    remainingLightDistance - eps,
-                    pointHits,
-                    batchCapacity,
-                    pointInstanceIndex);
-
-                if (hitCount == 0u) {
-                    break;
-                }
-
-                float furthestConsumedT = 0.0f;
-                for (uint32_t batchIndex = 0u; batchIndex < hitCount; ++batchIndex) {
-                    const LocalSurfelLayerHit &pointHit = pointHits[batchIndex];
-                    if (pointHit.tWorld >= remainingLightDistance - eps) {
-                        break;
-                    }
-
-                    furthestConsumedT = sycl::fmax(furthestConsumedT, pointHit.tWorld);
-                    if (pointHit.primitiveIndex == emitterIndex &&
-                        scene.instances[pointInstanceIndex].transformIndex == emitterTransform) continue;
-                    if (shadowOccluderHitCount != nullptr &&
-                        pointHit.primitiveIndex < shadowActivityPointCount) {
-                        incrementPrimalActivityCounter(
-                            shadowOccluderHitCount[pointHit.primitiveIndex]);
-                    }
-                    const Point &surfel = scene.points[pointHit.primitiveIndex];
-                    const float alphaEff = sycl::clamp(
-                        surfel.opacity * pointHit.alphaGeom,
-                        0.0f,
-                        1.0f - 1.0e-6f);
-
-                    if (shadowOccluderScore != nullptr &&
-                        pointHit.primitiveIndex < shadowActivityPointCount) {
-                        // Score physical opacity without the numerical transmission
-                        // floor: a fully effective opaque hit earns exactly one.
-                        const float scoreAlpha = sycl::clamp(
-                            surfel.opacity * pointHit.alphaGeom, 0.0f, 1.0f);
-                        accumulatePrimalActivityScore(
-                            shadowOccluderScore[pointHit.primitiveIndex],
-                            shadowReceiverWeight * shadowTransmission * scoreAlpha);
-                    }
-
-                    if (alphaEff > 0.0f) {
-                        shadowTransmission *= sycl::fmax(0.0f, 1.0f - alphaEff);
-                    }
-
-                    ++hitIndex;
-                    if (shadowTransmission <= 1.0e-6f) {
-                        return shadowTransmission;
-                    }
-                }
-
-                if (furthestConsumedT <= 0.0f) {
-                    break;
-                }
-
-                advanceRayPast(shadowRay, furthestConsumedT, eps);
-                if (hitCount < batchCapacity) {
-                    break;
-                }
-            }
-
-            return shadowTransmission;
-        }
-
-        for (uint32_t shadowTraversalIndex = 0u;
-             shadowTraversalIndex < maxSplatEventsPerRay;
-             ++shadowTraversalIndex) {
-            const float remainingLightDistance = dot(
-                lightPositionW - shadowRay.origin,
-                shadowRay.direction);
-
-            if (remainingLightDistance <= eps) {
-                break;
-            }
-
-            WorldHit shadowHit{};
-            intersectScene(
-                shadowRay,
-                &shadowHit,
-                scene,
-                SurfelIntersectMode::FirstHit);
-
-            if (!shadowHit.hit) {
-                break;
-            }
-
-            // The nearest hit lies at or beyond the sampled light point.
-            if (shadowHit.t >= remainingLightDistance - eps) {
-                break;
-            }
-
-            const InstanceRecord &hitInstance =
-                    scene.instances[shadowHit.instanceIndex];
-
-            if (hitInstance.geometryType == GeometryType::Mesh) {
-                return 0.0f;
-            }
-
-            if (hitInstance.geometryType != GeometryType::PointCloud) {
-                return 0.0f;
-            }
-
-            const Transform &transform =
-                    scene.transforms[hitInstance.transformIndex];
-
-            const Ray shadowRayObject =
-                    toObjectSpace(shadowRay, transform);
-
-            const float localLayerStartSlack = 4.0f * eps;
-            const float localTMin = sycl::fmax(eps, shadowHit.t - localLayerStartSlack);
-            const float localTMax = sycl::fmin(shadowHit.t + eps,
-                                               remainingLightDistance - eps);
-            LocalSurfelLayerHit localHits[kMaxLocalSurfelHits];
-
-            uint32_t localHitCount =
-                    collectBLASPointCloudLocalLayer(
-                        shadowRay,
-                        shadowRayObject,
-                        hitInstance.blasRangeIndex,
-                        transform,
-                        localTMin,
-                        localTMax,
-                        localHits,
-                        maxLocalSurfelHits,
-                        scene);
-
-            // Preserve the already-found closest hit if local collection fails.
-            if (localHitCount == 0u) {
-                localHits[0].tWorld = shadowHit.t;
-                localHits[0].primitiveIndex = shadowHit.primitiveIndex;
-                localHits[0].alphaGeom = shadowHit.alphaGeom;
-                localHits[0].hitPositionW = shadowHit.hitPositionW;
-                localHits[0].uv = phiInverse(transformPoint(transform.worldToObject, shadowHit.hitPositionW), scene.points[shadowHit.primitiveIndex]);
-                localHitCount = 1u;
-            }
-
-            float combinedOpticalDepth = 0.0f;
-            float furthestLayerT = shadowHit.t;
-
-            for (uint32_t localHitIndex = 0u;
-                 localHitIndex < localHitCount;
-                 ++localHitIndex) {
-                const LocalSurfelLayerHit &localHit =
-                        localHits[localHitIndex];
-                if (localHit.primitiveIndex == emitterIndex && hitInstance.transformIndex == emitterTransform) continue;
-
-                // Never let hits at or behind the light sample block it.
-                if (localHit.tWorld >= remainingLightDistance - eps) {
-                    continue;
-                }
-
-                furthestLayerT = sycl::fmax(
-                    furthestLayerT,
-                    localHit.tWorld);
-
-                if (shadowOccluderHitCount != nullptr &&
-                    localHit.primitiveIndex < shadowActivityPointCount) {
-                    incrementPrimalActivityCounter(
-                        shadowOccluderHitCount[localHit.primitiveIndex]);
-                }
-
-                const Point &surfel =
-                        scene.points[localHit.primitiveIndex];
-
-                const float alphaEff = sycl::clamp(
-                    surfel.opacity * localHit.alphaGeom,
-                    0.0f,
-                    1.0f - 1.0e-6f);
-
-                if (alphaEff <= 0.0f) {
-                    continue;
-                }
-
-                if (shadowOccluderScore != nullptr &&
-                    localHit.primitiveIndex < shadowActivityPointCount) {
-                    const float scoreAlpha = sycl::clamp(
-                        surfel.opacity * localHit.alphaGeom, 0.0f, 1.0f);
-                    accumulatePrimalActivityScore(
-                        shadowOccluderScore[localHit.primitiveIndex],
-                        shadowReceiverWeight * shadowTransmission *
-                            sycl::exp(-combinedOpticalDepth) * scoreAlpha);
-                }
-
-                combinedOpticalDepth +=
-                        -sycl::log(1.0f - alphaEff);
-            }
-
-            const float localLayerTransmission =
-                    sycl::exp(-combinedOpticalDepth);
-
-            shadowTransmission *= localLayerTransmission;
-
-            if (shadowTransmission <= 1.0e-6f) {
-                return shadowTransmission;
-            }
-
-            // Advance past every surfel already absorbed in this local layer.
-            advanceRayPast(shadowRay, furthestLayerT, eps);
-        }
-
-        return shadowTransmission;
-    }
-
-    /*
-    SYCL_EXTERNAL inline float traceShadowTransmissionToPoint(
-        const GPUSceneBuffers &scene,
-        const float3 &shadingPositionW,
-        const float3 &shadingNormalW,
-        const float3 &lightPositionW) {
-        const float3 lightVector = lightPositionW - shadingPositionW;
-        const float lightDistanceSquared = dot(lightVector, lightVector);
-        if (lightDistanceSquared <= 1e-12f) {
-            return 0.0f;
-        }
-
-        const float lightDistance = sycl::sqrt(lightDistanceSquared);
-        const float3 lightDirection = lightVector / lightDistance;
-
-
-        Ray shadowRay{};
-        shadowRay.origin = shadingPositionW + shadingNormalW * RayEpsilon2;
-        shadowRay.direction = lightDirection;
-
-        float shadowTransmission = 1.0f;
-
-        for (uint32_t shadowTraversalIndex = 0u;
-             shadowTraversalIndex < kMaxSplatEventsPerRay;
-             ++shadowTraversalIndex) {
-            WorldHit shadowHit{};
-            intersectScene(
-                shadowRay,
-                &shadowHit,
-                scene,
-                SurfelIntersectMode::FirstHit);
-
-            if (!shadowHit.hit) {
-                break;
-            }
-
-            const float3 hitVector = shadowHit.hitPositionW - shadingPositionW;
-            const float hitDistance = sycl::sqrt(dot(hitVector, hitVector));
-
-            if (hitDistance >= lightDistance - RayEpsilon2) {
-                break;
-            }
-
-            const InstanceRecord &hitInstance = scene.instances[shadowHit.instanceIndex];
-
-            if (hitInstance.geometryType == GeometryType::Mesh) {
-                return 0.0f;
-            }
-
-            if (hitInstance.geometryType == GeometryType::PointCloud) {
-                const Point &surfel = scene.points[shadowHit.primitiveIndex];
-                const float oneMinusAlpha = 1.0f - surfel.opacity * shadowHit.alphaGeom;
-                shadowTransmission *= sycl::fmax(0.0f, oneMinusAlpha);
-
-                if (shadowTransmission <= 1e-6f) {
-                    return shadowTransmission;
-                }
-
-                shadowRay.origin = shadowHit.hitPositionW + shadowRay.direction * RayEpsilon2;
-                continue;
-            }
-
-            return 0.0f;
-        }
-
-        return shadowTransmission;
-    }
-    */
-
-    /*
-    struct PointSampledSceneHit {
-        bool hit = false;
-        bool isEmissive = false;
-        float tWorld = std::numeric_limits<float>::infinity();
-        float3 hitPositionW{0.0f};
-        float3 geometricNormalW{0.0f};
-        float3 albedo{0.0f};
-        float3 emittedRadiance{0.0f};
-        float opacity = 1.0f;
-        uint32_t instanceIndex = UINT32_MAX;
-        uint32_t primitiveIndex = UINT32_MAX;
-        GeometryType geometryType{};
-        uint32_t contributorCount = 0u;
-    };
-
-    SYCL_EXTERNAL inline float3 pointSampledNormalObject(const Point &surfel) {
-        const float3 tangentU = normalize(surfel.tanU);
-        const float3 tangentV = normalize(surfel.tanV - tangentU * dot(tangentU, surfel.tanV));
-        return normalize(cross(tangentU, tangentV));
-    }
-
-    SYCL_EXTERNAL inline float3 pointSampledNormalWorld(const Point &surfel, const Transform &transform) {
-        const float3 tangentUWorld = transformDirection(transform.objectToWorld, surfel.tanU);
-        const float3 tangentVWorld = transformDirection(transform.objectToWorld, surfel.tanV);
-        return normalize(cross(tangentUWorld, tangentVWorld));
-    }
-
-    SYCL_EXTERNAL inline bool intersectPointSampledDisk(
-        const Ray &rayObject, const Point &surfel, float supportRadius,
-        float tMin, float tMax, float &outT, float &outDistanceToRayPlaneHit) {
-        const float3 normalObject = pointSampledNormalObject(surfel);
-        const float normalDirectionDot = dot(normalObject, rayObject.direction);
-
-        if (sycl::fabs(normalDirectionDot) <= RayEpsilon2) {
-            return false;
-        }
-        const float tPlane = dot(normalObject, surfel.position - rayObject.origin) / normalDirectionDot;
-        if (tPlane <= tMin || tPlane >= tMax) {
-            return false;
-        }
-        const float3 rayPlaneIntersection = rayObject.origin + tPlane * rayObject.direction;
-        const float3 tangentOffset = rayPlaneIntersection - surfel.position;
-        const float distanceSquared = dot(tangentOffset, tangentOffset);
-        if (distanceSquared >= supportRadius * supportRadius) {
-            return false;
-        }
-        outT = tPlane;
-        outDistanceToRayPlaneHit = sycl::sqrt(distanceSquared);
-        return true;
-    }
-
-
-    SYCL_EXTERNAL inline bool intersectBLASPointSampledGeometry(
-        const Ray &rayWorld, const Ray &rayObject, uint32_t blasRangeIndex,
-        const Transform &transform, const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings, PointSampledSceneHit &outHit) {
-        const float supportRadius = settings.pointGeometrySupportRadius;
-        if (supportRadius <= 0.0f) {
-            return false;
-        }
-        const BLASRange &blasRange = scene.blasRanges[blasRangeIndex];
-        const BVHNode *bvhNodes = scene.blasNodes + blasRange.firstNode;
-        const float3 inverseDirection = safeInvDir(rayObject.direction);
-        bool foundSeed = false;
-        float seedTObject = std::numeric_limits<float>::infinity();
-        float3 seedHitObject{0.0f};
-        uint32_t seedPrimitiveIndex = UINT32_MAX;
-        SmallStack<256> seedTraversalStack;
-        seedTraversalStack.push(0);
-        while (!seedTraversalStack.empty()) {
-            const int nodeIndex = seedTraversalStack.pop();
-            const BVHNode &node = bvhNodes[nodeIndex];
-            float nodeTEntry = 0.0f;
-            if (!slabIntersectAABB(
-                rayObject, node, inverseDirection,
-                seedTObject, nodeTEntry)) {
-                continue;
-            }
-            if (node.triCount == 0u) {
-                const int leftIndex = node.leftFirst;
-                const int rightIndex = node.leftFirst + 1;
-                float leftTEntry = 0.0f;
-                float rightTEntry = 0.0f;
-                const bool hitLeft = slabIntersectAABB(
-                    rayObject, bvhNodes[leftIndex], inverseDirection,
-                    seedTObject, leftTEntry);
-                const bool hitRight = slabIntersectAABB(
-                    rayObject, bvhNodes[rightIndex], inverseDirection,
-                    seedTObject, rightTEntry);
-
-                if (hitLeft && hitRight) {
-                    pushNearFar(seedTraversalStack, leftIndex, leftTEntry, rightIndex, rightTEntry);
-                } else if (hitLeft) {
-                    seedTraversalStack.push(leftIndex);
-                } else if (hitRight) {
-                    seedTraversalStack.push(rightIndex);
-                }
-                continue;
-            }
-
-            float alphaGeom = 0.0f;
-            for (uint32_t primitiveOffset = 0u; primitiveOffset < node.triCount; ++primitiveOffset) {
-                const uint32_t primitiveIndex = scene.pointPermutation[node.leftFirst + primitiveOffset];
-                const Point &surfel = scene.points[primitiveIndex];
-                float tDiskObject = 0.0f;
-                float3 hitLocal;
-
-                if (!intersectSurfel(rayObject, surfel, RayEpsilon2, seedTObject,
-                                     tDiskObject, RayEpsilon2)) {
-                    continue;
-                }
-
-                hitLocal = rayObject.origin + tDiskObject * rayObject.direction;
-                const float2 uv = phiInverse(hitLocal, surfel);
-                if (!opacityBeta(uv[0], uv[1], surfel, &alphaGeom) || alphaGeom <= 0.0f) {
-                    continue;
-                }
-                const float seedEffectiveOpacity = sycl::clamp(surfel.opacity * alphaGeom, 0.0f, 1.0f);
-                if (seedEffectiveOpacity <= 0.0f) {
-                    continue;
-                }
-
-                foundSeed = true;
-                seedTObject = tDiskObject;
-                seedHitObject = hitLocal;
-                seedPrimitiveIndex = primitiveIndex;
-            }
-        }
-        if (!foundSeed) {
-            return false;
-        }
-        const float reconstructionLength = sycl::fmax(settings.pointGeometryReconstructionLength, 2.0f * supportRadius);
-        const float pointGeometryMinimumT = 2.0f * settings.pointGeometrySupportRadius;
-        const float cylinderTMin = sycl::fmax(pointGeometryMinimumT, seedTObject - RayEpsilon2);
-        const float cylinderTMax = seedTObject + reconstructionLength;
-        const float3 referenceNormalWorld = pointSampledNormalWorld(scene.points[seedPrimitiveIndex], transform);
-        float totalWeight = 0.0f;
-        float closestTWorld = std::numeric_limits<float>::infinity();
-        float3 weightedNormalWorld{0.0f};
-        float3 weightedAlbedo{0.0f};
-        float3 weightedEmission{0.0f};
-        float weightedOpacity = 0.0f;
-        float emissiveWeight = 0.0f;
-        uint32_t representativePrimitiveIndex = seedPrimitiveIndex;
-        uint32_t contributorCount = 0u;
-        SmallStack<256> reconstructionTraversalStack;
-        reconstructionTraversalStack.push(0);
-        while (!reconstructionTraversalStack.empty()) {
-            const int nodeIndex = reconstructionTraversalStack.pop();
-            const BVHNode &node = bvhNodes[nodeIndex];
-            float nodeTEntry = 0.0f;
-            if (!slabIntersectAABB(rayObject, node, inverseDirection, cylinderTMax, nodeTEntry)) {
-                continue;
-            }
-            if (node.triCount == 0u) {
-                const int leftIndex = node.leftFirst;
-                const int rightIndex = node.leftFirst + 1;
-                float leftTEntry = 0.0f;
-                float rightTEntry = 0.0f;
-                const bool hitLeft = slabIntersectAABB(rayObject, bvhNodes[leftIndex], inverseDirection, cylinderTMax,
-                                                       leftTEntry);
-                const bool hitRight = slabIntersectAABB(rayObject, bvhNodes[rightIndex], inverseDirection, cylinderTMax,
-                                                        rightTEntry);
-                if (hitLeft && hitRight) {
-                    pushNearFar(reconstructionTraversalStack, leftIndex, leftTEntry, rightIndex, rightTEntry);
-                } else if (hitLeft) {
-                    reconstructionTraversalStack.push(leftIndex);
-                } else if (hitRight) {
-                    reconstructionTraversalStack.push(rightIndex);
-                }
-                continue;
-            }
-            for (uint32_t primitiveOffset = 0u; primitiveOffset < node.triCount; ++primitiveOffset) {
-                const uint32_t primitiveIndex = scene.pointPermutation[node.leftFirst + primitiveOffset];
-                const Point &surfel = scene.points[primitiveIndex];
-                float tPlaneObject = 0.0f;
-                float3 hitLocal;
-                float alphaGeom;
-
-                if (!intersectSurfel(rayObject, surfel, cylinderTMin, cylinderTMax,
-                                     tPlaneObject, RayEpsilon2)) {
-                    continue;
-                }
-                hitLocal = rayObject.origin + tPlaneObject * rayObject.direction;
-                const float2 uv = phiInverse(hitLocal, surfel);
-                if (!opacityBeta(uv[0], uv[1], surfel, &alphaGeom)) {
-                    continue;
-                }
-                const float effectiveOpacity = sycl::clamp(surfel.opacity * alphaGeom, 0.0f, 1.0f);
-                if (effectiveOpacity <= 0.0f) {
-                    continue;
-                }
-
-                constexpr float weight = 1.0f;
-                const float3 localRayPoint = rayObject.origin + tPlaneObject * rayObject.direction;
-                const float3 worldRayPoint = toWorldPoint(localRayPoint, transform);
-                const float tWorld = dot(worldRayPoint - rayWorld.origin, rayWorld.direction);
-                float3 normalWorld = pointSampledNormalWorld(surfel, transform);
-                if (dot(normalWorld, referenceNormalWorld) < 0.0f) {
-                    normalWorld = -normalWorld;
-                }
-                totalWeight += weight;
-                weightedNormalWorld += weight * normalWorld;
-                weightedAlbedo += weight * (surfel.alpha_r * surfel.albedo);
-                weightedOpacity += effectiveOpacity;
-                if (surfel.isEmissive()) {
-                    const float surfelArea = M_PIf * surfel.scale.x() * surfel.scale.y();
-                    if (surfelArea > 1.0e-10f) {
-                        const float3 emittedRadiance = surfel.albedo * (surfel.flux / (M_PIf * surfelArea));
-                        weightedEmission += weight * emittedRadiance;
-                        emissiveWeight += weight;
-                    }
-                }
-                if (tWorld < closestTWorld) {
-                    closestTWorld = tWorld;
-                    representativePrimitiveIndex = primitiveIndex;
-                }
-                ++contributorCount;
-            }
-        }
-        if (contributorCount < settings.pointGeometryMinimumContributors ||
-            totalWeight <= 1.0e-8f) {
-            return false;
-        }
-        const float weightedNormalLengthSquared = dot(weightedNormalWorld, weightedNormalWorld);
-        outHit.hit = true;
-        outHit.tWorld = closestTWorld;
-        outHit.hitPositionW = rayWorld.origin + rayWorld.direction * outHit.tWorld;
-        outHit.geometricNormalW = weightedNormalLengthSquared > 1.0e-12f
-                                      ? normalize(weightedNormalWorld)
-                                      : referenceNormalWorld;
-        outHit.albedo = weightedAlbedo / totalWeight;
-        outHit.emittedRadiance = weightedEmission / totalWeight;
-        outHit.opacity = sycl::clamp(weightedOpacity, 0.0f, 1.0f);
-        outHit.isEmissive = emissiveWeight > 0.0f;
-        outHit.primitiveIndex = representativePrimitiveIndex;
-        outHit.contributorCount = contributorCount;
-        return true;
-    }
-
-
-    SYCL_EXTERNAL inline bool intersectScenePointSampledGeometry(
-        const Ray &rayWorld, const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings, PointSampledSceneHit &outHit) {
-        outHit = PointSampledSceneHit{};
-        if (scene.tlasNodeCount == 0) return false;
-
-        const TLASNode *tlasNodes = scene.tlasNodes;
-        const float3 inverseDirectionWorld = safeInvDir(rayWorld.direction);
-        float bestTWorld = std::numeric_limits<float>::infinity();
-
-        SmallStack<256> traversalStack;
-        traversalStack.push(0);
-
-        while (!traversalStack.empty()) {
-            const uint32_t nodeIndex = traversalStack.pop();
-            const TLASNode &node = tlasNodes[nodeIndex];
-
-            float nodeTEntry = 0.0f;
-            if (!slabIntersectAABB(rayWorld, node, inverseDirectionWorld, bestTWorld, nodeTEntry)) {
-                continue;
-            }
-
-            if (node.count == 0u) {
-                const uint32_t leftIndex = node.leftChild;
-                const uint32_t rightIndex = node.rightChild;
-
-                float leftTEntry = 0.0f;
-                float rightTEntry = 0.0f;
-
-                const bool hitLeft = slabIntersectAABB(
-                    rayWorld, tlasNodes[leftIndex], inverseDirectionWorld, bestTWorld, leftTEntry);
-
-                const bool hitRight = slabIntersectAABB(
-                    rayWorld, tlasNodes[rightIndex], inverseDirectionWorld, bestTWorld, rightTEntry);
-
-                if (hitLeft && hitRight) {
-                    pushNearFar(
-                        traversalStack, static_cast<int>(leftIndex), leftTEntry,
-                        static_cast<int>(rightIndex), rightTEntry);
-                } else if (hitLeft) {
-                    traversalStack.push(static_cast<int>(leftIndex));
-                } else if (hitRight) {
-                    traversalStack.push(static_cast<int>(rightIndex));
-                }
-
-                continue;
-            }
-
-            const uint32_t instanceIndex = node.leftChild;
-            const InstanceRecord &instance = scene.instances[instanceIndex];
-            const Transform &transform = scene.transforms[instance.transformIndex];
-
-            if (instance.geometryType == GeometryType::PointCloud) {
-                const Ray rayObject = toObjectSpace(rayWorld, transform);
-                PointSampledSceneHit pointCloudHit{};
-
-                if (!intersectBLASPointSampledGeometry(
-                    rayWorld, rayObject, instance.blasRangeIndex,
-                    transform, scene, settings, pointCloudHit)) {
-                    continue;
-                }
-
-                if (pointCloudHit.tWorld <= RayEpsilon2 || pointCloudHit.tWorld >= bestTWorld) {
-                    continue;
-                }
-
-                pointCloudHit.instanceIndex = instanceIndex;
-                pointCloudHit.geometryType = GeometryType::PointCloud;
-
-                bestTWorld = pointCloudHit.tWorld;
-                outHit = pointCloudHit;
-                continue;
-            }
-
-            if (instance.geometryType == GeometryType::Mesh) {
-                const Ray rayObject = toObjectSpace(rayWorld, transform);
-                LocalHit localHit{};
-
-                if (!intersectBLASMesh(rayObject, instance.blasRangeIndex, localHit, scene, transform)) {
-                    continue;
-                }
-
-                const float3 hitPositionW = localHit.worldHit;
-                const float tWorld = dot(hitPositionW - rayWorld.origin, rayWorld.direction);
-
-                if (tWorld <= RayEpsilon2 || tWorld >= bestTWorld) {
-                    continue;
-                }
-
-                WorldHit meshHit{};
-                meshHit.hit = true;
-                meshHit.hitPositionW = hitPositionW;
-                meshHit.t = tWorld;
-                meshHit.instanceIndex = instanceIndex;
-                meshHit.primitiveIndex = localHit.primitiveIndex;
-
-                buildIntersectionNormal(scene, meshHit);
-
-                const GPUMaterial &material = scene.materials[instance.materialIndex];
-
-                outHit.hit = true;
-                outHit.tWorld = tWorld;
-                outHit.hitPositionW = hitPositionW;
-                outHit.geometricNormalW = meshHit.geometricNormalW;
-                outHit.albedo = material.baseColor;
-                outHit.isEmissive = material.isEmissive();
-                outHit.emittedRadiance = material.power * material.baseColor;
-                outHit.opacity = 1.0f;
-                outHit.instanceIndex = instanceIndex;
-                outHit.primitiveIndex = localHit.primitiveIndex;
-                outHit.geometryType = GeometryType::Mesh;
-
-                bestTWorld = tWorld;
-            }
-        }
-
-        return outHit.hit;
-    }
-
-
-    SYCL_EXTERNAL inline float tracePointSampledShadowTransmissionToPoint(
-        const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings,
-        const float3 &surfacePositionW,
-        const float3 &surfaceNormalW,
-        const float3 &lightPositionW) {
-        const float rayOffset = sycl::fmax(
-            RayEpsilon,
-            settings.pointGeometryRayOffsetMultiplier * settings.pointGeometrySupportRadius);
-        Ray shadowRay{};
-        shadowRay.origin = surfacePositionW + surfaceNormalW * rayOffset;
-
-        float transmission = 1.0f;
-        for (uint32_t traversalIndex = 0u; traversalIndex < kMaxSplatEventsPerRay; ++traversalIndex) {
-            const float3 lightVector = lightPositionW - shadowRay.origin;
-            const float lightDistanceSquared = dot(lightVector, lightVector);
-            if (lightDistanceSquared <= 1.0e-10f) {
-                return transmission;
-            }
-
-            const float lightDistance = sycl::sqrt(lightDistanceSquared);
-            shadowRay.direction = lightVector / lightDistance;
-
-            PointSampledSceneHit shadowHit{};
-            if (!intersectScenePointSampledGeometry(shadowRay, scene, settings, shadowHit)) {
-                return transmission;
-            }
-
-            if (shadowHit.tWorld >= lightDistance - rayOffset) {
-                return transmission;
-            }
-
-            if (shadowHit.geometryType == GeometryType::Mesh) {
-                return 0.0f;
-            }
-
-            const float alphaEff = sycl::clamp(shadowHit.opacity, 0.0f, 1.0f);
-            transmission *= 1.0f - alphaEff;
-            if (transmission <= 1.0e-6f) {
-                return 0.0f;
-            }
-
-            shadowRay.origin = shadowRay.origin + shadowRay.direction * (shadowHit.tWorld + rayOffset);
-        }
-
-        return transmission;
-    }
-
-
-    SYCL_EXTERNAL inline float3 estimateDirectPointSampledAreaLight(
-        const GPUSceneBuffers &scene,
-        const PathTracerSettings &settings,
-        const float3 &surfacePositionW,
-        const float3 &surfaceNormalW,
-        const float3 &diffuseAlbedo,
-        rng::Xorshift128 &rng128) {
-        if (settings.numShadowRays == 0u) {
-            return float3{0.0f};
-        }
-
-        float3 radiance{0.0f};
-        const float inverseSampleCount = 1.0f / static_cast<float>(settings.numShadowRays);
-        for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
-            const GPULightRecord &light = scene.lights[lightIndex];
-
-            if (light.lightType != LightType::Surfel) {
-                continue;
-            }
-            for (uint32_t shadowSampleIndex = 0u; shadowSampleIndex < settings.numShadowRays; ++shadowSampleIndex) {
-                const AreaLightSample lightSample = sampleMeshAreaLightByIndex(scene, lightIndex, rng128);
-                if (!lightSample.valid ||
-                    lightSample.pdfArea <= 0.0f ||
-                    lightSample.totalAreaWorld <= 1.0e-10f) {
-                    continue;
-                }
-                const float3 toLight = lightSample.positionW - surfacePositionW;
-                const float distanceSquared = dot(toLight, toLight);
-                if (distanceSquared <= 1.0e-10f) {
-                    continue;
-                }
-                const float distance = sycl::sqrt(distanceSquared);
-                const float3 lightDirection = toLight / distance;
-                const float surfaceCosine = sycl::fmax(0.0f, dot(surfaceNormalW, lightDirection));
-                const float lightCosine = sycl::fmax(0.0f, dot(lightSample.normalW, -lightDirection));
-                if (surfaceCosine <= 0.0f ||
-                    lightCosine <= 0.0f) {
-                    continue;
-                }
-                const float shadowTransmission = tracePointSampledShadowTransmissionToPoint(
-                    scene, settings, surfacePositionW, surfaceNormalW, lightSample.positionW);
-                if (shadowTransmission <= 0.0f) {
-                    continue;
-                }
-                const float3 brdf = diffuseAlbedo * M_1_PIf;
-                const float3 emittedRadiance = lightSample.flux / (M_PIf * lightSample.totalAreaWorld);
-                radiance += brdf * emittedRadiance * shadowTransmission *
-                    (surfaceCosine * lightCosine / (distanceSquared + 1.0e-8f)) *
-                    (1.0f / lightSample.pdfArea) * inverseSampleCount;
-            }
-        }
-
-        return radiance;
-    }
-    */
-} // namespace Pale
+}

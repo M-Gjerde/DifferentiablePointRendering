@@ -5,11 +5,12 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from pathlib import Path
 
 from terminal_output import print_status
-from config import OptimizationConfig, RendererSettingsConfig
+from config import OptimizationConfig
 from io_utils import configure_paths_from_dataset_folder, resolve_output_dir, save_run_config
 
 
@@ -44,10 +45,40 @@ def _copy_scene_xml(scene_xml: str | Path, output_dir: Path) -> None:
 
     destination = output_dir / source.name
     shutil.copy2(source, destination)
+    # Generated lamp meshes live beside scene.xml. Viewer snapshots may have
+    # made those same references absolute. Keep each saved run self-contained.
+    tree = ET.parse(source, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    shapes = tree.findall("shape[@pbdr_generated='mesh_emitter']")
+    changed = False
+    for shape in shapes:
+        node = shape.find("string[@name='filename']")
+        if node is None:
+            raise ValueError(f"Missing fixed mesh filename in {source}")
+        mesh = source.parent / node.attrib["value"]
+        local = Path("emitters") / mesh.name
+        target = output_dir / local
+        target.parent.mkdir(exist_ok=True)
+        shutil.copy2(mesh, target)
+        if node.get("value") != local.as_posix():
+            node.set("value", local.as_posix())
+            changed = True
+    if shapes:
+        # Resume loads this XML. Other geometry and textures may live next to
+        # the original scene, or use paths relative to the assets directory.
+        fixed = {s.find("string[@name='filename']") for s in shapes}
+        for node in tree.iter("string"):
+            if node in fixed or node.get("name") != "filename":
+                continue
+            path = Path(node.get("value", ""))
+            if not path.is_absolute() and (source.parent / path).is_file():
+                node.set("value", str((source.parent / path).resolve()))
+                changed = True
+    if changed:
+        tree.write(destination, encoding="utf-8", xml_declaration=True)
     print_status(f"Copied scene XML       : {destination}")
 
 
-def prepare_run(config: OptimizationConfig, renderer_settings: RendererSettingsConfig) -> None:
+def prepare_run(config: OptimizationConfig) -> None:
     configure_paths_from_dataset_folder(config)
     config.assets_root = Path(config.assets_root).expanduser().resolve()
 
@@ -80,7 +111,7 @@ def prepare_run(config: OptimizationConfig, renderer_settings: RendererSettingsC
         raise ValueError("--mesh-tsdf-settings must be outside the output directory cleared at startup")
     config.output_dir = _recreate_output_dir(config.output_dir)
     _copy_scene_xml(config.scene_xml, config.output_dir)
-    save_run_config(config.output_dir, config, renderer_settings, run_name)
+    save_run_config(config.output_dir, config, run_name)
 
 
 def print_run_configuration(
@@ -88,14 +119,15 @@ def print_run_configuration(
     camera_ids: list[str],
     main_camera: str,
 ) -> None:
+    renderer_settings = config.renderer_settings
     rows = (
         ("assets_root", config.assets_root),
         ("scene_xml", config.scene_xml),
         ("pointcloud", config.pointcloud_ply),
         ("dataset_path", config.dataset_path),
         ("target_color_space", f"{config.target_color_space} -> linear sRGB training"),
-        ("surfel_bsdf", config.surfel_bsdf),
-        ("shared_slab_lighting", config.share_local_layer_direct_lighting),
+        ("surfel_bsdf", renderer_settings.surfel_bsdf),
+        ("shared_slab_lighting", renderer_settings.share_local_layer_direct_lighting),
         ("iterations", config.iterations),
         ("resume_iteration_offset", config.resume_iteration_offset),
         ("final_global_iteration", config.resume_iteration_offset + config.iterations),
@@ -122,9 +154,11 @@ def print_run_configuration(
         ("depth_distort_weight", config.depth_distort_weight),
         ("depth_distort_world_space", config.depth_distort_world_space),
         ("depth_distort_squared", config.depth_distort_squared),
-        ("median_depth_retain_last_hit", config.median_depth_retain_last_hit),
-        ("surface_depth_use_slab_consensus", config.surface_depth_use_slab_consensus),
+        ("normal_from_depth_use_mean_depth", config.normal_from_depth_use_mean_depth),
+        ("median_depth_retain_last_hit", renderer_settings.median_depth_retain_last_hit),
+        ("surface_depth_use_slab_consensus", renderer_settings.surface_depth_use_slab_consensus),
         ("densification_interval", config.densification_interval),
+        ("rebuild_bvh_interval", config.rebuild_bvh_interval),
         ("densification_relative_error", config.densification_relative_error),
         ("densification_radiance_floor", config.densification_radiance_floor),
         ("densification_full_position", config.densification_full_position),
