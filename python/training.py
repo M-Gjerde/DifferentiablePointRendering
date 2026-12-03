@@ -520,6 +520,7 @@ def make_device_training_step_options(
         "alpha_loss_absolute": bool(config.alpha_loss_absolute),
         "densification_full_position": bool(config.densification_full_position),
         "densification_image_space": bool(config.densification_image_space),
+        "densification_full_gradient_norm": bool(config.densification_full_gradient_norm),
         "include_depth_distortion": include_depth_distortion,
         "include_normal_consistency": include_normal_consistency,
         "include_intra_slab_depth": include_intra_slab_depth,
@@ -1014,6 +1015,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     if str(config.optimizer_type).lower() != "adam":
         device_training_disabled_reasons.append("device path currently matches Adam only")
     use_device_training_step = use_device_training_step and not device_training_disabled_reasons
+    if use_device_training_step and config.densification_full_gradient_norm and not getattr(
+        pale, "SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION", False
+    ):
+        raise RuntimeError("Full 3D densification scoring on device requires rebuilding the pale module")
     emission_optimizer = None
     if not use_device_training_step and emitter_amplitudes.numel():
         if config.optimizer_type.lower() == "sgd":
@@ -2145,6 +2150,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densify_position_grad_per_camera_np=clone_signal_per_camera_np,
                     densify_position_grad_per_camera_count_np=clone_signal_record_count_per_camera_np,
                     densification_downweight_normal_gradients=densification_downweight_normal_gradients,
+                    densification_full_gradient_norm=config.densification_full_gradient_norm,
                 )
 
                 optimizer.zero_grad(set_to_none=True)

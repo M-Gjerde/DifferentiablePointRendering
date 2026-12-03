@@ -163,6 +163,7 @@ def print_run_configuration(
         ("densification_radiance_floor", config.densification_radiance_floor),
         ("densification_full_position", config.densification_full_position),
         ("densification_image_space", config.densification_image_space),
+        ("densification_full_gradient_norm", config.densification_full_gradient_norm),
         ("densification_score_coordinates", "normalized_image" if config.densification_image_space else "world"),
         ("densify_grad_abs_min", config.densification_grad_abs_min),
         ("densify_grad_abs_min_final", config.densification_grad_abs_min_final),

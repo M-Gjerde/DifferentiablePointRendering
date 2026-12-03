@@ -71,7 +71,8 @@ inline void ensureDensificationCameraSums(sycl::queue &queue, DensificationAccum
 inline sycl::event launchAccumulateDensificationStatistics(
     sycl::queue &queue, const DensificationAccumulator &acc, const Point *points,
     const PointGradients &gradients, const uint8_t *trainableMask,
-    bool downweightNormal, bool imageSpace = false, bool trackCameraScores = false) {
+    bool downweightNormal, bool imageSpace = false, bool trackCameraScores = false,
+    bool fullGradientNorm = false) {
     if (!points || acc.pointCount != gradients.numPoints || !acc.positionSum ||
         !gradients.cloneSignalPerPrimitivePerCamera ||
         (imageSpace && !gradients.cloneImageSignalPerPrimitivePerCamera) ||
@@ -111,9 +112,11 @@ inline sycl::event launchAccumulateDensificationStatistics(
                 const float weight = downweightNormal
                     ? finite(tangentNorm / sycl::fmax(totalNorm, 1.0e-12f)) : 1.0f;
                 const float3 imageGradient = imageSpace ? gradients.cloneImageSignalPerPrimitivePerCamera[slot] : float3{0.0f};
-                const float scoreNorm = imageSpace
-                    ? finite(sycl::sqrt(imageGradient.x()*imageGradient.x() + imageGradient.y()*imageGradient.y()))
-                    : tangentNorm;
+                float scoreNorm = tangentNorm;
+                if (imageSpace)
+                    scoreNorm = finite(sycl::sqrt(imageGradient.x()*imageGradient.x() + imageGradient.y()*imageGradient.y()));
+                else if (fullGradientNorm)
+                    scoreNorm = finite(sycl::sqrt(dot3(g,g)));
                 const float contribution = scoreNorm * weight;
                 score += contribution;
                 if (trackCameraScores) acc.cameraSum[slot] += contribution * inverseCount;

@@ -72,8 +72,16 @@ namespace viewer {
                 if(row.size()!=header_.size())continue;
                 auto it=std::find(header_.begin(),header_.end(),"iteration");if(it==header_.end())continue;
                 const float step=number(row[it-header_.begin()]);if(!std::isfinite(step))continue;
+                const auto coverage=std::find(header_.begin(),header_.end(),"loss_average_is_complete");
+                const bool partialLoss=coverage!=header_.end() &&
+                    (row[coverage-header_.begin()]=="False" || row[coverage-header_.begin()]=="0");
                 iterations.push_back(step);
-                for(std::size_t i=0;i<row.size();++i)if(!header_[i].empty()) {columns[header_[i]].push_back(number(row[i]));latestText[header_[i]]=row[i];}
+                for(std::size_t i=0;i<row.size();++i)if(!header_[i].empty()) {
+                    const auto& key=header_[i];
+                    const bool hide=partialLoss && key.starts_with("loss_") && key.ends_with("_mean");
+                    columns[key].push_back(hide ? std::numeric_limits<float>::quiet_NaN() : number(row[i]));
+                    latestText[key]=row[i];
+                }
                 if (columns.contains("iteration_time_sec") && !latestText.contains("iterations_per_second"))
                     columns["iterations_per_second"].push_back(iterationsPerSecond(latest("iteration_time_sec")));
             }

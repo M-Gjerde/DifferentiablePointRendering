@@ -532,12 +532,12 @@ namespace viewer {
         int requestedMonitorTab=-1;
         TrainingMetrics metrics,geometryMetrics,statusLossMetrics;
         std::filesystem::path objectiveRun;
-        TrainingMetrics::Series objectiveSeries{{"loss_rgb_mean", "Image loss (left)"}, {"loss_total_mean", "Total loss (right)"}};
+        TrainingMetrics::Series objectiveSeries{{"loss_rgb_mean", "Image loss"}, {"loss_total_mean", "Total loss"}};
         void selectObjectiveRun(const std::filesystem::path& directory) {
             if (directory == objectiveRun) return;
             objectiveRun = directory;
             auto& label = objectiveSeries.front().second;
-            label = "Image loss (left)";
+            label = "Image loss";
             if (directory.empty()) return;
             const auto metadata = readJson(directory / "rgb_objective.json");
             auto objective = metadata.IsMap() ? metadata["objective"].as<std::string>("") : "";
@@ -552,12 +552,12 @@ namespace viewer {
             const bool filtered = metadata.IsMap() && metadata["denoise_forward"].as<bool>(false);
             const bool oidn = filtered && metadata["denoiser"].as<std::string>("") == "oidn_rt_hdr";
             const bool legacy = filtered && !oidn;
-            if (objective == "asinh") label = oidn ? "OIDN asinh half-MSE (left)" :
-                legacy ? "Filtered asinh half-MSE (left)" : "Asinh half-MSE (left)";
-            if (objective == "linear") label = oidn ? "OIDN linear half-MSE (left)" :
-                legacy ? "Filtered linear half-MSE (left)" : "Linear half-MSE (left)";
-            if (objective == "target") label = oidn ? "OIDN weighted half-MSE (left)" :
-                legacy ? "Filtered weighted half-MSE (left)" : "Weighted half-MSE (left)";
+            if (objective == "asinh") label = oidn ? "OIDN asinh half-MSE" :
+                legacy ? "Filtered asinh half-MSE" : "Asinh half-MSE";
+            if (objective == "linear") label = oidn ? "OIDN linear half-MSE" :
+                legacy ? "Filtered linear half-MSE" : "Linear half-MSE";
+            if (objective == "target") label = oidn ? "OIDN weighted half-MSE" :
+                legacy ? "Filtered weighted half-MSE" : "Weighted half-MSE";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -997,15 +997,14 @@ namespace viewer {
             adjointKernelStatus = process.active() && adjointProgress.IsMap()
                 ? adjointProgress["message"].as<std::string>("") : "";
             if (!runConfig.IsMap()) runConfig = readJson(process.runDirectory / "run_config.json");
-            if (integer("iteration") != plottedIteration && status["loss"].IsScalar()) {
+            if (integer("iteration") != plottedIteration && status["iteration_ms"].IsScalar()) {
                 try {
-                    const auto loss=status["loss"].as<float>();
-                    if(std::isfinite(loss)) {
+                    const auto rate=TrainingMetrics::iterationsPerSecond(status["iteration_ms"].as<float>(0.f) * 0.001f);
+                    if(std::isfinite(rate)) {
                         statusLossMetrics.iterations.push_back(static_cast<float>(integer("iteration")));
                         statusLossMetrics.columns["loss_rgb_mean"].push_back(status["rgb_loss"].as<float>(std::numeric_limits<float>::quiet_NaN()));
-                        statusLossMetrics.columns["loss_total_mean"].push_back(loss);
-                        statusLossMetrics.columns["iterations_per_second"].push_back(
-                            TrainingMetrics::iterationsPerSecond(status["iteration_ms"].as<float>(0.f) * 0.001f));
+                        statusLossMetrics.columns["loss_total_mean"].push_back(status["loss"].as<float>(std::numeric_limits<float>::quiet_NaN()));
+                        statusLossMetrics.columns["iterations_per_second"].push_back(rate);
                     }
                 } catch (...) {}
                 plottedIteration = integer("iteration");
@@ -1387,7 +1386,7 @@ namespace viewer {
                     if(ImGui::BeginTable("RunOverview",3,ImGuiTableFlags_SizingStretchSame|ImGuiTableFlags_BordersInnerV)) {
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("Reconstruction objective");
-                        if(!lossHistory.iterations.empty())lossHistory.plot("Objective",objectiveSeries,rollingMetrics,metricWindow,logMetrics,100,true);
+                        if(!lossHistory.iterations.empty())lossHistory.plot("Objective",objectiveSeries,rollingMetrics,metricWindow,logMetrics,100);
                         else if(showingFolder) ImGui::TextDisabled("Waiting for metrics.csv");
                         else ImGui::TextWrapped("Start a reconstruction to track its objective here.");
                         ImGui::TableNextColumn();
@@ -1598,6 +1597,9 @@ namespace viewer {
                 ImGui::Text("Iteration %.0f", lossHistory.iterations.back());
                 lossHistory.drawRecentRate(recentRate);
             }
+            const float cameras=lossHistory.latest("loss_average_camera_count");
+            const float expected=lossHistory.latest("loss_average_expected_camera_count");
+            if(cameras<expected) ImGui::TextDisabled("Waiting for camera coverage (%.0f / %.0f)",cameras,expected);
             ImGui::Checkbox("Rolling window##metrics",&rollingMetrics);ImGui::SameLine();
             ImGui::SetNextItemWidth(100);ImGui::InputInt("Window (iterations)",&metricWindow);metricWindow=std::max(1,metricWindow);
             ImGui::SameLine();ImGui::Checkbox("Log vertical scale",&logMetrics);
@@ -1605,8 +1607,11 @@ namespace viewer {
             static const TrainingMetrics::Series regularizerSeries{
                 {"loss_normal_consistency_weighted_mean","Normal (left)"},
                 {"loss_depth_distortion_weighted_mean","Depth (right)"},
-                {"loss_alpha_weighted_mean","Alpha (right)"}
+                {"loss_alpha_weighted_mean","Alpha (right)"},
+                {"loss_intra_slab_depth_weighted_mean","Slab (right)"}
             };
+            double regularizerTotal=0.;
+            for(const auto& term:regularizerSeries) regularizerTotal+=lossHistory.latest(term.first);
             static const TrainingMetrics::Series geometrySeries{{"cd","Chamfer"},{"accuracy","Accuracy"},{"completion","Completion"}};
             static const auto comparisonSeries=[] {
                 auto series=geometrySeries;
@@ -1623,13 +1628,14 @@ namespace viewer {
             const int count=ImGui::GetContentRegionAvail().x>900?3:2;
             if(ImGui::BeginTable("MetricPanels",count,ImGuiTableFlags_SizingStretchSame)) {
                 ImGui::TableNextColumn();lossHistory.drawPlotHeading(imageTitle,objectiveSeries);
+                if(std::isfinite(regularizerTotal)) ImGui::TextDisabled("Regularizers included in total  %.5g",regularizerTotal);
                 ImGui::TableNextColumn();lossHistory.drawPlotHeading(regularizerTitle,regularizerSeries);
                 if(count==3&&showDistances) {
                     ImGui::TableNextColumn();distances.drawPlotHeading(distanceTitle,distanceSeries);
                 }
                 // A separate row keeps plot tops aligned even when a legend wraps.
                 ImGui::TableNextRow();
-                ImGui::TableNextColumn();lossHistory.drawPlotArea(imageTitle,objectiveSeries,rollingMetrics,metricWindow,logMetrics,120,true);
+                ImGui::TableNextColumn();lossHistory.drawPlotArea(imageTitle,objectiveSeries,rollingMetrics,metricWindow,logMetrics);
                 ImGui::TableNextColumn();
                 lossHistory.drawPlotArea(regularizerTitle,regularizerSeries,rollingMetrics,metricWindow,logMetrics,120,true);
                 ImGui::TableNextColumn();
@@ -1654,8 +1660,7 @@ namespace viewer {
                 }
                 ImGui::TreePop();
             }
-            if(ImGui::TreeNode("Other regularizers / raw terms / gradients")) {
-                lossHistory.plot("Other weighted regularizers",{{"loss_alpha_weighted_mean","Alpha"},{"loss_intra_slab_depth_weighted_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
+            if(ImGui::TreeNode("Raw regularizers / gradients")) {
                 lossHistory.plot("Raw consistency terms",{{"loss_normal_consistency_raw_mean","Normal"},{"loss_depth_distortion_raw_mean","Depth"},{"loss_intra_slab_depth_raw_mean","Slab"}},rollingMetrics,metricWindow,logMetrics);
                 lossHistory.plot("Position gradient norms",{{"grad_position_renderer_norm","RGB"},{"grad_position_surface_regularizer_norm","Regularizer"},{"grad_position_total_norm","Total"}},rollingMetrics,metricWindow,logMetrics);
                 lossHistory.plot("Opacity gradients",{{"grad_opacity_total_norm","Norm"},{"grad_opacity_total_max","Maximum"}},rollingMetrics,metricWindow,logMetrics);

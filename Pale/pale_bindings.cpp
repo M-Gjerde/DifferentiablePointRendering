@@ -215,6 +215,7 @@ class PythonRenderer
         bool relativeDensification = false;
         bool densificationFullPosition = true;
         bool densificationImageSpace = false;
+        bool densificationFullGradientNorm = false;
         bool accumulateDensification = false;
         bool trackDensificationCameras = false;
         bool downweightNormal = false;
@@ -3116,7 +3117,7 @@ public:
             Pale::ensureDensificationCameraSums(queue, densificationAccumulator, gradients.cameraSlotCount);
         Pale::launchAccumulateDensificationStatistics(queue, densificationAccumulator,
             sceneGpu.points, gradients, nullptr, options.downweightNormal, options.densificationImageSpace,
-            options.trackDensificationCameras);
+            options.trackDensificationCameras, options.densificationFullGradientNorm);
     }
 
     py::dict get_primal_activity_stats()
@@ -4264,6 +4265,9 @@ private:
         options.trackDensificationCameras = get_b(optionsDictionary, "track_densification_cameras", false);
         options.downweightNormal = get_b(optionsDictionary, "densification_downweight_normal_gradients", false);
         options.densificationImageSpace = get_b(optionsDictionary, "densification_image_space", false);
+        options.densificationFullGradientNorm = get_b(optionsDictionary, "densification_full_gradient_norm", false);
+        if (options.densificationImageSpace && options.densificationFullGradientNorm)
+            throw std::invalid_argument("Full 3D densification scoring requires world space (densification_image_space=false)");
         options.densificationFullPosition = get_b(optionsDictionary, "densification_full_position", !options.densificationImageSpace);
         if (options.densificationImageSpace && options.densificationFullPosition)
             throw std::invalid_argument("Image-space densification requires footprint-only gradients (densification_full_position=false)");
@@ -5922,6 +5926,7 @@ PYBIND11_MODULE(pale, m)
 {
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
+    m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;

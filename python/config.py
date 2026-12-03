@@ -193,9 +193,9 @@ class OptimizationConfig:
     # Optimizer: base learning rates
     # Uniform multiplier applied to every component learning rate below.
     learning_rate: float = 1.0
-    learning_rate_position: float = 0.00012
+    learning_rate_position: float = 0.00016
     use_position_lr_scene_scale: bool = True  # Multiply position LR by 1.1 * training-camera radius.
-    learning_rate_rotation: float = 0.005
+    learning_rate_rotation: float = 0.01
     learning_rate_scale: float = 0.004
     learning_rate_albedo: float = 0.001
     learning_rate_opacity: float = 0.003
@@ -220,13 +220,13 @@ class OptimizationConfig:
     lr_decay_max_steps: int = 30_000  # Decay duration independent of training length; hold final scales afterward.
 
     # Surface regularizers and camera coverage
-    depth_distort_weight: float = 1000
+    depth_distort_weight: float = 5000
     depth_distort_world_space: bool = False  # Use camera-forward depth in scene units. False selects 2DGS NDC.
     depth_distort_squared: bool = True  # Square world-space depth differences. NDC is always squared.
     depth_distort_start_iteration: int = 2_000
-    normal_consistency_weight: float = 0.003  # PGSR single-view componentwise L1, with uniform pixel weights.
+    normal_consistency_weight: float = 0.01  # PGSR single-view componentwise L1, with uniform pixel weights.
     normal_from_depth_use_mean_depth: bool = False
-    normal_consistency_start_iteration: int = 1_000
+    normal_consistency_start_iteration: int = 2_000
     # Differentiates opacity and footprint geometry; zero disables this term.
     alpha_loss_weight: float = 0.0
     alpha_loss_start_iteration: int = 0  # Global iteration at which alpha loss becomes active.
@@ -252,11 +252,12 @@ class OptimizationConfig:
 
     # Densification: gradient signal
     # Auxiliary relative half-MSE statistics; parameter updates retain the RGB loss.
-    densification_image_space: bool = True  # Normalized [-1,1] image translation score; False: world-space tangent score.
+    densification_image_space: bool = True  # Use normalized [-1,1] image translation coordinates.
+    densification_full_gradient_norm: bool = False  # Use the full 3D norm for world-space scoring.
     densification_relative_error: bool = True
     densification_radiance_floor: float = 0.1  # linear RGB radiance units
     densification_full_position: bool = False  # False uses the local footprint derivative for cloning.
-    densification_downweight_normal_gradients: bool = True  # Project the signal onto the tangent plane.
+    densification_downweight_normal_gradients: bool = False  # Multiply the score by tangent norm / 3D norm.
     densification_max_new_fraction: float = 1.0
     densification_verbose: bool = False
     # Optional per-camera decision attribution in metrics.csv and NPZ snapshots.
@@ -264,15 +265,15 @@ class OptimizationConfig:
     densification_diagnostics: bool = True
 
     # Threshold units follow densification_image_space (normalized image or world).
-    densification_grad_abs_min: float = 0.0008
-    densification_grad_abs_min_final: float = 0.0008
+    densification_grad_abs_min: float = 0.0010
+    densification_grad_abs_min_final: float = 0.0010
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
     densification_split_scale_factor: float = 1.6  # 1.6 matches 3DGS split procedure.
     densification_scale_min: float = math.sqrt(min_surfel_area / math.pi)
     densification_use_cloning: bool = True  # Split eligible surfels. Enable to clone small ones within their beta footprint.
-    densification_clone_scale_fraction: float = 0.004  # Clone when max(su,sv) <= this * training-camera extent.
-    densification_clone_second_view_ratio: float = 0.30  # Zero disables the second-view requirement.
+    densification_clone_scale_fraction: float = 0.003  # Clone when max(su,sv) <= this * training-camera extent.
+    densification_clone_second_view_ratio: float = 0.40  # Zero disables the second-view requirement.
     densification_clone_second_view_start_iteration: int = 0
 
     # Mesh extraction and evaluation
@@ -355,6 +356,8 @@ class OptimizationConfig:
 
         if self.densification_image_space and self.densification_full_position:
             raise ValueError("--densification-image-space requires --no-densification-full-position")
+        if self.densification_image_space and self.densification_full_gradient_norm:
+            raise ValueError("--densification-full-gradient-norm requires --no-densification-image-space")
         if not math.isfinite(self.densification_clone_scale_fraction) or self.densification_clone_scale_fraction <= 0:
             raise ValueError("--densification-clone-scale-fraction must be finite and positive")
 

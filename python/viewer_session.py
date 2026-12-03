@@ -209,14 +209,15 @@ class ViewerSession:
             time.sleep(0.1)
 
     def progress(self, iteration: int, loss_state: dict, point_count: int, iteration_seconds: float):
+        complete = loss_state.get("loss_metric_is_complete", True)
         self.state.update(iteration=int(iteration), points=int(point_count),
-                          loss=float(loss_state.get("total_loss_value", 0)),
-                          rgb_loss=float(loss_state.get("total_rgb_loss_value", 0)),
+                          loss=loss_state.get("total_loss_value") if complete else None,
+                          rgb_loss=loss_state.get("total_rgb_loss_value") if complete else None,
                           iteration_ms=1000 * iteration_seconds)
         # Non-finite numerical failures must remain reportable as valid JSON.
         for key in ("loss", "rgb_loss", "iteration_ms"):
-            if not math.isfinite(self.state[key]):
-                self.state[key] = None
+            value = self.state[key]
+            self.state[key] = float(value) if value is not None and math.isfinite(value) else None
         self._write_status()
 
     def preview_due(self):

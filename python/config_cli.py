@@ -296,6 +296,10 @@ def _add_densification_arguments(parser) -> None:
         help="Threshold the footprint translation gradient in normalized [-1,1] image coordinates; disable for world-space scoring.",
     )
     _add_boolean_argument(
+        densification_signal, "--densification-full-gradient-norm",
+        help="Use the full 3D gradient norm for world-space scoring. By default, use the tangent-plane norm.",
+    )
+    _add_boolean_argument(
         densification_signal, "--densification-full-position",
         help="Include all position derivatives in relative statistics; disable to retain the local footprint signal.",
     )
@@ -307,8 +311,8 @@ def _add_densification_arguments(parser) -> None:
         densification_signal,
         "--densification-downweight-normal-gradients",
         help=(
-            "Downweight tangent densification statistics when position gradients "
-            "point mostly along the surfel normal. Disabled by default."
+            "Multiply the densification score by the ratio of tangent-plane norm "
+            "to full 3D norm. Disabled by default."
         ),
     )
 

@@ -1440,6 +1440,7 @@ def update_densification_statistics(
         densification_image_space: bool = False,
         densify_image_grad_per_camera_np: np.ndarray | None = None,
         camera_sum: np.ndarray | None = None,
+        densification_full_gradient_norm: bool = False,
 ) -> None:
     if not should_accumulate_densification_statistics(
             iteration, densification_interval, densification_cycle_start_iteration,
@@ -1463,9 +1464,9 @@ def update_densification_statistics(
     visible = counts > 0
     denominator = np.maximum(visible.sum(axis=1), 1).astype(np.float32)
     weights = visible.astype(np.float32)
-    # Image-space scores already have their metric. Only construct/download the
-    # tangent frame for world-space scoring or explicit normal downweighting.
-    if not densification_image_space or densification_downweight_normal_gradients:
+    if densification_downweight_normal_gradients or (
+        not densification_image_space and not densification_full_gradient_norm
+    ):
         tu, tv, normal = density.quaternion_to_tangent_frame_torch(rotations.detach())
         gu = np.einsum("nci,ni->nc", gradients, tu.cpu().numpy())
         gv = np.einsum("nci,ni->nc", gradients, tv.cpu().numpy())
@@ -1475,13 +1476,16 @@ def update_densification_statistics(
             total_norm = np.sqrt(tangent_norm*tangent_norm + gn*gn)
             weights *= np.nan_to_num(tangent_norm / np.maximum(total_norm, 1.e-12),
                                      nan=0., posinf=0., neginf=0.)
-        score_norm = tangent_norm
     if densification_image_space:
         image_gradients = np.asarray(densify_image_grad_per_camera_np, dtype=np.float32)
         if image_gradients.shape != gradients.shape:
             raise RuntimeError("Image-space gradient statistics must have shape (N, C, 3)")
         score_norm = np.nan_to_num(np.linalg.norm(image_gradients[..., :2], axis=2),
                                   nan=0., posinf=0., neginf=0.)
+    elif densification_full_gradient_norm:
+        score_norm = np.nan_to_num(np.linalg.norm(gradients, axis=2), nan=0., posinf=0., neginf=0.)
+    else:
+        score_norm = tangent_norm
     camera_scores = score_norm * weights
     if camera_sum is not None:
         if camera_sum.shape != camera_scores.shape:
