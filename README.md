@@ -163,6 +163,27 @@ config = OptimizationConfig(renderer_settings=RendererSettingsConfig(
 ))
 ```
 
+Pass `--config FILE` to `python/main.py` to load a YAML preset. Use
+`OptimizationConfig` field names at the top level and `RendererSettingsConfig`
+field names under `renderer_settings`. Omitted fields inherit the training
+defaults or the restored checkpoint. Explicit CLI flags override the file.
+Paths follow the same rules as their CLI equivalents.
+
+The [horse PRB preset](config/lambertian_prb_8x8.yaml) and
+[teapot PRB preset](config/lambertian_prb_8x8_teapot.yaml) each specify their
+Blender GI dataset, local output directory and 20,000-update training settings.
+The [horse direct-light control](config/lambertian_direct_1x1.yaml) and
+[teapot direct-light control](config/lambertian_direct_1x1_teapot.yaml) use
+the same GI targets. From the repository's `python/` directory with the
+renderer on `PYTHONPATH`, run
+
+```bash
+ACPP_VISIBILITY_MASK=cuda python main.py --config ../config/lambertian_prb_8x8.yaml
+```
+
+The presets write under `python/OptimizationOutput/lambertian_local/<scene>/`.
+Rerunning a preset replaces its previous output.
+
 `path_samples` sets the forward samples per pixel. `adjoint_spp` sets an
 independent replay budget. `emitter_samples` controls direct samples per
 emitter in the primary gather. The equivalent CLI options are

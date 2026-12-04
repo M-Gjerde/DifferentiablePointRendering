@@ -6,6 +6,7 @@ dependencies:
   - python=3.12
   - pip
   - numpy
+  - pyyaml
   - scipy
   - imageio
   - matplotlib

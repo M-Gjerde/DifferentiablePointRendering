@@ -389,10 +389,14 @@ def resolve_learning_rates(config: OptimizationConfig) -> None:
 
 def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
                argv: list[str] | None = None) -> OptimizationConfig:
-    """Apply CLI overrides to fresh or restored settings and resolve learning rates once."""
+    """Apply YAML and then CLI overrides to fresh or restored settings."""
     config = config_type()
     parser = build_parser(config)
     overrides = parse_overrides(parser, argv)
+    config_path = overrides.pop("config", None)
+    if config_path is not None:
+        from config_yaml import load_yaml_overrides
+        overrides = load_yaml_overrides(config_path.expanduser(), config, parser) | overrides
     for key, value in overrides.items():
         target = config.renderer_settings if key in RENDERER_FIELDS else config
         if not hasattr(target, key):

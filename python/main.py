@@ -12,7 +12,7 @@ from viewer_session import ViewerSession, materialize_workspace
 
 
 def main(config: OptimizationConfig | None = None) -> None:
-    """Train with CLI defaults or an already-resolved configuration."""
+    """Train from config.py defaults, an optional --config YAML file and CLI overrides."""
     if config is None:
         config = parse_args()
     config.validate()
