@@ -392,11 +392,11 @@ python python/main.py -s dataset -o output --metrics --gt ground_truth.ply
 
 ### Camera coverage loss
 
-`alpha_loss_weight` (CLI `--alpha-loss-weight`; `0` disables it) adds
-`weight / (2*N) * sum(mask * (A - target_alpha)^2)` to the existing RGB
-half-MSE, which is averaged over `3*N` channel samples. Thus weight `1` gives
-alpha the same overall loss weight as averaged RGB; weight `1/3` gives it the
-same per-channel coefficient as R, G, or B. Choose a weight experimentally.
+`alpha_loss_weight` (CLI `--alpha-loss-weight`, default `0`) controls the
+primary camera coverage term. With the trainer's default `alpha_loss_absolute=True`,
+it adds `weight / N * sum(mask * abs(A - target_alpha))` to the RGB objective.
+`--no-alpha-loss-absolute` selects `weight / (2*N) * sum(mask * (A - target_alpha)^2)`.
+`N` counts all image pixels. RGB half-MSE averages over `3*N` channel values.
 
 `A` is the RAW framebuffer's physical camera coverage. RGB targets imply
 `target_alpha=1`; the native `upload_training_targets` API also accepts float32
