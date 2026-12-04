@@ -88,7 +88,7 @@ namespace viewer {
     class PreviewWatchdog {
     public:
         using Clock = std::chrono::steady_clock;
-        static constexpr auto reportAfter = std::chrono::seconds(15);
+        static constexpr auto reportAfter = std::chrono::seconds(2);
     private:
         Clock::time_point began_{};
         bool active_ = false, reported_ = false;

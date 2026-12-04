@@ -3222,7 +3222,7 @@ int main(int argc, char** argv) {
         bool showCameraGizmos = true;
         std::optional<int> pressedCameraMarker;
         bool viewportContextArmed = false;
-        enum class ViewportAction { Add, Deselect, Delete, SelectCamera, ToggleCamera, CameraAtOrigin, CameraFromView };
+        enum class ViewportAction { Add, AddLight, Deselect, Delete, SelectCamera, ToggleCamera, CameraAtOrigin, CameraFromView };
         struct ViewportEdit {
             ViewportAction action{};
             uint64_t revision = 0;
@@ -3811,13 +3811,13 @@ int main(int argc, char** argv) {
             workingIteration=training.viewedIteration;hasWorkingSnapshot=false;snapshotEditPending=true;
             training.message="Editing a private copy of iteration "+std::to_string(workingIteration);
         };
-        const auto addSurfel = [&](glm::vec3 worldPosition, float worldRadius) {
+        const auto addSurfel = [&](glm::vec3 worldPosition, float worldRadius, bool emits = false) {
             const auto handle = firstPointCloudHandle(scene);
             const auto cloud = handle ? assetAccessor.getPointCloud(*handle) : nullptr;
             if (!cloud) return;
+            sceneSelectionKind = emits ? viewer::SceneItemKind::SurfelEmitter : viewer::SceneItemKind::Geometry;
             beginSnapshotEdit();
             selectedSurfelEditorIndex = static_cast<int>(countSurfels(*cloud));
-            sceneSelectionKind = viewer::SceneItemKind::Geometry;
             if (cloud->points.empty()) cloud->points.emplace_back();
             auto& pointGeometry = cloud->points.back();
             const auto previousBlockCount = pointGeometry.positions.size();
@@ -3825,7 +3825,10 @@ int main(int argc, char** argv) {
             const auto localFromWorld = glm::inverse(entity.getComponent<Pale::TransformComponent>().getTransform());
             pointGeometry.positions.push_back(glm::vec3(localFromWorld * glm::vec4(worldPosition,1.f)));
             // Express the world XY tangent plane in point-cloud coordinates.
-            pointGeometry.quat.push_back(extractRotationQuaternion(localFromWorld));
+            auto orientation = extractRotationQuaternion(localFromWorld);
+            // A half turn around tangent U points the emitter normal down world Z.
+            if (emits) orientation *= glm::quat(0.f, 1.f, 0.f, 0.f);
+            pointGeometry.quat.push_back(orientation);
             pointGeometry.scales.emplace_back(worldRadius*glm::length(glm::vec3(localFromWorld[0])),
                                                worldRadius*glm::length(glm::vec3(localFromWorld[1])));
             pointGeometry.albedos.emplace_back(0.8f, 0.8f, 0.8f);
@@ -3840,10 +3843,11 @@ int main(int argc, char** argv) {
             if (!pointGeometry.transmissions.empty()) pointGeometry.transmissions.push_back(0.f);
             if (!pointGeometry.diffuseTransmissions.empty()) pointGeometry.diffuseTransmissions.push_back(0.f);
             if (!pointGeometry.indicesOfRefraction.empty()) pointGeometry.indicesOfRefraction.push_back(1.5f);
-            pointGeometry.opacities.push_back(0.9f);
-            pointGeometry.betas.push_back(-1.0f);
-            pointGeometry.powers.push_back(0.0f);
-            pointGeometry.emission.emplace_back(0.0f);
+            pointGeometry.opacities.push_back(1.0f);
+            pointGeometry.betas.push_back(emits ? -100.0f : -1.0f);
+            const float power = emits ? 100.0f : 0.0f;
+            pointGeometry.powers.push_back(power);
+            pointGeometry.emission.emplace_back(power);
 
             const auto appendOptionalMetadata =
                 [previousBlockCount]<typename T>(std::vector<T>& values, T defaultValue) {
@@ -3860,10 +3864,11 @@ int main(int argc, char** argv) {
                 std::uint32_t{0u});
             appendOptionalMetadata(pointGeometry.densificationPositionThresholds, 0.0f);
 
-            surfelEditorStatus = "Added surfel " + std::to_string(selectedSurfelEditorIndex);
+            surfelEditorStatus = (emits ? "Added light " : "Added surfel ") + std::to_string(selectedSurfelEditorIndex);
+            selectedTreeEntity = emits ? surfelEmitterName(sceneTreeGroups, selectedSurfelEditorIndex) : "Surfels";
             selectedSurfelGroup = -1;
-            openSurfelControls = true;
-            openLightControls = false;
+            openSurfelControls = !emits;
+            openLightControls = emits;
             inspectorPage = viewer::ui::Inspector::Selection;
             requestSceneRebuild();
         };
@@ -6177,7 +6182,8 @@ int main(int argc, char** argv) {
             }
         };
         const auto recordLongPreview=[&] {
-            Pale::Log::PA_WARN("Preview has not completed after 15 seconds during {}; UI/training remain active",previewActivity);
+            Pale::Log::PA_WARN("Preview has not completed after {} seconds during {}; UI/training remain active",
+                viewer::PreviewWatchdog::reportAfter.count(), previewActivity);
             try {
                 std::filesystem::create_directories(previewFailureLog.parent_path());
                 YAML::Node event;
@@ -6702,6 +6708,10 @@ int main(int argc, char** argv) {
                 consumed = true;
                 if (ImGui::MenuItem("Add surfel", nullptr, false, allowEdits && contextTarget.ray.has_value())) {
                     contextTarget.action = ViewportAction::Add;
+                    pendingViewportEdit = contextTarget;
+                }
+                if (ImGui::MenuItem("Add light", nullptr, false, allowEdits)) {
+                    contextTarget.action = ViewportAction::AddLight;
                     pendingViewportEdit = contextTarget;
                 }
                 if (ImGui::MenuItem("Deselect surfel", nullptr, false, allowEdits && surfel >= 0 && surfel == contextTarget.surfel)) {
@@ -8181,6 +8191,8 @@ int main(int argc, char** argv) {
                         if (const auto hit = pickEditableSurfel(scene,assetAccessor,ray))
                             t = std::max(.001f, hit->t*(1.f-1.e-4f));
                         addSurfel(ray.origin + t*ray.direction, std::max(.005f, .022f*t));
+                    } else if (edit.action == ViewportAction::AddLight) {
+                        addSurfel({0.f, 0.f, 2.f}, 0.2f, /*emits=*/true);
                     } else if (edit.action == ViewportAction::CameraAtOrigin || edit.action == ViewportAction::CameraFromView) {
                         beginSnapshotEdit();
                         const auto& source = edit.view;

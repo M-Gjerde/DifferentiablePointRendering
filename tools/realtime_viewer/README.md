@@ -364,7 +364,7 @@ process before waiting for in-flight preview work to release its resources.
 
 Preview exceptions retain the last good image and retry up to three times with
 backoff. Repeated failures leave a stable notice with **Retry preview** and
-**Copy error**. A preview taking more than 15 seconds is reported once without
+**Copy error**. A preview still running after 2 seconds is reported once without
 starting a second renderer concurrently. Records are written beneath
 `output/viewer_diagnostics/preview_*.jsonl`. A persistent renderer worker avoids
 creating a new OS thread and device thread-local state for every preview.
@@ -443,7 +443,8 @@ Controls:
 - Click a gold light marker: select a mesh area light or emissive surfel and open/scroll to its editing controls. Markers remain visible through geometry, show names on hover, and highlight the selection. Dragging a marker does not orbit or select a surfel.
 - Selected mesh lights support move/rotate/scale; selected surfels support move, rotate and tangent-axis scale in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
 - Left-click the rendered image to select the surfel under the pointer. When **Show gizmos** is on, a yellow outline follows its footprint, including in the scene camera view and when the individual transform handles are hidden. Very small surfels appear as a small yellow ring.
-- Right-click in the viewport for **Add surfel**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. New surfels start with a world +Z normal and land on the clicked surfel surface or on the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
+- Right-click in the viewport for **Add surfel**, **Add light**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. **Add surfel** places a Z-up surfel on the clicked surface or the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
+- **Add light** creates and selects a white emissive surfel at world position `(0, 0, 2)` with a world −Z normal, beta `-100`, radii `(0.2, 0.2)`, and emission brightness `100`. Both **Add light** and **Add surfel** set opacity to `1`.
 - **Space** switches to the free camera and centers its orbit on world origin.
 - **Gizmos & overlays → Camera gizmos** displays selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
 - The ground grid starts enabled; toggle it under **Gizmos & overlays → Ground grid**
@@ -464,7 +465,7 @@ Controls:
 - `Save screenshot (PNG)`: save the currently displayed render with transparent background
 - `Auto preview`: refresh after camera/control changes
 - `Median depth settings`: adjust the accumulated-opacity threshold from 0.001 to 0.999 (default 0.5). `Retain last accepted depth` keeps the last surface hit when the threshold is never reached (default on). Empty rays still produce zero depth; the existing traversal-limit fallback is unchanged. Both controls request a fresh render, including depth-derived diagnostics.
-- **Add surfel** creates a Z-up surfel at the current viewport focus and selects it for editing.
+- **Add surfel** in the inspector creates a Z-up surfel with opacity `1` at the current viewport focus and selects it for editing.
 - **File → Save editable snapshot** saves the private working scene without overwriting the source PLY
 - Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
 - Drop a training run, its `points` folder, or a parent such as `output/pbdr_blade` to load its latest checkpoint and open **Run monitor → Metrics**. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
