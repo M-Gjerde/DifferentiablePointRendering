@@ -33,6 +33,24 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_yaml_preset_with_viewer_launch_arguments(self):
+        with TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "training config.yml"
+            preset.write_text(
+                "dataset_path: input/gi\noutput_dir: preset-output\niterations: 20000\n"
+                "learning_rate_rotation: 5e-3\nsave_final_mesh: false\n"
+                "renderer_settings: {path_samples: 8, adjoint_bounces: null}\n"
+            )
+            cfg = parse("--config", str(preset), "-o", tmp, "--viewer-session", tmp)
+            self.assertEqual(parse("--config", str(preset), "--forward-spp", "2").renderer_settings.path_samples, 2)
+        self.assertEqual(cfg.dataset_path, Path("input/gi"))
+        self.assertEqual(cfg.output_dir, Path(tmp))
+        self.assertEqual(cfg.iterations, 20000)
+        self.assertEqual(cfg.learning_rate_rotation, 0.005)
+        self.assertEqual(cfg.renderer_settings.path_samples, 8)
+        self.assertIsNone(cfg.renderer_settings.adjoint_bounces)
+        self.assertFalse(cfg.save_final_mesh)
+
     def test_forward_source_and_snapshot_denoising_are_independent(self):
         self.assertTrue(RendererSettingsConfig().denoise_forward)
         self.assertTrue(RendererSettingsConfig().denoise_adjoint_source)
@@ -137,6 +155,7 @@ class ConfigurationTests(unittest.TestCase):
                 parse(flag, "1")
 
     def test_presets_and_independent_sample_budgets(self):
+        self.assertEqual(parse().renderer_settings.integrator, "path_tracing")
         self.assertEqual(object_level_reconstruction.OptimizationConfig().renderer_settings.adjoint_spp, 16)
         self.assertEqual(scene_level_reconstruction.OptimizationConfig().rebuild_bvh_interval, 1000)
         for mode in ("hybrid", "direct", "path_tracing"):
@@ -162,6 +181,7 @@ class ConfigurationTests(unittest.TestCase):
             (run / "points_final.ply").write_text("ply\n")
             resumed = parse("--checkpoint", tmp, "--iterations", str(cfg.iterations + 1),
                             "--path-bounces", "5", "--adjoint-spp", "2")
+            self.assertEqual(resumed.renderer_settings.integrator, "hybrid")
             self.assertIsNone(resumed.renderer_settings.adjoint_bounces)
             self.assertEqual(resumed.renderer_settings.as_dict(resumed)["adjoint_bounces"], 5)
             self.assertEqual(resumed.renderer_settings.adjoint_spp, 2)

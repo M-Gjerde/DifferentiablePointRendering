@@ -13,7 +13,7 @@ from config_cli import ADJOINT_QUALITY, build_parser, parse_overrides
 class RendererSettingsConfig:
     """Lighting, sampling and surface outputs for the forward and replay passes."""
 
-    integrator: str = "hybrid"  # direct, hybrid or path_tracing
+    integrator: str = "path_tracing"  # direct, hybrid or path_tracing
     logging: int = 3
     # The surfel BSDF is independent of the integrator. For diffuse-only reflection
     # use "lambertian" and set learning_rate_roughness and learning_rate_metalness to 0.

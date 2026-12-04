@@ -150,7 +150,7 @@ The executable writes a direct-light render and surface diagnostics.
 Training and the viewer support `direct`, `hybrid` and `path_tracing`. All use
 path replay for RGB gradients. Direct lighting evaluates only the primary
 gather. Hybrid adds traced continuations. Path tracing samples scattering at
-every vertex. The training default is hybrid.
+every vertex. Path tracing is the default for new training runs and forward rendering in the viewer.
 
 Set Python renderer options on `renderer_settings`.
 

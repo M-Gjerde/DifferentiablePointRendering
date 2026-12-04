@@ -257,7 +257,8 @@ def _add_renderer_arguments(parser, config) -> None:
                            help=f"Surfel BSDF for any integrator (default {config.renderer_settings.surfel_bsdf}).")
     rendering.add_argument("--integrator", choices=["direct", "path_tracing", "hybrid"],
                            help="All modes use PRB. Direct lighting replays the primary gather. "
-                                f"Hybrid gathers primary direct lighting (default {config.renderer_settings.integrator}).")
+                                "Hybrid gathers primary direct lighting. "
+                                f"The default is {config.renderer_settings.integrator}.")
     _add_boolean_argument(rendering, "--denoise-forward",
                           help="Report the forward RGB loss using the OIDN prediction and original target. "
                                "Independent of --denoise-adjoint-source and snapshot selection.")

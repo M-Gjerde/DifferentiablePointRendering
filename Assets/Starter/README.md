@@ -10,7 +10,7 @@ PBdR opens this scene in free orbit, framed on the animals. Right-click and choo
 
 ## Render settings
 
-The scene opens in **Hybrid lighting** with **Draft** selected. Draft uses one continuation sample per pixel, limits paths to two bounces and starts roulette at bounce one. **File → Path tracing examples → Fox in hematite** places the free camera opposite the polished face and uses the same geometry, lights and materials as this scene. [Equal-time bounce comparisons and acceptance renders](../PathTracing/README.md)
+The scene opens in **Path tracing** with **Draft** selected. Draft uses one camera sample per pixel, limits paths to two bounces and starts roulette at bounce one. **File → Path tracing examples → Fox in hematite** places the free camera opposite the polished face and uses the same geometry, lights and materials as this scene. [Equal-time bounce comparisons and acceptance renders](../PathTracing/README.md)
 
 The following measurements used a four-bounce limit and the 864 × 540 camera on an RTX 4090. Times are medians of three warmed full renders including readback. PSNR uses clamped sRGB against an independent 256-sample image at the same bounce limit.
 

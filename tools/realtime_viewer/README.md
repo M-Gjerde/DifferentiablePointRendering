@@ -72,15 +72,23 @@ cmake -S tools/realtime_viewer -B build-realtime \
 
 ## Open the starter scene
 
-Launching the viewer opens **The Clearing** in free orbit with **Hybrid lighting** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
+Launching the viewer opens **The Clearing** in free orbit with **Path tracing** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
 Choose **File → Path tracing examples → Modern home theater** to open an architectural interior from its calibrated lounge camera. The scene tree includes a second camera facing the projection screen and editable groups for the furnishings, windows, and fixtures. The menu item is enabled when the [optional scene preset](../../Assets/PathTracing/README.md) is installed.
 
 
 ## Start a reconstruction
 
-Open **Reconstruction → Training setup** or the sliders icon in Properties. The
-dataset dropdown discovers complete datasets directly beneath
+Open **Reconstruction → Training setup** or the sliders icon in Properties.
+**Optimization config** lists the `.yaml` and `.yml` files in the repository's
+[`config/` folder](../../config) each time you open the dropdown. Select a file
+and click **Start reconstruction** to use its optimizer and renderer settings.
+If the file specifies a dataset, **Override config dataset** lets you choose
+another. Files without `dataset_path` use the viewer's selected dataset.
+Each launch uses a fresh directory under the viewer's **Output root**.
+Choose **Manual (config.py defaults)** to edit individual launch settings.
+
+The dataset dropdown discovers complete datasets directly beneath
 `~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic`. A complete entry has `images/`,
 `scene.xml` and `points.ply`; optional ground truth lives alongside them as
 `gt.ply`. Use the folder icon beside the dropdown (or **Choose dataset folder...**
@@ -174,7 +182,7 @@ A failed optimizer opens **Run monitor → Log** with the exit code, error messa
 A viewer crash also triggers cleanup. Existing logs and completed checkpoints
 remain on disk; closing is not a request to finish another training update.
 
-Each new reconstruction reads the current `python/config.py` defaults.
+In manual mode, each new reconstruction inherits **Path tracing** from `python/config.py` by default.
 To reproduce the measured order-3 training budget, select **Order 3**
 and **Draft** in **Lighting & gradients**. **Override run settings
 from config.py** overrides iterations and checkpoint cadence.
@@ -435,7 +443,6 @@ Open renderer profiling from **Window → Profiling** or **Engine → Scene stat
 
 Controls:
 
-- The starter scene uses hybrid lighting.
 - Default camera source: viewport camera only
 - Viewport camera convention: world `Z` is up; camera local forward remains `-Z`
 - `Camera source`: switch between the orbit viewport camera and one selected `scene.xml` camera

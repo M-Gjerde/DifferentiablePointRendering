@@ -515,6 +515,10 @@ namespace viewer {
         std::array<char, 2048> dataset{}, output{}, groundTruth{}, python{}, workingDirectory{}, moduleDirectory{}, datasetRoot{};
         std::vector<DatasetEntry> datasets;
         DatasetBrowser datasetBrowser;
+        std::filesystem::path configDirectory;
+        std::vector<std::string> configFiles;
+        std::string selectedConfig, configDataset;
+        bool overrideConfigDataset = false;
         bool evaluateGroundTruth=true;
         bool datasetChanged=false;
         std::optional<std::filesystem::path> initializedPointCloudRequest;
@@ -698,7 +702,8 @@ namespace viewer {
         static void set(std::array<char, 2048>& buffer, const std::string& value) {
             std::snprintf(buffer.data(), buffer.size(), "%s", value.c_str());
         }
-        explicit TrainingControls(const std::filesystem::path& repository) {
+        explicit TrainingControls(const std::filesystem::path& repository)
+            : configDirectory(std::filesystem::absolute(repository / "config")) {
             set(output, (repository / "python/OptimizationOutput").string());
             set(workingDirectory, (repository / "python").string());
             set(datasetRoot, expandedPath("~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic",repository).string());
@@ -755,11 +760,60 @@ namespace viewer {
                      {"working_directory", &workingDirectory}, {"dataset_root", &datasetRoot}}})
                     if (saved[key]) set(*buffer, saved[key].as<std::string>());
                 densification.restore(saved["densification"]);
+                const auto filename = saved["training_config"].as<std::string>("");
+                if (!filename.empty() && filename == std::filesystem::path(filename).filename() &&
+                    isConfigFilename(filename)) {
+                    selectConfig(filename);
+                    overrideConfigDataset = saved["override_config_dataset"].as<bool>(false);
+                }
                 if(const auto records=saved["geometry_control_runs"];records&&records.IsMap())
                     for(const auto& entry:records)if(entry.first.IsScalar()&&entry.second.IsScalar())
                         controlRuns.emplace(entry.first.Scalar(),entry.second.Scalar());
             }
             refreshDatasets();
+        }
+        static bool isConfigFilename(const std::filesystem::path& path) {
+            auto extension = path.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            return extension == ".yaml" || extension == ".yml";
+        }
+        void refreshConfigs() {
+            configFiles.clear();
+            std::error_code error;
+            for (std::filesystem::directory_iterator it(configDirectory, error), end;
+                 !error && it != end; it.increment(error)) {
+                std::error_code fileError;
+                if (isConfigFilename(it->path()) && it->is_regular_file(fileError))
+                    configFiles.push_back(it->path().filename().string());
+            }
+            std::sort(configFiles.begin(), configFiles.end());
+        }
+        void selectConfig(const std::string& filename) {
+            selectedConfig = filename;
+            configDataset.clear();
+            overrideConfigDataset = false;
+            useWorkingSnapshot = false;
+            if (!filename.empty()) {
+                const auto preset = readJson(configDirectory / filename);
+                if (preset.IsMap()) configDataset = preset["dataset_path"].as<std::string>("");
+            }
+        }
+        void drawConfigPicker() {
+            ImGui::TextUnformatted("Optimization config");
+            ImGui::SetNextItemWidth(-1);
+            constexpr auto manual = "Manual (config.py defaults)";
+            if (ImGui::BeginCombo("##OptimizationConfig", selectedConfig.empty() ? manual : selectedConfig.c_str())) {
+                if (ImGui::IsWindowAppearing()) refreshConfigs();
+                if (ImGui::Selectable(manual, selectedConfig.empty())) selectConfig("");
+                for (const auto& file : configFiles) {
+                    const bool selected = file == selectedConfig;
+                    if (ImGui::Selectable(file.c_str(), selected)) selectConfig(file);
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                if (configFiles.empty()) ImGui::TextDisabled("No YAML files in config/");
+                ImGui::EndCombo();
+            }
         }
         void selectDataset(const DatasetEntry& item) {
             const bool changed=std::filesystem::path(dataset.data())!=item.directory;
@@ -1078,16 +1132,16 @@ namespace viewer {
             if (profileIterations) args.emplace_back("--profile-iterations");
             return args;
         }
-        void addNewRunArguments(std::vector<std::string>& args,const std::filesystem::path& cwd,
-                                const std::filesystem::path& workspace) const {
+        void addManualRunArguments(std::vector<std::string>& args, const std::filesystem::path& cwd,
+                                   const std::filesystem::path& workspace) const {
             const auto input = expandedPath(dataset.data(), cwd);
             if (!std::filesystem::is_directory(input / "images")) throw std::runtime_error("Dataset needs an images/ directory");
             if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
                                       !std::filesystem::is_regular_file(input / "points.ply")))
                 throw std::runtime_error("Dataset needs scene.xml and points.ply");
+            args.insert(args.end(), {"-s", input.string()});
             if (overrideRunSettings && (iterations < 1 || snapshotInterval < 1))
                 throw std::runtime_error("Iterations and snapshot interval must be positive");
-            args.insert(args.end(), {"-s", input.string()});
             densification.appendArguments(args);
             for (std::size_t i = 0; i < launchParameters.size(); ++i) {
                 const char* text = launchParameters[i].data();
@@ -1110,6 +1164,21 @@ namespace viewer {
                 if (!std::filesystem::is_regular_file(truth)) throw std::runtime_error("Ground truth file does not exist");
                 args.insert(args.end(), {"--gt", truth.string()});
             }
+        }
+        void addNewRunArguments(std::vector<std::string>& args,const std::filesystem::path& cwd,
+                                const std::filesystem::path& workspace) const {
+            if (selectedConfig.empty()) {
+                addManualRunArguments(args, cwd, workspace);
+            } else {
+                const auto path = configDirectory / selectedConfig;
+                const auto preset = YAML::LoadFile(path.string());
+                if (!preset.IsMap()) throw std::runtime_error("Expected a mapping in " + path.string());
+                args.insert(args.end(), {"--config", path.string()});
+                if (overrideConfigDataset || !preset["dataset_path"]) {
+                    if (!dataset[0]) throw std::runtime_error("Select a dataset or set dataset_path in " + selectedConfig);
+                    args.insert(args.end(), {"-s", expandedPath(dataset.data(), cwd).string()});
+                }
+            }
             std::string snapshotBsdf;
             if (!workspace.empty()) {
                 const auto seed = reserveDirectory(expandedPath(output.data(), cwd) / ".viewer_seeds", "seed_");
@@ -1131,7 +1200,7 @@ namespace viewer {
                 writeJsonAtomic(seed / "workspace.json", saved);
                 args.insert(args.end(), {"--viewer-workspace", (seed / "workspace.json").string()});
             }
-            lighting.appendArguments(args, snapshotBsdf);
+            if (selectedConfig.empty()) lighting.appendArguments(args, snapshotBsdf);
         }
         void saveDensificationPreferences() {
             try {
@@ -1179,6 +1248,9 @@ namespace viewer {
             if (detectedPython != python.data()) saved["python"] = std::string(python.data());
             if (detectedModuleDirectory != moduleDirectory.data()) saved["module_directory"] = std::string(moduleDirectory.data());
             saved["dataset_root"]=std::string(datasetRoot.data());
+            saved["training_config"] = selectedConfig;
+            saved["override_config_dataset"] = overrideConfigDataset;
+            saved["override_config_dataset"].SetTag("?");
             saved["environment_preferences_version"] = jsonNumber(environmentPreferencesVersion);
             saved["geometry_control_runs"]=controlRuns;
             try {
@@ -1238,10 +1310,7 @@ namespace viewer {
             }
             ImGui::TextWrapped("Learning rates are bases for scaling and decay.");
         }
-        // Returns true when the user requests a launch; ownership changes live in main.cpp.
-        bool drawSetup(bool hasWorkspace, bool previewBusy=false) {
-            bool start = false;
-            if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
+        void drawDatasetPicker() {
             const auto selected=std::find_if(datasets.begin(),datasets.end(),[&](const auto& entry){return entry.directory==std::filesystem::path(dataset.data());});
             const std::string label=selected==datasets.end() ? (dataset[0] ? std::filesystem::path(dataset.data()).filename().string() : "Choose dataset") : selected->label;
             const float datasetButtonWidth=28.f;
@@ -1264,25 +1333,42 @@ namespace viewer {
                 ImGui::SetTooltip("Choose a dataset from any folder, or paste its path.\nThe folder must contain images/, scene.xml and points.ply.");
             ImGui::SameLine();
             if(ui::iconButton("Refresh dataset library",ui::Icon::Refresh,false,ImVec2(datasetButtonWidth,ImGui::GetFrameHeight())))refreshDatasets();
-            const bool canLoadInitializer=dataset[0]&&!initializingDataset();
-            ImGui::BeginDisabled(!canLoadInitializer);
-            if(ImGui::Button("Load initialized point cloud",ImVec2(-1,0))) {
-                const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
-                initializedPointCloudRequest=expandedPath(dataset.data(),cwd);
+        }
+        // Returns true when the user requests a launch; ownership changes live in main.cpp.
+        bool drawSetup(bool hasWorkspace, bool previewBusy=false) {
+            bool start = false;
+            drawConfigPicker();
+            const bool manual = selectedConfig.empty();
+            if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (!configDataset.empty() && ImGui::Checkbox("Override config dataset", &overrideConfigDataset))
+                    useWorkingSnapshot = false;
+                const bool fromConfig = !configDataset.empty() && !overrideConfigDataset;
+                if (fromConfig) ImGui::TextWrapped("%s", configDataset.c_str());
+                else drawDatasetPicker();
+                const char* input = fromConfig ? configDataset.c_str() : dataset.data();
+                const bool canLoadInitializer=*input&&!initializingDataset();
+                ImGui::BeginDisabled(!canLoadInitializer);
+                if(ImGui::Button("Load initialized point cloud",ImVec2(-1,0))) {
+                    const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
+                    initializedPointCloudRequest=expandedPath(input,cwd);
+                }
+                ImGui::EndDisabled();
+                if(ImGui::IsItemHovered())ImGui::SetTooltip("Inspect the selected dataset's starting point cloud without starting reconstruction.");
+                if (manual) {
+                    if(groundTruth[0])ImGui::Checkbox("Evaluate with dataset ground truth",&evaluateGroundTruth);
+                    else ImGui::TextDisabled("Ground truth optional · not included");
+                }
             }
-            ImGui::EndDisabled();
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("Inspect the selected dataset's starting point cloud without starting reconstruction.");
-            if(groundTruth[0])ImGui::Checkbox("Evaluate with dataset ground truth",&evaluateGroundTruth);
-            else ImGui::TextDisabled("Ground truth optional · not included");
-            }
-            if (ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Checkbox("Override run settings from config.py",&overrideRunSettings);
-            if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
-            else ImGui::TextWrapped("Iterations and checkpoint cadence use config.py.");
-            if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
+            if ((manual || hasWorkspace) && ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (manual) {
+                    ImGui::Checkbox("Override run settings from config.py",&overrideRunSettings);
+                    if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
+                    else ImGui::TextWrapped("Iterations and checkpoint cadence use config.py.");
+                }
+                if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
             }
             if (!hasWorkspace) useWorkingSnapshot = false;
-            if (ui::section("Lighting & gradients")) {
+            if ((manual || continuesSavedRun()) && ui::section("Lighting & gradients")) {
                 const auto& config = recordedConfig();
                 if (hasCurrentRun() && config.IsMap()) {
                     const auto method = reconstructionRendererSetting(config, "integrator").as<std::string>("direct");
@@ -1316,7 +1402,7 @@ namespace viewer {
                 ImGui::TextWrapped("Leave module directory empty to inherit PYTHONPATH. Select the same Python environment used by your training script.");
             }
             if(ui::section("Run options")) {
-                if (overrideRunSettings) {
+                if (manual && overrideRunSettings) {
                     ImGui::InputInt("PLY interval", &snapshotInterval);
                 }
                 ImGui::DragFloat("Live interval (s)", &liveInterval, .1f, .1f, 60.f, "%.1f");
@@ -1324,12 +1410,12 @@ namespace viewer {
                 ui::pathInput("Dataset library",datasetRoot);
                 if(ImGui::Button("Rescan library"))refreshDatasets();
                 ImGui::SameLine();if(ImGui::Button("Open library folder"))openDatasetLibrary();
-                ui::pathInput("GT override",groundTruth);
+                if (manual) ui::pathInput("GT override",groundTruth);
             }
-            drawHyperparameters();
+            if (manual || process.active()) drawHyperparameters();
             const char* recordedTitle = openedReconstruction ? "Saved run values" :
                 process.active() ? "Current run values" : "Last run values";
-            if (densification.draw(recordedConfig(), recordedTitle)) saveDensificationPreferences();
+            if (manual && densification.draw(recordedConfig(), recordedTitle)) saveDensificationPreferences();
             if(continuesSavedRun())
                 ImGui::TextWrapped("Continue %s to 30,000 iterations %s.",openedReconstruction->entry.label.c_str(),
                                    overrideSavedLighting ? "with lighting and gradient overrides" : "using saved settings");

@@ -6,7 +6,7 @@ frame_from_scene_camera: true
 orbit_target: [0, 0, 1.14]
 show_grid: true
 surfel_bsdf: ggx
-integrator: hybrid
+integrator: path_tracing
 quality_preset: draft
 denoise_start_sample: 1
 exposure: 1.0

@@ -2400,9 +2400,9 @@ namespace {
 
     Pale::PathTracerSettings makeDefaultSettings() {
         Pale::PathTracerSettings settings{};
-        settings.integratorKind = Pale::IntegratorKind::hybrid;
+        settings.integratorKind = Pale::IntegratorKind::pathTracing;
         settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
-        viewer::kRenderQualityPresets.front().hybrid.apply(settings);
+        viewer::kRenderQualityPresets.front().forIntegrator(settings.integratorKind).apply(settings);
         settings.renderDebugGradientImages = false;
         settings.depthDistortionWorldSpace = true;
         settings.medianDepthRetainLastHit = false;
