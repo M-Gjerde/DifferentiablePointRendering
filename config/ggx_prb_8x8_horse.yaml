@@ -10,7 +10,7 @@ rgb_asinh_scale: 1.0
 optimizer_type: adam
 use_device_training_step: true
 use_log_scale: true
-learning_rate: 1.0
+learning_rate: 0.5
 learning_rate_position: 0.00016
 learning_rate_rotation: 0.005
 learning_rate_scale: 0.004
@@ -32,10 +32,10 @@ position_lr_scale_final: 0.01
 lr_decay_max_steps: 30000
 
 # PGSR single-view normal supervision uses normals from median depth.
-normal_consistency_weight: 0.005
+normal_consistency_weight: 0.05
 normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false # Use median/mean depth.
-depth_distort_weight: 0.05
+depth_distort_weight: 0.5
 depth_distort_start_iteration: 1000
 depth_distort_world_space: true  # true = camera-forward depth in scene units, false = normalized device coordinates (NDC).
 alpha_loss_weight: 0.0
@@ -49,7 +49,7 @@ densification_interval: 200
 densification_image_space: true
 densification_relative_error: true
 densification_radiance_floor: 0.1
-densification_downweight_normal_gradients: false
+densification_downweight_normal_gradients: true
 densification_grad_abs_min: 0.001
 densification_grad_abs_min_final: 0.001
 densification_clone_scale_fraction: 0.005
@@ -74,12 +74,12 @@ renderer_settings:
   surfel_bsdf: ggx
   minimum_roughness: 0.16
   stable_ggx: true
-  path_samples: 8
-  adjoint_spp: 8
-  path_bounces: 3
+  path_samples: 4
+  adjoint_spp: 4
+  path_bounces: 4
   adjoint_bounces: null  # Replay the full forward depth.
-  path_roulette_start: 3
-  path_light_samples: 1
+  path_roulette_start: 2
+  path_light_samples: 2
   emitter_samples: 1
   renderer_seed: 137
   path_sample_offset: 0
