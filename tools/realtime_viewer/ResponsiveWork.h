@@ -85,19 +85,32 @@ namespace viewer {
         void dismiss() { if(!failed_)error_.clear(); }
     };
 
-    class PreviewWatchdog {
+    class WorkProgressTimer {
     public:
         using Clock = std::chrono::steady_clock;
+        enum class Report { None, Started, StillRunning };
         static constexpr auto reportAfter = std::chrono::seconds(2);
+        static constexpr auto reportInterval = std::chrono::seconds(5);
     private:
-        Clock::time_point began_{};
+        Clock::time_point began_{}, nextReport_{};
         bool active_ = false, reported_ = false;
     public:
-        void begin(Clock::time_point now = Clock::now()) { began_=now;active_=true;reported_=false; }
+        void begin(Clock::time_point now = Clock::now()) {
+            began_ = now;
+            nextReport_ = now + reportAfter;
+            active_ = true;
+            reported_ = false;
+        }
         void finish() { active_=reported_=false; }
-        [[nodiscard]] bool reportDue(Clock::time_point now = Clock::now()) {
-            if(!active_||reported_||now-began_<reportAfter)return false;
-            reported_=true;return true;
+        [[nodiscard]] Report poll(Clock::time_point now = Clock::now()) {
+            if (!active_ || now < nextReport_) return Report::None;
+            const auto report = reported_ ? Report::StillRunning : Report::Started;
+            reported_ = true;
+            nextReport_ = now + reportInterval;
+            return report;
+        }
+        [[nodiscard]] bool visible(Clock::time_point now = Clock::now()) const {
+            return active_ && now - began_ >= std::chrono::milliseconds(350);
         }
         [[nodiscard]] bool longRunning() const { return active_&&reported_; }
         [[nodiscard]] long long elapsedMilliseconds(Clock::time_point now = Clock::now()) const {

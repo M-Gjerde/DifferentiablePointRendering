@@ -37,11 +37,11 @@ class ConfigurationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "training config.yml"
             preset.write_text(
-                "dataset_path: input/gi\noutput_dir: preset-output\niterations: 20000\n"
+                "iterations: 20000\n"
                 "learning_rate_rotation: 5e-3\nsave_final_mesh: false\n"
                 "renderer_settings: {path_samples: 8, adjoint_bounces: null}\n"
             )
-            cfg = parse("--config", str(preset), "-o", tmp, "--viewer-session", tmp)
+            cfg = parse("--config", str(preset), "-s", "input/gi", "-o", tmp, "--viewer-session", tmp)
             self.assertEqual(parse("--config", str(preset), "--forward-spp", "2").renderer_settings.path_samples, 2)
         self.assertEqual(cfg.dataset_path, Path("input/gi"))
         self.assertEqual(cfg.output_dir, Path(tmp))
@@ -50,6 +50,18 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(cfg.renderer_settings.path_samples, 8)
         self.assertIsNone(cfg.renderer_settings.adjoint_bounces)
         self.assertFalse(cfg.save_final_mesh)
+
+    def test_legacy_preset_paths_require_separate_launch_arguments(self):
+        with TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "legacy.yaml"
+            for key, flag in (("dataset_path", "-s"), ("output_dir", "-o")):
+                with self.subTest(key=key):
+                    preset.write_text(f"{key}: legacy-location\n")
+                    with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                        parse("--config", str(preset))
+                    self.assertIn(f"pass {key} with {flag}", error.getvalue())
+                    cfg = parse("--config", str(preset), flag, tmp)
+                    self.assertEqual(getattr(cfg, key), Path(tmp))
 
     def test_forward_source_and_snapshot_denoising_are_independent(self):
         self.assertTrue(RendererSettingsConfig().denoise_forward)

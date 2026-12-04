@@ -117,11 +117,18 @@ class ViewerSession:
 
     def configure(self, config):
         self.state.update(run_dir=str(config.output_dir.resolve()), scene=str(Path(config.scene_xml).resolve()),
+                          iteration=config.resume_iteration_offset,
                           target_iteration=config.resume_iteration_offset + config.iterations,
                           ground_truth=str(config.ground_truth) if getattr(config,"ground_truth",None) else None,
                           mesh_extraction_interval=getattr(config,"mesh_extraction_interval",0),
                           parameters={key: float(getattr(config, key)) for key in TUNABLE_FIELDS})
         self._write_status(force=True)
+
+    def set_activity(self, activity: str):
+        """Publish the upcoming operation before entering a potentially blocking native call."""
+        self.state.update(activity=activity, message=activity)
+        self._write_status(force=True)
+        print(f"[training] {activity}", flush=True)
 
     @contextmanager
     def monitor_adjoint_kernels(self, renderer_module):
@@ -209,6 +216,10 @@ class ViewerSession:
             time.sleep(0.1)
 
     def progress(self, iteration: int, loss_state: dict, point_count: int, iteration_seconds: float):
+        finished_activity = self.state.pop("activity", "") if self.state["state"] == "running" else ""
+        if finished_activity:
+            self.state["message"] = "Optimizing"
+            print(f"[training] Completed iteration {iteration} in {iteration_seconds:.1f} s", flush=True)
         complete = loss_state.get("loss_metric_is_complete", True)
         self.state.update(iteration=int(iteration), points=int(point_count),
                           loss=loss_state.get("total_loss_value") if complete else None,
@@ -218,7 +229,7 @@ class ViewerSession:
         for key in ("loss", "rgb_loss", "iteration_ms"):
             value = self.state[key]
             self.state[key] = float(value) if value is not None and math.isfinite(value) else None
-        self._write_status()
+        self._write_status(force=bool(finished_activity))
 
     def preview_due(self):
         return (time.monotonic() - self._last_preview >= self.interval
@@ -269,11 +280,13 @@ class ViewerSession:
     def finish(self, error: BaseException | None = None):
         if self._thread:
             self._thread.join()
+        self.state.pop("activity", None)
         self.state.update(state="failed" if error else "stopped" if self.stop_requested else "completed",
                           message=str(error) if error else "Training finished")
         self._write_status(force=True)
 
     def finalizing(self):
+        self.state.pop("activity", None)
         self.state.update(state="finalizing", message="Saving final reconstruction")
         self._write_status(force=True)
 

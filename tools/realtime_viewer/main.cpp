@@ -3406,8 +3406,10 @@ int main(int argc, char** argv) {
         bool continuePathPreview = false;
         viewer::PreviewWork previewWork;
         viewer::PreviewRecovery previewRecovery;
-        viewer::PreviewWatchdog previewWatchdog;
-        const auto previewFailureLog=repositoryRoot/"output"/"viewer_diagnostics"/
+        viewer::WorkProgressTimer previewWatchdog;
+        // The worker publishes string literals so the UI can read the stage during a device call.
+        std::atomic<const char*> previewStage{nullptr};
+        const auto previewDiagnosticsLog=repositoryRoot/"output"/"viewer_diagnostics"/
             ("preview_"+std::to_string(std::chrono::system_clock::now().time_since_epoch().count())+".jsonl");
         std::function<void()> previewCompletion;
         std::function<void(std::function<void()>,std::function<void()>,const char*)> startPreviewJob;
@@ -5746,6 +5748,7 @@ int main(int argc, char** argv) {
                 adjointSettings.surfelIndexForDebugImages = target->first;
                 adjointSettings.lastSurfelIndexForDebugImages = target->last;
             }
+            previewStage = "Computing adjoint pass";
             const auto depth = Pale::usesForwardPaths(adjointSettings.integratorKind) ? adjointSettings.pathBounces : 1u;
             adjointSettings.maxAdjointBounces = viewerAdjointMatchPathDepth ? depth
                 : std::min(static_cast<uint32_t>(viewerAdjointBounces), depth);
@@ -5900,10 +5903,12 @@ int main(int argc, char** argv) {
             viewerAdjointImageValid=false;
             try {
             if(sceneUploadPending) {
+                previewStage = "Uploading scene";
                 Pale::SceneUpload::uploadOrReallocate(buildProducts,sceneGpu,queue);
                 sceneGpu.profileCounters=gpuCounterProfilingEnabled?deviceProfilingCounters:nullptr;
                 sceneUploadPending=false;
             }
+            previewStage = "Preparing preview inputs";
             if (viewImageMode == ViewImageMode::TransportScore && transportDirty) computeTransportScores();
             if (viewImageMode == ViewImageMode::TargetLoss && targetLossDirty) computeTargetLoss();
             const auto camera = makeRenderCamera();
@@ -5912,6 +5917,7 @@ int main(int argc, char** argv) {
             renderBuildProducts->cameraGPUs.clear();
             renderBuildProducts->cameraGPUs.push_back(camera);
 
+            previewStage = "Preparing camera buffers";
             setupRenderSensor(sensor, hasSensor, tracerDirty, camera, display);
 
             Pale::ScopedTimerDetail::setProfilingEnabled(timerProfilingEnabled);
@@ -5967,6 +5973,7 @@ int main(int argc, char** argv) {
             // Loss/adjoint passes overwrite this buffer. Keep the completed primal
             // and its display settings together, even during diagnostic views.
             displayedPathGeneration = 0;
+            previewStage = "Rendering forward pass";
             if (progressivePath && hasPrimitives) {
                 const auto batch = activeTracerSettings.pathSamples;
                 const int grid = effectiveAaGrid(camera, activeTracerSettings, aaGrid);
@@ -5992,6 +5999,7 @@ int main(int argc, char** argv) {
             } else {
                 rawLinearPixels.clear();
             }
+            previewStage = "Computing preview diagnostics";
             runViewerRegularizerGradientPass(renderSensors);
             runViewerAdjointPass(renderSensors, activeTracerSettings);
             const auto stop = std::chrono::steady_clock::now();
@@ -6157,57 +6165,60 @@ int main(int argc, char** argv) {
             return sceneGroups;
         };
 
+        const auto writePreviewEvent = [&](const char* name, const std::string* error = nullptr) {
+            try {
+                YAML::Node event;
+                event["event"] = name;
+                event["activity"] = previewActivity;
+                if (const char* stage = previewStage.load()) event["stage"] = stage;
+                event["unix_ms"] = viewer::jsonNumber(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+                event["elapsed_ms"] = viewer::jsonNumber(previewWatchdog.elapsedMilliseconds());
+                event["scene"] = previewJobScene.string();
+                event["pointcloud"] = previewJobPointCloud.string();
+                event["view"] = previewJobView;
+                if (error) {
+                    event["error"] = *error;
+                    event["failure"] = viewer::jsonNumber(previewRecovery.failures());
+                    event["width"] = viewer::jsonNumber(renderWidth);
+                    event["height"] = viewer::jsonNumber(renderHeight);
+                    event["scene_upload_pending"] = sceneUploadPending;
+                    event["loaded_generation"] = viewer::jsonNumber(training.loadedGeneration);
+                }
+                std::filesystem::create_directories(previewDiagnosticsLog.parent_path());
+                std::ofstream output;
+                output.exceptions(std::ios::failbit | std::ios::badbit);
+                output.open(previewDiagnosticsLog, std::ios::app);
+                viewer::writeJsonValue(output, event);
+                output << '\n';
+                output.close();
+            } catch (const std::exception& error) {
+                Pale::Log::PA_WARN("Cannot write preview diagnostics: {}", error.what());
+            }
+        };
         const auto recordPreviewFailure=[&](const std::string& error) {
             previewRecovery.fail(error);
             tracerDirty=true;
-            // Preserve the request, rather than permanently starving the
-            // preview after a failed upload, render, or diagnostic pass.
             renderRequested=true;
             Pale::Log::PA_ERROR("Preview failed during {} (failure {}): {}",previewActivity,previewRecovery.failures(),error);
-            try {
-                std::filesystem::create_directories(previewFailureLog.parent_path());
-                YAML::Node event;
-                event["event"]="preview_failure";event["error"]=error;event["activity"]=previewActivity;
-                event["unix_ms"]=viewer::jsonNumber(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-                event["failure"]=viewer::jsonNumber(previewRecovery.failures());
-                event["scene"]=previewJobScene.string();event["pointcloud"]=previewJobPointCloud.string();
-                event["view"]=previewJobView;
-                event["width"]=viewer::jsonNumber(renderWidth);event["height"]=viewer::jsonNumber(renderHeight);
-                event["scene_upload_pending"]=sceneUploadPending;
-                event["loaded_generation"]=viewer::jsonNumber(training.loadedGeneration);
-                std::ofstream output(previewFailureLog,std::ios::app);
-                viewer::writeJsonValue(output,event);output<<'\n';
-            } catch(const std::exception& loggingError) {
-                Pale::Log::PA_WARN("Cannot write preview diagnostics: {}",loggingError.what());
-            }
+            writePreviewEvent("preview_failure", &error);
         };
-        const auto recordLongPreview=[&] {
-            Pale::Log::PA_WARN("Preview has not completed after {} seconds during {}; UI/training remain active",
-                viewer::PreviewWatchdog::reportAfter.count(), previewActivity);
-            try {
-                std::filesystem::create_directories(previewFailureLog.parent_path());
-                YAML::Node event;
-                event["event"]="preview_long_work";event["activity"]=previewActivity;
-                event["unix_ms"]=viewer::jsonNumber(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-                event["elapsed_ms"]=viewer::jsonNumber(previewWatchdog.elapsedMilliseconds());
-                event["scene"]=previewJobScene.string();event["pointcloud"]=previewJobPointCloud.string();
-                event["view"]=previewJobView;
-                std::ofstream output(previewFailureLog,std::ios::app);viewer::writeJsonValue(output,event);output<<'\n';
-            } catch(const std::exception& error) {Pale::Log::PA_WARN("Cannot write long-preview diagnostics: {}",error.what());}
+        const auto recordLongPreview = [&](const char* event, const char* status) {
+            const char* stage = previewStage.load();
+            Pale::Log::PA_INFO("{} · {} · {:.1f} s elapsed", status, stage ? stage : previewActivity,
+                previewWatchdog.elapsedMilliseconds() / 1000.0);
+            writePreviewEvent(event);
         };
-        const auto drawPreviewFailureNotice=[&](const viewer::ViewportCanvas& canvas,bool busy, bool adjointPending) {
-            const bool longWork=previewWatchdog.longRunning();
-            if(adjointPending && longWork && !previewRecovery.failed())return false;
-            if(previewRecovery.error().empty()&&!longWork)return false;
+        const auto drawPreviewFailureNotice=[&](const viewer::ViewportCanvas& canvas,bool busy) {
+            if(previewRecovery.error().empty())return false;
             const auto cursor=ImGui::GetCursorScreenPos();
             ImGui::SetCursorScreenPos(ImVec2(canvas.min.x+50,canvas.min.y+8));
             ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(.13f,.14f,.16f,.98f));
             ImGui::BeginChild("Preview recovery",ImVec2(std::min(620.f,std::max(120.f,canvas.size.x-65)),std::min(180.f,std::max(75.f,canvas.size.y-20))),ImGuiChildFlags_Borders);
             ImGui::TextColored(previewRecovery.failed()?ImVec4(1,.65f,.35f,1):viewer::ui::green,"%s",
-                longWork?"Preview is still working":previewRecovery.failed()?(previewRecovery.paused()?"Preview paused after repeated failures":"Preview update failed; retrying"):"Preview recovered");
-            if(longWork)ImGui::TextWrapped("Training and UI remain active. Kernel compilation or rendering has not completed yet.");
-            else ImGui::TextWrapped("%s",previewRecovery.error().c_str());
-            if(previewRecovery.failed()||longWork) {
+                previewRecovery.failed()?(previewRecovery.paused()?"Preview paused after repeated failures":"Preview update failed; retrying"):"Preview recovered");
+            ImGui::TextWrapped("%s",previewRecovery.error().c_str());
+            if(previewRecovery.failed()) {
                 if(busy)ImGui::BeginDisabled();
                 if(ImGui::Button("Retry preview")) {
                     previewRecovery.manualRetry();
@@ -6216,9 +6227,9 @@ int main(int argc, char** argv) {
                 if(busy)ImGui::EndDisabled();
                 if(busy&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("The current preview must finish before retrying.");
             } else if(ImGui::Button("Dismiss"))previewRecovery.dismiss();
-            ImGui::SameLine();if(ImGui::Button(longWork?"Copy diagnostics path":"Copy error"))
-                ImGui::SetClipboardText(longWork?previewFailureLog.string().c_str():previewRecovery.error().c_str());
-            ImGui::TextWrapped("Details: %s",previewFailureLog.string().c_str());
+            ImGui::SameLine();if(ImGui::Button("Copy error"))
+                ImGui::SetClipboardText(previewRecovery.error().c_str());
+            ImGui::TextWrapped("Details: %s",previewDiagnosticsLog.string().c_str());
             const bool hovered=ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
             ImGui::EndChild();ImGui::PopStyleColor();ImGui::SetCursorScreenPos(cursor);
             return hovered;
@@ -6300,6 +6311,11 @@ int main(int argc, char** argv) {
             return launch;
         };
         const auto drawViewportStatus=[&](bool busy) {
+            if (previewWatchdog.longRunning()) {
+                if (ImGui::SmallButton("Copy diagnostics path"))
+                    ImGui::SetClipboardText(previewDiagnosticsLog.string().c_str());
+                ImGui::SameLine();
+            }
             // Work begins and ends many times during a single gesture. Keep the
             // visible guidance unchanged and expose transient details on hover.
             ImGui::TextDisabled("%s  ·  %u surfels  ·  %s",
@@ -6655,6 +6671,34 @@ int main(int argc, char** argv) {
             draw->AddText(ImVec2(label.x+8.f,label.y+5.f),ImGui::GetColorU32(ImGuiCol_Text),status.c_str());
             draw->PopClipRect();
         };
+        const auto drawViewportActivity = [&](const viewer::ViewportCanvas& canvas) {
+            std::string label;
+            if (!orbitVideoActive && previewWatchdog.visible()) {
+                label = std::to_string(previewWatchdog.elapsedMilliseconds() / 1000) + " s  ·  " + previewActivity;
+                if (const char* stage = previewStage.load()) label += std::string("\n") + stage;
+            } else if (training.process.active() && !training.stopRequested && training.view == viewer::TrainingView::Live &&
+                       training.trainingActivityTimer.longRunning()) {
+                label = std::to_string(training.trainingActivityTimer.elapsedMilliseconds() / 1000) +
+                    " s  ·  Reconstruction\n" + training.trainingActivity;
+            } else return;
+            const float line = ImGui::GetTextLineHeight();
+            const float wrap = std::max(1.f, canvas.size.x - line - 44.f);
+            const auto size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
+            const ImVec2 box(line + 24.f + size.x, size.y + 12.f);
+            const ImVec2 min = texture.id
+                ? ImVec2(canvas.min.x + 8.f, canvas.min.y + std::max(0.f, canvas.size.y - box.y - 10.f))
+                : ImVec2(canvas.min.x + std::max(0.f, (canvas.size.x - box.x) * .5f),
+                         canvas.min.y + std::max(0.f, (canvas.size.y - box.y) * .5f));
+            const ImVec2 max(min.x + box.x, min.y + box.y);
+            const ImVec2 textPos(min.x + line + 16.f, min.y + 6.f);
+            auto* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(canvas.min, ImVec2(canvas.min.x + canvas.size.x, canvas.min.y + canvas.size.y), true);
+            draw->AddRectFilled(min, max, ImGui::GetColorU32(viewer::ui::panel), 4.f);
+            draw->AddRect(min, max, ImGui::GetColorU32(viewer::ui::border), 4.f);
+            viewer::ui::drawSpinner(ImVec2(min.x + 8.f + line * .5f, textPos.y + line * .5f), line * .34f);
+            draw->AddText(nullptr, 0.f, textPos, ImGui::GetColorU32(ImGuiCol_Text), label.c_str(), nullptr, wrap);
+            draw->PopClipRect();
+        };
         const auto drawDisplayedLightMarkers=[&](const Pale::CameraGPU& camera,ImVec2 origin,ImVec2 size,bool hoverable,
                 viewer::SceneItemKind selectedKind,int selectedSurfel,int selectedArea) {
             std::optional<LightMarkerSelection> hovered;std::string name;float nearest=14.f*14.f;
@@ -6799,6 +6843,7 @@ int main(int argc, char** argv) {
             capturePreviewUi();previewActivity=activity;previewCompletion=std::move(completion);
             previewJobScene=currentScenePath;previewJobPointCloud=currentPointCloudPath;previewJobView=viewImageModeLabel(viewImageMode);
             interactivePreview = interactionPreview.active();
+            previewStage = nullptr;
             previewWatchdog.begin();
             try {previewWork.start(std::move(work));}
             catch(const std::exception& error) {previewWatchdog.finish();previewCompletion={};recordPreviewFailure(error.what());}
@@ -7457,13 +7502,15 @@ int main(int argc, char** argv) {
             viewportBatch = batch;
             startLiveViewportJob(
                 [batch, products, camera, display, active, profileTimers, profilingCounters, grid, previousSamples,
-                 moving, needDepth, wantGuides, readRaw, &queue, &tracer, &pathFilm, &setupRenderSensor, &accumulateViewportPaths] {
+                 moving, needDepth, wantGuides, readRaw, &queue, &tracer, &pathFilm, &setupRenderSensor, &accumulateViewportPaths, &previewStage] {
                     try {
                         if (batch->uploadPending) {
+                            previewStage = "Uploading scene";
                             batch->tracerDirty = true;
                             Pale::SceneUpload::uploadOrReallocate(*products, batch->scene, queue);
                             batch->uploadPending = false;
                         }
+                        previewStage = "Preparing camera buffers";
                         setupRenderSensor(batch->sensor, batch->hasSensor, batch->tracerDirty, camera, display);
                         Pale::ScopedTimerDetail::setProfilingEnabled(profileTimers);
                         Pale::ScopedTimerDetail::clearProfilingRecords();
@@ -7479,6 +7526,7 @@ int main(int argc, char** argv) {
                             batch->tracerDirty = false;
                         }
                         const auto began = std::chrono::steady_clock::now();
+                        previewStage = "Rendering forward pass";
                         if (moving) {
                             tracer.getSettings().computeSurfaceDiagnostics = true;
                             batch->raw = std::make_shared<std::vector<float>>(renderDisplayFrame(tracer, queue, batch->sensor, 1));
@@ -7487,6 +7535,7 @@ int main(int argc, char** argv) {
                                                     batch->guidesReady, batch->denoiseError);
                             if (readRaw) batch->raw = std::make_shared<std::vector<float>>(pathFilm.readRaw());
                         }
+                        previewStage = "Reading preview buffers";
                         if (needDepth)
                             batch->medianDepth = Pale::downloadFloatBuffer(queue, batch->sensor.medianDepthBuffer,
                                 static_cast<std::size_t>(camera.width) * camera.height);
@@ -7563,11 +7612,12 @@ int main(int argc, char** argv) {
             const int grid = effectiveAaGrid(camera, guideSettings, aaGrid);
             const bool needsRaw = filtered.generation == pathGeneration && filtered.input == rawRenderPixels &&
                                   filtered.samples < accumulatedPathSamples;
-            startLiveViewportJob([result, camera, sceneBuffers, guideSettings, grid, needsRaw, &queue, &pathFilm] {
+            startLiveViewportJob([result, camera, sceneBuffers, guideSettings, grid, needsRaw, &queue, &pathFilm, &previewStage] {
                 try {
                     if (needsRaw) result->frame.input = std::make_shared<std::vector<float>>(pathFilm.readRaw());
                     const auto began = std::chrono::steady_clock::now();
                     if (!result->guidesReady) {
+                        previewStage = "Preparing denoiser guides";
                         const int count = grid * grid;
                         pathFilm.prepareDenoiser(count);
                         forEachSubpixel(camera, grid, [&](const auto& subCamera, int i) {
@@ -7577,6 +7627,7 @@ int main(int argc, char** argv) {
                         });
                         result->guidesReady = true;
                     }
+                    previewStage = "Filtering preview";
                     result->frame.rgba = pathFilm.denoise();
                     result->frame.milliseconds = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - began).count();
@@ -7930,7 +7981,7 @@ int main(int argc, char** argv) {
             const auto viewportCanvas = drawDatasetComparison(fullCanvas, busyCameraSource, busyCamera, walkNavigationActive);
             const auto available=viewportCanvas.size;
             const auto kernelStatus=adjointKernelStatus();
-            const bool previewNoticeHovered=drawPreviewFailureNotice(viewportCanvas,true,!kernelStatus.empty());
+            const bool previewNoticeHovered=drawPreviewFailureNotice(viewportCanvas,true);
             auto navigationSource = queuedCameraSource.value_or(queuedOrbitChanged ? CameraSource::Viewport : busyNavigationSource);
             const auto [navigationMouse, navigationChanged] = updateNavigationGizmo(
                 viewportCanvas, queuedOrbit, navigationSource, busySceneCamera ? &*busySceneCamera : nullptr,
@@ -8034,7 +8085,7 @@ int main(int argc, char** argv) {
             } else if (starterPreview.id && previewJobPointCloud == startupPointCloudPath && previewActivity != "Updating training scene") {
                 drawStarterPreview(viewportCanvas);
                 viewer::finishViewportCanvas(fullCanvas);
-            } else ImGui::TextWrapped("The first preview will appear when compilation finishes.");
+            } else viewer::finishViewportCanvas(fullCanvas);
             navigationGizmo.draw(*ImGui::GetWindowDrawList(), viewportBackgroundColor);
             drawAdjointKernelStatus(viewportCanvas,kernelStatus);
             if(walkNavigationActive&&!queuedWalkFinish) {
@@ -8046,6 +8097,7 @@ int main(int argc, char** argv) {
                     queuedOrbitChanged = true;
                 }
             }
+            drawViewportActivity(viewportCanvas);
             drawViewportStatus(true);
             ImGui::End();
             training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
@@ -8092,7 +8144,6 @@ int main(int argc, char** argv) {
             if (closeAfterReconstruction && !training.process.active()) break;
             meshExport.poll();
             if(previewWork.ready()) {
-                previewWatchdog.finish();
                 const auto priorTextureRevision=texture.revision;
                 const auto completionFailed=[&](const std::string& error) {
                     reclaimViewportWork();
@@ -8104,10 +8155,12 @@ int main(int argc, char** argv) {
                     reclaimViewportWork();
                     if(previewCompletion)previewCompletion();
                     previewPublication.finish(true,restorePublishedPreview);
+                    if (previewWatchdog.longRunning()) recordLongPreview("preview_finished", "Preview work finished");
                 }
                 catch(const std::bad_alloc&) {completionFailed("Preview memory allocation failed. Reduce preview resolution or diagnostic cost, then retry.");}
                 catch(const std::exception& error) {completionFailed(error.what());}
                 catch(...) {completionFailed("Unknown preview worker failure");}
+                previewWatchdog.finish();
                 if (auto engine = std::exchange(busyEngineInspector, std::nullopt)) {
                     try { applyEngineInspector(*engine); }
                     catch (const std::exception& error) { recordPreviewFailure(error.what()); }
@@ -8169,7 +8222,15 @@ int main(int argc, char** argv) {
                     followLaunchAfterPreview=false;
                 }
             }
-            if(previewWork.busy()&&!orbitVideoActive&&previewWatchdog.reportDue())recordLongPreview();
+            if (previewWork.busy() && !orbitVideoActive) {
+                const auto report = previewWatchdog.poll();
+                if (report == viewer::WorkProgressTimer::Report::Started) {
+                    Pale::Log::PA_WARN("{} is still in progress ({:.1f} s elapsed)", previewActivity,
+                        previewWatchdog.elapsedMilliseconds() / 1000.0);
+                    writePreviewEvent("preview_long_work");
+                } else if (report == viewer::WorkProgressTimer::Report::StillRunning)
+                    recordLongPreview("preview_progress", "Preview still working");
+            }
             if(previewWork.busy() && !liveViewportWork) {drawBusyFrame();continue;}
             if (resetOrbitRequested) {
                 resetOrbitView();
@@ -9579,7 +9640,7 @@ int main(int argc, char** argv) {
             const auto viewportCanvas = drawDatasetComparison(fullCanvas, displayedCameraSource, displayedCamera, navigationInputCaptured);
             const auto available=viewportCanvas.size;
             const auto kernelStatus=adjointKernelStatus();
-            const bool previewNoticeHovered=drawPreviewFailureNotice(viewportCanvas,false,!kernelStatus.empty());
+            const bool previewNoticeHovered=drawPreviewFailureNotice(viewportCanvas,previewWork.busy());
             const auto [navigationMouse, navigationChanged] = updateNavigationGizmo(
                 viewportCanvas, orbit, cameraSource, sceneNavigationCamera(), displayedBounds,
                 !navigationInputCaptured && !previewNoticeHovered, texture.id && displayedCameraSource == CameraSource::SceneXml);
@@ -9844,6 +9905,8 @@ int main(int argc, char** argv) {
             } else if (starterPreview.id && currentPointCloudPath == startupPointCloudPath && !training.hasRun()) {
                 drawStarterPreview(viewportCanvas);
                 viewer::finishViewportCanvas(fullCanvas);
+            } else if (previewWork.busy()) {
+                viewer::finishViewportCanvas(fullCanvas);
             } else {
                 ImGui::TextWrapped("%s", training.openedReconstruction?"Loading saved reconstruction...":modelReadOnly() ? "Waiting for the launched training run to publish a scene. See Run monitor for initialization or errors." : "No preview yet");
             }
@@ -9853,6 +9916,7 @@ int main(int argc, char** argv) {
                 drawAdjointKernelStatus(viewportCanvas, viewerAdjointStatus);
             else
                 drawAdjointKernelStatus(viewportCanvas,kernelStatus);
+            drawViewportActivity(viewportCanvas);
             drawViewportStatus(false);
             ImGui::End();
 
@@ -9995,6 +10059,7 @@ int main(int argc, char** argv) {
         meshExport.shutdown();
         cancelOrbitVideo.store(true);
         glfwHideWindow(window);
+        if (previewWatchdog.longRunning()) recordLongPreview("preview_closing", "Viewer closing during preview");
         try {previewWork.finish();}catch(const std::exception& error) {Pale::Log::PA_WARN("Preview shutdown: {}",error.what());}
         reclaimViewportWork();
 

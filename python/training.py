@@ -714,6 +714,8 @@ def compute_iteration_gradients(
 
 
 def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer_session=None) -> None:
+    if viewer_session:
+        viewer_session.set_activity("Preparing training cameras, targets and optimizer")
     renderer_settings = config.renderer_settings
     stride = renderer_settings.path_stride()
     # Both passes use the same starting index. Leave room for the larger budget
@@ -906,7 +908,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         resume_iteration_offset,
     )
 
+    if viewer_session:
+        viewer_session.set_activity("Rendering initial camera images")
     initial_images = renderer.render_forward()
+    if viewer_session:
+        viewer_session.set_activity("Evaluating initial losses and saving images")
     initial_depth_distortion_weight = helpers.scheduled_regularizer_weight(
         depth_distortion_base_weight,
         iteration=resume_iteration_offset,
@@ -955,6 +961,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     del initial_images
 
     helpers.print_loss_summary("Initial", *initial_loss_tuple)
+    if viewer_session:
+        viewer_session.set_activity("Preparing the optimizer and initial preview")
 
     densification_interval = int(config.densification_interval)
     topology_stop_after_iteration = final_global_iteration - int(config.topology_freeze_last_iterations)
@@ -1268,6 +1276,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     if viewer_session.stop_requested:
                         mesh_checkpoint_worker.cancel_pending()
                         return
+                    if iteration == 1:
+                        viewer_session.set_activity(f"Running first optimizer step (iteration {global_iteration})")
                     if patch:
                         learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
                         depth_distortion_base_weight = float(config.depth_distort_weight)

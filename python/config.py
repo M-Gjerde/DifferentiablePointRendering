@@ -220,8 +220,8 @@ class OptimizationConfig:
     lr_decay_max_steps: int = 30_000  # Decay duration independent of training length; hold final scales afterward.
 
     # Surface regularizers and camera coverage
-    depth_distort_weight: float = 5000
-    depth_distort_world_space: bool = False  # Use camera-forward depth in scene units. False selects 2DGS NDC.
+    depth_distort_weight: float = 0.05
+    depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
     depth_distort_squared: bool = True  # Square world-space depth differences. NDC is always squared.
     depth_distort_start_iteration: int = 2_000
     normal_consistency_weight: float = 0.01  # PGSR single-view componentwise L1, with uniform pixel weights.
@@ -396,7 +396,11 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
     config_path = overrides.pop("config", None)
     if config_path is not None:
         from config_yaml import load_yaml_overrides
-        overrides = load_yaml_overrides(config_path.expanduser(), config, parser) | overrides
+        preset = load_yaml_overrides(config_path.expanduser(), config, parser)
+        for key, flag in (("dataset_path", "-s"), ("output_dir", "-o")):
+            if key in preset and key not in overrides:
+                parser.error(f"{config_path}: pass {key} with {flag} or remove it from the preset to use the default")
+        overrides = preset | overrides
     for key, value in overrides.items():
         target = config.renderer_settings if key in RENDERER_FIELDS else config
         if not hasattr(target, key):

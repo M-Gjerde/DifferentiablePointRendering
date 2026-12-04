@@ -81,11 +81,11 @@ Choose **File → Path tracing examples → Modern home theater** to open an arc
 
 Open **Reconstruction → Training setup** or the sliders icon in Properties.
 **Optimization config** lists the `.yaml` and `.yml` files in the repository's
-[`config/` folder](../../config) each time you open the dropdown. Select a file
-and click **Start reconstruction** to use its optimizer and renderer settings.
-If the file specifies a dataset, **Override config dataset** lets you choose
-another. Files without `dataset_path` use the viewer's selected dataset.
-Each launch uses a fresh directory under the viewer's **Output root**.
+[`config/` folder](../../config). The list refreshes when opened and every five
+seconds. Click the refresh icon beside the dropdown to rescan immediately.
+Select a config and a dataset, then click **Start reconstruction**. The viewer
+passes the preset with `--config`, the selected dataset with `-s`, and a fresh
+run directory under **Output root** with `-o`.
 Choose **Manual (config.py defaults)** to edit individual launch settings.
 
 The dataset dropdown discovers complete datasets directly beneath
@@ -106,10 +106,11 @@ for the selected dataset and follows its live scene. The setup panel remembers
 the last selected dataset. Explicit scene, point-cloud and render-preset arguments
 continue to open the requested content.
 
-The equivalent command is now:
+For example, from the repository's `python/` directory:
 
 ```bash
-python main.py -s ~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic/teapot_pbdr \
+python main.py --config ../config/lambertian_prb_8x8_teapot.yaml \
+  -s ~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic/teapot_pbdr \
   -o OptimizationOutput/teapot
 ```
 
@@ -342,7 +343,11 @@ scale. A vertical guide and point markers identify the inspected samples.
 **Cumulative pruning** sums area, opacity and transport removals from the start
 of the run; a rolling window crops the visible iterations without resetting
 those totals.
-**Log** interprets tqdm carriage returns/terminal line updates. Drag to select
+During startup, the Run monitor shows the current operation and elapsed time,
+including the initial forward render and the first optimizer step. For longer
+waits, the viewer appends updates to the session's `training.log` after two
+seconds and every five seconds thereafter. Later optimizer updates identify the
+last reported iteration. **Log** interprets tqdm carriage returns/terminal line updates. Drag to select
 text and use Ctrl+C, or use **Copy log**. A selection stays stable while new output
 arrives; clearing it resumes display updates.
 
@@ -372,8 +377,10 @@ process before waiting for in-flight preview work to release its resources.
 
 Preview exceptions retain the last good image and retry up to three times with
 backoff. Repeated failures leave a stable notice with **Retry preview** and
-**Copy error**. A preview still running after 2 seconds is reported once without
-starting a second renderer concurrently. Records are written beneath
+**Copy error**. After a short delay, the viewport shows a spinner, the active
+operation and elapsed time, including before the first image arrives. After two
+seconds the viewer also logs the stage, then reports every five seconds and
+records when the work finishes or fails. Records are written beneath
 `output/viewer_diagnostics/preview_*.jsonl`. A persistent renderer worker avoids
 creating a new OS thread and device thread-local state for every preview.
 A GPU call that never returns still requires process/context recovery; the UI

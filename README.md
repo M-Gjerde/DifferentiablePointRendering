@@ -167,22 +167,19 @@ Pass `--config FILE` to `python/main.py` to load a YAML preset. Use
 `OptimizationConfig` field names at the top level and `RendererSettingsConfig`
 field names under `renderer_settings`. Omitted fields inherit the training
 defaults or the restored checkpoint. Explicit CLI flags override the file.
-Paths follow the same rules as their CLI equivalents.
-
-The [horse PRB preset](config/lambertian_prb_8x8.yaml) and
-[teapot PRB preset](config/lambertian_prb_8x8_teapot.yaml) each specify their
-Blender GI dataset, local output directory and 20,000-update training settings.
-The [horse direct-light control](config/lambertian_direct_1x1.yaml) and
-[teapot direct-light control](config/lambertian_direct_1x1_teapot.yaml) use
-the same GI targets. From the repository's `python/` directory with the
-renderer on `PYTHONPATH`, run
+Choose the dataset with `-s` and the output directory with `-o` for each run.
+The [config folder](config) contains Lambertian and GGX presets. To run the
+Lambertian preset on the horse dataset from the repository's `python/`
+directory with the renderer on `PYTHONPATH`, use
 
 ```bash
-ACPP_VISIBILITY_MASK=cuda python main.py --config ../config/lambertian_prb_8x8.yaml
+ACPP_VISIBILITY_MASK=cuda python main.py --config ../config/lambertian_prb_8x8.yaml \
+  -s ~/ValeDrive/phd/pbdr/datasets/blender/output/horse_lambertian/gi \
+  -o lambertian_local/horse/prb_8x8
 ```
 
-The presets write under `python/OptimizationOutput/lambertian_local/<scene>/`.
-Rerunning a preset replaces its previous output.
+This command writes to `python/OptimizationOutput/lambertian_local/horse/prb_8x8/`.
+Reusing that output directory replaces its previous contents.
 
 `path_samples` sets the forward samples per pixel. `adjoint_spp` sets an
 independent replay budget. `emitter_samples` controls direct samples per

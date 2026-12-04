@@ -1,6 +1,4 @@
 # Authored GGX on Blender GI targets. Three scattering vertices include the primary hit.
-dataset_path: ~/ValeDrive/phd/pbdr/datasets/blender/output/horse_ggx_mesh_lights/gi
-output_dir: ggx_local/horse/prb_8x8
 
 iterations: 20000
 one_camera_per_iteration: true
@@ -34,12 +32,12 @@ position_lr_scale_final: 0.01
 lr_decay_max_steps: 30000
 
 # PGSR single-view normal supervision uses normals from median depth.
-normal_consistency_weight: 0.003
+normal_consistency_weight: 0.005
 normal_consistency_start_iteration: 1000
-normal_from_depth_use_mean_depth: false
-depth_distort_weight: 1000.0
-depth_distort_start_iteration: 2000
-depth_distort_world_space: false
+normal_from_depth_use_mean_depth: false # Use median/mean depth.
+depth_distort_weight: 0.05
+depth_distort_start_iteration: 1000
+depth_distort_world_space: true  # true = camera-forward depth in scene units, false = normalized device coordinates (NDC).
 alpha_loss_weight: 0.0
 intra_slab_depth_weight: 0.0
 
@@ -51,16 +49,21 @@ densification_interval: 200
 densification_image_space: true
 densification_relative_error: true
 densification_radiance_floor: 0.1
-densification_downweight_normal_gradients: true
-densification_grad_abs_min: 0.0004
-densification_grad_abs_min_final: 0.0004
+densification_downweight_normal_gradients: false
+densification_grad_abs_min: 0.001
+densification_grad_abs_min_final: 0.001
 densification_clone_scale_fraction: 0.005
 densification_clone_second_view_ratio: 0.3
 
-# The study extracted meshes and measured CD from saved PLYs after training.
+# Compare extracted meshes with ground truth and write geometry_metrics.csv.
+auto_dataset_ground_truth: true  # Look for gt.ply in the dataset selected with -s.
+ground_truth: null  # Set a reference mesh path here to override dataset discovery.
+mesh_extraction_interval: 1000  # Iterations between mesh checkpoints. Set to 0 for final-only evaluation.
+save_final_mesh: true
+geometry_samples: 5000000  # Surface samples per mesh.
+geometry_seed: 0
+
 save_ply_files_interval: 100
-mesh_extraction_interval: 0
-save_final_mesh: false
 log_interval: 100
 save_interval: 0
 enable_metrics: false

@@ -1,0 +1,55 @@
+"""Load optimization and renderer dataclass fields from a training preset."""
+
+from dataclasses import fields
+from pathlib import Path
+from typing import get_args, get_origin, get_type_hints
+
+import yaml
+
+
+def _typed_value(value, annotation):
+    types = get_args(annotation)
+    if type(None) in types:
+        if value is None:
+            return None
+        annotation, = (t for t in types if t is not type(None))
+    if annotation is Path and isinstance(value, str):
+        return Path(value)
+    if annotation is float and type(value) in (int, float, str):
+        return float(value)
+    if get_origin(annotation) is list and isinstance(value, list):
+        item_type, = get_args(annotation)
+        return [_typed_value(item, item_type) for item in value]
+    if type(value) is annotation:
+        return value
+    raise ValueError(f"expected {annotation}, got {value!r}")
+
+
+def load_yaml_overrides(path, config, parser):
+    try:
+        with path.open(encoding="utf-8") as source:
+            document = yaml.safe_load(source)
+        if not isinstance(document, dict):
+            raise ValueError("expected a mapping of optimization settings")
+        renderer = document.pop("renderer_settings", {})
+        if not isinstance(renderer, dict):
+            raise ValueError("renderer_settings must be a mapping")
+
+        choices = {action.dest: action.choices for action in parser._actions if action.choices}
+        overrides = {}
+        for settings, values, prefix in ((config, document, ""), (config.renderer_settings, renderer, "renderer_settings.")):
+            annotations = get_type_hints(type(settings))
+            names = {field.name for field in fields(settings)}
+            for name, value in values.items():
+                if name not in names:
+                    raise ValueError(f"unknown setting {prefix}{name}")
+                try:
+                    converted = _typed_value(value, annotations[name])
+                    if name in choices and converted not in choices[name]:
+                        raise ValueError(f"expected one of {list(choices[name])}")
+                except ValueError as error:
+                    raise ValueError(f"{prefix}{name}: {error}") from error
+                overrides[name] = converted
+        return overrides
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as error:
+        parser.error(f"{path}: {error}")
