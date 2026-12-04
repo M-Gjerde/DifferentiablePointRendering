@@ -122,7 +122,7 @@ namespace Pale {
 
     CHECK_16(PackedPointBVHNode);
 
-    struct alignas(16) PackedPointQBVHNode {
+    struct alignas(64) PackedPointQBVHNode {
         float minX[4]{0.0f, 0.0f, 0.0f, 0.0f};
         float minY[4]{0.0f, 0.0f, 0.0f, 0.0f};
         float minZ[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -133,10 +133,16 @@ namespace Pale {
 
         uint32_t childIndex[4]{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
         uint32_t childCount[4]{0u, 0u, 0u, 0u};
+    };
+    static_assert(sizeof(PackedPointQBVHNode) == 128);
+
+    // Refit-only links to the source binary tree. Traversal reads only the
+    // adjacent 128-byte nodes and identifies empty slots by their child index.
+    struct PointQBVHRefitSources {
         uint32_t childSourceNodeIndex[4]{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     };
 
-    CHECK_16(PackedPointQBVHNode);
+    static_assert(alignof(PackedPointQBVHNode) == 64);
 
     struct alignas(16) BLASRange {
         uint32_t firstNode{};
@@ -319,6 +325,7 @@ namespace Pale {
         PackedPointBVHNode *pointPackedBvhNodes{nullptr};
         BLASRange *pointPackedBvhRanges{nullptr};
         PackedPointQBVHNode *pointQbvhNodes{nullptr};
+        PointQBVHRefitSources *pointQbvhSources{nullptr};
         BLASRange *pointQbvhRanges{nullptr};
         InstanceRecord *instances{nullptr};
         uint32_t *pointPermutation{nullptr};
@@ -333,6 +340,7 @@ namespace Pale {
         uint32_t pointPackedBvhNodeCount{0};
         uint32_t pointPackedBvhRangeCount{0};
         uint32_t pointQbvhNodeCount{0};
+        uint32_t pointQbvhSourceCount{0};
         uint32_t pointQbvhRangeCount{0};
         uint32_t pointPermutationCount{0};
 

@@ -132,7 +132,6 @@ namespace Pale {
             qbvhNode.maxX[slot] = childNode.aabbMax.x();
             qbvhNode.maxY[slot] = childNode.aabbMax.y();
             qbvhNode.maxZ[slot] = childNode.aabbMax.z();
-            qbvhNode.childSourceNodeIndex[slot] = childSourceNodeIndex;
 
             if (childNode.isLeaf()) {
                 qbvhNode.childIndex[slot] = childNode.leftFirst;
@@ -145,9 +144,11 @@ namespace Pale {
 
         uint32_t buildPackedPointQbvhNode(std::vector<PackedPointQBVHNode> &qbvhNodes,
                                           const std::vector<BVHNode> &nodes,
-                                          uint32_t sourceNodeIndex) {
+                                          uint32_t sourceNodeIndex,
+                                          std::vector<PointQBVHRefitSources>& sources) {
             const uint32_t qbvhNodeIndex = static_cast<uint32_t>(qbvhNodes.size());
             qbvhNodes.emplace_back();
+            sources.emplace_back();
 
             const BVHNode &sourceNode = nodes[sourceNodeIndex];
             uint32_t childSourceNodes[4]{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
@@ -168,7 +169,8 @@ namespace Pale {
                                                         : buildPackedPointQbvhNode(
                                                             qbvhNodes,
                                                             nodes,
-                                                            childSourceNodeIndex);
+                                                            childSourceNodeIndex, sources);
+                sources[qbvhNodeIndex].childSourceNodeIndex[slot] = childSourceNodeIndex;
                 writePackedPointQbvhChild(
                     qbvhNodes[qbvhNodeIndex],
                     slot,
@@ -180,14 +182,15 @@ namespace Pale {
             return qbvhNodeIndex;
         }
 
-        std::vector<PackedPointQBVHNode> makePackedPointQbvhNodes(const std::vector<BVHNode> &nodes) {
+        std::vector<PackedPointQBVHNode> makePackedPointQbvhNodes(const std::vector<BVHNode> &nodes,
+                                                                std::vector<PointQBVHRefitSources>& sources) {
             std::vector<PackedPointQBVHNode> qbvhNodes;
             if (nodes.empty()) {
                 return qbvhNodes;
             }
 
             qbvhNodes.reserve(nodes.size());
-            buildPackedPointQbvhNode(qbvhNodes, nodes, 0u);
+            buildPackedPointQbvhNode(qbvhNodes, nodes, 0u, sources);
             return qbvhNodes;
         }
     }
@@ -237,6 +240,7 @@ namespace Pale {
         buildProducts.pointPackedBvhNodes.clear();
         buildProducts.pointPackedBvhRanges.clear();
         buildProducts.pointQbvhNodes.clear();
+        buildProducts.pointQbvhSources.clear();
         buildProducts.pointQbvhRanges.clear();
         buildProducts.pointPermutation.clear();
         // Preserve the native point frames; a frame -> quaternion -> frame
@@ -1059,7 +1063,9 @@ namespace Pale {
                 static_cast<uint32_t>(packedNodes.size())
             };
 
-            const std::vector<PackedPointQBVHNode> qbvhNodes = makePackedPointQbvhNodes(blasResult.nodes);
+            std::vector<PointQBVHRefitSources> sources;
+            const auto qbvhNodes = makePackedPointQbvhNodes(blasResult.nodes, sources);
+            buildProducts.pointQbvhSources.insert(buildProducts.pointQbvhSources.end(), sources.begin(), sources.end());
             const uint32_t qbvhFirstNode = static_cast<uint32_t>(buildProducts.pointQbvhNodes.size());
             buildProducts.pointQbvhNodes.insert(buildProducts.pointQbvhNodes.end(),
                                                 qbvhNodes.begin(),

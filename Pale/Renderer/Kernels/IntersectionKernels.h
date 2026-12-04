@@ -209,7 +209,7 @@ namespace Pale {
     }
 
     SYCL_EXTERNAL inline bool pointQbvhChildValid(const PackedPointQBVHNode &node, uint32_t slot) {
-        return node.childSourceNodeIndex[slot] != UINT32_MAX;
+        return node.childIndex[slot] != UINT32_MAX;
     }
 
     struct PointQBVHTraversalEntry {

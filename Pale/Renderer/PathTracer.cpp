@@ -97,7 +97,7 @@ namespace Pale {
         if (m_hasShadowRims) sycl::free(m_hasShadowRims, m_queue);
     }
 
-    void PathTracer::renderForward(std::vector<SensorGPU> &sensor, bool waitForCompletion) {
+    PrimaryHitCache PathTracer::renderForward(std::vector<SensorGPU> &sensor, bool waitForCompletion) {
         ScopedTimer forwardTimer("Rendering time", spdlog::level::debug);
         if (m_primalActivityStats) {
             clearPrimalActivityStats(m_queue, *m_primalActivityStats);
@@ -132,11 +132,12 @@ namespace Pale {
             ScopedTimer timer("Forward final queue wait", spdlog::level::debug);
             m_queue.wait();
         }
+        return renderPackage.primaryHits;
     }
 
     void PathTracer::renderBackward(std::vector<SensorGPU> &sensors, PointGradients &gradients,
                                     DebugImages *debugImages, bool waitForCompletion,
-                                    bool computeCloneStatistics) {
+                                    bool computeCloneStatistics, PrimaryHitCache primaryHits) {
         const AdjointKernelProgressScope kernelProgress(m_queue);
         if (m_settings.adjointShortPathCache && m_settings.adjointShadowFootprintSamples && !m_hasShadowRims) {
             m_hasShadowRims = sycl::malloc_device<uint32_t>(1, m_queue);
@@ -151,6 +152,7 @@ namespace Pale {
             .settings = m_settings,
             .scene = m_sceneGPU,
             .hasShadowRims = m_hasShadowRims,
+            .primaryHits = primaryHits,
             .gradients = gradients,
             .sensors = sensors,
             .debugImages = debugImages,

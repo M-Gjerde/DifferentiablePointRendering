@@ -22,6 +22,8 @@ namespace Pale {
         uint32_t* counts = nullptr;
         float3* samples = nullptr;
         uint32_t capacity = 0;
+        PrimaryHitCache primaryHits{};
+        uint32_t primaryCapacity = 0;
     };
     void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide);
     void freeForwardPaths(sycl::queue& queue, ForwardPathWorkspace& workspace);

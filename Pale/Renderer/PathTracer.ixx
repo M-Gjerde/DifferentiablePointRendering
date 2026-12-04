@@ -30,11 +30,13 @@ export namespace Pale {
             m_primalActivityStats = stats;
         }
 
-        void renderForward(std::vector<SensorGPU> &sensors, bool waitForCompletion = true);
+        // Borrowed by a paired backward submission only. Any subsequent render or
+        // scene, camera or traversal-settings change invalidates the contents.
+        PrimaryHitCache renderForward(std::vector<SensorGPU> &sensors, bool waitForCompletion = true);
 
         void renderBackward(std::vector<SensorGPU> &sensor, PointGradients &gradients,
                             DebugImages *debugImages, bool waitForCompletion = true,
-                            bool computeCloneStatistics = true);
+                            bool computeCloneStatistics = true, PrimaryHitCache primaryHits = {});
 
         void renderSurfaceRegularizersBackward(std::vector<SensorGPU> &sensors,
                                                PointGradients &depthDistortionGradients,

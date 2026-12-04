@@ -1,4 +1,5 @@
 #include "PathReplayLighting.h"
+#include "Renderer/AdjointKernelProgress.h"
 #include <stdexcept>
 
 namespace Pale::replay {
@@ -149,7 +150,8 @@ namespace Pale::replay {
                 s.hit.normal = world.geometricNormalW;
                 s.hit.primitive = world.primitiveIndex;
                 s.hit.instance = world.instanceIndex;
-            }, footprint ? &footprint->hit : nullptr, footprint ? footprint->instance : kInvalidIndex);
+            }, footprint ? &footprint->hit : nullptr, footprint ? footprint->instance : kInvalidIndex,
+               s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel);
     }
 
     inline void segmentAdjoint(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
@@ -175,7 +177,8 @@ namespace Pale::replay {
                                         s.gatherBar.shadowNormal);
                 return c.member != kInvalidIndex;
             },
-            [](const WorldHit&) {});
+            [](const WorldHit&) {}, nullptr, kInvalidIndex,
+            cameraSegment && s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel);
     }
 
     inline float deltaFallbackShare(const Material& m) {
@@ -655,6 +658,7 @@ namespace Pale::replay {
         reconnect(sink, steps, limit);
     }
 
+    template <bool pathWithoutRims>
     inline void differentiatePath(const GradientSink& sink, const PathTracerSettings& settings,
                                   const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
                                   uint32_t sample) {
@@ -680,8 +684,8 @@ namespace Pale::replay {
             const bool differentiating = pass == Pass::Differentiate;
             if (differentiating)
                 s.barRayDirection = nextDirectionBar;
-            const bool hit = advanceReplay(sink, settings, lights, sample, d, previousDelta, path, s,
-                                           differentiating, prefix);
+            const bool hit = advanceReplay<true, pathWithoutRims>(sink, settings, lights, sample, d,
+                                                                  previousDelta, path, s, differentiating, prefix);
             if (!differentiating) {
                 if (hit) {
                     remaining.accumulate(s, d);
@@ -718,7 +722,7 @@ namespace Pale::replay {
                 ++d;
                 continue;
             }
-            if (d < settings.maxAdjointBounces)
+            if (!pathWithoutRims && d < settings.maxAdjointBounces)
                 continuationRimAdjoint(sink, settings, lights, s, path, sample, d,
                                        prefix * s.segment.value() * s.roulette);
             differentiateStep(sink, settings, sample, d, s, d ? &vertices[d - 1] : nullptr,
@@ -786,11 +790,18 @@ namespace Pale {
         // select exactly one kernel without a readback or host wait.
         const bool specialize = cached && settings.integratorKind == IntegratorKind::pathTracing &&
                                 (!rims || eligible);
-        auto launch = [&]<bool pathWithoutRims>() {
+        // Select the replay algorithm on the host. The generic JIT inlines the
+        // reachable call graph before it can discard runtime-disabled branches.
+        const auto primary = pkg.primaryHits;
+        auto launch = [&]<bool shortPath, bool pathWithoutRims>() {
+            const char* name = shortPath ? "Short-path replay" : "Long-path replay";
+            if constexpr (pathWithoutRims)
+                name = shortPath ? "Short-path replay (pure path tracing)" : "Long-path replay (pure path tracing)";
+            const AdjointKernelDispatch dispatch(name);
             for (size_t first = 0; first < total; first += batchSize) {
                 const size_t work = std::min(total - first, batchSize);
                 const size_t padded = ((work + groupSize - 1) / groupSize) * groupSize;
-                pkg.queue.parallel_for(sycl::nd_range<1>{{padded}, {groupSize}}, [=](sycl::nd_item<1> id) {
+                const auto event = pkg.queue.parallel_for(sycl::nd_range<1>{{padded}, {groupSize}}, [=](sycl::nd_item<1> id) {
                     const size_t lane = id.get_global_linear_id();
                     if (lane >= work) return;
                     const bool sampleRims = rims && (!eligible || *eligible != 0u);
@@ -811,17 +822,24 @@ namespace Pale {
                         sensor.cameraSlotIndex,
                         settings.surfelIndexForDebugImages,
                         sycl::max(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages),
-                        sampleRims};
+                        sampleRims, primary};
                     const auto ray = makePrimaryRayFromPixelJitteredFov(
                         sensor.camera, float(pixel % sensor.width), float(pixel / sensor.width), 0.f, 0.f);
-                    if (pathWithoutRims || cached)
+                    if constexpr (shortPath)
                         replay::differentiateShortPath<pathWithoutRims>(sink, settings, lights, ray, adjoint, sample);
                     else
-                        replay::differentiatePath(sink, settings, lights, ray, adjoint, sample);
+                        replay::differentiatePath<pathWithoutRims>(sink, settings, lights, ray, adjoint, sample);
                 });
+                if (first == 0) dispatch.submitted(event);
             }
         };
-        if (!specialize || rims) launch.template operator()<false>();
-        if (specialize) launch.template operator()<true>();
+        if (cached) {
+            if (!specialize || rims) launch.template operator()<true, false>();
+            if (specialize) launch.template operator()<true, true>();
+        } else if (settings.integratorKind == IntegratorKind::pathTracing && !rims) {
+            launch.template operator()<false, true>();
+        } else {
+            launch.template operator()<false, false>();
+        }
     }
 } // namespace Pale

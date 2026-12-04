@@ -15,7 +15,6 @@ import numpy as np
 
 from config import OptimizationConfig, RendererSettingsConfig, parse_args
 from config_checkpoint import saved_renderer_settings
-from config_presets import object_level_reconstruction, scene_level_reconstruction
 from io_utils import save_gaussians_to_ply, save_run_config
 
 
@@ -167,6 +166,8 @@ class ConfigurationTests(unittest.TestCase):
                 parse(flag, "1")
 
     def test_presets_and_independent_sample_budgets(self):
+        from config_presets import object_level_reconstruction, scene_level_reconstruction
+
         self.assertEqual(parse().renderer_settings.integrator, "path_tracing")
         self.assertEqual(object_level_reconstruction.OptimizationConfig().renderer_settings.adjoint_spp, 16)
         self.assertEqual(scene_level_reconstruction.OptimizationConfig().rebuild_bvh_interval, 1000)
@@ -251,6 +252,50 @@ def write_scene(root, old_ply=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_primary_cache_matches_single_samples_after_refit(self):
+        import pale
+        from losses import compute_l2_grad
+
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            write_scene(Path(tmp))
+            settings = dict(integrator="path_tracing", renderer_seed=137, path_bounces=2,
+                            path_samples=2, adjoint_bounces=2, adjoint_spp=8, point_hit_batch_size=1,
+                            adjoint_shadow_footprint_samples=0,
+                            emitter_response_matrix=np.eye(3).tolist(), logging=4)
+            try:
+                renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    prior = None
+                    for move in (False, True):
+                        if move:
+                            params = {k: np.ascontiguousarray(v) for k, v in renderer.get_point_parameters().items()}
+                            params["position"][0, 0] += 0.3
+                            renderer.apply_point_optimization(params)
+                        samples = []
+                        for sample in (4, 5):
+                            renderer.set_forward_path_sampling(2, 1, sample)
+                            samples.append(renderer.render_forward()["camera"]["raw"].copy())
+                        renderer.set_forward_path_sampling(2, 2, 4)
+                        raw = renderer.render_forward()["camera"]["raw"].copy()
+                        np.testing.assert_array_equal(raw, np.mean(samples, axis=0))
+                        if prior is not None:
+                            self.assertFalse(np.array_equal(raw, prior))
+                        prior = raw
+                        target = np.zeros_like(raw)
+                        renderer.upload_training_targets({"camera": target})
+                        options = dict(denoise_forward=False, denoise_adjoint_source=False, alpha_loss_weight=0.)
+                        paired, _ = renderer.render_rgb_loss_backward(["camera"], options)
+                        source = np.zeros_like(raw)
+                        source[..., :3] = compute_l2_grad(raw[..., :3], target[..., :3])
+                        independent, _ = renderer.render_backward({"camera": source})
+                        for key in ("position", "rotation", "scale", "opacity", "albedo", "emission"):
+                            np.testing.assert_allclose(paired[key], independent[key], rtol=2e-5, atol=2e-7, err_msg=key)
+                finally:
+                    del renderer
+            finally:
+                os.chdir(cwd)
+
     def test_direct_emission_gradient_matches_finite_difference(self):
         import pale
 

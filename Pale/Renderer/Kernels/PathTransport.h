@@ -3,6 +3,11 @@
 #include "PathScattering.h"
 
 namespace Pale {
+    struct PrimaryHitRecord {
+        WorldHit world;
+        PointCloudLocalLayer layer;
+    };
+
     struct ForwardPathRay {
         Ray ray{};
         float3 throughput{1.f}, previousVertex{0.f};
@@ -46,10 +51,13 @@ namespace Pale::forward_path {
         return true;
     }
 
+    // A render-local, exact prefix of the ordered camera walk. A single whole
+    // slab retains all members and weights, including zero-weight derivatives.
+    // The rest of the ray uses the ordinary traversal and its original visit cap.
     template <class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
-                           uint32_t knownInstance = kInvalidIndex) {
+                           uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0) {
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -104,7 +112,20 @@ namespace Pale::forward_path {
                 return true;
             }
         } else {
-            for (uint32_t visits = 0; visits < layers; ++visits) {
+            uint32_t firstVisit = 0;
+            if (primary.instances && !known && layers) {
+                const uint32_t instance = primary.instances[pixel];
+                if (instance == kInvalidIndex) return false;
+                const auto& record = primary.records[pixel];
+                if (scene.instances[instance].geometryType == GeometryType::Mesh) {
+                    visitMesh(record.world);
+                    return true;
+                }
+                if (visitLayer(record.layer, instance)) return true;
+                advanceRayPast(ray, sycl::fmax(record.world.t, record.layer.furthestT), RayEpsilon);
+                firstVisit = 1;
+            }
+            for (uint32_t visits = firstVisit; visits < layers; ++visits) {
                 WorldHit world{};
                 intersectScene(ray, &world, scene);
                 if (known && known->tWorld > sycl::fmax(ray.minimumT, RayEpsilon) &&
@@ -206,13 +227,13 @@ namespace Pale::forward_path {
     }
 
     inline bool intersect(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
-                          rng::Xorshift128& rng, Hit& hit) {
+                          rng::Xorshift128& rng, Hit& hit, PrimaryHitCache primary = {}, uint32_t pixel = 0) {
         return walkLayers(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 return selectMember(scene, layer, instance, rng, hit);
             },
-            [&](const WorldHit& world) { hit = meshHit(world); });
+            [&](const WorldHit& world) { hit = meshHit(world); }, nullptr, kInvalidIndex, primary, pixel);
     }
 
     inline float selectPdf(const GPUSceneBuffers& scene, uint32_t index) {

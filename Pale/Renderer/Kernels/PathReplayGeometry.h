@@ -22,6 +22,7 @@ namespace Pale::replay {
         DebugImages debug;
         uint32_t pixel, cameraSlot, firstDebug, lastDebug;
         bool sampleRims;
+        PrimaryHitCache primaryHits{};
 
         bool selected(uint32_t id) const {
             return debugGradientSelects(firstDebug, lastDebug, id);

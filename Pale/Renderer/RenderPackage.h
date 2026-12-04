@@ -121,11 +121,18 @@ namespace Pale {
         uint32_t numPixels = 0;
     };
 
+    struct PrimaryHitRecord;
+    struct PrimaryHitCache {
+        uint32_t* instances = nullptr; // dense miss mask; payloads are read only on hits
+        PrimaryHitRecord* records = nullptr;
+    };
+
     struct RenderPackage {
         sycl::queue queue;
         PathTracerSettings settings{};
         GPUSceneBuffers scene{};
         uint32_t* hasShadowRims = nullptr;
+        PrimaryHitCache primaryHits{};
         PointGradients gradients{}; // photometric
         PointGradients depthDistortionGradients{};
         PointGradients normalConsistencyGradients{};

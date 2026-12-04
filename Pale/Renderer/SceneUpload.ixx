@@ -66,6 +66,7 @@ export namespace Pale {
             freeDeviceArray(gpuSceneBuffers.pointPackedBvhNodes, queue);
             freeDeviceArray(gpuSceneBuffers.pointPackedBvhRanges, queue);
             freeDeviceArray(gpuSceneBuffers.pointQbvhNodes, queue);
+            freeDeviceArray(gpuSceneBuffers.pointQbvhSources, queue);
             freeDeviceArray(gpuSceneBuffers.pointQbvhRanges, queue);
             freeDeviceArray(gpuSceneBuffers.blasNodes, queue);
             freeDeviceArray(gpuSceneBuffers.blasRanges, queue);
@@ -85,6 +86,7 @@ export namespace Pale {
             gpuSceneBuffers.pointPackedBvhNodeCount = 0;
             gpuSceneBuffers.pointPackedBvhRangeCount = 0;
             gpuSceneBuffers.pointQbvhNodeCount = 0;
+            gpuSceneBuffers.pointQbvhSourceCount = 0;
             gpuSceneBuffers.pointQbvhRangeCount = 0;
             gpuSceneBuffers.triangleCount = 0;
             gpuSceneBuffers.soleCloudInstance = kInvalidIndex;
@@ -218,6 +220,10 @@ export namespace Pale {
                                       newPointQbvhNodeCount,
                                       queue);
 
+            reallocCountedDeviceArray(gpuSceneBuffers.pointQbvhSources,
+                                      gpuSceneBuffers.pointQbvhSourceCount,
+                                      newPointQbvhNodeCount, queue);
+
             logReallocCounted("pointQbvhRanges",
                               gpuSceneBuffers.pointQbvhRangeCount,
                               newPointQbvhRangeCount);
@@ -311,6 +317,7 @@ export namespace Pale {
                 gpuSceneBuffers.pointPackedBvhNodeCount != buildProducts.pointPackedBvhNodes.size() ||
                 gpuSceneBuffers.pointPackedBvhRangeCount != buildProducts.pointPackedBvhRanges.size() ||
                 gpuSceneBuffers.pointQbvhNodeCount != buildProducts.pointQbvhNodes.size() ||
+                gpuSceneBuffers.pointQbvhSourceCount != buildProducts.pointQbvhSources.size() ||
                 gpuSceneBuffers.pointQbvhRangeCount != buildProducts.pointQbvhRanges.size() ||
                 gpuSceneBuffers.tlasNodeCount != buildProducts.topLevelNodes.size()) {
                 throw std::runtime_error(
@@ -386,6 +393,8 @@ export namespace Pale {
                     gpuSceneBuffers.pointQbvhNodes,
                     buildProducts.pointQbvhNodes.data(),
                     gpuSceneBuffers.pointQbvhNodeCount * sizeof(PackedPointQBVHNode));
+                queue.memcpy(gpuSceneBuffers.pointQbvhSources, buildProducts.pointQbvhSources.data(),
+                             gpuSceneBuffers.pointQbvhSourceCount * sizeof(PointQBVHRefitSources));
             }
 
             if (gpuSceneBuffers.pointQbvhRangeCount > 0 &&
@@ -510,6 +519,7 @@ export namespace Pale {
                 gpuSceneBuffers.pointPackedBvhNodeCount == buildProducts.pointPackedBvhNodes.size() &&
                 gpuSceneBuffers.pointPackedBvhRangeCount == buildProducts.pointPackedBvhRanges.size() &&
                 gpuSceneBuffers.pointQbvhNodeCount == buildProducts.pointQbvhNodes.size() &&
+                gpuSceneBuffers.pointQbvhSourceCount == buildProducts.pointQbvhSources.size() &&
                 gpuSceneBuffers.pointQbvhRangeCount == buildProducts.pointQbvhRanges.size() &&
                 gpuSceneBuffers.pointPermutationCount == buildProducts.pointPermutation.size() &&
                 gpuSceneBuffers.lightCount == buildProducts.lights.size() &&

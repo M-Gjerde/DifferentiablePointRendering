@@ -1156,7 +1156,7 @@ public:
 
         {
             py::gil_scoped_release release;
-            pathTracer->renderForward(selectedBatch.sensors);
+            const auto primaryHits = pathTracer->renderForward(selectedBatch.sensors);
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
@@ -1171,7 +1171,7 @@ public:
             pathTracer->renderBackward(
                 selectedBatch.sensors,
                 gradients,
-                selectedBatch.debugImages.data());
+                selectedBatch.debugImages.data(), true, true, primaryHits);
         }
 
         py::dict lossValues;
@@ -1220,7 +1220,7 @@ public:
         {
             py::gil_scoped_release release;
 
-            pathTracer->renderForward(selectedBatch.sensors);
+            const auto primaryHits = pathTracer->renderForward(selectedBatch.sensors);
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
@@ -1235,7 +1235,7 @@ public:
             pathTracer->renderBackward(
                 selectedBatch.sensors,
                 gradients,
-                selectedBatch.debugImages.data());
+                selectedBatch.debugImages.data(), true, true, primaryHits);
             accumulateDensificationStats(syclQueue, rgbLossOptions);
 
             ensureDeviceTrainingState(gradients.numPoints, syclQueue);
@@ -1416,7 +1416,7 @@ public:
         try
         {
             py::gil_scoped_release release;
-            pathTracer->renderForward(batch.sensors, false);
+            const auto primaryHits = pathTracer->renderForward(batch.sensors, false);
             {
                 Pale::ScopedTimer timer("Training: loss and cotangents");
                 if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
@@ -1425,7 +1425,7 @@ public:
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             pathTracer->renderBackward(batch.sensors, gradients, batch.debugImages.data(), false,
-                                       returnGradientStats);
+                                       returnGradientStats, primaryHits);
             {
                 Pale::ScopedTimer timer("Training: densification statistics");
                 accumulateDensificationStats(queue, rgbOptions);
@@ -5340,7 +5340,8 @@ private:
                              qbvhNodeIndex < qbvhNodeCount;
                              ++qbvhNodeIndex)
                         {
-                            updatePackedPointQbvhNode(qbvhNodes[qbvhNodeIndex], nodes);
+                            const auto sourceIndex = scene.pointQbvhRanges[instance.blasRangeIndex].firstNode + qbvhNodeIndex;
+                            updatePackedPointQbvhNode(qbvhNodes[qbvhNodeIndex], scene.pointQbvhSources[sourceIndex], nodes);
                         }
                     }
                 }

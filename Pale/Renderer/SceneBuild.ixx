@@ -46,6 +46,7 @@ export namespace Pale {
             std::vector<PackedPointBVHNode> pointPackedBvhNodes;
             std::vector<BLASRange> pointPackedBvhRanges;
             std::vector<PackedPointQBVHNode> pointQbvhNodes;
+            std::vector<PointQBVHRefitSources> pointQbvhSources;
             std::vector<BLASRange> pointQbvhRanges;
             std::vector<TLASNode> topLevelNodes; // single TLAS
 

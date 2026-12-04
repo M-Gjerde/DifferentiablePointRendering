@@ -123,9 +123,10 @@ inline void writePackedPointBvhNode(Pale::PackedPointBVHNode *packedNodes,
     packedNodes[localNodeIndex] = packedNode;
 }
 inline void updatePackedPointQbvhNode(Pale::PackedPointQBVHNode &qbvhNode,
+                                    const Pale::PointQBVHRefitSources& sources,
                                     const Pale::BVHNode *nodes) {
     for (std::uint32_t slot = 0u; slot < 4u; ++slot) {
-        const std::uint32_t sourceNodeIndex = qbvhNode.childSourceNodeIndex[slot];
+        const std::uint32_t sourceNodeIndex = sources.childSourceNodeIndex[slot];
         if (sourceNodeIndex == UINT32_MAX) {
             continue;
         }
@@ -192,6 +193,7 @@ inline void refitQbvhNode(const GPUSceneBuffers &scene, const NodeTask task) {
     const BLASRange range = scene.blasRanges[task.blasRangeIndex];
     const BLASRange packed = scene.pointQbvhRanges[task.blasRangeIndex];
     updatePackedPointQbvhNode(scene.pointQbvhNodes[packed.firstNode + task.localNodeIndex],
+                             scene.pointQbvhSources[packed.firstNode + task.localNodeIndex],
                              scene.blasNodes + range.firstNode);
 }
 
