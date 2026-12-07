@@ -35,7 +35,7 @@ def main(config: OptimizationConfig | None = None) -> None:
 
         if session:
             session.configure(config)
-            session.set_activity("Initializing the training renderer", may_compile_kernels=True)
+            session.set_activity("Initializing the training renderer")
 
         renderer = pale.Renderer(
             str(config.assets_root),

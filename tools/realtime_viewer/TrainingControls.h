@@ -1185,11 +1185,11 @@ namespace viewer {
             if (!dataset[0]) throw std::runtime_error("Select a dataset before starting reconstruction");
             const auto input = expandedPath(dataset.data(), cwd);
             if (!std::filesystem::is_directory(input / "images")) throw std::runtime_error("Dataset needs an images/ directory");
+            if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
+                                      !std::filesystem::is_regular_file(input / "points.ply")))
+                throw std::runtime_error("Dataset needs scene.xml and points.ply");
             args.insert(args.end(), {"-s", input.string()});
             if (selectedConfig.empty()) {
-                if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
-                                          !std::filesystem::is_regular_file(input / "points.ply")))
-                    throw std::runtime_error("Dataset needs scene.xml and points.ply");
                 addManualRunArguments(args, cwd);
             } else {
                 const auto path = configDirectory / selectedConfig;

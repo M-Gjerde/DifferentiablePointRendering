@@ -3416,7 +3416,7 @@ int main(int argc, char** argv) {
         std::vector<viewer::SceneTreeGroup> cachedSceneGroups;
         std::optional<viewer::SceneTreeItem> queuedScenePick;
         std::string cachedSceneName,previewActivity;
-        constexpr const char* renderKernelActivity = "Rendering / compiling preview kernels";
+        constexpr const char* renderPreviewActivity = "Rendering preview";
         std::filesystem::path previewJobScene,previewJobPointCloud;
         std::string previewJobView;
         OrbitCamera queuedOrbit=orbit;
@@ -6677,8 +6677,6 @@ int main(int argc, char** argv) {
             if (!orbitVideoActive && previewWatchdog.visible()) {
                 label = std::to_string(previewWatchdog.elapsedMilliseconds() / 1000) + " s  ·  " + previewActivity;
                 if (const char* stage = previewStage.load()) label += std::string("\n") + stage;
-                if (!texture.id && previewActivity == renderKernelActivity)
-                    label += "\nOn first use, AdaptiveCpp compiles kernels for your device. This can take several minutes.";
             } else if (training.process.active() && !training.stopRequested && training.view == viewer::TrainingView::Live &&
                        training.trainingActivityTimer.longRunning()) {
                 label = std::to_string(training.trainingActivityTimer.elapsedMilliseconds() / 1000) +
@@ -7585,7 +7583,7 @@ int main(int argc, char** argv) {
                     displayedRenderHeight = camera.height;
                     displayedPathGeneration = moving || intermediatePose ? 0u : generation;
                     publishRenderedPreview(moving, needDepth);
-                }, renderKernelActivity);
+                }, renderPreviewActivity);
             if (liveViewportWork) {
                 sceneUploadPending = tracerDirty = cameraDirty = renderRequested = false;
                 pathGeneration = generation;
@@ -10055,7 +10053,7 @@ int main(int argc, char** argv) {
                             return;
                         }
                         publishRenderedPreview(interactivePreview, true);
-                    }, renderKernelActivity);
+                    }, renderPreviewActivity);
                 }
             }
         }

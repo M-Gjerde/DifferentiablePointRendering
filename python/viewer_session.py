@@ -124,10 +124,8 @@ class ViewerSession:
                           parameters={key: float(getattr(config, key)) for key in TUNABLE_FIELDS})
         self._write_status(force=True)
 
-    def set_activity(self, activity: str, *, may_compile_kernels: bool = False):
+    def set_activity(self, activity: str):
         """Publish the upcoming operation before entering a potentially blocking native call."""
-        if may_compile_kernels:
-            activity += " · On first use, AdaptiveCpp compiles kernels for your device. This can take several minutes."
         self.state.update(activity=activity, message=activity)
         self._write_status(force=True)
         print(f"[training] {activity}", flush=True)

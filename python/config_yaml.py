@@ -1,7 +1,9 @@
 """Load optimization and renderer dataclass fields from a training preset."""
 
 from dataclasses import fields
+import os
 from pathlib import Path
+import re
 from typing import get_args, get_origin, get_type_hints
 
 import yaml
@@ -14,7 +16,14 @@ def _typed_value(value, annotation):
             return None
         annotation, = (t for t in types if t is not type(None))
     if annotation is Path and isinstance(value, str):
-        return Path(value)
+        # A shared preset can use one scene variable for its input and output.
+        def expand_variable(match):
+            name = match.group(1)
+            if not os.environ.get(name):
+                raise ValueError(f"set {name} to use this preset")
+            return os.environ[name]
+
+        return Path(re.sub(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}", expand_variable, value))
     if annotation is float and type(value) in (int, float, str):
         return float(value)
     if get_origin(annotation) is list and isinstance(value, list):

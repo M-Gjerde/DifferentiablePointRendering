@@ -909,7 +909,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     )
 
     if viewer_session:
-        viewer_session.set_activity("Rendering initial camera images", may_compile_kernels=True)
+        viewer_session.set_activity("Rendering initial camera images")
     initial_images = renderer.render_forward()
     if viewer_session:
         viewer_session.set_activity("Evaluating initial losses and saving images")
@@ -1277,8 +1277,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         mesh_checkpoint_worker.cancel_pending()
                         return
                     if iteration == 1:
-                        viewer_session.set_activity(f"Running first optimizer step (iteration {global_iteration})",
-                                                    may_compile_kernels=True)
+                        viewer_session.set_activity(f"Running first optimizer step (iteration {global_iteration})")
                     if patch:
                         learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
                         depth_distortion_base_weight = float(config.depth_distort_weight)

@@ -167,18 +167,22 @@ Pass `--config FILE` to `python/main.py` to load a YAML preset. Use
 `OptimizationConfig` field names at the top level and `RendererSettingsConfig`
 field names under `renderer_settings`. Omitted fields inherit the training
 defaults or the restored checkpoint. Explicit CLI flags override the file.
-Choose the dataset with `-s` and the output directory with `-o` for each run.
-The [config folder](config) contains Lambertian and GGX presets. To run the
-Lambertian preset on the horse dataset from the repository's `python/`
-directory with the renderer on `PYTHONPATH`, use
+Repository presets contain hyperparameters. Choose the dataset with `-s` and
+the output directory with `-o` for each run.
+The [config folder](config) contains Lambertian and GGX presets. The horse run
+that reached 0.24477 CD × 100 used a native PRB build that holds the sampled
+world direction fixed on continuous paths hitting a non-emitting surfel.
+From the repository's `python/` directory on the study workstation, run
 
 ```bash
-ACPP_VISIBILITY_MASK=cuda python main.py --config ../config/lambertian_prb_8x8.yaml \
-  -s ~/ValeDrive/phd/pbdr/datasets/blender/output/horse_lambertian/gi \
-  -o lambertian_local/horse/prb_8x8
+conda activate DifferentiablePointRendering
+ACPP_VISIBILITY_MASK=cuda PYTHONPATH=../output/lambertian_eg/oidn_angular_r53eba4e5 \
+  python main.py --config ../config/lambertian_gi_prb_8x8_seed29.yaml \
+  -s ~/ValeDrive/phd/pbdr/datasets/blender/output/horse_lambertian/gi_init_29 \
+  -o lambertian_local/horse/gi_prb8_seed29
 ```
 
-This command writes to `python/OptimizationOutput/lambertian_local/horse/prb_8x8/`.
+This command writes to `python/OptimizationOutput/lambertian_local/horse/gi_prb8_seed29/`.
 Reusing that output directory replaces its previous contents.
 
 `path_samples` sets the forward samples per pixel. `adjoint_spp` sets an

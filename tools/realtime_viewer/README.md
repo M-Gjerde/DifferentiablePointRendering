@@ -109,9 +109,9 @@ continue to open the requested content.
 For example, from the repository's `python/` directory:
 
 ```bash
-python main.py --config ../config/lambertian_prb_8x8_teapot.yaml \
-  -s ~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic/teapot_pbdr \
-  -o OptimizationOutput/teapot
+python main.py --config ../config/lambertian_gi_prb_8x8_seed29.yaml \
+  -s ~/ValeDrive/phd/pbdr/datasets/blender/output/teapot_lambertian/gi_init_29 \
+  -o lambertian_local/teapot/gi_prb8_seed29
 ```
 
 Use **Open previous reconstruction...** in the Reconstruction panel or menu to

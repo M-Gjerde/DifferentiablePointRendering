@@ -397,9 +397,6 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
     if config_path is not None:
         from config_yaml import load_yaml_overrides
         preset = load_yaml_overrides(config_path.expanduser(), config, parser)
-        for key, flag in (("dataset_path", "-s"), ("output_dir", "-o")):
-            if key in preset and key not in overrides:
-                parser.error(f"{config_path}: pass {key} with {flag} or remove it from the preset to use the default")
         overrides = preset | overrides
     for key, value in overrides.items():
         target = config.renderer_settings if key in RENDERER_FIELDS else config

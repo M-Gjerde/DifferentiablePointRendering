@@ -74,7 +74,7 @@ def _add_sampling_arguments(parser) -> None:
 def _add_inputs_arguments(parser, config) -> None:
     inputs = parser.add_argument_group("inputs and run")
     inputs.add_argument("--config", type=Path, metavar="FILE",
-                        help="Load training settings from YAML. Set the dataset with -s and the output with -o. "
+                        help="Load training hyperparameters from a YAML preset. "
                              "Explicit command-line options take precedence.")
     inputs.add_argument("--assets-root", type=Path)
     inputs.add_argument("--scene", "--scene-xml", dest="scene_xml", type=str)

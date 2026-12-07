@@ -85,7 +85,6 @@ namespace Pale {
         using Status = sycl::info::event_command_status;
         std::lock_guard lock(adjointProgressMutex);
         const TrackedAdjointKernel* pending = nullptr;
-        std::size_t ready = 0;
         for (auto& kernel : adjointKernelDispatches) {
             if (kernel.event) {
                 const auto status = kernel.event->get_info<sycl::info::event::command_execution_status>();
@@ -96,13 +95,11 @@ namespace Pale {
                     kernel.event.reset();
                 }
             }
-            if (kernel.ready) ++ready;
-            else if (!pending) pending = &kernel;
+            if (!kernel.ready && !pending) pending = &kernel;
         }
-        // A warm queue usually dispatches faster than the user can read this.
+        // A dispatch can also be pending behind earlier work on a warm queue.
         if (!pending || ProgressClock::now() - pending->started < std::chrono::milliseconds(200)) return {};
-        return "Preparing adjoint kernels · " + std::to_string(ready) + "/" +
-            std::to_string(adjointKernelDispatches.size()) + " ready · " + std::string(pending->name);
+        return "Adjoint pass · " + std::string(pending->name);
     }
 
     static void waitForAdjointKernelTiming(sycl::event &event) {
