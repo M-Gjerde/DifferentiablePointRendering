@@ -1,5 +1,5 @@
 # Shared 20k full-PRB preset for Horse, Teapot and Dragon.
-# The five-point files are byte-identical across captures.
+# Select each scene’s gi_init_29 capture. The five-point files are byte-identical.
 # On L40S, CD × 100 was 0.2494, 0.3093 and 0.3873, respectively.
 
 iterations: 20000
@@ -17,10 +17,10 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00012
+learning_rate_position: 0.00016
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.005
-learning_rate_scale: 0.005
+learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
 learning_rate_beta: 0.0005
@@ -40,14 +40,14 @@ lr_decay_max_steps: 30000
 
 # PGSR normals from median depth and quadratic depth distortion in NDC
 normal_consistency_weight: 0.003
-normal_consistency_start_iteration: 0
+normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 1000
-depth_distort_start_iteration: 0
+depth_distort_start_iteration: 2000
 depth_distort_world_space: false
 depth_distort_squared: true
-alpha_loss_weight: 0.0025
-alpha_loss_start_iteration: 5000
+alpha_loss_weight: 0.001
+alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0
@@ -114,7 +114,7 @@ renderer_settings:
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
   path_samples: 8
-  adjoint_spp: 16
+  adjoint_spp: 8
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
