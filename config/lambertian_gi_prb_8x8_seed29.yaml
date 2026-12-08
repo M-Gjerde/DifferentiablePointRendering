@@ -28,7 +28,7 @@ learning_rate_roughness: 0
 learning_rate_metalness: 0
 learning_rate_emission: 0
 optimize_emitter_geometry: false
-use_global_lr_decay: true
+use_global_lr_decay: false
 global_lr_scale_init: 1
 global_lr_scale_final: 0.5
 use_position_lr_decay: true
@@ -42,12 +42,12 @@ lr_decay_max_steps: 30000
 normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 1000
+depth_distort_weight: 500
 depth_distort_start_iteration: 2000
 depth_distort_world_space: false
 depth_distort_squared: true
-alpha_loss_weight: 0.001
-alpha_loss_start_iteration: 0
+alpha_loss_weight: 0.003
+alpha_loss_start_iteration: 4000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0
@@ -114,14 +114,14 @@ renderer_settings:
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
   path_samples: 8
-  adjoint_spp: 8
+  adjoint_spp: 16
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
   adjoint_bounces: null
   adjoint_short_path_cache: true
   path_roulette_start: 3
-  path_light_samples: 1
+  path_light_samples: 3
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
   max_splat_events_per_ray: 12
