@@ -46,7 +46,7 @@ lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
 # PGSR normals from median depth, with depth distortion disabled
-normal_consistency_weight: 0.001
+normal_consistency_weight: 0.0005
 normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0
@@ -54,7 +54,7 @@ depth_distort_start_iteration: 2000
 depth_distort_world_space: false
 depth_distort_squared: true
 alpha_loss_weight: 0.001
-alpha_loss_start_iteration: 0
+alpha_loss_start_iteration: 3000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0
