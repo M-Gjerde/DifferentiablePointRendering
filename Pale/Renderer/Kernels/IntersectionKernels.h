@@ -1642,6 +1642,49 @@ namespace Pale {
         return foundAnySurfaceHit;
     }
 
+    // Small mixed scenes have one point cloud and at most three meshes. Most
+    // shadow/continuation rays overlap at most one mesh instance box.
+    static bool intersectTransportMeshes(const Ray& ray, WorldHit* world, const GPUSceneBuffers& scene) {
+        if (scene.tlasNodeCount > 7 || scene.soleCloudInstance == kInvalidIndex)
+            return intersectScene<true>(ray, world, scene);
+        const float3 inverse = safeInvDir(ray.direction);
+        uint32_t candidate = kInvalidIndex, boxes = 0;
+        for (uint32_t i = 0; i < scene.tlasNodeCount; ++i) {
+            const auto& leaf = scene.tlasNodes[i];
+            if (!leaf.count || leaf.leftChild == scene.soleCloudInstance) continue;
+            ++boxes;
+            float entry = 0.f;
+            if (!slabIntersectAABB(ray, leaf, inverse, std::numeric_limits<float>::infinity(), entry)) continue;
+            if (candidate != kInvalidIndex) {
+                // Keep stock near-first arrival order at coincident or overlapping meshes.
+                flushTlasProfile(scene, 0, boxes, 2, 0);
+                return intersectScene<true>(ray, world, scene);
+            }
+            candidate = leaf.leftChild;
+        }
+        const bool overlap = candidate != kInvalidIndex;
+        flushTlasProfile(scene, 1, boxes, overlap, overlap);
+        world->hit = false;
+        world->t = FLT_MAX;
+        if (!overlap) return false;
+        const auto& inst = scene.instances[candidate];
+        if (inst.geometryType != GeometryType::Mesh || (ray.cameraRay && !inst.cameraVisible)) return false;
+        const auto& transform = scene.transforms[inst.transformIndex];
+        auto objectRay = toObjectSpace(ray, transform);
+        LocalHit hit{};
+        if (!intersectBLASMesh(objectRay, inst.blasRangeIndex, hit, scene, transform, objectRay.minimumT))
+            return false;
+        const float t = dot(hit.worldHit - ray.origin, ray.direction);
+        if (!(t >= ray.minimumT && t > 0.f && t < std::numeric_limits<float>::infinity())) return false;
+        world->hit = true;
+        world->t = t;
+        world->hitPositionW = hit.worldHit;
+        world->primitiveIndex = hit.primitiveIndex;
+        world->instanceIndex = candidate;
+        world->alphaGeom = hit.alpha;
+        return true;
+    }
+
     inline float makeEmitterShadowRay(const float3& position, const float3& normal,
                                       const float3& endpoint, float eps, Ray& ray) {
         ray.origin = position + normal * eps;

@@ -95,6 +95,7 @@ namespace Pale {
         m_queue.wait();
         freeForwardPaths(m_queue, m_forwardPaths);
         if (m_hasShadowRims) sycl::free(m_hasShadowRims, m_queue);
+        if (m_replayArguments) sycl::free(m_replayArguments, m_queue);
     }
 
     PrimaryHitCache PathTracer::renderForward(std::vector<SensorGPU> &sensor, bool waitForCompletion) {
@@ -139,6 +140,10 @@ namespace Pale {
                                     DebugImages *debugImages, bool waitForCompletion,
                                     bool computeCloneStatistics, PrimaryHitCache primaryHits) {
         const AdjointKernelProgressScope kernelProgress(m_queue);
+        if (!m_replayArguments) {
+            m_replayArguments = sycl::malloc_device<ReplayLaunchArguments>(1, m_queue);
+            if (!m_replayArguments) throw std::bad_alloc();
+        }
         if (m_settings.adjointShortPathCache && m_settings.adjointShadowFootprintSamples && !m_hasShadowRims) {
             m_hasShadowRims = sycl::malloc_device<uint32_t>(1, m_queue);
             if (!m_hasShadowRims) throw std::bad_alloc();
@@ -158,7 +163,7 @@ namespace Pale {
             .debugImages = debugImages,
             .numSensors = static_cast<uint32_t>(sensors.size()),
         };
-        submitAdjointKernel(renderPackage, computeCloneStatistics, m_reflectedLightGuide);
+        submitAdjointKernel(renderPackage, computeCloneStatistics, m_reflectedLightGuide, m_replayArguments);
         if (waitForCompletion) m_queue.wait();
     }
 

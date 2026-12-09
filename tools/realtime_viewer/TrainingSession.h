@@ -183,8 +183,14 @@ namespace viewer {
             directory = reserveDirectory(outputRoot / ".viewer_sessions", "session_");
             command.push_back("-o"); command.push_back(runDirectory.string());
             command.push_back("--viewer-session"); command.push_back(directory.string());
+            std::ofstream(directory / "launch_command.txt") << shellDisplay(command) << '\n';
+            launchCommand(workingDirectory, std::move(command), directory / "training.log");
+        }
+        void launchCommand(const std::filesystem::path& workingDirectory,
+                           std::vector<std::string> command, const std::filesystem::path& logPath) {
+            poll();
+            if (active() || command.empty()) throw std::runtime_error("Cannot launch the requested process");
             arguments = std::move(command);
-            std::ofstream(directory / "launch_command.txt") << shellDisplay(arguments) << '\n';
             int errors[2];
             if (::pipe2(errors, O_CLOEXEC) != 0) throw std::runtime_error("Could not open launch pipe");
             int result[2];
@@ -195,8 +201,8 @@ namespace viewer {
                 ::close(errors[0]); ::close(errors[1]);
                 throw std::runtime_error("Could not open training result pipe");
             }
-            const int log = ::open((directory / "training.log").c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
-            if (log < 0) { ::close(errors[0]); ::close(errors[1]); ::close(result[0]); ::close(result[1]); throw std::runtime_error("Cannot create training log"); }
+            const int log = ::open(logPath.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+            if (log < 0) { ::close(errors[0]); ::close(errors[1]); ::close(result[0]); ::close(result[1]); throw std::runtime_error("Cannot create log " + logPath.string()); }
             std::vector<char*> argv;
             for (auto& argument : arguments) argv.push_back(argument.data());
             argv.push_back(nullptr);

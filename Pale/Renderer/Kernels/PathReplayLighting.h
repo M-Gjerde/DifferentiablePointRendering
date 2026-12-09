@@ -15,7 +15,7 @@ namespace Pale::replay {
             float weight, derivative;
             bool endpoint;
         };
-        static constexpr unsigned capacity = 2;
+        static constexpr unsigned capacity = 8;
         Member members[capacity];
         unsigned count = 0;
 
@@ -56,6 +56,12 @@ namespace Pale::replay {
         const auto wi = delta / r;
         const float ci = dot(m.n, wi), ce = light.cosine(-wi);
         if (ce <= 0.f || ci * side <= 0.f)
+            return {};
+
+        // Opaque reflection has no support behind the surface and its fitted
+        // material parameters cannot differentiate transmission there. A mesh
+        // lamp has no per-surfel geometry bookkeeping for this zero result.
+        if (useMis && ci < 0.f && m.point.alpha_t == 0.f && !pointLight)
             return {};
 
         const auto shadowSegment = light.positionW - start;

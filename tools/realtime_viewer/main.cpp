@@ -80,6 +80,7 @@
 #include "TrainingControls.h"
 #include "ViewerConsole.h"
 #include "MeshExportControls.h"
+#include "SurfelFdControls.h"
 #include "SceneTree.h"
 #include "ViewportLayout.h"
 #include "ViewportShortcuts.h"
@@ -1189,13 +1190,14 @@ namespace {
                << "property float albedo_r\nproperty float albedo_g\nproperty float albedo_b\n"
                << "property float opacity\nproperty float beta\nproperty float power\n"
                << "property float emission_r\nproperty float emission_g\nproperty float emission_b\n"
+               << "property float emission_cone_deg\n"
                << "property float roughness\nproperty float metalness\n"
                << "property float transmission\nproperty float diffuse_transmission\nproperty float ior\n"
                << "property float densification_origin\nproperty float primitive_age\n"
                << "property float densification_position_signal\nproperty float densification_position_sample_count\nproperty float densification_position_threshold\n"
                << "end_header\n";
         std::vector<float> block;
-        block.reserve(8192*28);
+        block.reserve(8192*29);
         const auto flush=[&] {
             output.write(reinterpret_cast<const char*>(block.data()),static_cast<std::streamsize>(block.size()*sizeof(float)));
             block.clear();
@@ -1209,6 +1211,7 @@ namespace {
                 block.insert(block.end(),{position.x,position.y,position.z,rotation.w,rotation.x,rotation.y,rotation.z,
                     scale.x,scale.y,albedo.r,albedo.g,albedo.b,geometry.opacities[index],geometry.betas[index],geometry.powers[index],
                     geometry.emission[index].x,geometry.emission[index].y,geometry.emission[index].z,
+                    index<geometry.emissionConeDegrees.size()?geometry.emissionConeDegrees[index]:180.f,
                     index<geometry.roughnesses.size()?geometry.roughnesses[index]:Pale::kDefaultSurfelRoughness,
                     index<geometry.metalnesses.size()?geometry.metalnesses[index]:Pale::kDefaultSurfelMetalness,
                     index<geometry.transmissions.size()?geometry.transmissions[index]:0.f,
@@ -1219,7 +1222,7 @@ namespace {
                     index<geometry.densificationPositionSignals.size()?geometry.densificationPositionSignals[index]:0.f,
                     index<geometry.densificationPositionSampleCounts.size()?static_cast<float>(geometry.densificationPositionSampleCounts[index]):0.f,
                     index<geometry.densificationPositionThresholds.size()?geometry.densificationPositionThresholds[index]:0.f});
-                if(block.size()>=8192*28)flush();
+                if(block.size()>=8192*29)flush();
             }
         }
         if(!block.empty())flush();
@@ -1522,6 +1525,15 @@ namespace {
         return entity.getName();
     }
 
+    // Match SceneBuild::collectCameras so tree indices resolve to source entities,
+    // including sensors whose XML IDs exceed the GPU camera name buffer.
+    std::vector<Pale::Entity> sceneCameraEntities(const std::shared_ptr<Pale::Scene>& scene) {
+        std::vector<Pale::Entity> cameras;
+        for (auto id : scene->getAllEntitiesWith<Pale::TagComponent, Pale::CameraComponent, Pale::TransformComponent>())
+            cameras.emplace_back(id, scene.get());
+        return cameras;
+    }
+
     [[nodiscard]] std::optional<Pale::AssetHandle> firstPointCloudHandle(
         const std::shared_ptr<Pale::Scene>& scene) {
         for (auto [entityHandle, pointCloud] : scene->getAllEntitiesWith<Pale::PointCloudComponent>().each()) {
@@ -1764,6 +1776,39 @@ namespace {
         return std::nullopt;
     }
 
+    // kept[i] is the new index of the boundary immediately before old vertex i.
+    // Use the same mapping for attribute streams, named ranges, and emitter flags.
+    void eraseSurfels(Pale::PointGeometry& geometry, const auto& shouldErase) {
+        const auto count = geometry.positions.size();
+        std::vector<std::size_t> kept(count + 1);
+        for (std::size_t i = 0; i < count; ++i)
+            kept[i + 1] = kept[i] + !shouldErase(i);
+        if (kept.back() == count) return;
+
+        const auto compact = [&](auto& values) {
+            const auto size = std::min(values.size(), count);
+            for (std::size_t i = 0; i < size; ++i)
+                if (kept[i] < i && kept[i] != kept[i + 1]) values[kept[i]] = std::move(values[i]);
+            values.resize(kept[size]);
+        };
+        std::apply([&](auto&... values) { (compact(values), ...); },
+            std::tie(geometry.positions, geometry.quat, geometry.scales, geometry.albedos,
+                     geometry.roughnesses, geometry.metalnesses, geometry.transmissions,
+                     geometry.diffuseTransmissions, geometry.indicesOfRefraction, geometry.opacities, geometry.betas,
+                     geometry.powers, geometry.emission, geometry.emissionConeDegrees, geometry.densificationOrigins,
+                     geometry.primitiveAges, geometry.densificationPositionSignals,
+                     geometry.densificationPositionSampleCounts, geometry.densificationPositionThresholds));
+        for (auto& group : geometry.groups) {
+            group.count = kept[group.first + group.count] - kept[group.first];
+            group.first = kept[group.first];
+        }
+        std::erase_if(geometry.groups, [](const auto& group) { return !group.count; });
+        std::set<std::size_t> normalized;
+        for (auto index : geometry.areaNormalizedEmitters)
+            if (index < count && kept[index] != kept[index + 1]) normalized.insert(kept[index]);
+        geometry.areaNormalizedEmitters = std::move(normalized);
+    }
+
     [[nodiscard]] glm::quat normalizeQuaternionOrIdentity(glm::quat quaternion) {
         const float lengthSquared = glm::dot(quaternion, quaternion);
         if (lengthSquared <= 1.0e-20f || !std::isfinite(lengthSquared)) {
@@ -1973,6 +2018,24 @@ namespace {
         }
         if (camera.orthographic && camera.proj.row[1][1] > 0.f)
             orbit.orthographicHalfHeight = 1.f / camera.proj.row[1][1];
+        return orbit;
+    }
+
+    OrbitCamera presetOrbitCamera(const Pale::SceneBuild::BuildProducts& products,
+                                  const SceneBounds& bounds, const YAML::Node& preset) {
+        auto orbit = makeInitialOrbitCamera(products, bounds);
+        if (const auto eye = preset["orbit_eye"]) {
+            const auto v = eye.as<std::array<float, 3>>();
+            orbit.target = bounds.center;
+            const auto direction = orbit.target - glm::vec3(v[0], v[1], v[2]);
+            orbit.distance = glm::length(direction);
+            if (!std::isfinite(orbit.distance) || orbit.distance <= 0.f)
+                throw std::runtime_error("Orbit eye and target must specify a finite viewing direction");
+            orbit.lookAlong(direction);
+        } else if (preset["frame_from_scene_camera"].as<bool>(preset["scene_camera"].as<bool>(false)) &&
+                   !products.cameraGPUs.empty()) {
+            orbit = makeOrbitCameraFromSceneCamera(products.cameraGPUs.front(), bounds, orbit);
+        }
         return orbit;
     }
 
@@ -2420,7 +2483,7 @@ namespace {
             "path_light_samples", "path_roulette_start", "max_splat_events_per_ray", "point_hit_batch_size",
             "point_hit_batch_lookahead", "max_local_surfel_hits", "local_layer_depth_epsilon",
             "local_layer_normal_cosine_threshold", "local_layer_depth_mode", "share_local_layer_direct_lighting",
-            "median_depth_retain_last_hit"
+            "median_depth_retain_last_hit", "orbit_eye", "path_scattering_order", "stable_ggx"
         };
         const auto preset = YAML::LoadFile(path.string());
         if (!preset.IsMap()) throw std::runtime_error("Expected a render preset mapping in " + path.string());
@@ -2450,6 +2513,8 @@ namespace {
             selected->forIntegrator(settings.integratorKind).apply(settings);
         }
         settings.pathBounces=std::clamp(preset["path_bounces"].as<uint32_t>(settings.pathBounces),1u,12u);
+        settings.pathScatteringOrder = preset["path_scattering_order"].as<int>(settings.pathScatteringOrder);
+        settings.stableGgx = preset["stable_ggx"].as<bool>(settings.stableGgx);
         settings.pathSamples=std::clamp(preset["path_samples"].as<uint32_t>(settings.pathSamples),1u,65536u);
         settings.pathLightSamples=std::clamp(preset["path_light_samples"].as<uint32_t>(settings.pathLightSamples),0u,256u);
         settings.pathRouletteStart=std::clamp(preset["path_roulette_start"].as<uint32_t>(settings.pathRouletteStart),1u,13u);
@@ -2966,6 +3031,7 @@ int main(int argc, char** argv) {
             std::filesystem::absolute(args.assetsDir).lexically_normal();
         const std::filesystem::path repositoryRoot = std::filesystem::path(PALE_DEFAULT_ASSET_DIR).parent_path();
         viewer::TrainingControls training(repositoryRoot);
+        viewer::SurfelFdControls surfelChecks(repositoryRoot, training);
         viewer::MeshExportControls meshExport(repositoryRoot);
         bool showMeshExport=false,meshExportRequested=false;
         YAML::Node displayedExportMetadata;
@@ -3030,10 +3096,7 @@ int main(int argc, char** argv) {
         };
         SceneBounds bounds = viewBounds(args.scenePath);
         OrbitFramingBounds sceneOrbitBounds = orbitModelBounds(buildProducts, bounds);
-        OrbitCamera orbit = makeInitialOrbitCamera(buildProducts, bounds);
-        if (preset["frame_from_scene_camera"].as<bool>(preset["scene_camera"].as<bool>(false)) &&
-            !buildProducts.cameraGPUs.empty())
-            orbit = makeOrbitCameraFromSceneCamera(buildProducts.cameraGPUs.front(), bounds, orbit);
+        OrbitCamera orbit = presetOrbitCamera(buildProducts, bounds, preset);
         OrbitCamera initialOrbit = orbit;
         std::filesystem::path currentScenePath = args.scenePath;
         const auto sceneTreeName = [&] {
@@ -3236,6 +3299,7 @@ int main(int argc, char** argv) {
         uint64_t sceneRevision = 0, displayedRevision = 0;
         std::vector<viewer::CameraGizmo> displayedCameraGizmos;
         std::vector<Pale::CameraGPU> addedCameras;
+        std::set<std::string> removedSensors, removedShapes;
         int displayedViewingCamera = -1, busySelectedCameraIndex = 0;
         bool openLightControls = false;
         bool openSurfelControls = false;
@@ -3414,6 +3478,7 @@ int main(int argc, char** argv) {
         std::function<void()> previewCompletion;
         std::function<void(std::function<void()>,std::function<void()>,const char*)> startPreviewJob;
         std::vector<viewer::SceneTreeGroup> cachedSceneGroups;
+        uint64_t cachedTreeRevision = 0;
         std::optional<viewer::SceneTreeItem> queuedScenePick;
         std::string cachedSceneName,previewActivity;
         constexpr const char* renderPreviewActivity = "Rendering preview";
@@ -3471,6 +3536,7 @@ int main(int argc, char** argv) {
         bool inspectorEditActive = false;
         int inspectorHandoffFrames=0;
         std::vector<std::size_t> sceneTreeEmitterIndices;
+        std::size_t sceneTreeReceiverCount = 0;
         bool showProfilingWindow = false;
         bool timerProfilingEnabled = true;
         bool gpuCounterProfilingEnabled = false;
@@ -3743,6 +3809,8 @@ int main(int argc, char** argv) {
             scene = std::move(nextScene);
             currentScenePath = requestedScenePath;
             addedCameras.clear();
+            removedSensors.clear();
+            removedShapes.clear();
             workspaceEdited = false;
             if (replacementPreset) {
                 preset = *replacementPreset;
@@ -3860,6 +3928,7 @@ int main(int argc, char** argv) {
                     }
                 };
             appendOptionalMetadata(pointGeometry.densificationOrigins, std::uint8_t{0u});
+            appendOptionalMetadata(pointGeometry.emissionConeDegrees, 180.f);
             appendOptionalMetadata(pointGeometry.primitiveAges, std::uint32_t{0u});
             appendOptionalMetadata(pointGeometry.densificationPositionSignals, 0.0f);
             appendOptionalMetadata(
@@ -3885,37 +3954,23 @@ int main(int argc, char** argv) {
                 openLightControls = openSurfelControls = false;
             }
         };
+        const auto clearDeletedSelection = [&] {
+            selectedSurfelGroup = selectedSurfelEditorIndex = brightnessSurfel = -1;
+            selectedTreeEntity.clear();
+            openLightControls = openSurfelControls = false;
+            sceneSelectionKind = viewer::SceneItemKind::Geometry;
+            queuedScenePick.reset();
+            queuedLightMarkerPick.reset();
+        };
         const auto deleteSurfel = [&](int editorIndex) {
             const auto handle = firstPointCloudHandle(scene);
             const auto cloud = handle ? assetAccessor.getPointCloud(*handle) : nullptr;
             const auto point = cloud ? resolveEditableSurfel(*cloud, editorIndex) : std::nullopt;
             if (!point) return;
             beginSnapshotEdit();
-            auto& geometry = *point->pointGeometry;
-            const auto i = point->localIndex;
-            const auto erase = [i](auto& values) {
-                if (i < values.size()) values.erase(values.begin() + i);
-            };
-            std::apply([&](auto&... values) { (erase(values), ...); },
-                std::tie(geometry.positions, geometry.quat, geometry.scales, geometry.albedos,
-                         geometry.roughnesses, geometry.metalnesses, geometry.transmissions,
-                         geometry.diffuseTransmissions, geometry.indicesOfRefraction, geometry.opacities, geometry.betas,
-                         geometry.powers, geometry.emission, geometry.densificationOrigins,
-                         geometry.primitiveAges, geometry.densificationPositionSignals,
-                         geometry.densificationPositionSampleCounts, geometry.densificationPositionThresholds));
-            for (auto& group : geometry.groups) {
-                if (i < group.first) --group.first;
-                else if (i - group.first < group.count) --group.count;
-            }
-            std::erase_if(geometry.groups, [](const auto& group) { return !group.count; });
-            std::set<std::size_t> normalized;
-            for (const auto lamp : geometry.areaNormalizedEmitters)
-                if (lamp != i) normalized.insert(lamp > i ? lamp-1 : lamp);
-            geometry.areaNormalizedEmitters = std::move(normalized);
-            selectedSurfelGroup = selectedSurfelEditorIndex = brightnessSurfel = -1;
-            openLightControls = false; openSurfelControls = true;
-            sceneSelectionKind = viewer::SceneItemKind::Geometry;
-            queuedScenePick.reset(); queuedLightMarkerPick.reset();
+            eraseSurfels(*point->pointGeometry, [&](std::size_t i) { return i == point->localIndex; });
+            clearDeletedSelection();
+            openSurfelControls = true;
             surfelEditorStatus = "Deleted surfel " + std::to_string(editorIndex);
             requestSceneRebuild();
         };
@@ -3934,9 +3989,9 @@ int main(int argc, char** argv) {
                 if (!written) throw std::runtime_error(failure);
                 YAML::Node state;
                 auto snapshotScene = workingSourceScene;
-                if (!addedCameras.empty()) {
+                if (!addedCameras.empty() || !removedSensors.empty() || !removedShapes.empty()) {
                     snapshotScene = workingDirectory / "scene.xml";
-                    viewer::writeCameraScene(workingSourceScene,assetsDirectory,snapshotScene,addedCameras);
+                    viewer::writeEditedScene(workingSourceScene, assetsDirectory, snapshotScene, addedCameras, removedSensors, removedShapes);
                 }
                 state["source_scene"] = snapshotScene.string();
                 state["pointcloud"] = (workingDirectory / "points.ply").string();
@@ -6111,6 +6166,7 @@ int main(int argc, char** argv) {
             const auto areaLights=collectAreaLights(scene);
             if (sceneTreeDirty) {
                 sceneTreeEmitterIndices.clear();
+                sceneTreeReceiverCount = 0;
                 sceneTreeGroups.clear();
                 if (auto handle = firstPointCloudHandle(scene)) {
                     if (auto cloud = assetAccessor.getPointCloud(*handle); cloud && !cloud->points.empty()) {
@@ -6121,35 +6177,44 @@ int main(int argc, char** argv) {
                             offset += geometry.positions.size();
                         }
                         sceneTreeGroups = cloud->points.front().groups;
+                        sceneTreeReceiverCount = offset - sceneTreeEmitterIndices.size();
                     }
                 }
                 sceneTreeDirty = false;
             }
-            std::vector<viewer::SceneTreeGroup> sceneGroups{{"Geometry",{}},{"Materials",{}},{"Emitters",{}},{"Cameras",{}}};
-            sceneGroups[0].items.push_back({viewer::SceneItemKind::Geometry,0,"Surfels · "+std::to_string(buildProducts.points.size()),"Reconstruction primitives",viewer::ui::Icon::Cube,sceneSelectionKind==viewer::SceneItemKind::Geometry});
+            using Kind = viewer::SceneItemKind;
+            std::vector<viewer::SceneTreeGroup> sceneGroups{{"Geometry", Kind::AllGeometry, {}},
+                {"Emitters", Kind::AllEmitters, {}}, {"Cameras", Kind::AllCameras, {}}};
+            auto& geometry = sceneGroups[0];
+            auto& emitters = sceneGroups[1];
+            auto& cameras = sceneGroups[2];
+            if (sceneTreeReceiverCount) geometry.items.push_back({Kind::Geometry, 0,
+                "Surfels · " + std::to_string(sceneTreeReceiverCount), "Non-emitting surfels",
+                viewer::ui::Icon::Cube, sceneSelectionKind == Kind::Geometry});
             for (std::size_t i = 0; i < sceneTreeGroups.size(); ++i) {
                 const auto& group = sceneTreeGroups[i];
-                if (group.count == 1 && std::binary_search(sceneTreeEmitterIndices.begin(), sceneTreeEmitterIndices.end(), group.first)) continue;
-                sceneGroups[0].items.push_back({viewer::SceneItemKind::SurfelGroup,static_cast<int>(i),group.name,
+                const auto first = std::lower_bound(sceneTreeEmitterIndices.begin(), sceneTreeEmitterIndices.end(), group.first);
+                const auto end = std::lower_bound(first, sceneTreeEmitterIndices.end(), group.first + group.count);
+                const bool allEmitters = static_cast<std::size_t>(end - first) == group.count;
+                if (allEmitters && group.count == 1) continue; // Already listed as an editable emitter.
+                auto& category = allEmitters ? emitters : geometry;
+                category.items.push_back({viewer::SceneItemKind::SurfelGroup,static_cast<int>(i),group.name,
                     std::to_string(group.count) + " beta surfels",viewer::ui::Icon::Cube,
                     sceneSelectionKind == viewer::SceneItemKind::SurfelGroup && selectedSurfelGroup == static_cast<int>(i)});
             }
-            sceneGroups[1].items.push_back({viewer::SceneItemKind::Material,-1,"Surfel albedo","Select a surfel in the viewport to inspect its material",viewer::ui::Icon::Material,false});
             int meshOrdinal=0;
             for (auto [id, mesh, tag] : scene->getAllEntitiesWith<Pale::MeshComponent,Pale::TagComponent>().each()) {
                 Pale::Entity entity(id,scene.get());
                 if (!entity.hasComponent<Pale::AreaLightComponent>())
-                    sceneGroups[0].items.push_back({viewer::SceneItemKind::Mesh,meshOrdinal,tag.tag,"Source triangle mesh",viewer::ui::Icon::Cube,sceneSelectionKind==viewer::SceneItemKind::Mesh && selectedTreeEntity==tag.tag});
-                if (entity.hasComponent<Pale::MaterialComponent>())
-                    sceneGroups[1].items.push_back({viewer::SceneItemKind::Material,meshOrdinal,tag.tag,"Mesh material",viewer::ui::Icon::Material,sceneSelectionKind==viewer::SceneItemKind::Material && selectedTreeEntity==tag.tag});
+                    geometry.items.push_back({viewer::SceneItemKind::Mesh,meshOrdinal,tag.tag,"Source triangle mesh",viewer::ui::Icon::Cube,sceneSelectionKind==viewer::SceneItemKind::Mesh && selectedTreeEntity==tag.tag});
                 ++meshOrdinal;
             }
             for (std::size_t i=0;i<areaLights.size();++i)
-                sceneGroups[2].items.push_back({viewer::SceneItemKind::Emitter,static_cast<int>(i),entityName(areaLights[i]),"Mesh area emitter",viewer::ui::Icon::Light,sceneSelectionKind==viewer::SceneItemKind::Emitter && selectedLightIndex==static_cast<int>(i)});
+                emitters.items.push_back({viewer::SceneItemKind::Emitter,static_cast<int>(i),entityName(areaLights[i]),"Mesh area emitter",viewer::ui::Icon::Light,sceneSelectionKind==viewer::SceneItemKind::Emitter && selectedLightIndex==static_cast<int>(i)});
             const auto addSurfelEmitterRow=[&](std::size_t listIndex) {
                 const auto index=sceneTreeEmitterIndices[listIndex];
                 const auto name = surfelEmitterName(sceneTreeGroups, index);
-                sceneGroups[2].items.push_back({viewer::SceneItemKind::SurfelEmitter,static_cast<int>(index),name,"Beta surfel area emitter",viewer::ui::Icon::Light,sceneSelectionKind==viewer::SceneItemKind::SurfelEmitter && selectedSurfelEditorIndex==static_cast<int>(index)});
+                emitters.items.push_back({viewer::SceneItemKind::SurfelEmitter,static_cast<int>(index),name,"Beta surfel area emitter",viewer::ui::Icon::Light,sceneSelectionKind==viewer::SceneItemKind::SurfelEmitter && selectedSurfelEditorIndex==static_cast<int>(index)});
             };
             for (std::size_t i=0;i<std::min<std::size_t>(sceneTreeEmitterIndices.size(),256);++i)addSurfelEmitterRow(i);
             if (sceneTreeEmitterIndices.size() > 256 && selectedSurfelEditorIndex >= 0) {
@@ -6158,12 +6223,95 @@ int main(int argc, char** argv) {
                 if (found != sceneTreeEmitterIndices.end() && *found == static_cast<std::size_t>(selectedSurfelEditorIndex))
                     addSurfelEmitterRow(found - sceneTreeEmitterIndices.begin());
             }
-            sceneGroups[2].total=areaLights.size()+sceneTreeEmitterIndices.size();
+            emitters.total=areaLights.size()+sceneTreeEmitterIndices.size();
             for (std::size_t i=0;i<buildProducts.cameraGPUs.size();++i)
-                sceneGroups[3].items.push_back({viewer::SceneItemKind::Camera,static_cast<int>(i),buildProducts.cameraGPUs[i].name,"Calibrated camera · fixed pose and intrinsics",viewer::ui::Icon::Camera,(cameraSource==CameraSource::SceneXml || sceneSelectionKind==viewer::SceneItemKind::Camera) && selectedSceneCameraIndex==static_cast<int>(i)});
+                cameras.items.push_back({viewer::SceneItemKind::Camera,static_cast<int>(i),buildProducts.cameraGPUs[i].name,"Calibrated camera · fixed pose and intrinsics",viewer::ui::Icon::Camera,(cameraSource==CameraSource::SceneXml || sceneSelectionKind==viewer::SceneItemKind::Camera) && selectedSceneCameraIndex==static_cast<int>(i)});
             if (!sceneTreeGroups.empty())
-                std::rotate(sceneGroups.begin(), sceneGroups.begin()+2, sceneGroups.begin()+3);
+                std::swap(geometry, emitters);
             return sceneGroups;
+        };
+
+        const auto deleteTreeItem = [&](const viewer::SceneTreeDeletion& target) {
+            using Kind = viewer::SceneItemKind;
+            if (target.revision != sceneRevision || sceneRebuildPending) return;
+            const auto kind = target.kind;
+            const auto index = static_cast<std::size_t>(target.index);
+            const auto handle = firstPointCloudHandle(scene);
+            const auto cloud = handle ? assetAccessor.getPointCloud(*handle) : nullptr;
+
+            if (kind == Kind::SurfelEmitter) {
+                deleteSurfel(target.index);
+            } else if (kind == Kind::SurfelGroup) {
+                if (!cloud || cloud->points.empty() || index >= cloud->points.front().groups.size()) return;
+                auto& geometry = cloud->points.front();
+                const auto group = geometry.groups[index];
+                beginSnapshotEdit();
+                eraseSurfels(geometry, [&](std::size_t i) { return i >= group.first && i < group.first + group.count; });
+            } else {
+                beginSnapshotEdit();
+                if (cloud && (kind == Kind::Geometry || kind == Kind::AllGeometry || kind == Kind::AllEmitters)) {
+                    for (auto& geometry : cloud->points)
+                        eraseSurfels(geometry, [&](std::size_t i) {
+                            const bool emits = i < geometry.powers.size() && geometry.powers[i] > 0;
+                            return emits == (kind == Kind::AllEmitters);
+                        });
+                }
+
+                std::vector<Pale::Entity> toRemove;
+                if (kind == Kind::AllEmitters || kind == Kind::Emitter) {
+                    const auto lights = collectAreaLights(scene);
+                    if (kind == Kind::AllEmitters) toRemove = lights;
+                    else if (index < lights.size()) toRemove.push_back(lights[index]);
+                }
+                if (kind == Kind::AllGeometry || kind == Kind::Mesh) {
+                    std::size_t ordinal = 0;
+                    for (auto id : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TagComponent>()) {
+                        Pale::Entity entity(id, scene.get());
+                        if (!entity.hasComponent<Pale::AreaLightComponent>() && (kind == Kind::AllGeometry || ordinal == index))
+                            toRemove.push_back(entity);
+                        ++ordinal;
+                    }
+                }
+                const bool deletingCameras = kind == Kind::Camera || kind == Kind::AllCameras;
+                Pale::Entity previousCamera;
+                if (deletingCameras) {
+                    const auto cameras = sceneCameraEntities(scene);
+                    if (kind == Kind::AllCameras) toRemove = cameras;
+                    else if (index < cameras.size()) toRemove.push_back(cameras[index]);
+                    if (static_cast<std::size_t>(selectedSceneCameraIndex) < cameras.size()) {
+                        previousCamera = cameras[selectedSceneCameraIndex];
+                        if (cameraSource == CameraSource::SceneXml && std::find(toRemove.begin(), toRemove.end(), previousCamera) != toRemove.end()) {
+                            orbit = makeOrbitCameraFromSceneCamera(buildProducts.cameraGPUs[selectedSceneCameraIndex], bounds, orbit);
+                            cameraSource = CameraSource::Viewport;
+                            showDatasetReference = false;
+                        }
+                    }
+                }
+                for (auto entity : toRemove) {
+                    const auto name = entityName(entity);
+                    if (deletingCameras) {
+                        removedSensors.insert(name);
+                        std::erase_if(addedCameras, [&](const auto& camera) { return camera.name == name; });
+                    } else {
+                        removedShapes.insert(name);
+                        if (name.starts_with("RuntimeMesh: ")) {
+                            currentRuntimeMeshPath.clear();
+                            meshPathBuffer.fill('\0');
+                            meshStatus = "Removed runtime mesh";
+                        }
+                    }
+                    scene->destroyEntity(entity);
+                }
+                if (deletingCameras) {
+                    const auto cameras = sceneCameraEntities(scene);
+                    const auto it = std::find(cameras.begin(), cameras.end(), previousCamera);
+                    selectedSceneCameraIndex = it == cameras.end() ? 0 : static_cast<int>(it - cameras.begin());
+                    cameraDirty = true;
+                }
+            }
+            clearDeletedSelection();
+            surfelEditorStatus.clear();
+            rebuildSceneGpu();
         };
 
         const auto writePreviewEvent = [&](const char* name, const std::string* error = nullptr) {
@@ -6237,11 +6385,18 @@ int main(int argc, char** argv) {
         };
 
         std::optional<std::filesystem::path> requestedExamplePreset;
+        std::optional<viewer::SurfelFdControls::View> requestedFixture;
+        const auto drawSurfelChecks = [&] {
+            if (auto view = surfelChecks.draw(!training.openingSaved()))
+                requestedFixture = std::move(view);
+        };
         const auto drawApplicationMenu=[&](bool busy) {
             std::optional<viewer::TrainingLaunch> launch;
             if (ImGui::BeginMainMenuBar()) {
                 ImGui::TextColored(kUiAccent,"%s",viewer::ui::appName); ImGui::Spacing();
                 if (ImGui::BeginMenu("File")) {
+                    if (ImGui::MenuItem("New scene", nullptr, false, !training.openingSaved()))
+                        requestedExamplePreset = std::filesystem::path(PALE_DEFAULT_ASSET_DIR) / "NewScene" / "viewer.yaml";
                     if (ImGui::MenuItem("Restore default scene", nullptr, false, !training.openingSaved()))
                         requestedExamplePreset = starterPresetPath;
                     if (ImGui::BeginMenu("Path tracing examples", !training.openingSaved())) {
@@ -6285,6 +6440,10 @@ int main(int argc, char** argv) {
                             launch=viewer::TrainingLaunch::New;
                         if(ImGui::MenuItem("Mark as completed",nullptr,false,available))training.markSavedRunCompleted();
                     }
+                    ImGui::EndMenu();
+                }
+                if (ImGui::BeginMenu("Tests")) {
+                    if (ImGui::MenuItem("Surfel finite differences…")) surfelChecks.open();
                     ImGui::EndMenu();
                 }
                 if (ImGui::BeginMenu("Window")) {
@@ -6807,6 +6966,7 @@ int main(int argc, char** argv) {
             busySelectedCameraIndex=selectedSceneCameraIndex;
             busyHasWorkspace=hasWorkingSnapshot||(!modelReadOnly()&&firstPointCloudHandle(scene).has_value());
             cachedSceneGroups=makeSceneGroups();cachedSceneName=sceneTreeName();
+            cachedTreeRevision = sceneRevision;
             queuedOrbit=orbit;busyBounds=displayedBounds;busyCamera=displayedCamera;busyCameraSource=displayedCameraSource;
             busyNavigationSource = cameraSource;
             if (const auto* camera = sceneNavigationCamera()) busySceneCamera = *camera;
@@ -7918,7 +8078,7 @@ int main(int argc, char** argv) {
             auto* viewport=ImGui::GetMainViewport();const auto dock=ImHashStr("PaleRealtimeViewerDockSpace");
             if(!dockLayoutInitialized) {viewer::ui::defaultDockLayout(dock,viewport);dockLayoutInitialized=true;}
             ImGui::DockSpaceOverViewport(dock,viewport,ImGuiDockNodeFlags_PassthruCentralNode);ImGuizmo::BeginFrame();ImGuizmo::Enable(!ImGui::GetTopMostPopupModal());
-            if(auto pick=sceneTree.draw(cachedSceneName,cachedSceneGroups,showSceneTree)) {
+            if(auto pick=sceneTree.draw(cachedSceneName,cachedSceneGroups,showSceneTree,cachedTreeRevision)) {
                 // A scene replacement may renumber rows; preserve selection only
                 // for a render of the same immutable scene.
                 if(previewActivity!="Updating training scene")queuedScenePick=pick;
@@ -8108,6 +8268,7 @@ int main(int argc, char** argv) {
                 busyRenderMs,busyFrameTimes,busyCamera.width,busyCamera.height,busyProfilingScene,busyProfilingCounters,busyTimerRecords))
                 queuedProfilingSettings=true;
             if(meshExport.draw(showMeshExport,displayedExportMetadata.IsMap(),displayedOverlayPointCloud.filename().string()))meshExportRequested=true;
+            drawSurfelChecks();
             if (!closeAfterReconstruction) launchMeshExport(true);
             training.drawStopDialog();
             ImGui::Render();int width=0,height=0;glfwGetFramebufferSize(window,&width,&height);
@@ -8144,6 +8305,9 @@ int main(int argc, char** argv) {
             }
             if (closeAfterReconstruction && !training.process.active()) break;
             meshExport.poll();
+            surfelChecks.poll();
+            if (!training.openingSaved() && !requestedFixture && !requestedExamplePreset)
+                requestedFixture = surfelChecks.nextFollowedView();
             if(previewWork.ready()) {
                 const auto priorTextureRevision=texture.revision;
                 const auto completionFailed=[&](const std::string& error) {
@@ -8233,6 +8397,8 @@ int main(int argc, char** argv) {
                     recordLongPreview("preview_progress", "Preview still working");
             }
             if(previewWork.busy() && !liveViewportWork) {drawBusyFrame();continue;}
+            if (auto deletion = std::exchange(sceneTree.deletion, std::nullopt))
+                deleteTreeItem(*deletion);
             if (resetOrbitRequested) {
                 resetOrbitView();
                 resetOrbitRequested = false;
@@ -8319,6 +8485,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            const bool inspectNormals = requestedFixture && requestedFixture->normals && !requestedExamplePreset;
+            if (requestedFixture && !requestedExamplePreset) requestedExamplePreset = requestedFixture->preset;
+            requestedFixture.reset();
             if (requestedExamplePreset) {
                 const auto selectedPreset = *std::exchange(requestedExamplePreset, std::nullopt);
                 try {
@@ -8335,16 +8504,13 @@ int main(int argc, char** argv) {
                     applyRenderPreset(settings, preset);
                     integratorQuality = {};
                     const bool useSceneCamera = defaults["scene_camera"].as<bool>(false);
-                    initialOrbit = makeInitialOrbitCamera(buildProducts, bounds);
-                    if (defaults["frame_from_scene_camera"].as<bool>(useSceneCamera) &&
-                        !buildProducts.cameraGPUs.empty())
-                        initialOrbit = makeOrbitCameraFromSceneCamera(buildProducts.cameraGPUs.front(), bounds, initialOrbit);
+                    initialOrbit = presetOrbitCamera(buildProducts, bounds, defaults);
                     orbit = initialOrbit;
                     cameraSource = useSceneCamera && !buildProducts.cameraGPUs.empty()
                         ? CameraSource::SceneXml : CameraSource::Viewport;
                     cameraImageView = {};
                     showDatasetReference = false;
-                    setViewImageMode(ViewImageMode::Rendered);
+                    setViewImageMode(inspectNormals ? ViewImageMode::VisibleNormal : ViewImageMode::Rendered);
                     showViewportGrid = defaults["show_grid"].as<bool>(true);
                     exposure = defaults["exposure"].as<float>(1.f);
                     aaGrid = defaults["aa_grid"].as<int>(1);
@@ -8581,7 +8747,7 @@ int main(int argc, char** argv) {
 
             auto sceneGroups=makeSceneGroups();
             cachedSceneGroups=sceneGroups;cachedSceneName=sceneTreeName();
-            auto treePick=sceneTree.draw(cachedSceneName,sceneGroups,showSceneTree);
+            auto treePick=sceneTree.draw(cachedSceneName,sceneGroups,showSceneTree,sceneRevision);
             if (!treePick) treePick = std::move(queuedScenePick);
             queuedScenePick.reset();
             if (auto picked=treePick) {
@@ -8607,7 +8773,7 @@ int main(int argc, char** argv) {
                     cameraSource = CameraSource::SceneXml;
                     inspectorPage = viewer::ui::Inspector::Camera;
                     cameraDirty = tracerDirty = renderRequested = true;
-                } else if (picked->kind==viewer::SceneItemKind::Geometry || (picked->kind==viewer::SceneItemKind::Material && picked->index==-1)) {
+                } else if (picked->kind==viewer::SceneItemKind::Geometry) {
                     sceneSelectionKind=viewer::SceneItemKind::Geometry; openSurfelControls=true;
                 }
             }
@@ -9241,7 +9407,7 @@ int main(int argc, char** argv) {
                 ImGui::TextWrapped("Dataset pose and intrinsics are fixed.");
                 if(ImGui::Button("View through camera")) {cameraSource=CameraSource::SceneXml; cameraDirty=tracerDirty=renderRequested=true;}
             }
-            if (sceneSelectionKind == viewer::SceneItemKind::Mesh || sceneSelectionKind == viewer::SceneItemKind::Material) {
+            if (sceneSelectionKind == viewer::SceneItemKind::Mesh) {
                 ImGui::TextWrapped("%s", selectedTreeEntity.c_str());
                 for (auto [id, mesh, transform, tag] : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TransformComponent, Pale::TagComponent>().each()) {
                     if (tag.tag != selectedTreeEntity) continue;
@@ -9369,6 +9535,18 @@ int main(int argc, char** argv) {
                             amplitudes = glm::max(amplitudes, glm::vec3(0.f));
                             changed = true;
                         }
+                        auto& coneAngles = geometry.emissionConeDegrees;
+                        float coneAngle = i < coneAngles.size() ? coneAngles[i] : 180.f;
+                        if (viewer::ui::property("Emission cone", [&] {
+                            return ImGui::SliderFloat("##emission_cone", &coneAngle, 0.f, 180.f, "%.1f°",
+                                ImGuiSliderFlags_AlwaysClamp);
+                        })) {
+                            coneAngles.resize(geometry.positions.size(), 180.f);
+                            coneAngles[i] = coneAngle;
+                            changed = true;
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("Full angle around the surfel normal. 180° emits across the front hemisphere. 0° turns emission off.");
                         bool normalized = geometry.areaNormalizedEmitters.contains(i);
                         if (ImGui::Checkbox("Normalize by area", &normalized)) {
                             if (normalized) geometry.areaNormalizedEmitters.insert(i);
@@ -9511,7 +9689,11 @@ int main(int argc, char** argv) {
                         surfelChanged |= viewer::ui::property("Opacity", [&] {
                             return ImGui::SliderFloat("##opacity", &pointGeometry.opacities[localSurfelIndex], 0.f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
                         });
-                        surfelChanged |= viewer::ui::scalar("Beta", &pointGeometry.betas[localSurfelIndex], .02f, -100.f, 100.f, "%.3f");
+                        float& beta = pointGeometry.betas[localSurfelIndex];
+                        if (viewer::ui::scalar("Beta", &beta, .02f, -100.f, Pale::kBetaMax, "%.3f")) {
+                            beta = Pale::capSurfelBeta(beta); // Also cap direct text input.
+                            surfelChanged = true;
+                        }
 
                         if (surfelChanged) {
                             beginSnapshotEdit();
@@ -9938,6 +10120,7 @@ int main(int argc, char** argv) {
             viewerConsole->draw(showConsole);
             training.drawReconstructionBrowser();
             if(meshExport.draw(showMeshExport,displayedExportMetadata.IsMap(),displayedOverlayPointCloud.filename().string()))meshExportRequested=true;
+            drawSurfelChecks();
             if (!closeAfterReconstruction) launchMeshExport(false);
 
             const bool previousGpuCounterProfilingEnabled = gpuCounterProfilingEnabled;

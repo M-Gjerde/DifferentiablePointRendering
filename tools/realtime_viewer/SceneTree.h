@@ -4,9 +4,10 @@
 #include <vector>
 #include <optional>
 #include <cctype>
+#include <cstdint>
 
 namespace viewer {
-    enum class SceneItemKind { Geometry, SurfelGroup, Mesh, Material, Emitter, SurfelEmitter, Camera };
+    enum class SceneItemKind { Geometry, SurfelGroup, Mesh, Emitter, SurfelEmitter, Camera, AllGeometry, AllEmitters, AllCameras };
     struct SceneTreeItem {
         SceneItemKind kind;
         int index=0;
@@ -14,16 +15,28 @@ namespace viewer {
         ui::Icon icon=ui::Icon::Cube;
         bool selected=false;
     };
-    struct SceneTreeGroup { std::string name; std::vector<SceneTreeItem> items; std::size_t total=0; };
+    struct SceneTreeGroup { std::string name; SceneItemKind kind; std::vector<SceneTreeItem> items; std::size_t total=0; };
+    struct SceneTreeDeletion { SceneItemKind kind; int index; uint64_t revision; };
     struct SceneTree {
         std::array<char,160> search{};
         std::optional<SceneItemKind> revealSelection;
+        std::optional<SceneTreeDeletion> deletion;
         static std::string lower(std::string s) {
             for(char& c:s)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s;
         }
-        std::optional<SceneTreeItem> draw(const std::string& sceneName,const std::vector<SceneTreeGroup>& groups,bool& visible) {
+        std::optional<SceneTreeItem> draw(const std::string& sceneName,const std::vector<SceneTreeGroup>& groups,bool& visible,
+                                          uint64_t revision) {
             if(!visible)return {};
             std::optional<SceneTreeItem> picked;
+            auto deleteMenu = [&](SceneItemKind kind, int index, const char* label) {
+                // A popup opened on an old generation must not follow a reused row index.
+                ImGui::PushID(static_cast<int>(revision));
+                if (ImGui::BeginPopupContextItem("##deleteMenu")) {
+                    if (ImGui::MenuItem(label)) deletion = SceneTreeDeletion{kind, index, revision};
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
+            };
             ImGui::Begin(ui::sceneTreeTitle,&visible);
             if (revealSelection) search[0] = '\0';
             ImGui::SetNextItemWidth(-1);
@@ -39,7 +52,9 @@ namespace viewer {
                     const bool revealGroup = revealSelection && std::any_of(group.items.begin(), group.items.end(),
                         [&](const auto& item) { return item.selected && item.kind == *revealSelection; });
                     ImGui::SetNextItemOpen(true,query.empty() && !revealGroup ? ImGuiCond_Once : ImGuiCond_Always);
-                    if(ImGui::TreeNodeEx("##group",ImGuiTreeNodeFlags_SpanAvailWidth,"%s  ·  %zu",group.name.c_str(),group.total?group.total:group.items.size())) {
+                    const bool open = ImGui::TreeNodeEx("##group",ImGuiTreeNodeFlags_SpanAvailWidth,"%s  ·  %zu",group.name.c_str(),group.total?group.total:group.items.size());
+                    deleteMenu(group.kind, -1, ("Delete all " + lower(group.name)).c_str());
+                    if(open) {
                         for(const auto& item:group.items) {
                             if(!query.empty()&&lower(item.name).find(query)==std::string::npos)continue;
                             ImGui::PushID(static_cast<int>(item.kind));
@@ -52,6 +67,7 @@ namespace viewer {
                             ui::icon(draw,item.icon,ImVec2(start.x+2,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::muted));
                             draw->AddText(ImVec2(start.x+24,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::text),item.name.c_str());
                             if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s%s%s",item.name.c_str(),item.detail.empty()?"":"\n",item.detail.c_str());
+                            deleteMenu(item.kind, item.index, item.kind == SceneItemKind::Geometry ? "Delete all non-emitting surfels" : "Delete");
                             ImGui::PopID();
                             ImGui::PopID();
                         }

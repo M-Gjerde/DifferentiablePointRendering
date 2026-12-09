@@ -1,6 +1,76 @@
 # Pale finite-difference tests
 
-The primary suite is `tests_direct.json`. It tests the direct area-light
+## Surfel transport regression suite
+
+Run this from the repository root in the training Python environment after rebuilding the kernels. The runner needs NumPy, SciPy and the `pale.so` being tested. It generates its camera and PLY fixtures in temporary directories.
+
+```bash
+export PYTHONPATH="$PWD/tools/realtime_viewer/cmake-build-release/pale-training"
+export ACPP_VISIBILITY_MASK=cuda OPENBLAS_NUM_THREADS=1
+python test/surfel_fd.py --out output/surfel-fd
+```
+
+Set `PYTHONPATH` to another build directory to test its binary. Use `ACPP_VISIBILITY_MASK=omp` for the CPU backend. The standard run covers 899 derivative directions in 17 transport fixtures, a slab-boundary control, and the volume-to-plane experiment with 25 more directions and four reconstructions. A nonzero exit means a comparison failed, had inadequate precision, violated a fixture assumption, or an optimization missed its recovery criteria. [Runner](../../test/surfel_fd.py) · [Scene definitions and independent integrals](../../test/surfel_fd_scenes.py)
+
+| Fixtures | What they exercise |
+| --- | --- |
+| `visible_layers`, `shared_slab`, `depth_distortion` | Separated camera hits, two surfels sharing a slab, attenuation of a rear emitter, and the world-space depth loss including its derivative with respect to beta |
+| `direct_diffuse`, `direct_ggx`, `metal_highlight` | Direct illumination of an anisotropically scaled surfel, including a rotated, high-metalness receiver at a GGX highlight |
+| `gather_shadow`, `shadow_ggx` | A partially transmitting blocker covers the whole area light from the receiver. The same geometry exercises direct gather and path tracing |
+| `diffuse_chain`, `diffuse_return` | An indirectly visible diffuse surfel and a third-order contribution that can revisit the first surfel |
+| `glossy_chain`, `occluded_glossy_chain` | Two finite-roughness GGX scatters, with an additional blocker on the connection to the emitter |
+| `refraction`, `rough_transmission`, `long_transmission` | Bent smooth refraction, a rough GGX transmission lobe, and an isolated order-five path through five tilted index-matched interfaces |
+| `specular_chain`, `occluded_specular_chain` | Two total-internal-reflection events followed by a lamp, with a partially opaque surfel on the final segment in the occluded case |
+| `slab_crossing` | A deliberate change in slab membership. The runner checks the predicted radiance jump and verifies that halving the step doubles the apparent slope |
+
+Every surfel, including emitters and occluders, gets 15 component checks. These cover three translations, three local rotation axes in radians, two physical radii, opacity, beta, three albedo channels, GGX roughness and metalness. Each surfel also gets simultaneous perturbations of scale/rotation/metalness, position/opacity/beta and roughness/albedo. A final direction moves parameters on multiple surfels at once. The joint FD changes the whole scene in one stencil and compares to the dot product of the native gradient with that direction. Fields whose physical influence vanishes in a fixture are checked for zero.
+
+**What is compared.** The RGB measurement is a fixed signed projection of linear RGB. For each fixture the runner checks the native forward measurement and compares the native adjoint with finite differences of an independent float64 reference. Camera compositing and smooth specular chains have closed-form evaluations. Continuous scattering uses scrambled Sobol integration over disk areas. Scattering-order selection isolates the indirect contribution even when a shorter path also reaches the lamp. The depth fixture uses the depth loss and its own native backward pass.
+
+The standard run also perturbs the **actual native forward** for every direction in the visible-layer, shared-slab, depth-distortion and direct-gather shadow fixtures. In each other fixture it rerenders a scale/rotation/metalness direction on the indirect scatterer or first interface. Add `--native-fd` to rerender **every** direction in the selected fixtures. This is the more expensive cross-check for a large kernel change.
+
+```bash
+python test/surfel_fd.py --list
+python test/surfel_fd.py --case glossy_chain --probe 'indirect.scale_rotation_metalness' --native-fd
+python test/surfel_fd.py --checkpoint --native-fd --out output/surfel-fd-exhaustive
+```
+
+For a long CUDA run, `--checkpoint` uses a fresh process for each fixture and groups third-order diffuse probes eight at a time. Repeat the command with the same output directory to resume completed groups, including their failure verdicts. The runner verifies the binary hash, suite hashes and arguments before reusing work. Choose a new directory when comparing another build or sampling budget. Per-group measurements stay under `checks/`.
+
+**Reading a discrepancy.** Both FD step sizes use the same draws within a stencil. At a bounded material endpoint the runner uses a second-order one-sided stencil. The report includes both FD estimates, the native derivative, the standard error and the acceptance tolerance. A separate cap on uncertainty gives an underresolved result a failing exit. Increase `--batches` or `--spp` for noisy native estimates, and `--scrambles` or `--power` for noisy area integrals. A sampled continuation can switch when opacity or a material parameter moves, even with fixed geometric membership. Check the two FD steps and the independent reference before interpreting a sampled discrepancy.
+
+The camera fixtures check footprint hits and slab separation for perturbed poses. The full-shadow fixture projects the four corners of a rectangle enclosing the lamp disk into the blocker, certifying coverage of the entire disk. The mirror fixture checks the intersected surfels on every reflected segment and requires an angular margin to the critical angle. The more general glossy and diffuse fixtures integrate over visible paths and can contain footprint crossings. Use the fixed-membership fixtures to isolate an interior derivative and `slab_crossing` to inspect a known discontinuity.
+
+`results.csv` identifies the scene, surfel, field or joint direction, and reference used for each row. `settings.json` records the absolute module path and hash, the suite source hashes, directions, arguments and renderer settings. `slab_crossing.json` records the boundary control. Use distinct result directories to retain comparisons across builds.
+
+For a step-size investigation, repeat the same probe with `--native-step-factor 0.25` and compare the two stencil estimates. For a sampling check, keep the step fixed and change the seed and sample budget. The realtime viewer can launch the full native suite and display its fixtures from a movable viewport camera. [Viewer menu](../../tools/realtime_viewer/README.md#inspect-finite-difference-checks)
+
+For joint derivatives on a bright specular path, increase the number of independent batches first. A single very large float32 adjoint accumulation can itself bias the answer. When tiny forward differences suffer cancellation in a per-pixel sum, lower the samples per pixel and average over more independent pixels or batches. Check both the native and float64 rows on the follow-up.
+
+```bash
+python test/surfel_fd.py --native-fd --case occluded_specular_chain --probe joint.cross_surfel \
+  --pixels 64 --spp 256 --batches 768 --seed 8017 --out output/fd-mirror-joint
+```
+
+### Volume-to-plane reconstruction
+
+```bash
+python test/surfel_fd.py --case volume_to_plane --out output/plane-fit
+```
+
+Seven overlapping Lambertian patches start parallel to the target plane at distinct heights spanning 0.368 world units. The slab width is 0.015. Four calibrated cameras observe the patches under two fixed area lights. The native Adam optimizer updates all three position components and the rotations of the patches for 500 iterations using rendered RGB targets. Materials, radii, emitters and connectivity are held fixed. The target-plane coordinates are used for evaluation. Each of the one- and two-bounce lighting models gets its own synthetic targets. Within each model the RGB-only and RGB plus intra-slab arms use identical targets, starting geometry, seeds and schedules. The intra-slab loss weight is 0.002. [Experiment source](../../test/surfel_plane_fit.py)
+
+The convergence test requires target-plane RMS below 0.0075, center height span below 0.015, best-fit-plane RMS below 0.005, maximum normal tilt below 4°, and at least 95% of overlapping footprints within one slab width along vertical test rays. The RGB RMSE on the target patch pixels must fall below 40% of its initial value. Both regularized fits must converge for the regression to pass. The RGB-only fits use the same criteria and report their own verdicts as ablation controls. A nonfinite reconstruction in any arm fails the regression. Inspect `volume_to_plane/summary.json` for the paired outcomes and `history.csv` for native active-slab counts, regularizer gradient norm, brightness and geometry every ten iterations.
+
+`compression.csv` measures linear RGB and isolated second-bounce radiance as the initial cloud is compressed to the target plane. Its mask excludes directly visible lamp pixels. The three directions in `collapse_gradients.csv` compare the multiview RGB loss pullback against native FD when all seven heights are scaled together. A positive slope favors collapse. Both use a frozen residual sampled independently at the center. The runner compares disk hits, depth order, pairwise ray-depth slab predicates, the native median primitive and the native active-slab count at both step sizes. It excludes and counts pixels with any primary change. At 20% height a step of 0.01 crosses a slab boundary and a step of 0.002 preserves primary membership throughout the test images. Secondary visibility remains sampled.
+
+The fixed-membership examples reduce the cloud to two overlapping patches. For parallel planes in one slab of width $h$ with gap $d$, the native intra-slab objective is $d^2/(4h^2)$. The examples perturb the gap, the upper patch’s height and tilt, and the rigid translation of both patches. Separate single-member slabs should give zero loss and zero gradient. A closer-camera repeat quantifies world-space float32 cancellation in the rigid null direction.
+
+The near-field control makes one facing patch a disk emitter of radius $R$ with radial profile $1-r^2/R^2$. The on-axis geometric term is $1/d^2$. Integrating it over the disk gives normalized received radiance $1-(d/R)^2\log(1+(R/d)^2)$. The native primal, adjoint, and two native FD steps are compared with this finite integral and its gap derivative at three separations. Results for both controls are in `gradients.csv`.
+
+## Existing direct-light asset suite
+
+The suite in `tests_direct.json` tests the direct area-light
 adjoint in progressively more complicated scenes:
 
 1. one diffuse surfel and one beta-surfel area light;

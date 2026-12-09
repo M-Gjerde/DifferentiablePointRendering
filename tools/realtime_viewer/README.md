@@ -72,10 +72,22 @@ cmake -S tools/realtime_viewer -B build-realtime \
 
 ## Open the starter scene
 
+Choose **File → New scene** for a small editable setup. The free viewport opens on three surfels near the origin. A single area light illuminates the matte clay and glazed teal surfels and casts their shadows onto the ground surfel. The scene camera frames the same view.
+
 Launching the viewer opens **The Clearing** in free orbit with **Path tracing** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
 Choose **File → Path tracing examples → Modern home theater** to open an architectural interior from its calibrated lounge camera. The scene tree includes a second camera facing the projection screen and editable groups for the furnishings, windows, and fixtures. The menu item is enabled when the [optional scene preset](../../Assets/PathTracing/README.md) is installed.
 
+
+## Inspect finite-difference checks
+
+Open **Tests → Surfel finite differences**. Choose **Run all native checks** for all 899 transport directions, the slab-crossing control and the volume-to-plane experiment, or **Run selected scene** for a single fixture. **Selected scene rerun options** accepts a direction name or glob, a sample budget, a seed and a step-size multiplier for investigating a discrepancy. The background process uses the viewer build’s Python and `pale.so`. The panel shows the current fixture, batch, log and result directory.
+
+After cancelling an exhaustive run, **Resume full run** reuses its completed groups, including any failed comparisons. From the command line, the same result directory can also be resumed with `test/surfel_fd.py --checkpoint --native-fd --out DIRECTORY` and the same viewer module.
+
+Choose **volume_to_plane** for an additional 22 fixed-membership directions, three joint cloud-compression directions and four 500-step RGB reconstructions. **Plane result** opens the target or any completed reconstruction from the current run.
+
+**View selected scene** opens the test surfels in the free viewport camera. Orbit, pan or zoom to inspect occluders and indirect surfaces. The scene tree also contains the original near-parallel test camera and the named surfels. Surface normals make dark interfaces visible. Clear **Show surface normals** before opening a scene to inspect lighting at its tested scattering order. **Follow running scene** opens each new fixture, including while the panel is closed. Camera movement and viewport edits do not affect the test process. [Suite and failure interpretation](../../python/finite_difference/README.md#surfel-transport-regression-suite)
 
 ## Start a reconstruction
 
@@ -425,8 +437,12 @@ enabled. Training runs copy the generated meshes beside the saved scene XML.
 Checkpoint resume uses that copy unless you override it with `--scene`.
 Training images and unrelated assets still need to be accessible.
 
-**Scene Tree** groups surfel geometry, mesh materials, emitters and
-calibrated cameras. Search by name and click a row to select it. Selecting a
+**Scene Tree** groups geometry, emitters and cameras. Search by name and click
+a row to select it. Right-click a named surfel group, mesh, emitter or camera
+and choose **Delete** to remove it from the editable scene. The **Surfels** row
+deletes all non-emitting surfels. Right-click a category heading to delete its
+entire contents, including items outside the current search. Deleting the active
+camera returns the viewport to free orbit at the same pose. Selecting a
 camera respects the **Ground truth comparison** toggle. Large surfel-emitter collections
 show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
@@ -455,6 +471,7 @@ Controls:
 - `Camera source`: switch between the orbit viewport camera and one selected `scene.xml` camera
 - Left-drag over the rendered image to orbit around the pivot. Horizontal motion rotates around world `Z`, and vertical motion tilts around the camera's right axis and can pass through vertical.
 - Click a gold light marker: select a mesh area light or emissive surfel and open/scroll to its editing controls. Markers remain visible through geometry, show names on hover, and highlight the selection. Dragging a marker does not orbit or select a surfel.
+- For a selected emitter surfel, **Emission cone** sets the full angle around its normal. The default 180° covers the front hemisphere, and 0° turns emission off. Narrowing the cone preserves on-axis radiance. The setting is saved in PLY as `emission_cone_deg`.
 - Selected mesh lights support move/rotate/scale; selected surfels support move, rotate and tangent-axis scale in editable snapshots, in both viewport and scene camera views. The viewport's left tool rail chooses select/move/rotate/scale.
 - Left-click the rendered image to select the surfel under the pointer. When **Show gizmos** is on, a yellow outline follows its footprint, including in the scene camera view and when the individual transform handles are hidden. Very small surfels appear as a small yellow ring.
 - Right-click in the viewport for **Add surfel**, **Add light**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. **Add surfel** places a Z-up surfel on the clicked surface or the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.

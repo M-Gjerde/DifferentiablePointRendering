@@ -460,9 +460,15 @@ namespace Pale {
                 if (i < pointGeometry.transmissions.size()) gpuPoint.alpha_t = pointGeometry.transmissions[i];
                 if (i < pointGeometry.diffuseTransmissions.size()) gpuPoint.diffuseTransmission = pointGeometry.diffuseTransmissions[i];
                 if (i < pointGeometry.indicesOfRefraction.size()) gpuPoint.ior = pointGeometry.indicesOfRefraction[i];
-                gpuPoint.beta = pointGeometry.betas[i];
+                gpuPoint.beta = capSurfelBeta(pointGeometry.betas[i]);
                 gpuPoint.emitter = pointGeometry.powers[i] > 0;
                 gpuPoint.emission = pointGeometry.emission.at(i);
+                if (i < pointGeometry.emissionConeDegrees.size()) {
+                    const float degrees = pointGeometry.emissionConeDegrees[i];
+                    gpuPoint.emissionConeDegrees = degrees;
+                    if (degrees < 180.f)
+                        gpuPoint.minEmissionCosine = std::cos(glm::radians(degrees * 0.5f));
+                }
 
                 //Log::PA_INFO("Point [{}]: {}, {}, {}", i, gpuPoint.position.x(), gpuPoint.position.y(), gpuPoint.position.z());
                 collectedPoints.push_back(gpuPoint);
@@ -622,7 +628,9 @@ namespace Pale {
                 const auto& transform = out.transforms[light.transformIndex].objectToWorld;
                 const auto u = transformDisplacement(transform, p.scale.x() * p.tanU);
                 const auto v = transformDisplacement(transform, p.scale.y() * p.tanV);
-                power = M_PI * M_PI * length(cross(u,v)) * p.opacity /
+                const double minCosine = p.minEmissionCosine;
+                const double angularFraction = 1.0 - minCosine * minCosine;
+                power = angularFraction * M_PI * M_PI * length(cross(u,v)) * p.opacity /
                         (1.0 + 4.0 * std::exp(double(p.beta))) *
                         (double(p.emission.x()) + p.emission.y() + p.emission.z());
             }

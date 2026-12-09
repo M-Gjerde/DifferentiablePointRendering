@@ -325,6 +325,7 @@ def save_gaussians_to_ply(
         densification_position_threshold: float | np.ndarray | None = None,
         *,
         emitter_amplitudes: np.ndarray | None = None,
+        emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> None:
@@ -340,15 +341,22 @@ def save_gaussians_to_ply(
 
     num_points = pos.shape[0]
     material_values = {}
+    selected = power_values > 0
     if emitter_amplitudes is not None:
         amplitudes = np.asarray(emitter_amplitudes, dtype=np.float32)
-        selected = power_values > 0
         if amplitudes.shape != (np.count_nonzero(selected), 3) or not np.all(np.isfinite(amplitudes) & (amplitudes >= 0)):
             raise ValueError("Expected three finite nonnegative spectral amplitudes per emitter")
         emission = np.zeros((num_points, 3), dtype=np.float32)
         emission[selected] = amplitudes
         for k, name in enumerate(("emission_r", "emission_g", "emission_b")):
             material_values[name] = emission[:, k]
+    if emitter_cone_angles is not None:
+        angles = np.asarray(emitter_cone_angles, dtype=np.float32)
+        if angles.shape != (np.count_nonzero(selected),) or not np.all((0 <= angles) & (angles <= 180)):
+            raise ValueError("Expected one emission cone angle in [0, 180] per emitter")
+        cone_degrees = np.full(num_points, 180, dtype=np.float32)
+        cone_degrees[selected] = angles
+        material_values["emission_cone_deg"] = cone_degrees
     for name, tensor in (("roughness", roughness), ("metalness", metalness)):
         if tensor is not None:
             values = tensor.detach().cpu().numpy().reshape(-1)

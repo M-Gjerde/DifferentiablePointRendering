@@ -862,6 +862,7 @@ def save_manual_snapshot(
         save_rgb_denoised: bool = False,
         target_images: dict[str, np.ndarray] | None = None,
         emitter_amplitudes: np.ndarray | None = None,
+        emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> Path:
@@ -916,6 +917,7 @@ def save_manual_snapshot(
         betas,
         powers,
         emitter_amplitudes=emitter_amplitudes,
+        emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
         metalness=metalness,
         densification_origins=densification_origins,
@@ -987,6 +989,7 @@ def save_iteration_point_cloud_snapshot(
         densification_position_threshold: float | np.ndarray | None = None,
         *,
         emitter_amplitudes: np.ndarray | None = None,
+        emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> Path:
@@ -1003,6 +1006,7 @@ def save_iteration_point_cloud_snapshot(
         betas,
         powers,
         emitter_amplitudes=emitter_amplitudes,
+        emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
         metalness=metalness,
         densification_origins=densification_origins,
@@ -1143,6 +1147,7 @@ def compute_initial_losses_and_save_outputs(
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         emitter_amplitudes: np.ndarray | None = None,
+        emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
 ) -> tuple[float, ...]:
@@ -1157,6 +1162,7 @@ def compute_initial_losses_and_save_outputs(
         betas,
         powers,
         emitter_amplitudes=emitter_amplitudes,
+        emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
         metalness=metalness,
     )

@@ -2850,6 +2850,16 @@ public:
         return amplitudes;
     }
 
+    py::array_t<float> get_emitter_cone_angles() {
+        const auto& points = buildProducts.points;
+        const auto count = std::count_if(points.begin(), points.end(), [](const auto& p) { return p.isEmissive(); });
+        py::array_t<float> angles{py::ssize_t(count)};
+        auto* out = angles.mutable_data();
+        for (const auto& point : points)
+            if (point.isEmissive()) *out++ = point.emissionConeDegrees;
+        return angles;
+    }
+
     py::dict get_point_parameters()
     {
         syncPointParametersFromGpuIfDirty();
@@ -3301,7 +3311,7 @@ public:
             point.scale.y() = scaleData[i2 + 1u];
             point.albedo = glm::vec3(albedoData[i3 + 0u], albedoData[i3 + 1u], albedoData[i3 + 2u]);
             point.opacity = opacityData[i];
-            point.beta = betaData[i];
+            point.beta = Pale::capSurfelBeta(betaData[i]);
             const bool wasEmitter = point.isEmissive();
             if (!emission.empty()) point.emission = emission[i];
             else if (!wasEmitter && powerData[i] > 0) {
@@ -3354,7 +3364,7 @@ public:
                     pointGeometry.scales[i] = glm::vec2(scaleData[i2 + 0u], scaleData[i2 + 1u]);
                     pointGeometry.albedos[i] = glm::vec3(albedoData[i3 + 0u], albedoData[i3 + 1u], albedoData[i3 + 2u]);
                     pointGeometry.opacities[i] = opacityData[i];
-                    pointGeometry.betas[i] = betaData[i];
+                    pointGeometry.betas[i] = buildProducts.points[i].beta;
                     pointGeometry.powers[i] = buildProducts.points[i].isEmissive();
                     const auto& e = buildProducts.points[i].emission;
                     pointGeometry.emission[i] = glm::vec3(e.x(), e.y(), e.z());
@@ -3583,6 +3593,8 @@ public:
         filterVectorInPlace(pointGeometry.betas);
         filterVectorInPlace(pointGeometry.powers);
         filterVectorInPlace(pointGeometry.emission);
+        if (!pointGeometry.emissionConeDegrees.empty())
+            filterVectorInPlace(pointGeometry.emissionConeDegrees);
         if (pointGeometry.densificationOrigins.size() == currentPointCount)
         {
             filterVectorInPlace(pointGeometry.densificationOrigins);
@@ -3723,6 +3735,8 @@ public:
         reserveAttribute(pointGeometry.betas);
         reserveAttribute(pointGeometry.powers);
         reserveAttribute(pointGeometry.emission);
+        if (!pointGeometry.emissionConeDegrees.empty())
+            pointGeometry.emissionConeDegrees.resize(newTotalPointCount, 180.f);
         pointGeometry.roughnesses.resize(currentPointCount, Pale::kDefaultSurfelRoughness);
         pointGeometry.metalnesses.resize(currentPointCount, Pale::kDefaultSurfelMetalness);
         if (!pointGeometry.densificationOrigins.empty())
@@ -3750,10 +3764,11 @@ public:
             pointGeometry.diffuseTransmissions.push_back(diffuseTransmissions.empty() ? 0.f : diffuseTransmissions[pointIndex]);
             pointGeometry.indicesOfRefraction.push_back(iors.empty() ? 1.5f : iors[pointIndex]);
             pointGeometry.opacities.push_back(opacityData[pointIndex]);
-            pointGeometry.betas.push_back(betaData[pointIndex]);
+            const float beta = Pale::capSurfelBeta(betaData[pointIndex]);
+            pointGeometry.betas.push_back(beta);
             const float power = hasPower ? powerData[pointIndex] : 0.f;
             const auto amplitudes = emission.empty()
-                ? pointGeometry.albedos.back() * Pale::spectrum::legacyRadiance(power, scaleData[i2], scaleData[i2+1], betaData[pointIndex])
+                ? pointGeometry.albedos.back() * Pale::spectrum::legacyRadiance(power, scaleData[i2], scaleData[i2+1], beta)
                 : emission[pointIndex];
             pointGeometry.emission.push_back(amplitudes);
             pointGeometry.powers.push_back(power > 0 || amplitudes != glm::vec3(0.f) ? 1.f : 0.f);
@@ -4041,7 +4056,7 @@ public:
             throw std::runtime_error("set_point_beta: index out of range");
         }
 
-        pointGeometry.betas[index] = newBeta;
+        pointGeometry.betas[index] = Pale::capSurfelBeta(newBeta);
 
         // Only needed if BVH / acceleration depends on opacity (often it doesn't).
         // If you can skip it, do so for performance.
@@ -4079,7 +4094,7 @@ public:
                 pointGeometry.quat[i] = normalizeQuaternionOrIdentity(rotationDelta * pointGeometry.quat[i]);
                 pointGeometry.albedos[i] += newColor;
                 pointGeometry.opacities[i] += opacity;
-                pointGeometry.betas[i] += beta;
+                pointGeometry.betas[i] = Pale::capSurfelBeta(pointGeometry.betas[i] + beta);
                 pointGeometry.scales[i] *= newScale;
             }
         }
@@ -4091,7 +4106,7 @@ public:
             pointGeometry.quat[index] = normalizeQuaternionOrIdentity(rotationDelta * pointGeometry.quat[index]);
             pointGeometry.albedos[index] = newColor;
             pointGeometry.opacities[index] = opacity;
-            pointGeometry.betas[index] = beta;
+            pointGeometry.betas[index] = Pale::capSurfelBeta(beta);
             pointGeometry.scales[index] = newScale;
         }
         rebuildSceneAcceleration(true);
@@ -5093,7 +5108,7 @@ private:
                     betaM[primitiveIndex],
                     betaV[primitiveIndex],
                     lrBeta);
-                point.beta = clampValue(cleanParameter(point.beta, 1.0f) - betaUpdate, Pale::kBetaMin, Pale::kBetaMax);
+                point.beta = clampValue(cleanParameter(point.beta, Pale::kBetaMax) - betaUpdate, Pale::kBetaMin, Pale::kBetaMax);
 
                 if (lrRoughness > 0.0f)
                 {
@@ -5602,6 +5617,7 @@ private:
         pointGeometry.betas.resize(pointCount);
         pointGeometry.powers.resize(pointCount);
         pointGeometry.emission.resize(pointCount);
+        pointGeometry.emissionConeDegrees.resize(pointCount);
 
         for (std::size_t pointIndex = 0; pointIndex < pointCount; ++pointIndex)
         {
@@ -5618,6 +5634,7 @@ private:
             pointGeometry.betas[pointIndex] = point.beta;
             pointGeometry.powers[pointIndex] = point.isEmissive();
             pointGeometry.emission[pointIndex] = glm::vec3(point.emission.x(), point.emission.y(), point.emission.z());
+            pointGeometry.emissionConeDegrees[pointIndex] = point.emissionConeDegrees;
         }
 
         devicePointParametersDirty = false;
@@ -6019,6 +6036,7 @@ PYBIND11_MODULE(pale, m)
         .def("get_camera_names", &PythonRenderer::getCameraNames)
         .def("render_backward", &PythonRenderer::render_backward, py::arg("targetRgb32f"))
         .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)
+        .def("get_emitter_cone_angles", &PythonRenderer::get_emitter_cone_angles)
         .def("get_point_parameters", &PythonRenderer::get_point_parameters)
         .def("get_surface_overlap_stats", &PythonRenderer::get_surface_overlap_stats,
              py::arg("camera_names") = std::vector<std::string>{},

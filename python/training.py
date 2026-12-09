@@ -831,6 +831,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
     emitter_amplitudes = torch.nn.Parameter(torch.tensor(
         initial_params["emission"][initial_params["power"].reshape(-1) > 0], device=device))
+    get_emitter_cones = getattr(renderer, "get_emitter_cone_angles", None)
+    emitter_cone_angles = get_emitter_cones() if get_emitter_cones is not None else None
+    if emitter_cone_angles is not None and np.all(emitter_cone_angles == 180):
+        emitter_cone_angles = None
     light_geometry = "trainable" if config.optimize_emitter_geometry else "fixed"
     print_status(f"Emitter geometry {light_geometry} for {frozen_surfel_count} of {int(trainable_surfel_mask.numel())} surfels")
 
@@ -955,6 +959,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_target_scale=rgb_target_scale,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
+        emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
         metalness=metalness,
     )
@@ -1205,7 +1210,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             primitive_ages=primitive_ages_from_birth_iterations(
                 primitive_birth_iteration_np, global_iteration,
             ),
-            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
+            emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+            roughness=roughness, metalness=metalness,
         )
         if mesh_checkpoint_is_due:
             mesh_checkpoint_worker.submit(global_iteration, points_path)
@@ -1231,6 +1237,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 metadata={"densification_origin":densification_origin_np,
                           "primitive_age":primitive_ages_from_birth_iterations(primitive_birth_iteration_np,global_step)}
             metadata["emitter_amplitudes"] = snapshot_emission()
+            if emitter_cone_angles is not None:
+                metadata["emitter_cone_angles"] = emitter_cone_angles
             viewer_session.publish(global_step, values, force=force,metadata=metadata)
 
     if viewer_session:
@@ -1885,7 +1893,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
-                            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
+                            emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+                            roughness=roughness, metalness=metalness,
                         )
                         if save_checkpoint_mesh:
                             mesh_checkpoint_worker.submit(global_iteration, saved_points_path, export_gltf=True)
@@ -2017,7 +2026,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                     snapshot_densification_position_sample_count_np,
                                 densification_position_threshold=
                                     snapshot_densification_position_threshold,
-                                emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
+                                emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+                                roughness=roughness, metalness=metalness,
                             )
                             if not save_checkpoint_mesh:
                                 mesh_checkpoint_worker.submit(
@@ -2556,7 +2566,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             snapshot_densification_position_sample_count_np,
                         densification_position_threshold=
                             snapshot_densification_position_threshold,
-                        emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
+                        emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+                        roughness=roughness, metalness=metalness,
                     )
                     if save_checkpoint_mesh:
                         mesh_checkpoint_worker.submit(global_iteration, saved_points_path, export_gltf=True)
@@ -2676,7 +2687,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
-                            emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness,
+                            emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+                            roughness=roughness, metalness=metalness,
                         )
                         if not save_checkpoint_mesh:
                             mesh_checkpoint_worker.submit(
@@ -2854,7 +2866,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                           densification_position_sample_counts=
                               snapshot_densification_position_sample_count_np,
                           densification_position_threshold=snapshot_densification_position_threshold,
-                          emitter_amplitudes=snapshot_emission(), roughness=roughness, metalness=metalness)
+                          emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
+                          roughness=roughness, metalness=metalness)
 
     if viewer_session:
         completed_step = resume_iteration_offset + int(iteration)

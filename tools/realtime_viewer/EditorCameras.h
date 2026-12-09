@@ -3,16 +3,19 @@
 #include "Renderer/GPUDataStructures.h"
 #include <filesystem>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #include <pugixml.hpp>
 
 namespace viewer {
     // Keep an ordinary, reopenable PBdR scene beside the edited PLY. Rebase
     // relative asset paths before moving the original XML into the snapshot.
-    inline void writeCameraScene(const std::filesystem::path& source, const std::filesystem::path& assetRoot,
-            const std::filesystem::path& destination, const std::vector<Pale::CameraGPU>& additions) {
+    inline void writeEditedScene(const std::filesystem::path& source, const std::filesystem::path& assetRoot,
+            const std::filesystem::path& destination, const std::vector<Pale::CameraGPU>& additions,
+            const std::set<std::string>& removedSensors, const std::set<std::string>& removedShapes) {
         pugi::xml_document document;
         if (!document.load_file(source.c_str())) throw std::runtime_error("Could not read scene " + source.string());
         for (auto item : document.select_nodes("//string[@name='filename']")) {
@@ -23,6 +26,14 @@ namespace viewer {
             value.set_value((std::filesystem::exists(local) ? local : assetRoot/path).lexically_normal().c_str());
         }
         auto root = document.child("scene");
+        for (auto node = root.first_child(); node;) {
+            const auto next = node.next_sibling();
+            const std::string_view type = node.name();
+            const auto id = node.attribute("id").value();
+            if ((type == "sensor" && removedSensors.contains(id)) ||
+                (type == "shape" && removedShapes.contains(id))) root.remove_child(node);
+            node = next;
+        }
         for (const auto& camera : additions) {
             if (root.find_child_by_attribute("sensor","id",camera.name)) continue;
             auto sensor = root.append_child("sensor");

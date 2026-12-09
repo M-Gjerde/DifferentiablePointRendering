@@ -16,6 +16,16 @@ namespace Pale {
         Lamp lamps[maxLamps]{};
     };
 
+    struct ReplayLaunchArguments {
+        PathTracerSettings settings;
+        GPUSceneBuffers scene;
+        PointGradients gradients;
+        SensorGPU sensor;
+        DebugImages debug;
+        PlanarLightGuide lights;
+        PrimaryHitCache primary;
+    };
+
     struct ForwardPathRay;
     struct ForwardPathWorkspace {
         ForwardPathRay* rays[2]{};
@@ -24,8 +34,10 @@ namespace Pale {
         uint32_t capacity = 0;
         PrimaryHitCache primaryHits{};
         uint32_t primaryCapacity = 0;
+        uint32_t primaryRecordCapacity = 0;
     };
-    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide);
+    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide,
+                                ReplayLaunchArguments* arguments);
     void freeForwardPaths(sycl::queue& queue, ForwardPathWorkspace& workspace);
     void submitForwardPaths(RenderPackage& pkg, ForwardPathWorkspace& workspace, const PlanarLightGuide& guide);
 }

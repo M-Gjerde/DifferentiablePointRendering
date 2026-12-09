@@ -139,7 +139,8 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
                 const auto b = data.transform.objectToWorld * float4{p.tanV, 0.0f};
                 normal = normalize(cross(float3{a.x(), a.y(), a.z()}, float3{b.x(), b.y(), b.z()}));
                 albedo = p.alpha_r * p.albedo;
-                emission = p.isEmissive() && dot(normal,-ray.direction) > 0 ? projectEmission(settings.emitterResponse, p.emission) : float3{0.0f};
+                emission = p.isEmissive() && emissionConeContains(dot(normal, -ray.direction), p.minEmissionCosine)
+                    ? projectEmission(settings.emitterResponse, p.emission) : float3{0.0f};
             }
             if (!found) break;
             const float3 position = ray.origin + closest * ray.direction;

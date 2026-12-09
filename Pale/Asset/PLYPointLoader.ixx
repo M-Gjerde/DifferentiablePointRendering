@@ -164,6 +164,7 @@ export namespace Pale {
             const auto transmissionData = optionalField("transmission");
             const auto diffuseTransmissionData = optionalField("diffuse_transmission");
             const auto iorData = optionalField("ior");
+            const auto emissionConeData = optionalField("emission_cone_deg");
             std::shared_ptr<tinyply::PlyData> densificationOriginData;
             std::shared_ptr<tinyply::PlyData> primitiveAgeData;
             std::shared_ptr<tinyply::PlyData> positionDensificationSignalData;
@@ -316,7 +317,8 @@ export namespace Pale {
             };
             if (!loadMaterialField(transmissionData, geometry.transmissions, 0.f, 1.f, 0.f) ||
                 !loadMaterialField(diffuseTransmissionData, geometry.diffuseTransmissions, 0.f, 1.f, 0.f) ||
-                !loadMaterialField(iorData, geometry.indicesOfRefraction, 1.f, 4.f, 1.5f)) return {};
+                !loadMaterialField(iorData, geometry.indicesOfRefraction, 1.f, 4.f, 1.5f) ||
+                !loadMaterialField(emissionConeData, geometry.emissionConeDegrees, 0.f, 180.f, 180.f)) return {};
             geometry.opacities.resize(vertexCount);
             geometry.betas.resize(vertexCount);
             geometry.powers.resize(vertexCount);
@@ -344,7 +346,7 @@ export namespace Pale {
                 metalness = std::isfinite(metalness)
                     ? std::clamp(metalness, 0.0f, 1.0f) : kDefaultSurfelMetalness;
                 geometry.opacities[i] = opacityFloats[i];
-                geometry.betas[i] = betaFloats[i];
+                geometry.betas[i] = capSurfelBeta(betaFloats[i]);
                 if (!hasEmission && powerFloats[i] > 0 &&
                     !(geometry.scales[i].x > 0 && geometry.scales[i].y > 0)) {
                     const auto delta = target - geometry.positions[i];
@@ -360,7 +362,7 @@ export namespace Pale {
                     ++inferredFootprints;
                 }
                 const glm::vec3 emission = hasEmission ? glm::vec3(amplitudes[i3], amplitudes[i3+1], amplitudes[i3+2])
-                    : geometry.albedos[i] * spectrum::legacyRadiance(powerFloats[i], geometry.scales[i].x, geometry.scales[i].y, betaFloats[i]);
+                    : geometry.albedos[i] * spectrum::legacyRadiance(powerFloats[i], geometry.scales[i].x, geometry.scales[i].y, geometry.betas[i]);
                 for (int k = 0; k < 3; ++k) {
                     if (!std::isfinite(emission[k]) || emission[k] < 0.0f) {
                         Log::PA_ERROR("Invalid emission amplitude at PLY vertex {}", i);

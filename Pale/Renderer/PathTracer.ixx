@@ -51,6 +51,7 @@ export namespace Pale {
         sycl::queue m_queue;
         GPUSceneBuffers m_sceneGPU{};
         uint32_t* m_hasShadowRims = nullptr;
+        ReplayLaunchArguments* m_replayArguments = nullptr;
         ForwardPathWorkspace m_forwardPaths{};
         PlanarLightGuide m_reflectedLightGuide{};
         PathTracerSettings m_settings{};

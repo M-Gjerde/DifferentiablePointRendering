@@ -123,8 +123,10 @@ namespace Pale {
 
     struct PrimaryHitRecord;
     struct PrimaryHitCache {
-        uint32_t* instances = nullptr; // dense miss mask; payloads are read only on hits
+        uint32_t* instances = nullptr; // Per-pixel record offsets and terminal markers.
         PrimaryHitRecord* records = nullptr;
+        const uint32_t* activePixelIds = nullptr;
+        uint32_t activePixelCount = 0;
     };
 
     struct RenderPackage {

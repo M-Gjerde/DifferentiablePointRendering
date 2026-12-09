@@ -3,10 +3,71 @@
 #include "PathScattering.h"
 
 namespace Pale {
+    // Each slab header is followed by its actual member count. Shared initial fields
+    // distinguish opaque meshes from slabs without padding every entry to a full layer.
     struct PrimaryHitRecord {
-        WorldHit world;
-        PointCloudLocalLayer layer;
+        struct Slab {
+            uint32_t instance, count;
+            float anchor, furthest, transmission, opacity;
+            float nx, ny, nz;
+        };
+        struct Mesh {
+            uint32_t instance, count;
+            uint32_t primitive;
+            float t, alpha, px, py, pz, nx, ny, nz;
+        };
+        struct Member {
+            uint32_t primitive, facing;
+            float t, alphaGeom, px, py, pz, u, v, alphaEff, weight, epsilon;
+        };
+        union {
+            Slab slab;
+            Mesh mesh;
+            Member member;
+        } payload;
+        static constexpr uint32_t meshTag = kInvalidIndex;
+        static constexpr uint32_t resumeTraversal = kInvalidIndex - 1u;
+        static constexpr uint32_t recordsPerRay = 32u;
     };
+    static_assert(sizeof(PrimaryHitRecord) == 48);
+    static_assert(std::is_trivially_copyable_v<PrimaryHitRecord>);
+
+    inline LocalSurfelLayerHit unpackCameraMember(const PrimaryHitRecord::Member& m) {
+        return {m.t, m.primitive, m.alphaGeom, float3{m.px, m.py, m.pz}, float2{m.u, m.v}, m.facing != 0u};
+    }
+
+    inline PointCloudLocalLayer readCameraSlab(const PrimaryHitRecord* records) {
+        const auto& header = records->payload.slab;
+        PointCloudLocalLayer layer;
+        layer.hitCount = header.count;
+        layer.furthestT = header.furthest;
+        layer.transmission = header.transmission;
+        layer.opacity = header.opacity;
+        layer.referenceNormalW = {header.nx, header.ny, header.nz};
+        for (uint32_t j = 0; j < header.count; ++j) {
+            const auto& m = records[1u + j].payload.member;
+            layer.hits[j] = {m.t, m.primitive, m.alphaGeom, float3{m.px, m.py, m.pz},
+                             float2{m.u, m.v}, m.facing != 0u};
+            layer.alphaEff[j] = m.alphaEff;
+            layer.weight[j] = m.weight;
+            layer.directLightEpsilon[j] = m.epsilon;
+        }
+        return layer;
+    }
+
+    inline void writeCameraSlab(PrimaryHitRecord* records, uint32_t instance, float anchor,
+                                const PointCloudLocalLayer& layer) {
+        const auto n = layer.referenceNormalW;
+        records->payload.slab = {instance, layer.hitCount, anchor, layer.furthestT, layer.transmission,
+                                 layer.opacity, n.x(), n.y(), n.z()};
+        for (uint32_t j = 0; j < layer.hitCount; ++j) {
+            const auto& hit = layer.hits[j];
+            const auto p = hit.hitPositionW;
+            records[1u + j].payload.member = {hit.primitiveIndex, uint32_t(hit.emitterFrontFacing),
+                hit.tWorld, hit.alphaGeom, p.x(), p.y(), p.z(), hit.uv.x(), hit.uv.y(),
+                layer.alphaEff[j], layer.weight[j], layer.directLightEpsilon[j]};
+        }
+    }
 
     struct ForwardPathRay {
         Ray ray{};
@@ -51,13 +112,13 @@ namespace Pale::forward_path {
         return true;
     }
 
-    // A render-local, exact prefix of the ordered camera walk. A single whole
-    // slab retains all members and weights, including zero-weight derivatives.
-    // The rest of the ray uses the ordinary traversal and its original visit cap.
+    // Each cached camera slab retains all members and weights, including
+    // zero-weight derivatives. Resume at the original depth and visit count.
     template <class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
-                           uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0) {
+                           uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
+                           bool onlyEmission = false) {
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -71,9 +132,12 @@ namespace Pale::forward_path {
             // The ray line stays fixed through null events. Find its nearest
             // opaque triangle once, then batch only the surfels in front of it.
             WorldHit mesh{};
-            if (scene.triangleCount) intersectScene<true>(ray, &mesh, scene);
+            if (scene.triangleCount) intersectTransportMeshes(ray, &mesh, scene);
             const float end = mesh.hit ? mesh.t : std::numeric_limits<float>::infinity();
             const auto& instance = scene.instances[instanceId];
+            // On a terminal ray with no possible emission there is no radiance or
+            // emission derivative. A designated black emitter still has a light record.
+            if (onlyEmission && !mesh.hit && instance.lightCount == 0) return false;
             const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
@@ -114,16 +178,33 @@ namespace Pale::forward_path {
         } else {
             uint32_t firstVisit = 0;
             if (primary.instances && !known && layers) {
-                const uint32_t instance = primary.instances[pixel];
-                if (instance == kInvalidIndex) return false;
-                const auto& record = primary.records[pixel];
-                if (scene.instances[instance].geometryType == GeometryType::Mesh) {
-                    visitMesh(record.world);
-                    return true;
+                uint32_t index = primary.instances[pixel];
+                if (index == kInvalidIndex) return false;
+                while (index != PrimaryHitRecord::resumeTraversal && firstVisit < layers) {
+                    const auto* record = primary.records + index;
+                    const auto& header = record->payload.slab;
+                    if (header.instance == kInvalidIndex) return false;
+                    if (header.instance == PrimaryHitRecord::resumeTraversal) break;
+                    if (header.count == PrimaryHitRecord::meshTag) {
+                        const auto& m = record->payload.mesh;
+                        WorldHit world{};
+                        world.hit = true;
+                        world.type = GeometryType::Mesh;
+                        world.instanceIndex = m.instance;
+                        world.primitiveIndex = m.primitive;
+                        world.t = m.t;
+                        world.alphaGeom = m.alpha;
+                        world.hitPositionW = {m.px, m.py, m.pz};
+                        world.geometricNormalW = {m.nx, m.ny, m.nz};
+                        visitMesh(world);
+                        return true;
+                    }
+                    const auto layer = readCameraSlab(record);
+                    if (visitLayer(layer, header.instance)) return true;
+                    ++firstVisit;
+                    advanceRayPast(ray, sycl::fmax(header.anchor, header.furthest), RayEpsilon);
+                    index += 1u + header.count;
                 }
-                if (visitLayer(record.layer, instance)) return true;
-                advanceRayPast(ray, sycl::fmax(record.world.t, record.layer.furthestT), RayEpsilon);
-                firstVisit = 1;
             }
             for (uint32_t visits = firstVisit; visits < layers; ++visits) {
                 WorldHit world{};
@@ -227,13 +308,45 @@ namespace Pale::forward_path {
     }
 
     inline bool intersect(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
-                          rng::Xorshift128& rng, Hit& hit, PrimaryHitCache primary = {}, uint32_t pixel = 0) {
+                          rng::Xorshift128& rng, Hit& hit, PrimaryHitCache primary = {}, uint32_t pixel = 0, bool onlyEmission = false) {
+        if (primary.instances && ray.cameraRay && !onlyEmission) {
+            uint32_t index = primary.instances[pixel];
+            if (index == kInvalidIndex) return false;
+            auto sample = rng;
+            const uint32_t limit = rendererDebugMaxSplatEventsPerRay(settings);
+            for (uint32_t visits = 0; index != PrimaryHitRecord::resumeTraversal && visits < limit; ++visits) {
+                const auto* record = primary.records + index;
+                const auto& header = record->payload.slab;
+                if (header.instance == kInvalidIndex) return false;
+                if (header.instance == PrimaryHitRecord::resumeTraversal) break;
+                if (header.count == PrimaryHitRecord::meshTag) {
+                    const auto& mesh = record->payload.mesh;
+                    hit = {float3{mesh.px, mesh.py, mesh.pz}, float3{mesh.nx, mesh.ny, mesh.nz},
+                           mesh.primitive, mesh.instance, 1.f, true};
+                    rng = sample;
+                    return true;
+                }
+                float u = sample.nextFloat();
+                if (u < header.opacity && header.count) {
+                    uint32_t j = 0;
+                    while (j + 1 < header.count && u >= record[j + 1].payload.member.weight) {
+                        u -= record[j + 1].payload.member.weight;
+                        ++j;
+                    }
+                    hit = surfelHit(scene, unpackCameraMember(record[j + 1].payload.member), header.instance);
+                    rng = sample;
+                    return true;
+                }
+                if (visits + 1 == limit) return false;
+                index += 1 + header.count;
+            }
+        }
         return walkLayers(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 return selectMember(scene, layer, instance, rng, hit);
             },
-            [&](const WorldHit& world) { hit = meshHit(world); }, nullptr, kInvalidIndex, primary, pixel);
+            [&](const WorldHit& world) { hit = meshHit(world); }, nullptr, kInvalidIndex, primary, pixel, onlyEmission);
     }
 
     inline float selectPdf(const GPUSceneBuffers& scene, uint32_t index) {
@@ -280,6 +393,8 @@ namespace Pale::forward_path {
             return 0.f;
         const auto& point = hit.mesh ? Point{} : scene.points[hit.primitive];
         if (hit.mesh ? !scene.materials[instance.materialIndex].isEmissive() : !point.isEmissive())
+            return 0.f;
+        if (!hit.mesh && !emissionConeContains(facing, point.minEmissionCosine))
             return 0.f;
         if ((!continuous && path.previousPdf == 0.f) || settings.pathLightSamples == 0)
             return 1.f;

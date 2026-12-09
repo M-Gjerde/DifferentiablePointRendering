@@ -147,6 +147,10 @@ cd build
 ```
 The executable writes a direct-light render and surface diagnostics.
 
+### Checking primal and adjoint kernel changes
+
+Run the surfel finite-difference suite after rebuilding the native module. It checks per-surfel and joint geometry and material derivatives on directly visible surfaces, shadows, diffuse and specular chains, and refractive paths. [Commands, fixtures and interpretation](python/finite_difference/README.md#surfel-transport-regression-suite)
+
 ### Renderer configuration
 
 Training and the viewer support `direct`, `hybrid` and `path_tracing`. All use

@@ -33,6 +33,12 @@ namespace Pale {
 
     CHECK_16(Triangle);
 
+    // At a zero-width cone the emitter has no outgoing radiance. The
+    // threshold is zero for a full front hemisphere.
+    inline bool emissionConeContains(float cosine, float minCosine) {
+        return cosine > 0.f && minCosine < 1.f && cosine >= minCosine;
+    }
+
     // GPU Struct
     struct alignas(16) Point {
         float3 position{0.0f};
@@ -47,11 +53,13 @@ namespace Pale {
         float ior{1.5f};
         float alpha_r{0.0f};
         float opacity{0.0f};
-        float beta{0.0f};
+        float beta{kBetaMax};
         bool emitter = false; // keep designated emitters even at zero radiance
         float3 emission{0.0f}; // integrated spectral radiance in the three fixed RBFs
 
         uint64_t pointId{0};
+        float minEmissionCosine = 0.f;
+        float emissionConeDegrees = 180.f;
 
         bool isEmissive() const {
             return emitter;
@@ -445,11 +453,13 @@ namespace Pale {
         float2 uv{};
         float pdfArea = 0.f;
         uint32_t meshTriangleIndex = UINT32_MAX;
+        float minEmissionCosine = 0.f;
         bool valid = false;
         bool twoSided = false;
 
         float cosine(float3 outgoing) const {
             const float c = dot(normalW, outgoing);
+            if (minEmissionCosine > 0.f && !emissionConeContains(c, minEmissionCosine)) return 0.f;
             return twoSided ? sycl::fabs(c) : c;
         }
     };

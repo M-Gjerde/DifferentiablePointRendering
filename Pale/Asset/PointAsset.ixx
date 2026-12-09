@@ -35,6 +35,7 @@ export namespace Pale {
         std::vector<float>     betas{};
         std::vector<float>     powers{}; // positive designates an emitter
         std::vector<glm::vec3> emission{}; // R, G, B spectral basis amplitudes
+        std::vector<float> emissionConeDegrees{}; // Full angle; omitted values emit over 180 degrees.
         std::set<std::size_t> areaNormalizedEmitters{}; // Preserve flux when resizing these surfels in the editor.
         std::vector<SurfelGroup> groups{}; // Named ranges in original PLY vertex order.
         // 0=initial/unknown, 1=clone, 2=position-gradient split.

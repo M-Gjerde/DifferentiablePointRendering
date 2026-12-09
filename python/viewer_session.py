@@ -56,7 +56,9 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     has_age="primitive_age" in metadata
     material_names = ("roughness", "metalness") if materials else ()
     emission_names = ("emission_r", "emission_g", "emission_b") if "emitter_amplitudes" in metadata else ()
-    origin_column = 15 + len(material_names) + len(emission_names)
+    cone_names = ("emission_cone_deg",) if "emitter_cone_angles" in metadata else ()
+    cone_column = 15 + len(material_names) + len(emission_names)
+    origin_column = cone_column + len(cone_names)
     data = np.empty((count, origin_column + 1 + has_age), dtype="<f4")
     data[:, :3] = positions
     # Training quaternions use w,x,y,z; the loader reads these names explicitly.
@@ -67,16 +69,20 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
         data[:, column] = np.asarray(values).reshape(-1)
     for column, values in enumerate(materials, start=15):
         data[:, column] = np.asarray(values).reshape(-1)
+    emitters = np.asarray(power).reshape(-1) > 0
     if emission_names:
-        values = data[:, origin_column-3:origin_column]
+        values = data[:, cone_column-3:cone_column]
         values.fill(0)
-        values[np.asarray(power).reshape(-1) > 0] = metadata["emitter_amplitudes"]
+        values[emitters] = metadata["emitter_amplitudes"]
+    if cone_names:
+        data[:, cone_column] = 180
+        data[emitters, cone_column] = metadata["emitter_cone_angles"]
     data[:, origin_column] = metadata.get("densification_origin", 0)
     if has_age:
         data[:, origin_column + 1] = metadata["primitive_age"]
     names = ("x", "y", "z", "rot_w", "rot_x", "rot_y", "rot_z", "su", "sv",
              "albedo_r", "albedo_g", "albedo_b", "opacity", "beta", "power",
-             *material_names, *emission_names, "densification_origin")
+             *material_names, *emission_names, *cone_names, "densification_origin")
     if has_age:
         names+=("primitive_age",)
     # Match the canonical PLY names (scale/albedo names are intentionally explicit).

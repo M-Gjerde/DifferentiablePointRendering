@@ -290,7 +290,7 @@ def verify_beta_inplace(
         before_min, before_max = _finite_min_max(selected)
         nonfinite_count = int(torch.count_nonzero(~torch.isfinite(selected)).item())
         constrained = torch.nan_to_num(
-            selected, nan=1.0, posinf=maximum, neginf=minimum,
+            selected, nan=maximum, posinf=maximum, neginf=minimum,
         ).clamp(min=minimum, max=maximum)
         if mask is None:
             values.copy_(constrained)

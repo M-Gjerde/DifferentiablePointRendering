@@ -47,6 +47,7 @@ namespace Pale::replay {
 
     struct Step : Reconnection {
         fp::WeightProduct segment;
+        uint32_t cameraSlabs = kInvalidIndex, cameraMember = kInvalidIndex;
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
@@ -108,8 +109,64 @@ namespace Pale::replay {
         return sum;
     }
 
+    enum class CameraResult { Hit, Miss, Continue };
+
+    inline CameraResult selectCameraPrefix(const GradientSink& sink, const PathTracerSettings& settings,
+                                           rng::Xorshift128& rng, Step& s) {
+        uint32_t index = sink.primaryHits.instances[sink.pixel];
+        if (index == kInvalidIndex) return CameraResult::Miss;
+        if (index == PrimaryHitRecord::resumeTraversal) return CameraResult::Continue;
+        // Commit only a completed prefix. A truncated cache restarts ordinary traversal with
+        // the original RNG and weight product, preserving the exact continuation state.
+        auto sample = rng;
+        auto segment = s.segment;
+        const uint32_t limit = rendererDebugMaxSplatEventsPerRay(settings);
+        for (uint32_t visits = 0; visits < limit; ++visits) {
+            const auto* record = sink.primaryHits.records + index;
+            const auto& header = record->payload.slab;
+            if (header.instance == kInvalidIndex) return CameraResult::Miss;
+            if (header.instance == PrimaryHitRecord::resumeTraversal) return CameraResult::Continue;
+            if (header.count == PrimaryHitRecord::meshTag) {
+                const auto& mesh = record->payload.mesh;
+                s.hit.mesh = true;
+                s.hit.instance = mesh.instance;
+                s.hit.primitive = mesh.primitive;
+                s.hit.position = {mesh.px, mesh.py, mesh.pz};
+                s.hit.normal = {mesh.nx, mesh.ny, mesh.nz};
+                s.segment = segment;
+                s.cameraSlabs = visits;
+                s.cameraMember = kInvalidIndex;
+                rng = sample;
+                return CameraResult::Hit;
+            }
+            float u = sample.nextFloat();
+            const float uniform = supportMix / float(header.count + 1u);
+            for (uint32_t j = 0; j < header.count; ++j) {
+                const auto& member = record[j + 1].payload.member;
+                const float probability = (1.f - supportMix) * member.weight + uniform;
+                if (u < probability) {
+                    segment.multiply(member.weight / probability);
+                    s.hit = surfelVertex(sink.scene, unpackCameraMember(member), header.instance);
+                    s.segment = segment;
+                    s.cameraSlabs = visits + 1;
+                    s.cameraMember = j;
+                    rng = sample;
+                    return CameraResult::Hit;
+                }
+                u -= probability;
+            }
+            segment.multiply(header.transmission / ((1.f - supportMix) * header.transmission + uniform));
+            index += 1 + header.count;
+        }
+        return CameraResult::Miss;
+    }
+
     inline bool selectHit(const GradientSink& sink, const PathTracerSettings& settings, rng::Xorshift128& rng,
                           Step& s, bool primaryGather, SampledFootprint* footprint = nullptr) {
+        if (s.ray.cameraRay && sink.primaryHits.instances && !primaryGather && !footprint && !s.terminal) {
+            const auto result = selectCameraPrefix(sink, settings, rng, s);
+            if (result != CameraResult::Continue) return result == CameraResult::Hit;
+        }
         return fp::walkLayers(
             sink.scene, settings, s.ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
@@ -151,7 +208,61 @@ namespace Pale::replay {
                 s.hit.primitive = world.primitiveIndex;
                 s.hit.instance = world.instanceIndex;
             }, footprint ? &footprint->hit : nullptr, footprint ? footprint->instance : kInvalidIndex,
-               s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel);
+               s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel, s.terminal && !footprint);
+    }
+
+    // A selected member in a multi-member slab uses the same canonical quadrature
+    // and normalization column; only the contiguous alpha vector needs unpacking.
+    [[gnu::noinline]] inline void compactSelectedLayerAdjoint(const GradientSink& sink,
+                const PrimaryHitRecord* record, uint32_t chosen, float factor, const Ray& ray,
+                float distance, float3& start, float3& end) {
+        const auto& header = record->payload.slab;
+        float alpha[kMaxLocalSurfelHits], column[kMaxLocalSurfelHits];
+        for (uint32_t i = 0; i < header.count; ++i) alpha[i] = record[i + 1].payload.member.alphaEff;
+        const auto norm = computeSlabWeightNormalization(alpha, header.count);
+        for (uint32_t i = 0; i < header.count; ++i) {
+            computeNormalizedSlabWeightDerivativeColumn(alpha, header.count, i, norm, column);
+            const float bar = factor * column[chosen];
+            if (bar == 0.f) continue;
+            const auto hit = unpackCameraMember(record[i + 1].payload.member);
+            footprintAdjoint(sink, surfelVertex(sink.scene, hit, header.instance), bar, false,
+                             ray.origin, ray.direction, distance, start, end, true, false);
+        }
+    }
+
+    inline void compactSegmentAdjoint(const GradientSink& sink, const Step& s, float barWeight,
+                                      float distance, float3& start, float3& end) {
+        uint32_t index = sink.primaryHits.instances[sink.pixel];
+        for (uint32_t visit = 0; visit < s.cameraSlabs; ++visit) {
+            const auto* record = sink.primaryHits.records + index;
+            const auto& header = record->payload.slab;
+            // Every earlier choice was a null event. The last choice, including the
+            // null preceding an opaque mesh, was saved by the original sampled hit.
+            const uint32_t chosen = visit + 1 == s.cameraSlabs ? s.cameraMember : kInvalidIndex;
+            const float weight = chosen == kInvalidIndex ? header.transmission : record[chosen + 1].payload.member.weight;
+            const float probability = (1.f - supportMix) * weight + supportMix / float(header.count + 1u);
+            const float factor = barWeight * s.segment.excluding(weight / probability) / probability;
+            if (factor != 0.f) {
+                if (chosen != kInvalidIndex && header.count > 1) {
+                    compactSelectedLayerAdjoint(sink, record, chosen, factor, s.ray, distance, start, end);
+                } else {
+                    for (uint32_t i = 0; i < header.count; ++i) {
+                        float slope = 1.f;
+                        if (chosen == kInvalidIndex) {
+                            slope = -1.f;
+                            for (uint32_t j = 0; j < header.count; ++j)
+                                if (i != j) slope *= 1.f - record[j + 1].payload.member.alphaEff;
+                        }
+                        const float bar = factor * slope;
+                        if (bar == 0.f) continue;
+                        const auto hit = unpackCameraMember(record[i + 1].payload.member);
+                        footprintAdjoint(sink, surfelVertex(sink.scene, hit, header.instance), bar, false,
+                                         s.ray.origin, s.ray.direction, distance, start, end, true, false);
+                    }
+                }
+            }
+            index += 1 + header.count;
+        }
     }
 
     inline void segmentAdjoint(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
@@ -161,8 +272,12 @@ namespace Pale::replay {
             s.gatherVisible && !s.hit.mesh && settings.rendererDebugShareLocalLayerDirectLighting;
         if (!shared && barWeight == 0.f)
             return;
-        rng::Xorshift128 rng(seed);
         const float distance = length(s.hit.position - s.ray.origin);
+        if (cameraSegment && s.cameraSlabs != kInvalidIndex && !fixedUV && !separateRim && !shared) {
+            compactSegmentAdjoint(sink, s, barWeight, distance, barOrigin, barEnd);
+            return;
+        }
+        rng::Xorshift128 rng(seed);
         fp::walkLayers(
             sink.scene, settings, s.ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
@@ -739,7 +854,8 @@ namespace Pale::replay {
 } // namespace Pale::replay
 
 namespace Pale {
-    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide) {
+    void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide,
+                                ReplayLaunchArguments* arguments) {
         auto settings = pkg.settings;
         if (settings.integratorKind == IntegratorKind::direct)
             settings.pathBounces = 1; // Only the primary gather and visible emission are differentiated.
@@ -782,7 +898,6 @@ namespace Pale {
         // Many paths finish early. Queue several waves per launch so a long
         // path does not stall the next batch. RNG keys never use the group ID.
         const bool cached = settings.adjointShortPathCache && settings.pathBounces <= replay::cachedScatters;
-        const size_t total = size_t(pixels) * settings.adjointSamplesPerPixel;
         const size_t batchSize = cached ? 262144 : 32768;
         constexpr size_t groupSize = 64;
         // Separate pure paths without rim draws from the larger hybrid/rim
@@ -792,8 +907,16 @@ namespace Pale {
                                 (!rims || eligible);
         // Select the replay algorithm on the host. The generic JIT inlines the
         // reachable call graph before it can discard runtime-disabled branches.
-        const auto primary = pkg.primaryHits;
+        // Upload once per camera on the renderer's in-order queue. The single work item
+        // owns its captured values across asynchronous submission. The replay kernels
+        // can then reference the same immutable data from every sample.
+        const ReplayLaunchArguments host{settings, scene, gradients, sensor, debug, lights, pkg.primaryHits};
+        pkg.queue.single_task([=] { *arguments = host; });
+        const auto* activeIds = pkg.primaryHits.activePixelIds;
+        const uint32_t activePixels = activeIds ? pkg.primaryHits.activePixelCount : pixels;
         auto launch = [&]<bool shortPath, bool pathWithoutRims>() {
+            const uint32_t dispatchPixels = pathWithoutRims ? activePixels : pixels;
+            const size_t total = size_t(dispatchPixels) * settings.adjointSamplesPerPixel;
             const char* name = shortPath ? "Short-path replay" : "Long-path replay";
             if constexpr (pathWithoutRims)
                 name = shortPath ? "Short-path replay (pure path tracing)" : "Long-path replay (pure path tracing)";
@@ -806,9 +929,17 @@ namespace Pale {
                     if (lane >= work) return;
                     const bool sampleRims = rims && (!eligible || *eligible != 0u);
                     if (specialize && pathWithoutRims == sampleRims) return;
+                    const auto& settings = arguments->settings;
+                    const auto& sensor = arguments->sensor;
+                    const auto& scene = arguments->scene;
+                    const auto& gradients = arguments->gradients;
+                    const auto& lights = arguments->lights;
+                    const auto& debug = arguments->debug;
+                    const auto primary = arguments->primary;
                     const size_t slot = first + lane;
-                    const uint32_t pixel = slot % pixels;
-                    const uint32_t sample = settings.pathSampleOffset + uint32_t(slot / pixels);
+                    const uint32_t localPixel = slot % dispatchPixels;
+                    const uint32_t pixel = pathWithoutRims && activeIds ? activeIds[localPixel] : localPixel;
+                    const uint32_t sample = settings.pathSampleOffset + uint32_t(slot / dispatchPixels);
                     const auto adjoint =
                         float3(sensor.framebuffer[pixel]) / float(settings.adjointSamplesPerPixel);
                     if (adjoint == float3{})

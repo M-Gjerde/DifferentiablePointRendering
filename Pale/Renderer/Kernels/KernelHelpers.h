@@ -709,7 +709,11 @@ namespace Pale {
     }
 
     inline bool emitterFacesRay(const Point& p, const Transform& transform, const Ray& ray) {
-        return p.isEmissive() && dot(surfelChartNormal(p, &transform), -ray.direction) > 0;
+        if (!p.isEmissive()) return false;
+        const auto normal = surfelChartNormal(p, &transform);
+        const float facing = dot(normal, -ray.direction);
+        if (p.minEmissionCosine == 0.f) return facing > 0.f;
+        return facing > 0.f && emissionConeContains(facing / length(normal), p.minEmissionCosine);
     }
 
     inline float3 meshEmitterRadiance(const GPUSceneBuffers& scene, const InstanceRecord& instance) {
@@ -824,6 +828,7 @@ namespace Pale {
             const float effectiveArea = M_PIf * jacobian / (k + 1);
             sample.positionW = toWorldPoint(p.position, transform) + x*u + y*v;
             sample.normalW = areaVector / jacobian;
+            sample.minEmissionCosine = p.minEmissionCosine;
             sample.pdfArea = profile / effectiveArea;
             const float opacityOverPdf = sycl::clamp(p.opacity, 0.0f, 1.0f) * effectiveArea;
             sample.radianceOverPdf = projectEmission(settings.emitterResponse, p.emission) * opacityOverPdf;

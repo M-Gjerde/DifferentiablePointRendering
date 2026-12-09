@@ -120,7 +120,7 @@ namespace Pale::replay {
             return draw;
         draw.ray = {start, edge / hit.tWorld};
         const float projectedJacobian = dot(cross(U, V), draw.ray.direction);
-        hit.emitterFrontFacing = p.isEmissive() && projectedJacobian < 0.f;
+        hit.emitterFrontFacing = emitterFacesRay(p, tf, draw.ray);
         draw.weight = (-2. * M_PIf * p.opacity * rimMass) * inversePdf *
                       (sycl::fabs(projectedJacobian) / (hit.tWorld * hit.tWorld));
         return draw;
@@ -187,6 +187,7 @@ namespace Pale::replay {
                         continue;
                     target.positionW = start + t * ray.direction;
                     target.normalW = surfelNormal;
+                    target.minEmissionCosine = light->minEmissionCosine;
                     target.uv = phiInverse(transformPoint(tf.worldToObject, target.positionW), *light);
                     float profile;
                     if (!opacityBeta(target.uv, *light, &profile) || profile <= 0.f)

@@ -69,7 +69,8 @@ namespace Pale {
     }
 
     // ---- Orchestrator -------------------------------------------------------
-    void submitAdjointKernel(RenderPackage& pkg, bool computeCloneStatistics, const PlanarLightGuide& replayGuide) {
+    void submitAdjointKernel(RenderPackage& pkg, bool computeCloneStatistics, const PlanarLightGuide& replayGuide,
+                             ReplayLaunchArguments* arguments) {
         if (pkg.settings.sharedHeightEnabled)
             throw std::runtime_error("Shared-height rendering is forward-only; its adjoint is not implemented.");
         {
@@ -98,7 +99,7 @@ namespace Pale {
                 if (ScopedTimerDetail::isProfilingEnabled()) pkg.queue.wait_and_throw();
             }
             ScopedTimer replay("Adjoint: path replay");
-            launchPathReplayCamera(pkg, static_cast<uint32_t>(cameraIndex), replayGuide);
+            launchPathReplayCamera(pkg, static_cast<uint32_t>(cameraIndex), replayGuide, arguments);
             if (ScopedTimerDetail::isProfilingEnabled()) pkg.queue.wait_and_throw();
         }
 
