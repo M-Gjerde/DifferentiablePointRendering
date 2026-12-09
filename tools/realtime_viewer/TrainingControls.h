@@ -1503,6 +1503,9 @@ namespace viewer {
                         ImGui::TableNextColumn();
                         ImGui::Text("Iteration %llu / %llu",static_cast<unsigned long long>(integer("iteration")),static_cast<unsigned long long>(integer("target_iteration")));
                         runLoss.drawRecentRate(runLoss.recentIterationRate());
+                        const double elapsed = lossHistory.latest("total_time_sec");
+                        if (std::isfinite(elapsed) && elapsed >= 0)
+                            ImGui::Text("%s: %.1f s", showingFolder ? "Folder total iteration time" : "Total iteration time", elapsed);
                         const float progress=integer("target_iteration") ? static_cast<float>(integer("iteration"))/integer("target_iteration") : 0;
                         ImGui::ProgressBar(progress,ImVec2(-1,7),"");
                         ImGui::TextDisabled("Viewing %llu  ·  Saved %llu",static_cast<unsigned long long>(viewedIteration),static_cast<unsigned long long>(integer("saved_iteration")));

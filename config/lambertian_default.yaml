@@ -21,7 +21,7 @@ camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 scale_single_camera_gradients: false
 target_color_space: linear
-rgb_objective: asinh
+rgb_objective: linear
 rgb_asinh_scale: 1
 
 # Adam and learning rates
@@ -30,9 +30,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00016
+learning_rate_position: 0.00012
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.005
+learning_rate_rotation: 0.002
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.001
 learning_rate_opacity: 0.001
@@ -52,13 +52,13 @@ lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
 # PGSR normals from median depth, with depth distortion disabled
-normal_consistency_weight: 0.003
+normal_consistency_weight: 0.001
 normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.005
+depth_distort_weight: 1000
 depth_distort_start_iteration: 0
-depth_distort_world_space: true
-depth_distort_squared: false
+depth_distort_world_space: false
+depth_distort_squared: true
 alpha_loss_weight: 0.001
 alpha_loss_start_iteration: 10000
 alpha_loss_absolute: true
@@ -85,8 +85,8 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0006
-densification_grad_abs_min_final: 0.0006
+densification_grad_abs_min: 0.001
+densification_grad_abs_min_final: 0.001
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split
