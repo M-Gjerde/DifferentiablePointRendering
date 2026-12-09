@@ -4,6 +4,11 @@ import numpy as np
 import torch
 
 
+# Physical bounds also enforced by the optimizer in Pale/pale_bindings.cpp.
+MIN_SURFEL_SCALE = 1.0e-6
+MAX_ABS_SURFEL_POSITION = 20.0
+
+
 def normalize_quaternions_torch(q: torch.Tensor, eps: float = 1.0e-12) -> torch.Tensor:
     finite = torch.isfinite(q).all(dim=1, keepdim=True)
     n = torch.linalg.norm(q, dim=1, keepdim=True)
@@ -102,6 +107,26 @@ def _sample_beta_footprint_positions(positions, rotations, scales, betas, count,
     return positions[:, None, :] + offsets
 
 
+def _ev_split_beta_footprints(positions, rotations, scales, betas, opacities):
+    """Match the opacity moments on each side of the parent's major-axis bisector."""
+    # On the normalized disk, E[u^2] = 1/(2*(b+2)) and E[u | u>0] = E[|u|].
+    # Use double for the log-gamma difference, particularly for sharp kernels.
+    b = 4.0 * betas.reshape(-1, 1).double().exp()
+    half_mean = (torch.lgamma(b + 2.0) - torch.lgamma(b + 2.5)).exp() / math.sqrt(math.pi)
+    # Var(u | u>0) = E[u^2] - half_mean^2. The perpendicular variance is unchanged.
+    radius_ratio = (1.0 - 2.0 * (b + 2.0) * half_mean.square()).sqrt().to(scales.dtype)
+
+    major_radius, axis = scales.max(dim=1, keepdim=True)  # u wins ties
+    tu, tv, _ = quaternion_to_tangent_frame_torch(rotations)
+    direction = torch.where(axis == 0, tu, tv)
+    offset = direction * (major_radius * half_mean.to(scales.dtype))
+    centers = torch.stack((positions - offset, positions + offset), dim=1)
+    child_scales = scales.scatter(1, axis, major_radius * radius_ratio)
+    # With beta fixed, opacity mass is proportional to peak opacity * su * sv.
+    child_opacity = opacities.clamp(0.0, 1.0) / (2.0 * radius_ratio.reshape_as(opacities))
+    return centers, child_scales, child_opacity
+
+
 def make_under_reconstruction_clones(
         positions,
         rotations,
@@ -119,14 +144,15 @@ def make_under_reconstruction_clones(
         selection_score_np=None,
         clone_max_scale=None,
         grad_position_np=None,
-    clone_view_supported=None,
-    generator=None,
+        clone_view_supported=None,
+        generator=None,
+        split_method="beta_footprint",
 ):
     """Optionally clone small surfels within their footprint and split larger ones.
 
     The selection score is a window reduction made before each optimizer step.
-    Children independently sample the current parent's beta footprint in
-    its tangent plane; the gradient only selects parents, not child placement.
+    The split method controls child placement, shape and opacity. The gradient
+    only selects parents. Small clones always sample the current beta footprint.
     With clone_max_scale=None, retain the existing split-only policy. Otherwise,
     max(su,sv) <= clone_max_scale selects clones, retaining parent and child scales
     and leaving the parent unchanged.
@@ -176,17 +202,21 @@ def make_under_reconstruction_clones(
 
         selection_score = position_score
 
-        safe_clone_scale_factor = max(float(clone_scale_factor), 1.0)
-        minimum_splittable_scale = float(min_clone_scale) * safe_clone_scale_factor * (1.0 + 1.0e-4)
-
         min_source_scale = torch.min(scales, dim=1).values
         clone_mask = (
             torch.max(scales, dim=1).values <= float(clone_max_scale)
             if clone_max_scale is not None else torch.zeros(point_count, device=device, dtype=torch.bool)
         )
-        size_eligible = (clone_mask & (min_source_scale > 0)) | (
-            ~clone_mask & (min_source_scale >= minimum_splittable_scale)
-        )
+        if split_method == "beta_footprint":
+            split_scale_factor = max(float(clone_scale_factor), 1.0)
+            minimum_splittable_scale = float(min_clone_scale) * split_scale_factor * (1.0 + 1.0e-4)
+            split_eligible = min_source_scale >= minimum_splittable_scale
+        elif split_method == "ev_split":
+            split_scale_factor = None  # Each beta profile determines its own major-axis shrinkage.
+            split_eligible = min_source_scale > 0  # Check the proposed radii below.
+        else:
+            raise ValueError(f"Unknown densification split method: {split_method!r}")
+        size_eligible = torch.where(clone_mask, min_source_scale > 0, split_eligible)
 
         selected = (
                 torch.isfinite(selection_score)
@@ -204,6 +234,20 @@ def make_under_reconstruction_clones(
             if supported.shape != clone_mask.shape:
                 raise ValueError("Clone camera support must have one entry per surfel")
             selected &= ~clone_mask | supported
+
+        if split_method == "ev_split":
+            ev_sources = torch.nonzero(selected & ~clone_mask, as_tuple=True)[0]
+            ev_centers, ev_scales, ev_opacities = _ev_split_beta_footprints(
+                positions[ev_sources], rotations[ev_sources], scales[ev_sources],
+                betas[ev_sources], opacities[ev_sources],
+            )
+            # Defer infeasible splits before ranking. Clipping a child after the
+            # split would destroy the moment match and spend the new-point budget.
+            selected[ev_sources] = (
+                (ev_scales.amin(dim=1) >= max(float(min_clone_scale), MIN_SURFEL_SCALE))
+                & (ev_centers.abs() <= MAX_ABS_SURFEL_POSITION).all(dim=(1, 2))
+                & torch.isfinite(ev_opacities.reshape(-1))
+            )
 
         selected_idx = torch.nonzero(selected, as_tuple=False).flatten()
         if selected_idx.numel() == 0:
@@ -233,23 +277,31 @@ def make_under_reconstruction_clones(
         update_source = None
 
         if split_idx.numel() > 0:
-            sampled = _sample_beta_footprint_positions(
-                positions[split_idx], rotations[split_idx], scales[split_idx], betas[split_idx], 2, generator,
-            )
-            child_sc = scales[split_idx] / safe_clone_scale_factor
-
-            parent_opacity = torch.clamp(opacities[split_idx].detach().clone(), 0.0, 1.0)
+            if split_method == "ev_split":
+                # ev_sources is sorted by source index. The point budget can reorder split_idx.
+                rows = torch.searchsorted(ev_sources, split_idx)
+                centers, child_scales, child_opacity = ev_centers[rows], ev_scales[rows], ev_opacities[rows]
+                if clone_max_scale is not None:
+                    # The baseline draws two uniforms per child before sampling clones.
+                    # Advance the same stream so matched A/B events get identical clone draws.
+                    torch.rand((split_idx.numel(), 2, 2), device=device, dtype=positions.dtype, generator=generator)
+            else:
+                centers = _sample_beta_footprint_positions(
+                    positions[split_idx], rotations[split_idx], scales[split_idx], betas[split_idx], 2, generator,
+                )
+                child_scales = scales[split_idx] / split_scale_factor
+                child_opacity = torch.clamp(opacities[split_idx], 0.0, 1.0)
             update_source = {
                 "index": split_idx.detach().cpu().numpy().astype(np.int64),
-                "position": sampled[:, 0].cpu().numpy().astype(np.float32),
-                "scale": child_sc.detach().cpu().numpy().astype(np.float32),
-                "opacity": parent_opacity.detach().cpu().numpy().reshape(-1).astype(np.float32),
+                "position": centers[:, 0].cpu().numpy().astype(np.float32),
+                "scale": child_scales.detach().cpu().numpy().astype(np.float32),
+                "opacity": child_opacity.detach().cpu().numpy().reshape(-1).astype(np.float32),
             }
 
             split_start = clone_idx.numel()
-            children["position"][split_start:] = sampled[:, 1]
-            children["scale"][split_start:] = child_sc
-            children["opacity"][split_start:] = parent_opacity
+            children["position"][split_start:] = centers[:, 1]
+            children["scale"][split_start:] = child_scales
+            children["opacity"][split_start:] = child_opacity
 
         if clone_idx.numel() > 0:
             children["position"][:clone_idx.numel()] = _sample_beta_footprint_positions(
@@ -268,8 +320,8 @@ def make_under_reconstruction_clones(
             "split_count": int(split_idx.numel()),
             "position_trigger_count": int(torch.count_nonzero(position_score[selected_idx] >= 1.0).item()),
             "position_split_count": int(split_idx.numel()),
-            "split_sampling": "beta_footprint",
-            "split_scale_factor": safe_clone_scale_factor,
+            "split_sampling": split_method,
+            "split_scale_factor": split_scale_factor,
             "clone_max_scale": clone_max_scale,
             "replace_source": False,
         }

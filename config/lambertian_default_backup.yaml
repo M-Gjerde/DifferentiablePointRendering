@@ -1,6 +1,13 @@
-# Shared 20k full-PRB preset for Horse, Teapot and Dragon.
-# Select each scene’s gi_init_29 capture. The five-point files are byte-identical.
-# On L40S, CD × 100 was 0.2494, 0.3093 and 0.3873, respectively.
+# Shared 20k full-PRB preset for Horse, Teapot, Plant and Dragon.
+# Lowest equal-weight mean CD × 100 among completed four-scene linear GI presets.
+# V100, five random points, seed 29: Horse 0.5416, Teapot 0.4076,
+# Plant 0.6941, Dragon 0.4492. These are individual runs.
+# Recorded settings: output/lambertian_eg/oidn233_gi_prb8_alpha001_init29_adj8_depth0_normal001_v100/
+#
+# From python/: python main.py --config ../config/lambertian_default.yaml
+# Plant is the default input. For another scene, pass -s with its gi_init_29 folder.
+# The trainer creates a timestamped run under python/OptimizationOutput/.
+dataset_path: /home/magnus/ValeDrive/phd/pbdr/datasets/blender/output/plant_lambertian/gi_init_29
 
 iterations: 20000
 one_camera_per_iteration: true
@@ -17,9 +24,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00016
+learning_rate_position: 0.000012
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.005
+learning_rate_rotation: 0.008
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
@@ -28,7 +35,7 @@ learning_rate_roughness: 0
 learning_rate_metalness: 0
 learning_rate_emission: 0
 optimize_emitter_geometry: false
-use_global_lr_decay: false
+use_global_lr_decay: true
 global_lr_scale_init: 1
 global_lr_scale_final: 0.5
 use_position_lr_decay: true
@@ -38,16 +45,16 @@ position_lr_scale_final: 0.01
 lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
-# PGSR normals from median depth and quadratic depth distortion in NDC
-normal_consistency_weight: 0.003
-normal_consistency_start_iteration: 1000
+# PGSR normals from median depth, with depth distortion disabled
+normal_consistency_weight: 0.002
+normal_consistency_start_iteration: 3000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 500
-depth_distort_start_iteration: 2000
-depth_distort_world_space: false
+depth_distort_weight: 0.05
+depth_distort_start_iteration: 3000
+depth_distort_world_space: true
 depth_distort_squared: true
-alpha_loss_weight: 0.003
-alpha_loss_start_iteration: 4000
+alpha_loss_weight: 0.0
+alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0
@@ -76,7 +83,8 @@ densification_grad_abs_min: 0.0004
 densification_grad_abs_min_final: 0.0004
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
-densification_split_scale_factor: 1.6
+densification_split_method: ev_split  # ev_split matches the parent beta footprint's moments.
+densification_split_scale_factor: 1.6      # beta_footprint only
 densification_scale_min: 0.01
 densification_use_cloning: true
 densification_clone_scale_fraction: 0.005
@@ -114,14 +122,14 @@ renderer_settings:
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
   path_samples: 8
-  adjoint_spp: 16
+  adjoint_spp: 8
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
   adjoint_bounces: null
   adjoint_short_path_cache: true
   path_roulette_start: 3
-  path_light_samples: 3
+  path_light_samples: 1
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
   max_splat_events_per_ray: 12

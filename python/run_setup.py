@@ -168,6 +168,7 @@ def print_run_configuration(
         ("densify_grad_abs_min", config.densification_grad_abs_min),
         ("densify_grad_abs_min_final", config.densification_grad_abs_min_final),
         ("densification_scale_min", config.densification_scale_min),
+        ("densification_split_method", config.densification_split_method),
         ("densification_use_cloning", config.densification_use_cloning),
         ("densification_clone_scale_fraction", config.densification_clone_scale_fraction),
         ("densification_clone_second_view_ratio", config.densification_clone_second_view_ratio),

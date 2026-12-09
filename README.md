@@ -2,6 +2,8 @@
 
 This project is a **SYCL 2020 compliant** physically based differentiable renderer. It must be compiled with a **SYCL 2020 compliant compiler toolchain**. The setup below uses **LLVM/Clang 20** together with **AdaptiveCpp (ACPP)** on **Ubuntu 24.04**.
 
+The [PBdR development context](README_PBDR_CONTEXT.md) describes the renderer and training code, benchmark conventions, and measured behavior of sparse surfel reconstruction.
+
 The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
 With the optional [interior scenes](Assets/PathTracing/README.md) installed, open **File → Path tracing examples → Modern home theater**.
 

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from config import OptimizationConfig
 
 ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
+DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
 
 
 def _add_typed_fields(parser, value_type, *field_names: str) -> None:
@@ -340,11 +341,19 @@ def _add_densification_arguments(parser) -> None:
 
 
     densification_split = parser.add_argument_group("densification: split policy")
+    densification_split.add_argument(
+        "--densification-split-method", choices=DENSIFICATION_SPLIT_METHODS,
+        help="Split into two independent beta-footprint samples (default) or use ev_split "
+             "to match the opacity moments of the two halves of the parent.",
+    )
+    densification_split.add_argument(
+        "--densification-split-scale-factor", type=float,
+        help="Divisor for both child radii with beta_footprint splitting (default: 1.6).",
+    )
     _add_typed_fields(
         densification_split,
         float,
         "densification_scale_min",
-        "densification_split_scale_factor",
         "densification_max_new_fraction",
         "densification_clone_scale_fraction",
     )

@@ -47,6 +47,7 @@ RUN_CONFIG_PARAMETERS = [
     "densification_clone_scale_fraction",
     "densification_clone_second_view_ratio",
     "densification_clone_second_view_start_iteration",
+    "densification_split_method",
     "densification_split_scale_factor",
     "densification_max_new_fraction",
     "normal_consistency_weight",

@@ -1623,6 +1623,7 @@ def maybe_make_densification_result(
             opacities=opacities, betas=betas, powers=powers,
             clone_view_supported=clone_supported,
             generator=generator,
+            split_method=config.densification_split_method,
             selection_score_np=signals / threshold, trainable_surfel_mask=trainable_surfel_mask,
             grad_threshold=1.0, max_clone_fraction=config.densification_max_new_fraction,
             clone_scale_factor=config.densification_split_scale_factor,
@@ -1644,7 +1645,7 @@ def maybe_make_densification_result(
             f"[Iter {iteration:04d}] Densification check | pts={len(positions)}, "
             f"position_candidates={candidate_count}, added={clones + splits}, "
             f"clone={clones}, split={splits}, grad_thr={threshold:.3e}, "
-            f"{summary}, split_sampling=beta_footprint"
+            f"{summary}, split_sampling={config.densification_split_method}"
         )
     return result
 

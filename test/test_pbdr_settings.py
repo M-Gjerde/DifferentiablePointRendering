@@ -32,6 +32,29 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_split_method_yaml_cli_and_checkpoint(self):
+        key = "densification_split_method"
+        flag = "--densification-split-method"
+        self.assertEqual(parse().densification_split_method, "beta_footprint")
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            preset = run / "ev.yaml"
+            preset.write_text(f"{key}: ev_split\n")
+            cfg = parse("--config", str(preset))
+            self.assertEqual(cfg.densification_split_method, "ev_split")
+            self.assertEqual(parse("--config", str(preset), flag, "beta_footprint").densification_split_method,
+                             "beta_footprint")
+            save_run_config(run, cfg, "test")
+            (run / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertEqual(parse(*resume).densification_split_method, "ev_split")
+            path = run / "run_config.json"
+            saved = json.loads(path.read_text())
+            del saved["optimization_config"][key]
+            path.write_text(json.dumps(saved))
+            self.assertEqual(parse(*resume).densification_split_method, "beta_footprint")
+            self.assertEqual(parse(*resume, flag, "ev_split").densification_split_method, "ev_split")
+
     def test_yaml_preset_with_viewer_launch_arguments(self):
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "training config.yml"

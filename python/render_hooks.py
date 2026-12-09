@@ -4,9 +4,7 @@ import numpy as np
 import torch
 
 import pale  # custom renderer bindings
-
-
-MIN_SURFEL_SCALE = 1.0e-6
+from density_control import MAX_ABS_SURFEL_POSITION, MIN_SURFEL_SCALE
 
 
 def _finite_min_max(x: torch.Tensor) -> tuple[float, float]:
@@ -200,8 +198,8 @@ def verify_positions_inplace(positions: torch.Tensor) -> dict[str, float]:
         before_min, before_max = _finite_min_max(p)
         nonfinite_count = int(torch.count_nonzero(~torch.isfinite(p)).item())
 
-        p_clean = torch.nan_to_num(p, nan=0.0, posinf=20.0, neginf=-20.0)
-        p_clamped = torch.clamp(p_clean, min=-20.0, max=20.0)
+        p_clean = torch.nan_to_num(p, nan=0.0, posinf=MAX_ABS_SURFEL_POSITION, neginf=-MAX_ABS_SURFEL_POSITION)
+        p_clamped = torch.clamp(p_clean, min=-MAX_ABS_SURFEL_POSITION, max=MAX_ABS_SURFEL_POSITION)
         p.copy_(p_clamped)
 
         after_min, after_max = _finite_min_max(p)

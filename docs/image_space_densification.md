@@ -92,7 +92,7 @@ per-camera norms, native statistics, and isolation from optimizer gradients.
 
 ## Independent beta-footprint splitting
 
-For each selected parent, both child centers independently sample the normalized
+With the default `densification_split_method: beta_footprint`, both child centers independently sample the normalized
 rendering kernel `K(u,v) = (1-u*u-v*v)^b` inside the unit disk, where
 `b = 4*exp(beta)` matches the renderer. Including the polar area Jacobian gives
 `r*r ~ Beta(1, b+1)` and a uniform angle. Each child draws independent uniforms
@@ -127,6 +127,41 @@ isotropy, child independence, rotated anisotropic support, scale proportionality
 and inherited properties for splitting and cloning. Training smoke tests verify
 sampled positions survive topology updates in both the host and native paths.
 
+## Moment-matched beta splitting
+
+Set `densification_split_method: ev_split` in YAML or pass
+`--densification-split-method ev_split` on an existing training command.
+Use `beta_footprint` for the baseline. Both modes produce two children per split
+and use the same gradient score, clone boundary and new-point budget. EV placement
+is deterministic. With cloning enabled, EV advances the sampling generator by the
+same number of draws per split as the baseline, so matching event histories
+and seeds give matching clone draws. The run's `run_config.json` records the method.
+
+The EV variant bisects the parent through its center, perpendicular to its
+longest tangent axis (local `u` wins a tie). Each child fits the opacity mass,
+centroid and covariance of the corresponding half. This adapts the half-space
+moment constraints to PBdR's compact beta kernel. [Feng et al., §3.4](https://orca.cardiff.ac.uk/id/eprint/174775/1/3680528.3687592.pdf#page=4)
+
+For peak opacity $a$, radii $s_u,s_v$ and exponent $b=4e^\beta$, the in-plane
+opacity integral is $M=\pi a s_u s_v/(b+1)$. In unit-disk coordinates, either
+axis has variance $c=1/[2(b+2)]$. The centroid coordinate of the positive
+half along the split axis is $m=\Gamma(b+2)/[\sqrt{\pi}\,\Gamma(b+5/2)]$.
+Its variance along that axis is $c-m^2$. The perpendicular variance is $c$.
+
+For a split along $u$, define $k=\sqrt{1-m^2/c}$. Place the children at
+$\mathbf{p}\pm m s_u\mathbf{t}_u$, with radii $(k s_u,s_v)$, peak opacity
+$a/(2k)$ and the parent's beta, rotation and material. A split along $v$
+exchanges the axes. Each child has mass $M/2$. The two offsets cancel in the
+centroid, and their between-child covariance restores the variance removed
+from each child's footprint.
+
+The beta exponent determines the shrinkage. `densification_split_scale_factor`
+applies only to `beta_footprint`. EV checks the proposed radii against the
+configured and renderer minima, and both centers against the optimizer's
+position bounds, before allocating the budget. The conservation applies to the
+sum of the two in-plane opacity profiles immediately after splitting. Their
+overlap and nonlinear compositing can still change individual rays and shadows.
+
 ## Optional cloning of small surfels
 
 Cloning is controlled by:
@@ -147,11 +182,11 @@ when scene-scaled position learning rates are disabled. The resolved boundary is
 logged and saved in `densification_size_policy.json` for each run.
 
 - `max(su,sv) <= boundary`: keep the source unchanged and sample one clone position
-  from its beta footprint, using the same sampler as splitting. The clone retains
+  from its beta footprint in either split mode. The clone retains
   the parent's rotation, scales, opacity, albedo, beta and power. Displacement
   scales with the parent's two radii and stays in its tangent plane; there is no
   shrinkage or opacity redistribution.
-- `max(su,sv) > boundary`: use the independent beta-footprint split operation,
+- `max(su,sv) > boundary`: use the configured split operation,
   including its minimum child scale safety check. Thin surfels that cannot split
   safely are skipped rather than reclassified as clones.
 

@@ -879,6 +879,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "clone_scale_fraction": config.densification_clone_scale_fraction,
         "scene_extent": training_scene_extent,
         "clone_max_scale": clone_max_scale,
+        "split_method": config.densification_split_method,
         "definition": "clone if max(su, sv) <= fraction * training-camera extent; otherwise use existing split policy",
     }, indent=2))
     if clone_max_scale is not None:

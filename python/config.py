@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from config_cli import ADJOINT_QUALITY, build_parser, parse_overrides
+from config_cli import ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, build_parser, parse_overrides
 
 
 @dataclass(kw_only=True)
@@ -269,7 +269,8 @@ class OptimizationConfig:
     densification_grad_abs_min_final: float = 0.0010
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
-    densification_split_scale_factor: float = 1.6  # 1.6 matches 3DGS split procedure.
+    densification_split_method: str = field(default="beta_footprint", kw_only=True)
+    densification_split_scale_factor: float = 1.6  # Radius divisor for beta_footprint splitting.
     densification_scale_min: float = math.sqrt(min_surfel_area / math.pi)
     densification_use_cloning: bool = True  # Split eligible surfels. Enable to clone small ones within their beta footprint.
     densification_clone_scale_fraction: float = 0.003  # Clone when max(su,sv) <= this * training-camera extent.
@@ -327,6 +328,8 @@ class OptimizationConfig:
 
     def validate(self) -> None:
         self.renderer_settings.validate(self)
+        if self.densification_split_method not in DENSIFICATION_SPLIT_METHODS:
+            raise ValueError(f"densification_split_method must be one of {DENSIFICATION_SPLIT_METHODS}")
         if type(self.rebuild_bvh_interval) is not int or self.rebuild_bvh_interval < 0:
             raise ValueError("rebuild_bvh_interval must be a nonnegative integer")
         if not 0.0 <= self.densification_clone_second_view_ratio <= 1.0:
