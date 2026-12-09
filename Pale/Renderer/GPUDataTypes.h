@@ -146,7 +146,9 @@ namespace Pale {
         float3 operator-() const { return float3{-v}; }
         float3 operator+() const { return *this; } // optional
 
-        float3 &operator=(const glm::vec3 &c) noexcept {
+        // Deduce the qualifier so an untyped {x, y, z} uses float3's constructor.
+        template<glm::qualifier Q>
+        float3 &operator=(const glm::vec<3, float, Q> &c) noexcept {
             v = {c.x, c.y, c.z};
             return *this;
         }
