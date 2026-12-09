@@ -1,6 +1,8 @@
 # Shared 20k full-PRB preset for Horse, Teapot, Plant and Dragon.
-# V100, five random points, seed 29: Horse 0.5416, Teapot 0.4076,
-# Plant 0.6941, Dragon 0.4492. These are individual runs.
+# At 20k on the original EG meshes, five seed-29 points gave CD × 100 of
+# 0.5419 on Horse, 0.4081 on Teapot, 0.6941 on Plant and 0.4492 on Dragon.
+# The mean was 0.5233. These V100 runs used fixed-direction replay and OIDN
+# 2.3.3 and predate the normal-regularizer beta fix.
 # Horse CD × 100 on the capture reference at 5k / 10k / 15k / 20k:
 # 0.6617 / 0.7031 / 0.5913 / 0.5416 (saved post-topology PLYs).
 # The local 1k mesh checkpoints are taken before pruning. For a like-for-like
@@ -8,9 +10,8 @@
 # First camera (DatasetCam_007): RGB loss about 0.051687 on V100 and RTX 4090.
 # Recorded settings: output/lambertian_eg/oidn233_gi_prb8_alpha001_init29_adj8_depth0_normal001_v100/
 #
-# Reproduce the renderer and OIDN build from python/ in DifferentiablePointRendering:
-# ACPP_VISIBILITY_MASK=cuda LD_LIBRARY_PATH="$HOME/projects/oidn-2.3.3.x86_64.linux/lib" \
-# PYTHONPATH=../output/lambertian_eg/oidn_angular_sm70_r53eba4e5 python main.py --config ../config/lambertian_default.yaml
+# From python/ in the DifferentiablePointRendering environment:
+# python main.py --config ../config/lambertian_default.yaml
 # Horse is the default input. For another scene, pass -s with its gi_init_29 folder.
 # The trainer creates a timestamped run under python/OptimizationOutput/.
 dataset_path: /home/magnus/ValeDrive/phd/pbdr/datasets/blender/output/horse_lambertian/gi_init_29
@@ -21,7 +22,7 @@ camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 scale_single_camera_gradients: false
 target_color_space: linear
-rgb_objective: linear
+rgb_objective: asinh
 rgb_asinh_scale: 1
 
 # Adam and learning rates
@@ -30,13 +31,13 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00012
+learning_rate_position: 0.00016
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.002
+learning_rate_rotation: 0.005
 learning_rate_scale: 0.004
-learning_rate_albedo: 0.001
+learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
-learning_rate_beta: 0.002
+learning_rate_beta: 0.0005
 learning_rate_roughness: 0
 learning_rate_metalness: 0
 learning_rate_emission: 0
@@ -53,14 +54,14 @@ lr_decay_max_steps: 30000
 
 # PGSR normals from median depth, with depth distortion disabled
 normal_consistency_weight: 0.001
-normal_consistency_start_iteration: 0
+normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 1000
-depth_distort_start_iteration: 0
+depth_distort_weight: 0
+depth_distort_start_iteration: 2000
 depth_distort_world_space: false
 depth_distort_squared: true
 alpha_loss_weight: 0.001
-alpha_loss_start_iteration: 10000
+alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0.0
@@ -85,15 +86,15 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.001
-densification_grad_abs_min_final: 0.001
+densification_grad_abs_min: 0.0004
+densification_grad_abs_min_final: 0.0004
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
-densification_split_method: ev_split
+densification_split_method: beta_footprint
 densification_split_scale_factor: 1.6
 densification_scale_min: 0.01
 densification_use_cloning: true
-densification_clone_scale_fraction: 0.003
+densification_clone_scale_fraction: 0.005
 densification_clone_second_view_ratio: 0.3
 densification_clone_second_view_start_iteration: 0
 
@@ -127,8 +128,8 @@ renderer_settings:
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 4
-  adjoint_spp: 4
+  path_samples: 8
+  adjoint_spp: 8
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
