@@ -887,21 +887,22 @@ namespace Pale {
                         atomicAddFloat3(depthGradients.gradRotation[hit.primitiveIndex], depthRotationGradient);
                         atomicAddFloat2(depthGradients.gradScale[hit.primitiveIndex], float2{depthGradient.scaleU, depthGradient.scaleV});
                         atomicAddFloat(depthGradients.gradOpacity[hit.primitiveIndex], depthGradient.opacity);
-                        atomicAddFloat(depthGradients.gradBeta[hit.primitiveIndex], depthGradient.beta);
+                        //atomicAddFloat(depthGradients.gradBeta[hit.primitiveIndex], depthGradient.beta);
                     }
                     // =========================================================
                     // NORMAL CONSISTENCY OUTPUT
                     // =========================================================
                     float3 normalRotationGradient{0.0f};
                     if (useNormalConsistency) {
+                        // Treat opacity and profile beta as fixed in the normal loss.
                         atomicAddFloat3(normalGradients.gradPosition[hit.primitiveIndex], normalGradient.position);
                         normalRotationGradient = computeLocalRotationGradientFromTangentGradients(
                             surfel.tanU, surfel.tanV, normalGradient.tangentU, normalGradient.tangentV);
                         atomicAddFloat3(normalGradients.gradRotation[hit.primitiveIndex], normalRotationGradient);
                         atomicAddFloat2(normalGradients.gradScale[hit.primitiveIndex],
                                         float2{normalGradient.scaleU, normalGradient.scaleV});
-                        atomicAddFloat(normalGradients.gradOpacity[hit.primitiveIndex], normalGradient.opacity);
-                        atomicAddFloat(normalGradients.gradBeta[hit.primitiveIndex], normalGradient.beta);
+                        //atomicAddFloat(normalGradients.gradOpacity[hit.primitiveIndex], normalGradient.opacity);
+                        //atomicAddFloat(normalGradients.gradBeta[hit.primitiveIndex], normalGradient.beta);
                     }
                     // =========================================================
                     // DEBUG
@@ -923,8 +924,8 @@ namespace Pale {
                         debugRecord.gradRotationX = totalRotation.x();
                         debugRecord.gradRotationY = totalRotation.y();
                         debugRecord.gradRotationZ = totalRotation.z();
-                        debugRecord.gradEta = appliedDepthOpacity + normalGradient.opacity;
-                        debugRecord.gradBeta = appliedDepthBeta + normalGradient.beta;
+                        debugRecord.gradEta = appliedDepthOpacity;
+                        debugRecord.gradBeta = appliedDepthBeta;
                         accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
                     }
                 }
