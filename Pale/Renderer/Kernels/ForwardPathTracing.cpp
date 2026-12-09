@@ -9,8 +9,9 @@
 #include <stdexcept>
 
 namespace Pale::forward_path {
-    inline float3 direct(const GPUSceneBuffers& scene,const PathTracerSettings& settings,
-                         const Hit& hit,const Material& m,const DiffuseGuide& guide,rng::Xorshift128& rng,float eps) {
+    template <bool countQueries = true>
+    inline float3 direct(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const Hit& hit,
+                         const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, float eps) {
         float3 sum{0.f};
         if (!scene.lightCount || !settings.pathLightSamples) return sum;
         for (uint32_t s=0; s<settings.pathLightSamples; ++s) {
@@ -27,8 +28,9 @@ namespace Pale::forward_path {
             if (emitterCos<=0.f || ci*side<=0.f) continue;
             const auto bsdf=evaluate(m,wi,guide);
             if (peak(bsdf.f)<=0.f) continue;
-            const auto connection=connectLight(scene,settings,{start,wi},index,light,
-                [](const PointCloudLocalLayer&,uint32_t,uint32_t,float){});
+            const auto connection =
+                connectLight<countQueries>(scene, settings, {start, wi}, index, light,
+                                           [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
             const auto radianceOverPdf=emitterRadianceOverAreaPdf(scene,settings,index,light);
             const float p=selectPdf(scene,index);
             const float lightPdf=p*light.pdfArea*distance2/emitterCos;
@@ -38,8 +40,9 @@ namespace Pale::forward_path {
         return sum/float(settings.pathLightSamples);
     }
 
-    inline bool bounce(const GPUSceneBuffers& scene,const PathTracerSettings& settings,const PlanarLightGuide& lights,
-                       const Hit& hit, uint32_t depth, ForwardPathRay& path,float3& radiance,rng::Xorshift128& rng) {
+    template <bool countQueries = true>
+    inline bool bounce(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
+                       const Hit& hit, uint32_t depth, ForwardPathRay& path, float3& radiance, rng::Xorshift128& rng) {
         if (path.includeHitEmission && settings.includesScatteringOrder(depth))
             radiance+=path.throughput*emitted(scene,settings,hit,path);
         // The BSDF ray also samples direct emission for MIS. Integrate that term before
@@ -71,7 +74,7 @@ namespace Pale::forward_path {
             guide=reflectedLightDirections(lights,hit.position,normal);
         if (!gatheredDirect && !material.idealConductor()) {
             // Consume the same random numbers even for a suppressed source.
-            const auto light=direct(scene,settings,hit,material,guide,rng,eps);
+            const auto light = direct<countQueries>(scene, settings, hit, material, guide, rng, eps);
             if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
         }
         // A scatter straight to a lamp is also direct light. Later scatters can
@@ -169,16 +172,18 @@ namespace Pale {
         const auto settings = pkg.settings;
         const auto scene = pkg.scene;
         const size_t pixels = size_t(sensor.width) * sensor.height;
-        if (settings.integratorKind != IntegratorKind::pathTracing || settings.pathSamples < 2 ||
-            (!scene.triangleCount && scene.soleCloudInstance != kInvalidIndex && rendererDebugPointHitBatchSize(settings) > 1) ||
-            !pixels || pixels > 262144) return {};
+        if (settings.sharedHeightEnabled || settings.integratorKind != IntegratorKind::pathTracing ||
+            settings.pathSamples < 2 ||
+            (!scene.triangleCount && scene.soleCloudInstance != kInvalidIndex &&
+             rendererDebugPointHitBatchSize(settings) > 1) ||
+            !pixels || pixels > 262144)
+            return {};
         if (pixels > w.primaryCapacity) {
             pkg.queue.wait_and_throw();
             if (w.primaryHits.records) sycl::free(w.primaryHits.records, pkg.queue);
             if (w.primaryHits.instances) sycl::free(w.primaryHits.instances, pkg.queue);
             w.primaryHits = {};
             w.primaryCapacity = 0;
-            w.primaryRecordCapacity = 0;
             // Reserve enough 32-record ranges for half the pixels. Rays that land
             // outside the pool still use ordinary traversal from their original depth.
             const size_t recordsPerRay = PrimaryHitRecord::recordsPerRay;
@@ -206,59 +211,9 @@ namespace Pale {
             }
             w.primaryHits = {instances, records};
             w.primaryCapacity = static_cast<uint32_t>(pixels);
-            w.primaryRecordCapacity = static_cast<uint32_t>(recordCount);
         }
         const auto cache = w.primaryHits;
-        const auto recordCapacity = w.primaryRecordCapacity;
-        const auto maxVisits = rendererDebugMaxSplatEventsPerRay(settings);
-        // The extra word following the pixel offsets is the range allocation counter.
-        auto* nextRecord = cache.instances + pixels;
-        pkg.queue.fill(nextRecord, 0u, 1);
-        pkg.queue.parallel_for<class PrepareCameraPrimaryHits>(sycl::range<1>(pixels), [=](sycl::id<1> id) {
-            const uint32_t pixel = id[0];
-            auto ray = makePrimaryRayFromPixelJitteredFov(sensor.camera, float(pixel % sensor.width),
-                                                           float(pixel / sensor.width), 0.f, 0.f);
-            uint32_t index = 0, end = 0;
-            for (uint32_t visit = 0; visit < maxVisits; ++visit) {
-                WorldHit world{};
-                intersectScene(ray, &world, scene);
-                if (!world.hit) {
-                    if (!visit) cache.instances[pixel] = kInvalidIndex;
-                    else cache.records[index].payload.slab = {kInvalidIndex};
-                    return;
-                }
-                if (!visit) {
-                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                     sycl::access::address_space::global_space> ticket(*nextRecord);
-                    index = ticket.fetch_add(PrimaryHitRecord::recordsPerRay);
-                    end = index + PrimaryHitRecord::recordsPerRay;
-                    if (end > recordCapacity) {
-                        cache.instances[pixel] = PrimaryHitRecord::resumeTraversal;
-                        return;
-                    }
-                    cache.instances[pixel] = index;
-                }
-                const auto& instance = scene.instances[world.instanceIndex];
-                if (instance.geometryType == GeometryType::Mesh) {
-                    buildIntersectionNormal(scene, world);
-                    const auto p = world.hitPositionW, n = world.geometricNormalW;
-                    cache.records[index].payload.mesh = {world.instanceIndex, PrimaryHitRecord::meshTag, world.primitiveIndex,
-                        world.t, world.alphaGeom, p.x(), p.y(), p.z(), n.x(), n.y(), n.z()};
-                    return;
-                }
-                const auto layer = collectPointCloudLocalLayer(ray, world, instance, scene,
-                    rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                    rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode, true);
-                // Reserve a terminal record and never store a partial slab.
-                if (index + 1u + layer.hitCount >= end) {
-                    cache.records[index].payload.slab = {PrimaryHitRecord::resumeTraversal};
-                    return;
-                }
-                writeCameraSlab(cache.records + index, world.instanceIndex, world.t, layer);
-                index += 1u + layer.hitCount;
-                advanceRayPast(ray, sycl::fmax(world.t, layer.furthestT), RayEpsilon);
-            }
-        });
+        pkg.queue.fill(cache.instances + pixels, 0u, 1);
         return cache;
     }
 
@@ -318,22 +273,48 @@ namespace Pale {
             if (!pixels) continue;
             // A full 500x500 training camera fits in one wavefront. Each
             // sample keeps its pixel, RNG key and accumulation order.
-            const uint32_t limit = hybrid ? 131072u : 262144u;
+            const uint32_t limit = hybrid ? 131072u : w.wavefrontLimit;
             const uint32_t capacity = static_cast<uint32_t>(
                 std::min<uint64_t>(limit, uint64_t(pixels) * settings.pathSamples));
-            if (capacity>w.capacity || (!hybrid && !w.counts)) {
+            if (capacity > w.capacity || (!hybrid && !w.counts)) {
+                const auto wavefrontLimit = w.wavefrontLimit;
                 queue.wait_and_throw();
-                freeForwardPaths(queue,w);
-                try {
-                    w.samples=sycl::malloc_device<float3>(capacity,queue);
-                    if (!w.samples) throw std::bad_alloc();
-                    if (!hybrid) {
-                        for (auto& ptr : w.rays) ptr=sycl::malloc_device<ForwardPathRay>(capacity,queue);
-                        w.counts=sycl::malloc_device<uint32_t>(2,queue);
-                        if (!w.rays[0] || !w.rays[1] || !w.counts) throw std::bad_alloc();
+                freeForwardPaths(queue, w);
+                auto allocate = [&](uint32_t n) {
+                    try {
+                        w.samples = sycl::malloc_device<float3>(n, queue);
+                        if (!w.samples)
+                            throw std::bad_alloc();
+                        if (!hybrid) {
+                            for (auto& rays : w.rays) {
+                                rays = sycl::malloc_device<ForwardPathRay>(n, queue);
+                                if (!rays)
+                                    throw std::bad_alloc();
+                            }
+                            w.counts = sycl::malloc_device<uint32_t>(2, queue);
+                            if (!w.counts)
+                                throw std::bad_alloc();
+                        }
+                        w.capacity = n;
+                    } catch (...) {
+                        freeForwardPaths(queue, w);
+                        throw;
                     }
-                    w.capacity=capacity;
-                } catch (...) { freeForwardPaths(queue,w); throw; }
+                };
+                try {
+                    allocate(capacity);
+                    w.wavefrontLimit = wavefrontLimit;
+                } catch (const sycl::exception& error) {
+                    if (error.code() != sycl::errc::memory_allocation || capacity <= 262144u)
+                        throw;
+                    allocate(262144u);
+                    w.wavefrontLimit = w.capacity;
+                } catch (const std::bad_alloc&) {
+                    if (capacity <= 262144u)
+                        throw;
+                    allocate(262144u);
+                    w.wavefrontLimit = w.capacity;
+                }
             }
         }
         for (uint32_t cameraIndex=0; cameraIndex<pkg.sensors.size(); ++cameraIndex) {
@@ -341,7 +322,9 @@ namespace Pale {
             const uint32_t pixels=sensor.width*sensor.height;
             if (!pixels) continue;
             // Keep deterministic primary coverage and the existing depth/picking outputs.
+            auto primary = preparePrimaryHits(pkg, w, sensor);
             auto coverage=pkg;
+            coverage.primaryHits = primary;
             if (!hybrid || !settings.includesScatteringOrder(1u)) coverage.settings.emitterSamples=0;
             {
                 ScopedTimer gather("Forward paths: coverage and gather");
@@ -349,7 +332,6 @@ namespace Pale {
                 if (ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             ScopedTimer paths(hybrid ? "Forward paths: hybrid continuation" : "Forward paths: transport");
-            auto primary = preparePrimaryHits(pkg, w, sensor);
             if (primary.instances) {
                 primary.activePixelCount = compactCameraPixels(queue, sensor, primary, pixels);
                 primary.activePixelIds = CameraPixelList(primary, pixels).pixels;
@@ -391,22 +373,52 @@ namespace Pale {
                             auto* in=w.rays[d%2]; auto* out=w.rays[(d+1)%2];
                             auto* active=w.counts+d%2; auto* next=w.counts+(d+1)%2;
                             queue.fill(next,0u,1);
-                            queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
-                                if (id[0]>=*active) return;
-                                auto ray=in[id[0]];
-                                const uint32_t pixel=pixelId(ray.sampleSlot%tile);
-                                const uint32_t sample=settings.pathSampleOffset+base+ray.sampleSlot/tile;
-                                rng::Xorshift128 rng(rng::makeSeed(settings.seed,pixel,d,rng::kStreamTraversal,sample));
-                                auto color=samples[ray.sampleSlot];
-                                forward_path::Hit hit;
-                                if (forward_path::intersect(scene,settings,ray.ray,rng,hit, d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces) &&
-                                    forward_path::bounce(scene,settings,guide,hit,d,ray,color,rng)) {
-                                    sycl::atomic_ref<uint32_t,sycl::memory_order::relaxed,sycl::memory_scope::device,
-                                        sycl::access::address_space::global_space> counter(*next);
-                                    out[counter.fetch_add(1)]=ray;
-                                }
-                                samples[ray.sampleSlot]=color;
-                            });
+                            auto trace = [&]<bool countQueries>() {
+                                constexpr uint32_t group = 64;
+                                const uint32_t padded = (count + group - 1) / group * group;
+                                queue.parallel_for(sycl::nd_range<1>{{padded}, {group}}, [=](sycl::nd_item<1> it) {
+                                    const uint32_t slot = it.get_global_linear_id();
+                                    ForwardPathRay ray;
+                                    uint32_t survives = 0;
+                                    if (slot < *active) {
+                                        ray = in[slot];
+                                        const uint32_t pixel = pixelId(ray.sampleSlot % tile);
+                                        const uint32_t sample =
+                                            settings.pathSampleOffset + base + ray.sampleSlot / tile;
+                                        rng::Xorshift128 rng(
+                                            rng::makeSeed(settings.seed, pixel, d, rng::kStreamTraversal, sample));
+                                        auto color = samples[ray.sampleSlot];
+                                        forward_path::Hit hit;
+                                        survives =
+                                            forward_path::intersect<countQueries>(scene, settings, ray.ray, rng, hit,
+                                                                                  d == 0 ? primary : PrimaryHitCache{},
+                                                                                  pixel, d == settings.pathBounces) &&
+                                            forward_path::bounce<countQueries>(scene, settings, guide, hit, d, ray,
+                                                                               color, rng);
+                                        samples[ray.sampleSlot] = color;
+                                    }
+                                    const auto subgroup = it.get_sub_group();
+                                    const uint32_t offset =
+                                        sycl::exclusive_scan_over_group(subgroup, survives, sycl::plus<uint32_t>());
+                                    const uint32_t total =
+                                        sycl::reduce_over_group(subgroup, survives, sycl::plus<uint32_t>());
+                                    uint32_t start = 0;
+                                    if (subgroup.leader() && total) {
+                                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                         sycl::memory_scope::device,
+                                                         sycl::access::address_space::global_space>
+                                            counter(*next);
+                                        start = counter.fetch_add(total);
+                                    }
+                                    start = sycl::group_broadcast(subgroup, start);
+                                    if (survives)
+                                        out[start + offset] = ray;
+                                });
+                            };
+                            if (scene.profileCounters)
+                                trace.template operator()<true>();
+                            else
+                                trace.template operator()<false>();
                         }
                     }
                     queue.parallel_for(sycl::range<1>(tile),[=](sycl::id<1> id) {

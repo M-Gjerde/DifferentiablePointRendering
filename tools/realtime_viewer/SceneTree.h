@@ -4,16 +4,18 @@
 #include <vector>
 #include <optional>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 
 namespace viewer {
-    enum class SceneItemKind { Geometry, SurfelGroup, Mesh, Emitter, SurfelEmitter, Camera, AllGeometry, AllEmitters, AllCameras };
+    enum class SceneItemKind { Geometry, Surfel, SurfelGroup, Mesh, Emitter, SurfelEmitter, Camera, AllGeometry, AllEmitters, AllCameras };
     struct SceneTreeItem {
         SceneItemKind kind;
         int index=0;
         std::string name, detail;
         ui::Icon icon=ui::Icon::Cube;
         bool selected=false;
+        int surfelCount=0, selectedSurfel=-1;
     };
     struct SceneTreeGroup { std::string name; SceneItemKind kind; std::vector<SceneTreeItem> items; std::size_t total=0; };
     struct SceneTreeDeletion { SceneItemKind kind; int index; uint64_t revision; };
@@ -42,12 +44,20 @@ namespace viewer {
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##sceneSearch","Search scene...",search.data(),search.size());
             const auto query=lower(search.data());
+            int searchedSurfel = -1;
+            if (query.starts_with("surfel ")) {
+                const auto end = query.data() + query.size();
+                const auto parsed = std::from_chars(query.data() + 7, end, searchedSurfel);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) searchedSurfel = -1;
+            }
+            const auto matches = [&](const SceneTreeItem& item) {
+                return query.empty() || lower(item.name).find(query) != std::string::npos ||
+                    (searchedSurfel >= 0 && searchedSurfel < item.surfelCount);
+            };
             ImGui::SetNextItemOpen(true,revealSelection ? ImGuiCond_Always : ImGuiCond_Once);
             if(ImGui::TreeNodeEx(sceneName.c_str(),ImGuiTreeNodeFlags_SpanAvailWidth)) {
                 for(const auto& group:groups) {
-                    bool any=false;
-                    for(const auto& item:group.items)if(query.empty()||lower(item.name).find(query)!=std::string::npos)any=true;
-                    if(!any)continue;
+                    if (std::none_of(group.items.begin(), group.items.end(), matches)) continue;
                     ImGui::PushID(group.name.c_str());
                     const bool revealGroup = revealSelection && std::any_of(group.items.begin(), group.items.end(),
                         [&](const auto& item) { return item.selected && item.kind == *revealSelection; });
@@ -56,18 +66,45 @@ namespace viewer {
                     deleteMenu(group.kind, -1, ("Delete all " + lower(group.name)).c_str());
                     if(open) {
                         for(const auto& item:group.items) {
-                            if(!query.empty()&&lower(item.name).find(query)==std::string::npos)continue;
+                            if(!matches(item))continue;
                             ImGui::PushID(static_cast<int>(item.kind));
                             ImGui::PushID(item.index);
-                            const auto start=ImGui::GetCursorScreenPos();
-                            if(ImGui::Selectable("##row",item.selected,ImGuiSelectableFlags_None,ImVec2(0,21)))picked=item;
+                            bool showSurfels = false;
+                            const bool foundSurfel = searchedSurfel >= 0 && searchedSurfel < item.surfelCount;
+                            if (item.surfelCount > 1 || foundSurfel) {
+                                if (foundSurfel) ImGui::SetNextItemOpen(true);
+                                const auto flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth |
+                                    ImGuiTreeNodeFlags_NoTreePushOnOpen | (item.selected ? ImGuiTreeNodeFlags_Selected : 0);
+                                showSurfels = ImGui::TreeNodeEx("##cloud", flags, "%s", item.name.c_str());
+                                if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) picked=item;
+                            } else {
+                                const auto start=ImGui::GetCursorScreenPos();
+                                if(ImGui::Selectable("##row",item.selected,ImGuiSelectableFlags_None,ImVec2(0,21)))picked=item;
+                                auto* draw=ImGui::GetWindowDrawList();
+                                ui::icon(draw,item.icon,ImVec2(start.x+2,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::muted));
+                                draw->AddText(ImVec2(start.x+24,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::text),item.name.c_str());
+                            }
                             if (revealGroup && item.selected && item.kind == *revealSelection)
                                 ImGui::SetScrollHereY(.35f);
-                            auto* draw=ImGui::GetWindowDrawList();
-                            ui::icon(draw,item.icon,ImVec2(start.x+2,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::muted));
-                            draw->AddText(ImVec2(start.x+24,start.y+2),ImGui::GetColorU32(item.selected?ui::accent:ui::text),item.name.c_str());
                             if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s%s%s",item.name.c_str(),item.detail.empty()?"":"\n",item.detail.c_str());
-                            deleteMenu(item.kind, item.index, item.kind == SceneItemKind::Geometry ? "Delete all non-emitting surfels" : "Delete");
+                            deleteMenu(item.kind, item.index, item.kind == SceneItemKind::Geometry ? "Delete all surfels" : "Delete");
+                            if (showSurfels) {
+                                ImGui::Indent();
+                                ImGuiListClipper clipper;
+                                clipper.Begin(foundSurfel ? 1 : item.surfelCount);
+                                while (clipper.Step()) {
+                                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                                        const int index = foundSurfel ? searchedSurfel : row;
+                                        const auto name = "Surfel " + std::to_string(index);
+                                        ImGui::PushID(index);
+                                        if (ImGui::Selectable(name.c_str(), item.selectedSurfel == index))
+                                            picked = SceneTreeItem{SceneItemKind::Surfel, index, name, {}};
+                                        deleteMenu(SceneItemKind::Surfel, index, "Delete");
+                                        ImGui::PopID();
+                                    }
+                                }
+                                ImGui::Unindent();
+                            }
                             ImGui::PopID();
                             ImGui::PopID();
                         }

@@ -94,6 +94,7 @@ namespace Pale {
     PathTracer::~PathTracer() {
         m_queue.wait();
         freeForwardPaths(m_queue, m_forwardPaths);
+        m_replayWorkspace.release(m_queue);
         if (m_hasShadowRims) sycl::free(m_hasShadowRims, m_queue);
         if (m_replayArguments) sycl::free(m_replayArguments, m_queue);
     }
@@ -157,6 +158,7 @@ namespace Pale {
             .settings = m_settings,
             .scene = m_sceneGPU,
             .hasShadowRims = m_hasShadowRims,
+            .replayWorkspace = &m_replayWorkspace,
             .primaryHits = primaryHits,
             .gradients = gradients,
             .sensors = sensors,

@@ -129,11 +129,14 @@ namespace Pale {
         uint32_t activePixelCount = 0;
     };
 
+    struct ReplayWorkspace;
+
     struct RenderPackage {
         sycl::queue queue;
         PathTracerSettings settings{};
         GPUSceneBuffers scene{};
         uint32_t* hasShadowRims = nullptr;
+        ReplayWorkspace* replayWorkspace = nullptr;
         PrimaryHitCache primaryHits{};
         PointGradients gradients{}; // photometric
         PointGradients depthDistortionGradients{};

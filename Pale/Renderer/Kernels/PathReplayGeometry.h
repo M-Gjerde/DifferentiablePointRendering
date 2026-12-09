@@ -15,6 +15,13 @@ namespace Pale::replay {
         float logArea = 0.f;
     };
 
+    struct CameraAdjointDraw;
+
+    struct ShadowOperand {
+        uint32_t instance, primitive, endpoint;
+        float px, py, pz, u, v, profile, weight, derivative;
+        LocalSurfelLayerHit hit() const { return {0.f, primitive, profile, float3{px, py, pz}, float2{u, v}, false}; }
+    };
     struct GradientSink {
         const GPUSceneBuffers& scene;
         const PointGradients& gradients;
@@ -23,6 +30,9 @@ namespace Pale::replay {
         uint32_t pixel, cameraSlot, firstDebug, lastDebug;
         bool sampleRims;
         PrimaryHitCache primaryHits{};
+        CameraAdjointDraw* deferredCamera = nullptr;
+        ShadowOperand* shadowOverflow = nullptr;
+        uint32_t shadowStride = 0;
 
         bool selected(uint32_t id) const {
             return debugGradientSelects(firstDebug, lastDebug, id);

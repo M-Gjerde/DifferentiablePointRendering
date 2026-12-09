@@ -448,6 +448,7 @@ namespace Pale {
         auto scene = pkg.scene;
         scene.profileCounters = nullptr;
         const auto settings = pkg.settings;
+        const auto cache = pkg.primaryHits;
         const auto gradients = pkg.gradients;
         const bool writeDebugImages = settings.renderDebugGradientImages && pkg.debugImages != nullptr;
         const DebugImages debug = writeDebugImages ? pkg.debugImages[cameraIndex] : DebugImages{};
@@ -467,13 +468,15 @@ namespace Pale {
                 Record records[kMaxCameraOccluderRecords];
                 uint32_t count = 0u;
                 float prefix = 1.0f;
-                const auto result = traceCameraCoverage(ray, scene, settings,
-                    [&](const PointCloudLocalLayer &layer, uint32_t instanceIndex) {
+                const auto result = traceCameraCoverage(
+                    ray, scene, settings,
+                    [&](const PointCloudLocalLayer& layer, uint32_t instanceIndex) {
                         for (uint32_t i = 0u; i < layer.hitCount; ++i) {
                             records[count++] = Record{layer.hits[i], instanceIndex, layer.alphaEff[i], prefix};
                             prefix *= 1.0f - layer.alphaEff[i];
                         }
-                    });
+                    },
+                    cache, pixel);
                 if (result.opaqueMesh) return; // Coverage is one. Replay handles transmitted RGB.
                 float barNextTransmission = -barCoverage;
                 for (uint32_t i = count; i > 0u; --i) {

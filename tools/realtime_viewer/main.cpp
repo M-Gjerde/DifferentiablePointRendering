@@ -3458,6 +3458,17 @@ int main(int argc, char** argv) {
         glm::vec3 groupTranslation{0.f}, groupRotation{0.f};
         float groupScale = 1.f;
         std::vector<Pale::SurfelGroup> sceneTreeGroups;
+        const auto selectedViewportSurfel = [&] {
+            using Kind = viewer::SceneItemKind;
+            if (sceneSelectionKind == Kind::Geometry || sceneSelectionKind == Kind::SurfelEmitter)
+                return selectedSurfelEditorIndex;
+            if (sceneSelectionKind == Kind::SurfelGroup && selectedSurfelGroup >= 0 &&
+                static_cast<std::size_t>(selectedSurfelGroup) < sceneTreeGroups.size()) {
+                const auto& group = sceneTreeGroups[selectedSurfelGroup];
+                if (group.count == 1 && group.name == selectedTreeEntity) return static_cast<int>(group.first);
+            }
+            return -1;
+        };
         bool sceneTreeDirty = true;
         bool sceneUploadPending = false;
         viewer::CameraImageView cameraImageView;
@@ -3479,7 +3490,7 @@ int main(int argc, char** argv) {
         std::function<void(std::function<void()>,std::function<void()>,const char*)> startPreviewJob;
         std::vector<viewer::SceneTreeGroup> cachedSceneGroups;
         uint64_t cachedTreeRevision = 0;
-        std::optional<viewer::SceneTreeItem> queuedScenePick;
+        std::optional<std::pair<viewer::SceneTreeItem, uint64_t>> queuedScenePick;
         std::string cachedSceneName,previewActivity;
         constexpr const char* renderPreviewActivity = "Rendering preview";
         std::filesystem::path previewJobScene,previewJobPointCloud;
@@ -3536,7 +3547,7 @@ int main(int argc, char** argv) {
         bool inspectorEditActive = false;
         int inspectorHandoffFrames=0;
         std::vector<std::size_t> sceneTreeEmitterIndices;
-        std::size_t sceneTreeReceiverCount = 0;
+        std::size_t sceneTreeSurfelCount = 0;
         bool showProfilingWindow = false;
         bool timerProfilingEnabled = true;
         bool gpuCounterProfilingEnabled = false;
@@ -3947,7 +3958,8 @@ int main(int argc, char** argv) {
         const auto deselectSurfel = [&] {
             selectedSurfelEditorIndex = -1;
             surfelEditorStatus.clear();
-            if (sceneSelectionKind == viewer::SceneItemKind::Geometry || sceneSelectionKind == viewer::SceneItemKind::SurfelEmitter) {
+            if (sceneSelectionKind == viewer::SceneItemKind::Geometry || sceneSelectionKind == viewer::SceneItemKind::SurfelEmitter ||
+                sceneSelectionKind == viewer::SceneItemKind::SurfelGroup) {
                 sceneSelectionKind = viewer::SceneItemKind::Geometry;
                 selectedTreeEntity.clear();
                 selectedSurfelGroup = -1;
@@ -6166,18 +6178,16 @@ int main(int argc, char** argv) {
             const auto areaLights=collectAreaLights(scene);
             if (sceneTreeDirty) {
                 sceneTreeEmitterIndices.clear();
-                sceneTreeReceiverCount = 0;
+                sceneTreeSurfelCount = 0;
                 sceneTreeGroups.clear();
                 if (auto handle = firstPointCloudHandle(scene)) {
                     if (auto cloud = assetAccessor.getPointCloud(*handle); cloud && !cloud->points.empty()) {
-                        std::size_t offset = 0;
                         for (const auto& geometry : cloud->points) {
                             for (std::size_t i = 0; i < geometry.powers.size(); ++i)
-                                if (geometry.powers[i] > 0) sceneTreeEmitterIndices.push_back(offset + i);
-                            offset += geometry.positions.size();
+                                if (geometry.powers[i] > 0) sceneTreeEmitterIndices.push_back(sceneTreeSurfelCount + i);
+                            sceneTreeSurfelCount += geometry.positions.size();
                         }
                         sceneTreeGroups = cloud->points.front().groups;
-                        sceneTreeReceiverCount = offset - sceneTreeEmitterIndices.size();
                     }
                 }
                 sceneTreeDirty = false;
@@ -6188,9 +6198,10 @@ int main(int argc, char** argv) {
             auto& geometry = sceneGroups[0];
             auto& emitters = sceneGroups[1];
             auto& cameras = sceneGroups[2];
-            if (sceneTreeReceiverCount) geometry.items.push_back({Kind::Geometry, 0,
-                "Surfels · " + std::to_string(sceneTreeReceiverCount), "Non-emitting surfels",
-                viewer::ui::Icon::Cube, sceneSelectionKind == Kind::Geometry});
+            if (sceneTreeSurfelCount) geometry.items.push_back({Kind::Geometry, 0,
+                "Surfels · " + std::to_string(sceneTreeSurfelCount), "All surfels, including emitters",
+                viewer::ui::Icon::Cube, sceneSelectionKind == Kind::Geometry,
+                static_cast<int>(sceneTreeSurfelCount), selectedViewportSurfel()});
             for (std::size_t i = 0; i < sceneTreeGroups.size(); ++i) {
                 const auto& group = sceneTreeGroups[i];
                 const auto first = std::lower_bound(sceneTreeEmitterIndices.begin(), sceneTreeEmitterIndices.end(), group.first);
@@ -6239,7 +6250,7 @@ int main(int argc, char** argv) {
             const auto handle = firstPointCloudHandle(scene);
             const auto cloud = handle ? assetAccessor.getPointCloud(*handle) : nullptr;
 
-            if (kind == Kind::SurfelEmitter) {
+            if (kind == Kind::Surfel || kind == Kind::SurfelEmitter) {
                 deleteSurfel(target.index);
             } else if (kind == Kind::SurfelGroup) {
                 if (!cloud || cloud->points.empty() || index >= cloud->points.front().groups.size()) return;
@@ -6249,11 +6260,14 @@ int main(int argc, char** argv) {
                 eraseSurfels(geometry, [&](std::size_t i) { return i >= group.first && i < group.first + group.count; });
             } else {
                 beginSnapshotEdit();
-                if (cloud && (kind == Kind::Geometry || kind == Kind::AllGeometry || kind == Kind::AllEmitters)) {
+                if (cloud && (kind == Kind::Geometry || kind == Kind::AllGeometry)) {
+                    // The renderer expects an editable cloud to contain at least one block.
+                    cloud->points.clear();
+                    cloud->points.emplace_back();
+                } else if (cloud && kind == Kind::AllEmitters) {
                     for (auto& geometry : cloud->points)
                         eraseSurfels(geometry, [&](std::size_t i) {
-                            const bool emits = i < geometry.powers.size() && geometry.powers[i] > 0;
-                            return emits == (kind == Kind::AllEmitters);
+                            return i < geometry.powers.size() && geometry.powers[i] > 0;
                         });
                 }
 
@@ -6974,7 +6988,7 @@ int main(int argc, char** argv) {
             busyPointCount=static_cast<uint32_t>(buildProducts.points.size());busyRenderMs=lastRenderMs;
             busyCameraNames.clear();for(const auto& camera:buildProducts.cameraGPUs)busyCameraNames.emplace_back(camera.name);
             busyHasSelection=false;busySelectionName=selectedTreeEntity;busySelectionKind=sceneSelectionKind;
-            busySelectionIndex=selectedSurfelEditorIndex;busyLightCenter=glm::vec3(0);busyPointCloudTransform=glm::mat4(1);
+            busySelectionIndex=selectedViewportSurfel();busyLightCenter=glm::vec3(0);busyPointCloudTransform=glm::mat4(1);
             if(auto entity=firstPointCloudEntity(scene);entity&&entity.hasComponent<Pale::TransformComponent>())busyPointCloudTransform=entity.getComponent<Pale::TransformComponent>().getTransform();
             if(sceneSelectionKind==viewer::SceneItemKind::Emitter) {
                 const auto lights=collectAreaLights(scene);
@@ -6987,11 +7001,11 @@ int main(int argc, char** argv) {
                     if(light.hasComponent<Pale::MaterialComponent>())if(const auto material=assetManager.get<Pale::Material>(light.getComponent<Pale::MaterialComponent>().materialID)) {busySelectionColor=material->baseColor;busySelectionPower=material->power;}
                     busyHasSelection=true;
                 }
-            } else if((sceneSelectionKind==viewer::SceneItemKind::Geometry||sceneSelectionKind==viewer::SceneItemKind::SurfelEmitter)&&selectedSurfelEditorIndex>=0) {
+            } else if(busySelectionIndex>=0) {
                 if(const auto handle=firstPointCloudHandle(scene)) {
                     const auto cloud=assetAccessor.getPointCloud(*handle);
-                    if(cloud)if(const auto point=resolveEditableSurfel(*cloud,selectedSurfelEditorIndex);point&&point->hasFootprint()) {
-                        busySelectionName="Surfel "+std::to_string(selectedSurfelEditorIndex);
+                    if(cloud)if(const auto point=resolveEditableSurfel(*cloud,busySelectionIndex);point&&point->hasFootprint()) {
+                        busySelectionName="Surfel "+std::to_string(busySelectionIndex);
                         busySelectionPosition=point->pointGeometry->positions[point->localIndex];
                         const auto& geometry=*point->pointGeometry;const auto i=point->localIndex;
                         busySelectionColor=geometry.albedos[i];busySelectionRotation=glm::degrees(glm::eulerAngles(normalizeQuaternionOrIdentity(geometry.quat[i])));
@@ -8081,7 +8095,7 @@ int main(int argc, char** argv) {
             if(auto pick=sceneTree.draw(cachedSceneName,cachedSceneGroups,showSceneTree,cachedTreeRevision)) {
                 // A scene replacement may renumber rows; preserve selection only
                 // for a render of the same immutable scene.
-                if(previewActivity!="Updating training scene")queuedScenePick=pick;
+                if(previewActivity!="Updating training scene")queuedScenePick=std::pair{*pick,cachedTreeRevision};
                 inspectorPage=viewer::ui::Inspector::Selection;
             }
             ImGui::Begin("Properties",nullptr,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
@@ -8162,8 +8176,7 @@ int main(int argc, char** argv) {
                 const bool toolsHovered=ImGui::IsMouseHoveringRect(toolsMin,toolsMax);
                 const bool imageHovered=ImGui::IsItemHovered()&&!toolsHovered;
                 const bool replacingScene=previewActivity=="Updating training scene"||!busyOverlayMatchesScene;
-                const int viewportSurfel = (busySelectionKind == viewer::SceneItemKind::Geometry || busySelectionKind == viewer::SceneItemKind::SurfelEmitter)
-                    ? busySelectionIndex : -1;
+                const int viewportSurfel = busySelectionIndex;
                 if (gizmosEnabled && viewImageMode != ViewImageMode::AdjointDerivative &&
                     busyOverlayMatchesScene && busyHasSelection && viewportSurfel >= 0) {
                     const auto footprint = surfelFootprint(busyPointCloudTransform, busySelectionPosition,
@@ -8408,7 +8421,7 @@ int main(int argc, char** argv) {
                 pendingViewportEdit.reset();
                 if (edit.revision == sceneRevision) {
                     if (edit.action == ViewportAction::Deselect) {
-                        if (selectedSurfelEditorIndex == edit.surfel) deselectSurfel();
+                        if (selectedViewportSurfel() == edit.surfel) deselectSurfel();
                     } else if (edit.action == ViewportAction::Delete) deleteSurfel(edit.surfel);
                     else if (edit.action == ViewportAction::Add && edit.ray) {
                         const auto pose = syclMatrixToGlm(edit.view.invView);
@@ -8748,7 +8761,8 @@ int main(int argc, char** argv) {
             auto sceneGroups=makeSceneGroups();
             cachedSceneGroups=sceneGroups;cachedSceneName=sceneTreeName();
             auto treePick=sceneTree.draw(cachedSceneName,sceneGroups,showSceneTree,sceneRevision);
-            if (!treePick) treePick = std::move(queuedScenePick);
+            if (!treePick && queuedScenePick && queuedScenePick->second == sceneRevision)
+                treePick = std::move(queuedScenePick->first);
             queuedScenePick.reset();
             if (auto picked=treePick) {
                 if(picked->kind==viewer::SceneItemKind::Emitter && (picked->index<0 || static_cast<std::size_t>(picked->index)>=areaLights.size()))picked.reset();
@@ -8756,9 +8770,16 @@ int main(int argc, char** argv) {
                 if(picked && picked->kind==viewer::SceneItemKind::Camera && (picked->index<0 || static_cast<std::size_t>(picked->index)>=buildProducts.cameraGPUs.size()))picked.reset();
                 if(picked) {
                 sceneSelectionKind=picked->kind; selectedTreeEntity=picked->name;
+                openLightControls = openSurfelControls = false;
                 inspectorPage=viewer::ui::Inspector::Selection;
                 if (picked->kind==viewer::SceneItemKind::Emitter) {
                     selectedLightIndex=picked->index; selectedLight=areaLights[selectedLightIndex]; selectedSurfelEditorIndex=-1; openLightControls=true;
+                } else if (picked->kind==viewer::SceneItemKind::Surfel) {
+                    selectedSurfelEditorIndex = picked->index;
+                    selectedSurfelGroup = -1;
+                    openLightControls = std::binary_search(sceneTreeEmitterIndices.begin(), sceneTreeEmitterIndices.end(),
+                        static_cast<std::size_t>(picked->index));
+                    openSurfelControls = !openLightControls;
                 } else if (picked->kind==viewer::SceneItemKind::SurfelEmitter) {
                     selectedSurfelEditorIndex=picked->index; openLightControls=true;
                 } else if (picked->kind==viewer::SceneItemKind::SurfelGroup) {
@@ -8774,6 +8795,8 @@ int main(int argc, char** argv) {
                     inspectorPage = viewer::ui::Inspector::Camera;
                     cameraDirty = tracerDirty = renderRequested = true;
                 } else if (picked->kind==viewer::SceneItemKind::Geometry) {
+                    selectedSurfelEditorIndex = sceneTreeSurfelCount == 1 ? 0 : -1;
+                    selectedSurfelGroup = -1;
                     sceneSelectionKind=viewer::SceneItemKind::Geometry; openSurfelControls=true;
                 }
             }
@@ -9857,8 +9880,7 @@ int main(int argc, char** argv) {
                 const bool imageHovered = ImGui::IsItemHovered() && !toolsHovered;
                 auto* overlay=ImGui::GetWindowDrawList();
                 const bool overlayMatchesScene=displayedOverlayPointCloud==currentPointCloudPath&&displayedOverlayScene==currentScenePath;
-                const int viewportSurfel = (sceneSelectionKind == viewer::SceneItemKind::Geometry || sceneSelectionKind == viewer::SceneItemKind::SurfelEmitter)
-                    ? selectedSurfelEditorIndex : -1;
+                const int viewportSurfel = selectedViewportSurfel();
                 auto pointCloudEntity = overlayMatchesScene && viewportSurfel >= 0 ? firstPointCloudEntity(scene) : Pale::Entity{};
                 const auto cloud = pointCloudEntity
                     ? assetAccessor.getPointCloud(pointCloudEntity.getComponent<Pale::PointCloudComponent>().pointCloudID) : nullptr;

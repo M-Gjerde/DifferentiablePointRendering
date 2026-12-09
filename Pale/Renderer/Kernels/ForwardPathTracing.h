@@ -16,6 +16,13 @@ namespace Pale {
         Lamp lamps[maxLamps]{};
     };
 
+    struct ReplayWorkspace {
+        void* storage = nullptr;
+        size_t capacity = 0;
+        void* acquire(sycl::queue& queue, size_t bytes);
+        void release(sycl::queue& queue);
+    };
+
     struct ReplayLaunchArguments {
         PathTracerSettings settings;
         GPUSceneBuffers scene;
@@ -34,7 +41,8 @@ namespace Pale {
         uint32_t capacity = 0;
         PrimaryHitCache primaryHits{};
         uint32_t primaryCapacity = 0;
-        uint32_t primaryRecordCapacity = 0;
+        // Remember a successful smaller allocation on devices with less memory.
+        uint32_t wavefrontLimit = 1048576u;
     };
     void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide,
                                 ReplayLaunchArguments* arguments);

@@ -438,10 +438,13 @@ Checkpoint resume uses that copy unless you override it with `--scene`.
 Training images and unrelated assets still need to be accessible.
 
 **Scene Tree** groups geometry, emitters and cameras. Search by name and click
-a row to select it. Right-click a named surfel group, mesh, emitter or camera
+a row to select it. Expand **Surfels** or search by index (for example, **Surfel 2**)
+to select an individual point. With **Show gizmos** enabled, selecting a surfel
+or a single-surfel group outlines its footprint in yellow in the viewport.
+Right-click a named surfel group, mesh, emitter or camera
 and choose **Delete** to remove it from the editable scene. The **Surfels** row
-deletes all non-emitting surfels. Right-click a category heading to delete its
-entire contents, including items outside the current search. Deleting the active
+deletes every surfel in the cloud, including surfel emitters. Right-click a
+category heading to delete its entire contents, including items outside the current search. Deleting the active
 camera returns the viewport to free orbit at the same pose. Selecting a
 camera respects the **Ground truth comparison** toggle. Large surfel-emitter collections
 show the first 256 plus an explicitly selected emitter. Viewport picking remains

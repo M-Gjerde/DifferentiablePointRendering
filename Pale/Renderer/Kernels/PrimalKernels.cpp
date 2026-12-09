@@ -3,6 +3,7 @@
 //
 #include "PrimalKernels.h"
 #include "CameraDirectLighting.h"
+#include "CameraLayerRecord.h"
 #include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
 #include "SharedHeightForward.h"
@@ -608,8 +609,9 @@ namespace Pale {
             }
         }
 
-        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
-        inline void traceCameraScene(const CameraGatherInputs &inputs, CameraGatherPixel &pixel) {
+        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        inline void traceCameraScene(const CameraGatherInputs& inputs, CameraGatherPixel& pixel,
+                                     PrimaryHitCache cache) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
             const uint32_t maxSplatEventsPerRay = inputs.maxSplatEventsPerRay;
@@ -617,6 +619,10 @@ namespace Pale {
             auto &surface = pixel.surface;
             auto &profile = pixel.profile;
             Ray renderingRay = pixel.originalRay;
+            uint32_t write = 0, end = 0;
+            const size_t pixels = size_t(inputs.sensor.width) * inputs.sensor.height;
+            if (cache.instances)
+                cache.instances[inputs.pixelIndex] = kInvalidIndex;
 
             for (uint32_t traversalIndex = 0u; traversalIndex < maxSplatEventsPerRay; ++traversalIndex) {
                 WorldHit worldHit{};
@@ -625,10 +631,24 @@ namespace Pale {
                 }
                 intersectScene(renderingRay, &worldHit, scene);
                 if (!worldHit.hit) {
+                    if (write < end)
+                        cache.records[write].payload.slab = {kInvalidIndex};
                     if constexpr (ProfileCounters) {
                         profile.stoppedByNoHit = true;
                     }
                     break;
+                }
+                if (traversalIndex == 0 && cache.instances) {
+                    const size_t capacity = std::max(size_t(PrimaryHitRecord::recordsPerRay),
+                                                     pixels * (PrimaryHitRecord::recordsPerRay / 2));
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        ticket(cache.instances[pixels]);
+                    write = ticket.fetch_add(PrimaryHitRecord::recordsPerRay);
+                    end = write + PrimaryHitRecord::recordsPerRay;
+                    if (end > capacity)
+                        end = write;
+                    cache.instances[inputs.pixelIndex] = write < end ? write : PrimaryHitRecord::resumeTraversal;
                 }
                 buildIntersectionNormal(scene, worldHit);
                 const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
@@ -642,6 +662,20 @@ namespace Pale {
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
                         settings.rendererDebugLocalLayerDepthMode, true);
+                    if (write < end) {
+                        // The gather advances to furthestT. Transport also includes its anchor.
+                        // Resume native transport if these two rays would advance differently.
+                        if (!localLayer.hitCount || localLayer.furthestT < worldHit.t ||
+                            write + 1u + localLayer.hitCount >= end) {
+                            cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
+                            end = write;
+                        } else {
+                            writeCameraSlab(cache.records + write, worldHit.instanceIndex, worldHit.t, localLayer);
+                            write += 1u + localLayer.hitCount;
+                            // Gather can stop at zero opacity before the independent replay draw ends.
+                            cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
+                        }
+                    }
                     if constexpr (ProfileCounters) {
                         profile.pointHitCandidates += localLayer.hitCount;
                     }
@@ -672,6 +706,20 @@ namespace Pale {
                     continue;
                 }
                 if (instance.geometryType == GeometryType::Mesh) {
+                    if (write < end) {
+                        const auto p = worldHit.hitPositionW, n = worldHit.geometricNormalW;
+                        cache.records[write].payload.mesh = {worldHit.instanceIndex,
+                                                             PrimaryHitRecord::meshTag,
+                                                             worldHit.primitiveIndex,
+                                                             worldHit.t,
+                                                             worldHit.alphaGeom,
+                                                             p.x(),
+                                                             p.y(),
+                                                             p.z(),
+                                                             n.x(),
+                                                             n.y(),
+                                                             n.z()};
+                    }
                     if constexpr (WriteGuides) {
                         const auto& material = scene.materials[instance.materialIndex];
                         const float3 albedo = material.isEmissive() ? float3{1.f} :
@@ -778,13 +826,10 @@ namespace Pale {
             addRenderProfileCounter(&counters->forwardGatherMaxSplatTerminations, reachedSplatLimit);
         }
 
-        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
-        inline void renderCameraGatherPixel(
-            const GPUSceneBuffers &sceneCapture,
-            const PathTracerSettings &settings,
-            const SensorGPU &sensor,
-            const PrimalActivityStats &primalActivityStats,
-            uint32_t pixelIndex) {
+        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        inline void renderCameraGatherPixel(const GPUSceneBuffers& sceneCapture, const PathTracerSettings& settings,
+                                            const SensorGPU& sensor, const PrimalActivityStats& primalActivityStats,
+                                            uint32_t pixelIndex, PrimaryHitCache cache) {
             GPUSceneBuffers scene = sceneCapture;
             if constexpr (!ProfileCounters) {
                 scene.profileCounters = nullptr;
@@ -802,7 +847,7 @@ namespace Pale {
             if (inputs.pointHitBatchSize > 1u && tryGetSinglePointCloudInstance(scene, pointInstanceIndex)) {
                 traceBatchedCameraSlabs<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
             } else {
-                traceCameraScene<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
+                traceCameraScene<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel, cache);
             }
             if constexpr (WriteGuides) {
                 sensor.denoiseGuides[pixelIndex] = pixel.guides;
@@ -824,18 +869,20 @@ namespace Pale {
         PathTracerSettings settings;
         SensorGPU sensor;
         PrimalActivityStats primalActivityStats;
+        PrimaryHitCache cache{};
 
         void operator()(sycl::id<1> tid) const {
             renderCameraGatherPixel<SharedLighting, ProfileCounters, WriteGuides>(
-                scene, settings, sensor, primalActivityStats, static_cast<uint32_t>(tid[0]));
+                scene, settings, sensor, primalActivityStats, static_cast<uint32_t>(tid[0]), cache);
         }
     };
 
     static void submitGuidedCoverage(sycl::queue& queue, const GPUSceneBuffers& scene,
-                                     const PathTracerSettings& settings, const SensorGPU& sensor) {
+                                     const PathTracerSettings& settings, const SensorGPU& sensor,
+                                     PrimaryHitCache cache = {}) {
         using Kernel = CameraRgbGatherKernel<false, false, true>;
         queue.parallel_for<Kernel>(sycl::range<1>(size_t(sensor.width) * sensor.height),
-                                   Kernel{scene, settings, sensor, {}});
+                                   Kernel{scene, settings, sensor, {}, cache});
     }
 
     void submitCameraDenoiseGuides(sycl::queue& queue, const GPUSceneBuffers& scene,
@@ -857,9 +904,8 @@ namespace Pale {
         ScopedTimer gatherTimer("Forward camera: RGB gather", spdlog::level::debug);
         using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters>;
         sycl::event event = pkg.queue.parallel_for<Kernel>(
-            sycl::range<1>(pixelCount), Kernel{
-                pkg.scene, pkg.settings, sensor, pkg.primalActivityStats
-            });
+            sycl::range<1>(pixelCount),
+            Kernel{pkg.scene, pkg.settings, sensor, pkg.primalActivityStats, pkg.primaryHits});
         waitForForwardKernelTiming(event);
         gatherTimer.stop();
     }
@@ -1058,7 +1104,7 @@ namespace Pale {
 
         const auto& sensor = pkg.sensors[cameraIndex];
         if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::pathTracing) {
-            submitGuidedCoverage(pkg.queue, pkg.scene, settings, sensor);
+            submitGuidedCoverage(pkg.queue, pkg.scene, settings, sensor, pkg.primaryHits);
         } else {
             launchCameraRgbGather(pkg, cameraIndex);
             if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::hybrid)

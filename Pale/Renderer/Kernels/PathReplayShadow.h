@@ -195,7 +195,7 @@ namespace Pale::replay {
                 }
                 // dW/d(alpha_b) includes all other members and null layers.
                 float dWeight = 0.f, ownWeight = 0.f;
-                const auto connection = forward_path::connectLight(
+                const auto connection = forward_path::connectLight<false>(
                     scene, settings, ray, lightIndex, target,
                     [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                         if (instance != draw.instance)
@@ -205,7 +205,8 @@ namespace Pale::replay {
                             dWeight = derivative;
                             ownWeight = w;
                         }
-                    }, &draw.hit, draw.instance, light ? nullptr : &target);
+                    },
+                    &draw.hit, draw.instance, light ? nullptr : &target);
                 if (!connection.connected || dWeight == 0.f)
                     continue;
                 dWeight *= connection.excluding(ownWeight);

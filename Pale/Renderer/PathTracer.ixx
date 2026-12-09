@@ -53,6 +53,7 @@ export namespace Pale {
         uint32_t* m_hasShadowRims = nullptr;
         ReplayLaunchArguments* m_replayArguments = nullptr;
         ForwardPathWorkspace m_forwardPaths{};
+        ReplayWorkspace m_replayWorkspace{};
         PlanarLightGuide m_reflectedLightGuide{};
         PathTracerSettings m_settings{};
         PrimalActivityStats *m_primalActivityStats = nullptr;

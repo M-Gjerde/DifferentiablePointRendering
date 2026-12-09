@@ -9,29 +9,47 @@ namespace Pale::replay {
     // Save the operands of the original per-member pullback while visibility
     // visits them. A longer segment is replayed with the ordinary callback.
     struct ShadowPullbackCache {
-        struct Member {
-            LocalSurfelLayerHit hit;
-            uint32_t instance;
-            float weight, derivative;
-            bool endpoint;
-        };
         static constexpr unsigned capacity = 8;
-        Member members[capacity];
+        static constexpr unsigned overflowCapacity = 16;
+        ShadowOperand members[capacity];
         unsigned count = 0;
+        ShadowOperand* overflow;
+        uint32_t stride;
+        unsigned limit() const { return overflow ? capacity + overflowCapacity : capacity; }
+        ShadowOperand& at(unsigned i) { return i < capacity ? members[i] : overflow[(i - capacity) * size_t(stride)]; }
 
         void append(const PointCloudLocalLayer& layer, uint32_t instance, uint32_t selected, float weight) {
-            if (count + layer.hitCount > capacity) {
-                count = capacity + 1;
+            if (count + layer.hitCount > limit()) {
+                count = limit() + 1u;
                 return;
             }
             SlabWeightNormalization norm;
             if (selected != kInvalidIndex && layer.hitCount > 1)
                 norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
-            for (unsigned i = 0; i < layer.hitCount; ++i)
-                members[count++] = {layer.hits[i], instance, weight, layerWeightDerivative(layer, selected, i, norm),
-                                    i == selected};
+            for (unsigned i = 0; i < layer.hitCount; ++i) {
+                const auto& hit = layer.hits[i];
+                const auto p = hit.hitPositionW;
+                at(count++) = {instance,
+                               hit.primitiveIndex,
+                               uint32_t(i == selected),
+                               p.x(),
+                               p.y(),
+                               p.z(),
+                               hit.uv.x(),
+                               hit.uv.y(),
+                               hit.alphaGeom,
+                               weight,
+                               layerWeightDerivative(layer, selected, i, norm)};
+            }
         }
     };
+
+    // A shadow ray gets the reciprocal of its rounded length. Keeping this
+    // operation separate prevents a fused reciprocal-square-root approximation
+    // from choosing a different triangle on a shared area-light edge.
+    [[gnu::noinline]] inline float inverseShadowDistance(float distance) {
+        return 1.f / distance;
+    }
 
     // The gather evaluates the BSDF and G at the actual primary shading point.
     // Path MIS uses the normal-offset origin for its corresponding BSDF strategy.
@@ -68,13 +86,16 @@ namespace Pale::replay {
         const float shadowDistance = length(shadowSegment);
         if (shadowDistance <= 1.e-6f)
             return {};
-        const Ray shadowRay{start, shadowSegment / shadowDistance};
+        const Ray shadowRay{start, shadowSegment * inverseShadowDistance(shadowDistance)};
         ShadowPullbackCache cached;
-        const auto connection =
-            forward_path::connectLight(sink.scene, settings, shadowRay, lightIndex, light,
-                                       [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
-                                           if (differentiate) cached.append(layer, instance, member, w);
-                                       });
+        cached.overflow = sink.shadowOverflow;
+        cached.stride = sink.shadowStride;
+        const auto connection = forward_path::connectLight<false>(
+            sink.scene, settings, shadowRay, lightIndex, light,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                if (differentiate)
+                    cached.append(layer, instance, member, w);
+            });
         if (!connection.connected)
             return {};
         auto bsdf = forward_path::evaluate(m, wi, guide);
@@ -109,17 +130,17 @@ namespace Pale::replay {
             float3 barStart{}, barEnd{};
             const float barWeight = dot(barValue, bsdf.f * radianceOverPdf) * geometry;
             const bool separateRim = supportsShadowRim(sink.scene, settings);
-            if (barWeight != 0.f && connection.hasLayers && cached.count <= cached.capacity) {
+            if (barWeight != 0.f && connection.hasLayers && cached.count <= cached.limit()) {
                 for (uint32_t i = 0; i < cached.count; ++i) {
-                    const auto& member = cached.members[i];
+                    const auto& member = cached.at(i);
                     const float factor = barWeight * connection.excluding(member.weight);
                     if (factor != 0.f)
-                        footprintAdjoint(sink, surfelVertex(sink.scene, member.hit, member.instance),
+                        footprintAdjoint(sink, surfelVertex(sink.scene, member.hit(), member.instance),
                                          factor * member.derivative, member.endpoint, shadowRay.origin,
                                          shadowRay.direction, shadowDistance, barStart, barEnd, false, separateRim);
                 }
             } else if (barWeight != 0.f && connection.hasLayers) {
-                forward_path::connectLight(
+                forward_path::connectLight<false>(
                     sink.scene, settings, shadowRay, lightIndex, light,
                     [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                         const float factor = barWeight * connection.excluding(w);

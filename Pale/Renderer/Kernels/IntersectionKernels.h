@@ -277,11 +277,9 @@ namespace Pale {
     // -----------------------------------------------------------------------------
     // Triangle BLAS (unchanged except near-to-far child push)
     // -----------------------------------------------------------------------------
-    SYCL_EXTERNAL static bool intersectBLASMesh(const Ray &rayObject,
-                                                uint32_t geometryIndex,
-                                                LocalHit &localHitOut,
-                                                const GPUSceneBuffers &scene,
-                                                const Transform &transform,
+    template <bool countQueries = true>
+    SYCL_EXTERNAL static bool intersectBLASMesh(const Ray& rayObject, uint32_t geometryIndex, LocalHit& localHitOut,
+                                                const GPUSceneBuffers& scene, const Transform& transform,
                                                 float tMin = 0.0f) {
         const BLASRange &blasRange = scene.blasRanges[geometryIndex];
         const BVHNode *bvhNodes = scene.blasNodes + blasRange.firstNode;
@@ -291,7 +289,7 @@ namespace Pale {
         float bestTHit = std::numeric_limits<float>::infinity();
         bool hitAnyTriangle = false;
         const float3 inverseDirection = safeInvDir(rayObject.direction);
-        const bool profileEnabled = scene.profileCounters != nullptr;
+        const bool profileEnabled = countQueries && scene.profileCounters != nullptr;
         uint64_t profileNodeTests = 0u;
         uint64_t profileNodeHits = 0u;
         uint64_t profileTriangleTests = 0u;
@@ -363,20 +361,18 @@ namespace Pale {
             }
         }
 
-        flushMeshBvhProfile(scene, profileNodeTests, profileNodeHits, profileTriangleTests, profileTriangleHits);
+        if constexpr (countQueries)
+            flushMeshBvhProfile(scene, profileNodeTests, profileNodeHits, profileTriangleTests, profileTriangleHits);
         return hitAnyTriangle;
     }
-
 
     // ----------------------------------------------------------------------------
     // Point-cloud BLAS: single closest-hit query (no event list, no sorting).
     // Returns the first (nearest) surfel intersection in (ray.tMin, ray.tMax).
     // ----------------------------------------------------------------------------
-    SYCL_EXTERNAL static bool intersectBLASPointCloudFirstHit(
-        const Ray &rayObject,
-        uint32_t blasRangeIndex,
-        LocalHit &localHitOut,
-        const GPUSceneBuffers &scene) {
+    template <bool countQueries = true>
+    SYCL_EXTERNAL static bool intersectBLASPointCloudFirstHit(const Ray& rayObject, uint32_t blasRangeIndex,
+                                                              LocalHit& localHitOut, const GPUSceneBuffers& scene) {
         const BLASRange &blasRange = scene.blasRanges[blasRangeIndex];
         const BVHNode *bvhNodes = scene.blasNodes + blasRange.firstNode;
         if (scene.pointTraversalData == nullptr) {
@@ -392,7 +388,7 @@ namespace Pale {
         float3 bestHitLocal{0.0f};
 
         const float3 inverseDirection = safeInvDir(rayObject.direction);
-        const bool profileEnabled = scene.profileCounters != nullptr;
+        const bool profileEnabled = countQueries && scene.profileCounters != nullptr;
         uint64_t profileNodeTests = 0u;
         uint64_t profileNodeHits = 0u;
         uint64_t profilePrimitiveTests = 0u;
@@ -502,14 +498,9 @@ namespace Pale {
             }
 
             if (!hitAny) {
-                flushPointBvhProfile(
-                    scene,
-                    profileNodeTests,
-                    profileNodeHits,
-                    profilePrimitiveTests,
-                    profilePlaneTests,
-                    profileProfileTests,
-                    profileAcceptedHits);
+                if constexpr (countQueries)
+                    flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests,
+                                         profilePlaneTests, profileProfileTests, profileAcceptedHits);
                 return false;
             }
 
@@ -518,14 +509,9 @@ namespace Pale {
             localHitOut.alpha = bestAlphaGeomAtHit;
             localHitOut.worldHit = bestHitLocal;
 
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
+            if constexpr (countQueries)
+                flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                     profileProfileTests, profileAcceptedHits);
             return true;
         }
 
@@ -614,14 +600,9 @@ namespace Pale {
             }
 
             if (!hitAny) {
-                flushPointBvhProfile(
-                    scene,
-                    profileNodeTests,
-                    profileNodeHits,
-                    profilePrimitiveTests,
-                    profilePlaneTests,
-                    profileProfileTests,
-                    profileAcceptedHits);
+                if constexpr (countQueries)
+                    flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests,
+                                         profilePlaneTests, profileProfileTests, profileAcceptedHits);
                 return false;
             }
 
@@ -630,14 +611,9 @@ namespace Pale {
             localHitOut.alpha = bestAlphaGeomAtHit;
             localHitOut.worldHit = bestHitLocal;
 
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
+            if constexpr (countQueries)
+                flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                     profileProfileTests, profileAcceptedHits);
             return true;
         }
 
@@ -718,14 +694,9 @@ namespace Pale {
         }
 
         if (!hitAny) {
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
+            if constexpr (countQueries)
+                flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                     profileProfileTests, profileAcceptedHits);
             return false;
         }
 
@@ -740,28 +711,16 @@ namespace Pale {
 
         localHitOut.worldHit = bestHitLocal;
 
-
-        flushPointBvhProfile(
-            scene,
-            profileNodeTests,
-            profileNodeHits,
-            profilePrimitiveTests,
-            profilePlaneTests,
-            profileProfileTests,
-            profileAcceptedHits);
+        if constexpr (countQueries)
+            flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                 profileProfileTests, profileAcceptedHits);
         return true;
     }
 
+    template <bool countQueries = true>
     SYCL_EXTERNAL static uint32_t collectBLASPointCloudLocalLayer(
-        const Ray &rayWorld,
-        const Ray &rayObject,
-        uint32_t blasRangeIndex,
-        const Transform &transform,
-        float tMinWorld,
-        float tMaxWorld,
-        LocalSurfelLayerHit *localHits,
-        uint32_t maxLocalHitCount,
-        const GPUSceneBuffers &scene) {
+        const Ray& rayWorld, const Ray& rayObject, uint32_t blasRangeIndex, const Transform& transform, float tMinWorld,
+        float tMaxWorld, LocalSurfelLayerHit* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene) {
         tMinWorld = sycl::fmax(tMinWorld, rayWorld.minimumT);
         if (maxLocalHitCount == 0u) {
             return 0u;
@@ -782,7 +741,7 @@ namespace Pale {
         const bool hasFiniteWorldTMax = tMaxWorld < infinity;
         float objectTMaxLimit = hasFiniteWorldTMax ? tMaxWorld * objectTPerWorldT : infinity;
         uint32_t localHitCount = 0u;
-        const bool profileEnabled = scene.profileCounters != nullptr;
+        const bool profileEnabled = countQueries && scene.profileCounters != nullptr;
         uint64_t profileNodeTests = 0u;
         uint64_t profileNodeHits = 0u;
         uint64_t profilePrimitiveTests = 0u;
@@ -919,14 +878,9 @@ namespace Pale {
                     hitCount);
             }
 
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
+            if constexpr (countQueries)
+                flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                     profileProfileTests, profileAcceptedHits);
             return localHitCount;
         }
 
@@ -1043,14 +997,9 @@ namespace Pale {
                 }
             }
 
-            flushPointBvhProfile(
-                scene,
-                profileNodeTests,
-                profileNodeHits,
-                profilePrimitiveTests,
-                profilePlaneTests,
-                profileProfileTests,
-                profileAcceptedHits);
+            if constexpr (countQueries)
+                flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                     profileProfileTests, profileAcceptedHits);
             return localHitCount;
         }
 
@@ -1157,26 +1106,18 @@ namespace Pale {
             }
         }
 
-        flushPointBvhProfile(
-            scene,
-            profileNodeTests,
-            profileNodeHits,
-            profilePrimitiveTests,
-            profilePlaneTests,
-            profileProfileTests,
-            profileAcceptedHits);
+        if constexpr (countQueries)
+            flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
+                                 profileProfileTests, profileAcceptedHits);
         return localHitCount;
     }
 
-    SYCL_EXTERNAL static uint32_t collectScenePointHitsDirect(
-        const Ray &rayWorld,
-        const GPUSceneBuffers &scene,
-        float tMinWorld,
-        float tMaxWorld,
-        LocalSurfelLayerHit *hits,
-        uint32_t maxHitCount,
-        uint32_t &instanceIndexOut) {
-        flushTlasProfile(scene, 1u, 0u, 0u, 0u);
+    template <bool countQueries = true>
+    SYCL_EXTERNAL static uint32_t
+    collectScenePointHitsDirect(const Ray& rayWorld, const GPUSceneBuffers& scene, float tMinWorld, float tMaxWorld,
+                                LocalSurfelLayerHit* hits, uint32_t maxHitCount, uint32_t& instanceIndexOut) {
+        if constexpr (countQueries)
+            flushTlasProfile(scene, 1u, 0u, 0u, 0u);
         if (!tryGetSinglePointCloudInstance(scene, instanceIndexOut)) {
             return 0u;
         }
@@ -1184,16 +1125,8 @@ namespace Pale {
         const InstanceRecord &instance = scene.instances[instanceIndexOut];
         const Transform &transform = scene.transforms[instance.transformIndex];
         const Ray rayObject = toObjectSpace(rayWorld, transform);
-        return collectBLASPointCloudLocalLayer(
-            rayWorld,
-            rayObject,
-            instance.blasRangeIndex,
-            transform,
-            tMinWorld,
-            tMaxWorld,
-            hits,
-            maxHitCount,
-            scene);
+        return collectBLASPointCloudLocalLayer<countQueries>(rayWorld, rayObject, instance.blasRangeIndex, transform,
+                                                             tMinWorld, tMaxWorld, hits, maxHitCount, scene);
     }
 
     // Four-point Gauss-Legendre quadrature on [0, 1] integrates the slab
@@ -1361,16 +1294,13 @@ namespace Pale {
         return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depthMode);
     }
 
-    SYCL_EXTERNAL static PointCloudLocalLayer buildPointCloudLocalLayerFromHits(
-        const Ray &rayWorld,
-        const LocalSurfelLayerHit &firstHit,
-        const LocalSurfelLayerHit *candidateHits,
-        uint32_t candidateCount,
-        const GPUSceneBuffers &scene,
-        float localLayerDepthEpsilon,
-        uint32_t maxLocalSurfelHits,
-        float localLayerNormalCosineThreshold,
-        LocalLayerDepthMode depthMode, const Transform* transform = nullptr) {
+    template <bool computeWeights = true>
+    SYCL_EXTERNAL static PointCloudLocalLayer
+    buildPointCloudLocalLayerFromHits(const Ray& rayWorld, const LocalSurfelLayerHit& firstHit,
+                                      const LocalSurfelLayerHit* candidateHits, uint32_t candidateCount,
+                                      const GPUSceneBuffers& scene, float localLayerDepthEpsilon,
+                                      uint32_t maxLocalSurfelHits, float localLayerNormalCosineThreshold,
+                                      LocalLayerDepthMode depthMode, const Transform* transform = nullptr, bool sortedAtAnchor = false) {
         PointCloudLocalLayer layer{};
         layer.hitCount = 0u;
         layer.furthestT = firstHit.tWorld;
@@ -1383,6 +1313,12 @@ namespace Pale {
             return makeSingleHitPointCloudLocalLayer(rayWorld, firstHit, scene, localLayerDepthEpsilon, transform);
         }
 
+        if (sortedAtAnchor) {
+            if (candidateCount == 1 || (candidateCount > 1 && depthMode == LocalLayerDepthMode::SymmetricRayDepth &&
+                                        candidateHits[1].tWorld > firstHit.tWorld + localLayerDepthEpsilon)) {
+                return makeSingleHitPointCloudLocalLayer(rayWorld, firstHit, scene, localLayerDepthEpsilon, transform);
+            }
+        }
         const Point &referenceSurfel = scene.points[firstHit.primitiveIndex];
 
         layer.referenceNormalW = normalize(surfelChartNormal(referenceSurfel, transform));
@@ -1398,6 +1334,9 @@ namespace Pale {
              ++candidateIndex) {
             const LocalSurfelLayerHit &candidate = candidateHits[candidateIndex];
 
+            if (sortedAtAnchor)
+                if (candidate.tWorld > firstHit.tWorld + raySearchDepth)
+                    break;
             if (candidate.primitiveIndex == kInvalidIndex) continue;
             if (!localLayerDepthRangeContains(firstHit.tWorld, candidate.tWorld, raySearchDepth,
                                                depthMode, RayEpsilon)) continue;
@@ -1457,21 +1396,20 @@ namespace Pale {
             layer.transmission *= sycl::fmax(0.0f, 1.0f - alphaEff);
         }
 
-        layer.opacity = computeSlabOpacity(layer.alphaEff, layer.hitCount);
-        computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
+        if constexpr (computeWeights) {
+            layer.opacity = computeSlabOpacity(layer.alphaEff, layer.hitCount);
+            computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
+        }
 
         return layer;
     }
 
-    SYCL_EXTERNAL static PointCloudLocalLayer collectPointCloudLocalLayer(
-        const Ray &rayWorld,
-        const WorldHit &firstHit,
-        const InstanceRecord &instance,
-        const GPUSceneBuffers &scene,
-        float localLayerDepthEpsilon,
-        uint32_t maxLocalSurfelHits,
-        float localLayerNormalCosineThreshold,
-            LocalLayerDepthMode depthMode, bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr) {
+    template <bool countQueries = true>
+    SYCL_EXTERNAL static PointCloudLocalLayer
+    collectPointCloudLocalLayer(const Ray& rayWorld, const WorldHit& firstHit, const InstanceRecord& instance,
+                                const GPUSceneBuffers& scene, float localLayerDepthEpsilon, uint32_t maxLocalSurfelHits,
+                                float localLayerNormalCosineThreshold, LocalLayerDepthMode depthMode,
+                                bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr) {
         if (maxLocalSurfelHits == 0u) {
             return PointCloudLocalLayer{};
         }
@@ -1492,16 +1430,9 @@ namespace Pale {
 
         LocalSurfelLayerHit candidateHits[kMaxLocalSurfelHits];
 
-        uint32_t candidateCount = collectBLASPointCloudLocalLayer(
-            rayWorld,
-            rayObject,
-            instance.blasRangeIndex,
-            transform,
-            localTMin,
-            localTMax,
-            candidateHits,
-            maxLocalSurfelHits,
-            scene);
+        uint32_t candidateCount = collectBLASPointCloudLocalLayer<countQueries>(
+            rayWorld, rayObject, instance.blasRangeIndex, transform, localTMin, localTMax, candidateHits,
+            maxLocalSurfelHits, scene);
         if (known && known->tWorld >= localTMin && known->tWorld <= localTMax)
             includeMaterialHit(candidateHits, candidateCount, maxLocalSurfelHits, *known, rayWorld);
 
@@ -1527,10 +1458,8 @@ namespace Pale {
             depthMode, chartTransform);
     }
 
-    template <bool MeshesOnly = false>
-    SYCL_EXTERNAL static bool intersectScene(const Ray &rayWorld,
-                                             WorldHit *worldHitOut,
-                                             const GPUSceneBuffers &scene) {
+    template <bool MeshesOnly = false, bool countQueries = true>
+    SYCL_EXTERNAL static bool intersectScene(const Ray& rayWorld, WorldHit* worldHitOut, const GPUSceneBuffers& scene) {
         const TLASNode *tlasNodes = scene.tlasNodes;
         const InstanceRecord *instanceRecords = scene.instances;
         const Transform *transforms = scene.transforms;
@@ -1541,7 +1470,7 @@ namespace Pale {
         worldHitOut->t = FLT_MAX;
 
         float bestWorldTHit = std::numeric_limits<float>::infinity();
-        const bool profileEnabled = scene.profileCounters != nullptr;
+        const bool profileEnabled = countQueries && scene.profileCounters != nullptr;
         uint64_t profileNodeTests = 0u;
         uint64_t profileNodeHits = 0u;
         uint64_t profileLeafInstances = 0u;
@@ -1598,19 +1527,19 @@ namespace Pale {
             LocalHit localHit{};
             bool acceptedHitInInstance = false;
             if (instance.geometryType == GeometryType::Mesh) {
-                acceptedHitInInstance = intersectBLASMesh(rayObject, instance.blasRangeIndex, localHit, scene,
-                                                          transform, rayObject.minimumT);
+                acceptedHitInInstance = intersectBLASMesh<countQueries>(rayObject, instance.blasRangeIndex, localHit,
+                                                                        scene, transform, rayObject.minimumT);
             } else {
                 if (rayWorld.minimumT == 0.0f) {
-                    acceptedHitInInstance = intersectBLASPointCloudFirstHit(
+                    acceptedHitInInstance = intersectBLASPointCloudFirstHit<countQueries>(
                         rayObject, instance.blasRangeIndex, localHit, scene);
                 } else {
                     // Filter in world-ray depth, using the same fixed
                     // origin as preceding batches/slabs.
                     LocalSurfelLayerHit hit{};
-                    acceptedHitInInstance = collectBLASPointCloudLocalLayer(
-                        rayWorld, rayObject, instance.blasRangeIndex, transform,
-                        rayWorld.minimumT, bestWorldTHit, &hit, 1u, scene) != 0u;
+                    acceptedHitInInstance = collectBLASPointCloudLocalLayer<countQueries>(
+                                                rayWorld, rayObject, instance.blasRangeIndex, transform,
+                                                rayWorld.minimumT, bestWorldTHit, &hit, 1u, scene) != 0u;
                     if (acceptedHitInInstance) {
                         localHit.t = hit.tWorld;
                         localHit.worldHit = hit.hitPositionW;
@@ -1638,15 +1567,17 @@ namespace Pale {
             }
         }
         worldHitOut->hit = foundAnySurfaceHit;
-        flushTlasProfile(scene, 1u, profileNodeTests, profileNodeHits, profileLeafInstances);
+        if constexpr (countQueries)
+            flushTlasProfile(scene, 1u, profileNodeTests, profileNodeHits, profileLeafInstances);
         return foundAnySurfaceHit;
     }
 
     // Small mixed scenes have one point cloud and at most three meshes. Most
     // shadow/continuation rays overlap at most one mesh instance box.
+    template <bool countQueries = true>
     static bool intersectTransportMeshes(const Ray& ray, WorldHit* world, const GPUSceneBuffers& scene) {
         if (scene.tlasNodeCount > 7 || scene.soleCloudInstance == kInvalidIndex)
-            return intersectScene<true>(ray, world, scene);
+            return intersectScene<true, countQueries>(ray, world, scene);
         const float3 inverse = safeInvDir(ray.direction);
         uint32_t candidate = kInvalidIndex, boxes = 0;
         for (uint32_t i = 0; i < scene.tlasNodeCount; ++i) {
@@ -1657,13 +1588,15 @@ namespace Pale {
             if (!slabIntersectAABB(ray, leaf, inverse, std::numeric_limits<float>::infinity(), entry)) continue;
             if (candidate != kInvalidIndex) {
                 // Keep stock near-first arrival order at coincident or overlapping meshes.
-                flushTlasProfile(scene, 0, boxes, 2, 0);
-                return intersectScene<true>(ray, world, scene);
+                if constexpr (countQueries)
+                    flushTlasProfile(scene, 0, boxes, 2, 0);
+                return intersectScene<true, countQueries>(ray, world, scene);
             }
             candidate = leaf.leftChild;
         }
         const bool overlap = candidate != kInvalidIndex;
-        flushTlasProfile(scene, 1, boxes, overlap, overlap);
+        if constexpr (countQueries)
+            flushTlasProfile(scene, 1, boxes, overlap, overlap);
         world->hit = false;
         world->t = FLT_MAX;
         if (!overlap) return false;
@@ -1672,7 +1605,7 @@ namespace Pale {
         const auto& transform = scene.transforms[inst.transformIndex];
         auto objectRay = toObjectSpace(ray, transform);
         LocalHit hit{};
-        if (!intersectBLASMesh(objectRay, inst.blasRangeIndex, hit, scene, transform, objectRay.minimumT))
+        if (!intersectBLASMesh<countQueries>(objectRay, inst.blasRangeIndex, hit, scene, transform, objectRay.minimumT))
             return false;
         const float t = dot(hit.worldHit - ray.origin, ray.direction);
         if (!(t >= ray.minimumT && t > 0.f && t < std::numeric_limits<float>::infinity())) return false;
