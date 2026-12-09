@@ -1160,8 +1160,11 @@ public:
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
-                launchRgbLossAdjointKernel(syclQueue, selectedBatch.sensors[cameraIndex],
-                                           *selectedBatch.targets[cameraIndex], rgbLossOptions, true, primaryHits);
+                launchRgbLossAdjointKernel(
+                    syclQueue,
+                    selectedBatch.sensors[cameraIndex],
+                    *selectedBatch.targets[cameraIndex],
+                    rgbLossOptions);
             }
             syclQueue.wait_and_throw();
 
@@ -1221,8 +1224,11 @@ public:
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
-                launchRgbLossAdjointKernel(syclQueue, selectedBatch.sensors[cameraIndex],
-                                           *selectedBatch.targets[cameraIndex], rgbLossOptions, true, primaryHits);
+                launchRgbLossAdjointKernel(
+                    syclQueue,
+                    selectedBatch.sensors[cameraIndex],
+                    *selectedBatch.targets[cameraIndex],
+                    rgbLossOptions);
             }
             syclQueue.wait_and_throw();
 
@@ -1415,8 +1421,7 @@ public:
                 Pale::ScopedTimer timer("Training: loss and cotangents");
                 if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
                 for (std::size_t i = 0; i < batch.sensors.size(); ++i)
-                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions, true,
-                                               primaryHits);
+                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             pathTracer->renderBackward(batch.sensors, gradients, batch.debugImages.data(), false,
@@ -5740,9 +5745,12 @@ private:
         return 1.0f / (meanSquaredRadiance + floorSquared);
     }
 
-    void launchRgbLossAdjointKernel(sycl::queue queue, Pale::SensorGPU& sensor, TrainingTargetDevice& target,
-                                    const RgbLossOptions& options, bool writeAdjoints = true,
-                                    Pale::PrimaryHitCache primaryHits = {}) {
+    void launchRgbLossAdjointKernel(sycl::queue queue,
+                                    Pale::SensorGPU& sensor,
+                                    TrainingTargetDevice& target,
+                                    const RgbLossOptions& options,
+                                    bool writeAdjoints = true)
+    {
         if (!sensor.framebuffer || !target.rgba || !target.loss)
         {
             throw std::runtime_error("launchRgbLossAdjointKernel: missing framebuffer or target buffer");
@@ -5793,13 +5801,18 @@ private:
 
         queue.parallel_for<class RgbLossAdjointKernelTag>(
             sycl::range<1>(pixelCount),
-            [framebuffer = sensor.framebuffer, denoisedRgb, denoiseForward = options.denoiseForward,
-             denoiseSource = options.denoiseAdjointSource,
-             densificationWeights = sensor.relativeDensificationWeightBuffer, targetRgba = target.rgba,
-             lossOut = target.loss, camera = sensor.camera, coverageSettings, coverageScene, primaryHits,
-             alphaLossWeight = options.alphaLossWeight, alphaLossAbsolute = options.alphaLossAbsolute, invElementCount,
-             relativeDensification = options.relativeDensification, floorSquared, rgbAsinhScale = options.rgbAsinhScale,
-             rgbTargetScale = options.rgbTargetScale, writeAdjoints](sycl::id<1> pixelId) {
+            [framebuffer = sensor.framebuffer, denoisedRgb,
+                denoiseForward = options.denoiseForward, denoiseSource = options.denoiseAdjointSource,
+                densificationWeights = sensor.relativeDensificationWeightBuffer,
+                targetRgba = target.rgba,
+                lossOut = target.loss,
+                camera = sensor.camera, coverageSettings, coverageScene,
+                alphaLossWeight = options.alphaLossWeight,
+                alphaLossAbsolute = options.alphaLossAbsolute,
+                invElementCount, relativeDensification = options.relativeDensification,
+                floorSquared, rgbAsinhScale = options.rgbAsinhScale,
+                rgbTargetScale = options.rgbTargetScale, writeAdjoints](sycl::id<1> pixelId)
+            {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
                 const auto raw = framebuffer[pixelIndex];
                 auto denoised = raw;
@@ -5846,9 +5859,8 @@ private:
                 if (alphaLossWeight > 0.0f) {
                     const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(camera,
                         float(pixelIndex % camera.width), float(pixelIndex / camera.width), 0.0f, 0.0f);
-                    const auto coverage = Pale::traceCameraCoverage(
-                        ray, coverageScene, coverageSettings, [](const Pale::PointCloudLocalLayer&, std::uint32_t) {},
-                        primaryHits, pixelIndex);
+                    const auto coverage = Pale::traceCameraCoverage(ray, coverageScene, coverageSettings,
+                        [](const Pale::PointCloudLocalLayer &, std::uint32_t) {});
                     if (coverage.interacted && coverage.complete) {
                         const float diffAlpha = raw.w() - reference.w();
                         // RGB is a mean over 3N elements; alpha is a mean over N rays.
@@ -5864,8 +5876,7 @@ private:
                     }
                 }
 
-                if (!writeAdjoints)
-                    return;
+                if (!writeAdjoints) return;
                 const auto prediction = denoiseSource ? denoised : raw;
                 if (densificationWeights)
                     densificationWeights[pixelIndex] = relativeDensification

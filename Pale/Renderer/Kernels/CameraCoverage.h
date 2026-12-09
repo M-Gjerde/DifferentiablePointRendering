@@ -1,5 +1,4 @@
 #pragma once
-#include "CameraLayerRecord.h"
 
 #include "IntersectionKernels.h"
 #include <stdexcept>
@@ -20,10 +19,9 @@ namespace Pale {
     // Replay the camera gather's exact slab membership and batching. The
     // callback receives every geometric member, including zero-opacity members.
     // No lighting, shadow, or secondary path is part of camera coverage.
-    template <class Visit>
-    inline CameraCoverageResult traceCameraCoverage(Ray ray, const GPUSceneBuffers& scene,
-                                                    const PathTracerSettings& settings, Visit visit,
-                                                    PrimaryHitCache cache = {}, uint32_t pixel = 0) {
+    template<class Visit>
+    inline CameraCoverageResult traceCameraCoverage(
+        Ray ray, const GPUSceneBuffers &scene, const PathTracerSettings &settings, Visit visit) {
         CameraCoverageResult result;
         // For path rendering, coverage from a closed layer has a one-sided
         // derivative proportional to the transmission of every later layer.
@@ -64,37 +62,7 @@ namespace Pale {
                 if (cursor >= count && count < capacity) { result.complete = true; return result; }
             }
         } else {
-            uint32_t event = 0;
-            if (cache.instances && maxEvents) {
-                uint32_t index = cache.instances[pixel];
-                if (index == kInvalidIndex) {
-                    result.complete = true;
-                    return result;
-                }
-                while (event < maxEvents && index != PrimaryHitRecord::resumeTraversal) {
-                    const auto* record = cache.records + index;
-                    const auto& header = record->payload.slab;
-                    if (header.instance == kInvalidIndex) {
-                        result.complete = true;
-                        return result;
-                    }
-                    if (header.instance == PrimaryHitRecord::resumeTraversal)
-                        break;
-                    if (header.count == PrimaryHitRecord::meshTag) {
-                        result.opaqueMesh = result.complete = true;
-                        result.transmission = 0.f;
-                        return result;
-                    }
-                    if (!header.count)
-                        return result;
-                    const auto layer = readCameraSlab(record);
-                    apply(layer, header.instance);
-                    advanceRayPast(ray, layer.furthestT, RayEpsilon);
-                    ++event;
-                    index += 1u + header.count;
-                }
-            }
-            for (; event < maxEvents; ++event) {
+            for (uint32_t event = 0u; event < maxEvents; ++event) {
                 WorldHit hit{};
                 intersectScene(ray, &hit, scene);
                 if (!hit.hit) { result.complete = true; return result; }
