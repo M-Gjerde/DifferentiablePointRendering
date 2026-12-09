@@ -127,8 +127,8 @@ renderer_settings:
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 8
-  adjoint_spp: 8
+  path_samples: 4
+  adjoint_spp: 4
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3

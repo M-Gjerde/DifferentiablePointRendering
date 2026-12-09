@@ -81,7 +81,7 @@ Choose **File → Path tracing examples → Modern home theater** to open an arc
 
 ## Inspect finite-difference checks
 
-Open **Tests → Surfel finite differences**. Choose **Run all native checks** for all 899 transport directions, the slab-crossing control and the volume-to-plane experiment, or **Run selected scene** for a single fixture. **Selected scene rerun options** accepts a direction name or glob, a sample budget, a seed and a step-size multiplier for investigating a discrepancy. The background process uses the viewer build’s Python and `pale.so`. The panel shows the current fixture, batch, log and result directory.
+Open **Tests → Surfel finite differences**. Choose **Run all native checks** for all 899 transport directions, the slab-crossing control, the normal-consistency beta check and the volume-to-plane experiment, or **Run selected scene** for a single fixture. Choose **normal_consistency_beta** to check the front and rear surfels independently. **Selected scene rerun options** accepts a direction name or glob, a sample budget, a seed and a step-size multiplier for investigating a discrepancy. The background process uses the viewer build’s Python and `pale.so`. The panel shows the current fixture, batch, log and result directory.
 
 After cancelling an exhaustive run, **Resume full run** reuses its completed groups, including any failed comparisons. From the command line, the same result directory can also be resumed with `test/surfel_fd.py --checkpoint --native-fd --out DIRECTORY` and the same viewer module.
 

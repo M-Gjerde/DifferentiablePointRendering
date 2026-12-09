@@ -17,6 +17,10 @@ namespace viewer {
         float stepFactor_ = 1.f;
         std::chrono::steady_clock::time_point nextPoll_{};
 
+        static bool hasProbeOptions(const std::string& scene) {
+            return scene != "slab_crossing" && scene != "volume_to_plane" && scene != "normal_consistency_beta";
+        }
+
         void start(Job job, const std::string& scene = {}, bool resume = false) {
             try {
                 const auto runner = repository_ / "test/surfel_fd.py";
@@ -35,7 +39,7 @@ namespace viewer {
                     if (scene.empty()) command.emplace_back("--checkpoint");
                     if (!scene.empty()) {
                         command.insert(command.end(), {"--case", scene});
-                        if (scene != "slab_crossing" && scene != "volume_to_plane") {
+                        if (hasProbeOptions(scene)) {
                             if (probe_[0]) command.insert(command.end(), {"--probe", probe_.data()});
                             if (samples_ > 0) command.insert(command.end(), {"--spp", std::to_string(samples_)});
                             if (pixels_ > 0) command.insert(command.end(), {"--pixels", std::to_string(pixels_)});
@@ -120,6 +124,8 @@ namespace viewer {
                 }
                 const bool plane = item["kind"].as<std::string>() == "plane";
                 if (plane) ImGui::Text("%d directions · four plane reconstructions", item["directions"].as<int>());
+                else if (nameAt(selected_) == "normal_consistency_beta")
+                    ImGui::TextUnformatted("Front and rear beta · normal-consistency loss and visible-normal projection");
                 else if (const int count = item["directions"].as<int>())
                     ImGui::Text("%d directions · scattering order %d", count, item["order"].as<int>());
                 else ImGui::TextUnformatted("Slab membership crossing control");
@@ -151,7 +157,7 @@ namespace viewer {
                 }
                 ImGui::EndDisabled();
                 ImGui::Separator();
-                if (!plane && item["directions"].as<int>() && ImGui::TreeNode("Selected scene rerun options")) {
+                if (hasProbeOptions(nameAt(selected_)) && ImGui::TreeNode("Selected scene rerun options")) {
                     ImGui::InputTextWithHint("Direction", "e.g. indirect.scale_rotation_metalness",
                                              probe_.data(), probe_.size());
                     ImGui::TextDisabled("Zero uses the suite default.");

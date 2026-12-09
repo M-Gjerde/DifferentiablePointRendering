@@ -901,7 +901,7 @@ namespace Pale {
                         atomicAddFloat2(normalGradients.gradScale[hit.primitiveIndex],
                                         float2{normalGradient.scaleU, normalGradient.scaleV});
                         atomicAddFloat(normalGradients.gradOpacity[hit.primitiveIndex], normalGradient.opacity);
-                        //atomicAddFloat(normalGradients.gradBeta[hit.primitiveIndex], normalGradient.beta);
+                        atomicAddFloat(normalGradients.gradBeta[hit.primitiveIndex], normalGradient.beta);
                     }
                     // =========================================================
                     // DEBUG

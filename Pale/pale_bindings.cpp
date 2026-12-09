@@ -2399,7 +2399,7 @@ public:
         {
             py::buffer_info info = array.request();
 
-            if (info.ndim != 3 || info.itemsize != sizeof(float))
+            if (info.ndim != 3 || !py::isinstance<py::array_t<float>>(array))
             {
                 throw std::runtime_error(
                     std::string("render_surface_regularizers_backward: '") +
@@ -2425,19 +2425,18 @@ public:
                     fieldName + "' camera '" + cameraName + "'");
             }
 
-            const float* src = static_cast<const float*>(info.ptr);
+            const auto src = array.unchecked<float, 3>();
             std::vector<float> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0.0f);
 
             for (int64_t y = 0; y < height; ++y)
             {
                 for (int64_t x = 0; x < width; ++x)
                 {
-                    const size_t srcBase = static_cast<size_t>((y * width + x) * channels);
                     const size_t dstBase = static_cast<size_t>((y * width + x) * 4);
 
-                    rgba[dstBase + 0] = src[srcBase + 0];
-                    rgba[dstBase + 1] = src[srcBase + 1];
-                    rgba[dstBase + 2] = src[srcBase + 2];
+                    rgba[dstBase + 0] = src(y, x, 0);
+                    rgba[dstBase + 1] = src(y, x, 1);
+                    rgba[dstBase + 2] = src(y, x, 2);
                     rgba[dstBase + 3] = 0.0f;
                 }
             }

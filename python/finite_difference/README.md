@@ -10,7 +10,7 @@ export ACPP_VISIBILITY_MASK=cuda OPENBLAS_NUM_THREADS=1
 python test/surfel_fd.py --out output/surfel-fd
 ```
 
-Set `PYTHONPATH` to another build directory to test its binary. Use `ACPP_VISIBILITY_MASK=omp` for the CPU backend. The standard run covers 899 derivative directions in 17 transport fixtures, a slab-boundary control, and the volume-to-plane experiment with 25 more directions and four reconstructions. A nonzero exit means a comparison failed, had inadequate precision, violated a fixture assumption, or an optimization missed its recovery criteria. [Runner](../../test/surfel_fd.py) · [Scene definitions and independent integrals](../../test/surfel_fd_scenes.py)
+Set `PYTHONPATH` to another build directory to test its binary. Use `ACPP_VISIBILITY_MASK=omp` for the CPU backend. The standard run covers 899 derivative directions in 17 transport fixtures, a slab-boundary control, both surfels’ normal-consistency beta gradients, and the volume-to-plane experiment with 25 more directions and four reconstructions. A nonzero exit means a comparison failed, had inadequate precision, violated a fixture assumption, or an optimization missed its recovery criteria. [Runner](../../test/surfel_fd.py) · [Scene definitions and independent integrals](../../test/surfel_fd_scenes.py)
 
 | Fixtures | What they exercise |
 | --- | --- |
@@ -22,6 +22,7 @@ Set `PYTHONPATH` to another build directory to test its binary. Use `ACPP_VISIBI
 | `refraction`, `rough_transmission`, `long_transmission` | Bent smooth refraction, a rough GGX transmission lobe, and an isolated order-five path through five tilted index-matched interfaces |
 | `specular_chain`, `occluded_specular_chain` | Two total-internal-reflection events followed by a lamp, with a partially opaque surfel on the final segment in the occluded case |
 | `slab_crossing` | A deliberate change in slab membership. The runner checks the predicted radiance jump and verifies that halving the step doubles the apparent slope |
+| `normal_consistency_beta` | Perturbs front and rear beta separately on the two-layer fixture. Checks the native training loss and a signed visible-normal projection against two centered native stencils and independent float64 two-layer compositing. Per-surfel results are saved in `normal_consistency_beta.json`. |
 
 Every surfel, including emitters and occluders, gets 15 component checks. These cover three translations, three local rotation axes in radians, two physical radii, opacity, beta, three albedo channels, GGX roughness and metalness. Each surfel also gets simultaneous perturbations of scale/rotation/metalness, position/opacity/beta and roughness/albedo. A final direction moves parameters on multiple surfels at once. The joint FD changes the whole scene in one stencil and compares to the dot product of the native gradient with that direction. Fields whose physical influence vanishes in a fixture are checked for zero.
 
