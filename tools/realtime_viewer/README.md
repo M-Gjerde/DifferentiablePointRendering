@@ -204,6 +204,7 @@ when starting a new reconstruction. Blank fields use `config.py`.
 
 Expand **Reconstruction → Lighting & gradients** to configure a new run. These choices work
 without checking **Override run settings**. **Engine** controls the viewport.
+**Progress** shows total iteration time in seconds through the latest recorded iteration.
 **Metrics → Iteration rate** shows updates per second for live and saved runs.
 Beside the iteration count and the **Iteration rate (it/s)** graph title,
 **Avg** shows throughput over the last 1,000 updates or the available shorter
@@ -480,8 +481,8 @@ Controls:
 - Right-click in the viewport for **Add surfel**, **Add light**, **Deselect surfel**, **Delete selected surfel**, **Add camera at origin**, **Add camera from viewport** or **View through active camera**. **Add surfel** places a Z-up surfel on the clicked surface or the orbit focus plane in empty space. **Delete** removes the selected surfel while the viewport is focused.
 - **Add light** creates and selects a white emissive surfel at world position `(0, 0, 2)` with a world −Z normal, beta `-100`, radii `(0.2, 0.2)`, and emission brightness `100`. Both **Add light** and **Add surfel** set opacity to `1`.
 - **Space** switches to the free camera and centers its orbit on world origin.
-- **Gizmos & overlays → Camera gizmos** displays selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
-- The ground grid starts enabled; toggle it under **Gizmos & overlays → Ground grid**
+- The **Gizmos** checkbox shows or hides all gizmos. Open the arrow beside it and select **Camera gizmos** to display selectable camera frustums. New cameras inherit the displayed orientation and projection. The origin command places the lens at world origin, and the viewport command copies the displayed position as well. Edited snapshots retain both camera types. Click an outline to select that camera, then choose **View through active camera** to look through it.
+- The ground grid starts enabled. Toggle **Ground grid** in the same menu.
 - The viewport docking tab bar starts hidden; its docking menu can reveal it
 - Right-drag or middle-drag: pan target
 - Mouse wheel in the orbit view: zoom the camera

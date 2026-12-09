@@ -6,7 +6,7 @@ The Clearing contains 240,833 beta surfels. A stag and a fox stand on a moss ban
 
 PBdR opens this scene in free orbit, framed on the animals. Right-click and choose **View through active camera** to activate the calibrated camera. **File → Restore default scene** reloads its geometry, camera and render preset. Select a figure or outcrop in the scene tree and use **Apply transform** to reposition it. Select **Warm key** or **Cool fill** to edit its emission. **Brightness** scales all three amplitudes together. **Normalize by area** preserves total emitted power when resizing. Position, rotation, ellipse radii, opacity and beta live in **Surfel properties**.
 
-**Engine → Render quality** controls path bounces, samples per pixel, light samples per hit, roulette start, surfel traversal and anti-aliasing. Moving previews use one sample per pixel. Choose **Preview**, **Balanced** or **Final** to accumulate more samples when the camera stops. The ground grid is enabled on startup and can be toggled under **Gizmos & overlays**.
+**Engine → Render quality** controls path bounces, samples per pixel, light samples per hit, roulette start, surfel traversal and anti-aliasing. Moving previews use one sample per pixel. Choose **Preview**, **Balanced** or **Final** to accumulate more samples when the camera stops. The ground grid is enabled on startup and can be toggled from the arrow beside **Gizmos**.
 
 ## Render settings
 
