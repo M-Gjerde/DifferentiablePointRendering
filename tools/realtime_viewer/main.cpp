@@ -6612,21 +6612,21 @@ int main(int argc, char** argv) {
                 }
             }
             ImGui::SameLine();
-            const bool compactOverlays = ImGui::GetContentRegionAvail().x < 164.f;
-            const float overlayWidth = compactOverlays ? ImGui::GetFrameHeight() : 164.f;
+            const auto& style = ImGui::GetStyle();
+            const float overlayWidth = 2.f * ImGui::GetFrameHeight() + ImGui::CalcTextSize("Gizmos").x
+                + 2.f * style.ItemInnerSpacing.x;
             if (ImGui::GetContentRegionAvail().x < overlayWidth) ImGui::NewLine();
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),ImGui::GetWindowWidth()-overlayWidth-12));
-            const bool openOverlays = compactOverlays
-                ? viewer::ui::iconButton("Gizmos & overlays", viewer::ui::Icon::View, false, ImVec2(overlayWidth, overlayWidth))
-                : ImGui::Button("Gizmos & overlays", ImVec2(overlayWidth, 0));
-            if (openOverlays) ImGui::OpenPopup("ViewportAids");
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.f, ImGui::GetContentRegionAvail().x - overlayWidth));
+            ImGui::Checkbox("Gizmos", &gizmosEnabled);
+            ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+            if (ImGui::ArrowButton("##ViewportAidsMenu", ImGuiDir_Down)) ImGui::OpenPopup("ViewportAids");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) ImGui::SetTooltip("Gizmo and overlay settings");
             if(ImGui::BeginPopup("ViewportAids")) {
                 ImGui::SeparatorText("Viewport overlays");
                 if(ImGui::Checkbox("Ground grid",&showViewportGrid)) {
                     if(busy)queuedRefresh=true;else updateDisplayTexture();
                 }
                 ImGui::SeparatorText("Gizmos");
-                ImGui::Checkbox("Show gizmos",&gizmosEnabled);
                 if(!gizmosEnabled)ImGui::BeginDisabled();
                 ImGui::Checkbox("Navigation gizmo",&showNavigationGizmo);
                 ImGui::Checkbox("Emitter markers",&showLightMarkers);
