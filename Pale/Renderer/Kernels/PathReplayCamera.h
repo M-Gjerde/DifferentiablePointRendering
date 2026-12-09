@@ -1,0 +1,167 @@
+#pragma once
+#include "PathReplayGeometry.h"
+
+namespace Pale::replay {
+    constexpr float supportMix = .05f;
+
+    struct Choice {
+        uint32_t member;
+        float probability, weight;
+    };
+    inline Choice sampleLayer(const PointCloudLocalLayer& layer, rng::Xorshift128& rng, bool terminal) {
+        float u = rng.nextFloat();
+        if (terminal) {
+            bool emits = false;
+            for (uint32_t i = 0; i < layer.hitCount; ++i)
+                emits |= layer.hits[i].emitterFrontFacing;
+            // No scattering remains. Every interaction in this slab has zero
+            // terminal radiance and zero intrinsic emission derivative. Sum
+            // them out, keeping the complete physical null weight and its VJP.
+            if (!emits)
+                return {kInvalidIndex, 1.f, layer.transmission};
+        }
+        const float uniform = supportMix / float(layer.hitCount + 1u);
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            const float p = (1.f - supportMix) * layer.weight[i] + uniform;
+            if (u < p)
+                return {i, p, layer.weight[i]};
+            u -= p;
+        }
+        return {kInvalidIndex, (1.f - supportMix) * layer.transmission + uniform, layer.transmission};
+    }
+
+    inline uint64_t traversalSeed(uint32_t seed, uint32_t pixel, uint32_t depth, uint32_t sample) {
+        return rng::makeSeed(seed, pixel, depth, rng::kStreamTraversal, sample);
+    }
+
+    // All non-camera derivatives are resolved in the ordinary replay thread.
+    // The camera vertex is finalized by its pixel's grouped layer pullback.
+    struct CameraAdjointDraw {
+        GeometryAdjoint bar;
+        forward_path::WeightProduct segment;
+        float barWeight, distance;
+        uint32_t slabs, member;
+    };
+
+    constexpr uint32_t cameraGroupSamples = 8;
+
+    inline void groupedCameraFootprints(const GradientSink& sink, const Vertex& v, Ray ray,
+                                        const float* barAlpha, const CameraAdjointDraw* draws,
+                                        float3* ends) {
+        const auto& p = sink.scene.points[v.primitive];
+        const float u = v.uv.x(), w = v.uv.y(), base = 1.f - (u * u + w * w);
+        if (base <= 0.f) return;
+        const float exponent = 4.f * sycl::exp(p.beta), alpha = p.opacity * v.profile;
+        const float logBase = sycl::log(base);
+        const auto& tf = sink.scene.transforms[v.transform];
+        const auto toWorldForce = transpose(linearPart(tf.worldToObject));
+        const auto toCenterForce = transpose(linearPart(tf.objectToWorld));
+        const float cosine = dot(v.normal, ray.direction);
+        const float depth = dot(v.position - ray.origin, ray.direction);
+        for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+            const float a = barAlpha[j];
+            if (a == 0.f) continue;
+            sink.opacity(v.primitive, a * v.profile, a * alpha * exponent * logBase);
+            if ((u == 0.f && w == 0.f) || cosine == 0.f) continue;
+            const float factor = -2.f * a * alpha * exponent / base;
+            const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
+            const auto force = toWorldForce * (ru * p.tanU + rv * p.tanV);
+            const auto free = cross(ray.direction, cross(force, v.normal)) / cosine;
+            const auto center = -(toCenterForce * free);
+            const auto rotation = computeLocalRotationGradientFromTangentGradients(
+                p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
+            // Preserve each sample's native record and world/image-space clone contribution.
+            sink.geometry(v.primitive, center, rotation, {-ru * u, -rv * w}, v.transform);
+            if (!(sink.sensor.relativeDensification && sink.sensor.densificationFullPosition)) {
+                const auto image = sink.sensor.densificationImageSpace
+                    ? footprintTranslationGradientNdc(-free, v.position, sink.sensor.camera) : float2{};
+                sink.cloneSignal(v.primitive, -free, image);
+            }
+            ends[j] += (depth / draws[j].distance) * free;
+        }
+    }
+
+    inline void groupedCameraAdjoint(const GradientSink& sink, const PathTracerSettings& settings,
+                                     const CameraAdjointDraw* tape, uint32_t activePixels, Ray ray) {
+        CameraAdjointDraw draws[cameraGroupSamples];
+        uint32_t live = 0;
+        for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+            const auto& draw = tape[size_t(j) * activePixels];
+            if (draw.distance > 0.f) {
+                draws[j] = draw;
+                live |= 1u << j;
+            }
+        }
+        if (!live) return;
+        auto newRng = [&](uint32_t j) { return rng::Xorshift128(traversalSeed(settings.seed, sink.pixel, 0,
+                                                                        settings.pathSampleOffset + j)); };
+        rng::Xorshift128 rngs[cameraGroupSamples] = {newRng(0), newRng(1), newRng(2), newRng(3),
+                                                     newRng(4), newRng(5), newRng(6), newRng(7)};
+        float3 ends[cameraGroupSamples]{};
+        uint32_t visit = 0;
+        forward_path::walkLayers<false>(
+            sink.scene, settings, ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                uint32_t chosen[cameraGroupSamples]{};
+                float factors[cameraGroupSamples]{};
+                bool hitWeight = false;
+                uint32_t finished = 0;
+                for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                    if (!(live & (1u << j)))
+                        continue;
+                    Choice c;
+                    if (draws[j].slabs == kInvalidIndex) {
+                        c = sampleLayer(layer, rngs[j], settings.pathBounces == 0);
+                    } else {
+                        c.member = visit + 1 == draws[j].slabs ? draws[j].member : kInvalidIndex;
+                        c.weight = c.member == kInvalidIndex ? layer.transmission : layer.weight[c.member];
+                        c.probability = (1.f - supportMix) * c.weight + supportMix / float(layer.hitCount + 1u);
+                    }
+                    chosen[j] = c.member;
+                    factors[j] =
+                        draws[j].barWeight * draws[j].segment.excluding(c.weight / c.probability) / c.probability;
+                    if (c.member != kInvalidIndex) {
+                        finished |= 1u << j;
+                        hitWeight |= factors[j] != 0.f;
+                    }
+                }
+                SlabWeightNormalization norm;
+                if (hitWeight && layer.hitCount > 1u)
+                    norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
+                for (uint32_t i = 0; i < layer.hitCount; ++i) {
+                    const float nullGradient = layerWeightDerivative(layer, kInvalidIndex, i, norm);
+                    float column[kMaxLocalSurfelHits];
+                    if (hitWeight && layer.hitCount > 1u)
+                        computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
+                    float alpha[cameraGroupSamples]{};
+                    bool any = false;
+                    for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                        if (factors[j] == 0.f)
+                            continue;
+                        const float slope = chosen[j] == kInvalidIndex
+                                                ? nullGradient
+                                                : (layer.hitCount == 1u ? 1.f : column[chosen[j]]);
+                        alpha[j] = factors[j] * slope;
+                        any |= alpha[j] != 0.f;
+                    }
+                    if (any)
+                        groupedCameraFootprints(sink, surfelVertex(sink.scene, layer.hits[i], instance), ray, alpha,
+                                                draws, ends);
+                }
+                for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                    if (!(finished & (1u << j)))
+                        continue;
+                    const auto v = surfelVertex(sink.scene, layer.hits[chosen[j]], instance);
+                    auto bar = draws[j].bar;
+                    bar.position += ends[j];
+                    intersectPlaneAdjoint(sink.scene, v, ray.direction, bar);
+                    writeVertex(sink, v, bar, false);
+                }
+                ++visit;
+                live &= ~finished;
+                return !live;
+            },
+            [](const WorldHit&) {}, nullptr, kInvalidIndex, sink.primaryHits, sink.pixel);
+    }
+
+} // namespace Pale::replay

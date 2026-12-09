@@ -1,0 +1,267 @@
+    // Private staged replay implementation included inside Pale::replay.
+
+    // A pure-path tape needs only the forward vertex and scattering fields.
+    // Direct-light pullbacks are evaluated in their own emitter bucket.
+    struct StoredVector {
+        float x, y, z;
+        StoredVector(float3 v) : x(v.x()), y(v.y()), z(v.z()) {}
+        float3 value() const { return {x, y, z}; }
+    };
+    struct RecordedBounce {
+        StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight;
+        float u, v, profile, minimumT, eta, normalSign, offset, roulette, emissionWeight, pdf;
+        fp::WeightProduct segment;
+        uint32_t primitive, instance, transform, cameraSlabs, cameraMember, flags;
+
+        enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32 };
+        explicit RecordedBounce(const Step& s)
+            : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
+              source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
+              scatterWeight(s.scatter.weight), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
+              minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), offset(s.offset), roulette(s.roulette),
+              emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
+              instance(s.hit.instance), transform(s.hit.transform), cameraSlabs(s.cameraSlabs),
+              cameraMember(s.cameraMember),
+              flags((s.hit.mesh ? mesh : 0u) | (s.ray.cameraRay ? camera : 0u) | (s.hasScatter ? scattered : 0u) |
+                    (s.terminal ? terminal : 0u) | (s.scatter.delta ? delta : 0u) |
+                    (s.scatter.refracted ? refracted : 0u)) {}
+        void restoreVertex(Step& s) const {
+            s.hit.position = position.value();
+            s.hit.normal = normal.value();
+            s.hit.profile = profile;
+            s.hit.uv = {u, v};
+            s.hit.primitive = primitive;
+            s.hit.instance = instance;
+            s.hit.transform = transform;
+            s.hit.mesh = (flags & mesh) != 0;
+            s.ray = {origin.value(), direction.value(), minimumT, (flags & camera) != 0};
+            s.eta = eta;
+            s.normalSign = normalSign;
+            s.offset = offset;
+        }
+        void restore(Step& s) const {
+            restoreVertex(s);
+            s.segment = segment;
+            s.cameraSlabs = cameraSlabs;
+            s.cameraMember = cameraMember;
+            s.source = source.value();
+            s.continuation = continuation.value();
+            s.roulette = roulette;
+            s.emissionWeight = emissionWeight;
+            s.hasScatter = (flags & scattered) != 0;
+            s.terminal = (flags & terminal) != 0;
+            s.scatter.wi = scatterDirection.value();
+            s.scatter.weight = scatterWeight.value();
+            s.scatter.pdf = pdf;
+            s.scatter.delta = (flags & delta) != 0;
+            s.scatter.refracted = (flags & refracted) != 0;
+        }
+    };
+    // All 42 words contain initialized scalar fields; there are no vector or flag padding bytes.
+    static_assert(sizeof(RecordedBounce) == 42 * sizeof(uint32_t));
+    struct VertexPull {
+        StoredVector position, normal, rayScatter, nextDirection, parentStart;
+        float logArea;
+    };
+    struct PathTape {
+        uint32_t *sorted, *sortedCounts;
+        VertexPull* pulls;
+        uint32_t* words;
+        uint32_t* counts;
+        ShadowDraw* tasks;
+        ShadowResult* results;
+        uint32_t* order;
+        uint32_t* bucketCounts;
+        ShadowOperand* spill;
+        size_t stride;
+        static constexpr size_t wordCount = sizeof(RecordedBounce) / sizeof(uint32_t);
+        static_assert(sizeof(RecordedBounce) == wordCount * sizeof(uint32_t));
+        uint32_t* address(size_t lane, unsigned depth, unsigned w) const {
+            return words + (size_t(depth) * wordCount + w) * stride + lane;
+        }
+        void save(size_t lane, unsigned depth, const Step& s) const {
+            RecordedBounce v(s);
+            auto body = std::bit_cast<std::array<uint32_t, wordCount>>(v);
+#pragma unroll
+            for (unsigned w = 0; w < wordCount; ++w)
+                *address(lane, depth, w) = body[w];
+        }
+        RecordedBounce load(size_t lane, unsigned depth) const {
+            std::array<uint32_t, wordCount> body;
+#pragma unroll
+            for (unsigned w = 0; w < wordCount; ++w)
+                body[w] = *address(lane, depth, w);
+            return std::bit_cast<RecordedBounce>(body);
+        }
+    };
+    inline void recordShort(const GradientSink& sink, const PathTracerSettings& settings,
+                            const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint, uint32_t sample,
+                            PathTape tape, size_t lane) {
+        ForwardPathRay path;
+        path.ray = cameraRay;
+        path.includeHitEmission = true;
+        float3 prefix = adjoint;
+        bool delta = false;
+        uint32_t count = 0;
+        for (uint32_t d = 0; d <= settings.pathBounces; ++d) {
+            Step s;
+            ShadowDraw task;
+            if (!advanceReplay<true, true, true>(sink, settings, lights, sample, d, delta, path, s, true, prefix,
+                                                 nullptr, &task))
+                break;
+            const size_t index = size_t(d) * tape.stride + lane;
+            tape.tasks[index].index = task.index;
+            if (task.index != kInvalidIndex) {
+                tape.tasks[index] = task;
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>
+                    counter(tape.bucketCounts[task.index]);
+                tape.order[task.index * tape.stride * settings.pathBounces + counter.fetch_add(1u)] =
+                    static_cast<uint32_t>(index);
+            }
+            tape.save(lane, d, s);
+            ++count;
+            if (!s.hasScatter)
+                break;
+            delta = s.scatter.delta;
+            prefix *= s.segment.value() * s.continuation;
+        }
+        tape.counts[lane] = count;
+    }
+    inline void shadeSaved(const GradientSink& sink, const PathTracerSettings& settings, const PlanarLightGuide& lights,
+                           PathTape tape, size_t lane, uint32_t d) {
+        const size_t index = size_t(d) * tape.stride + lane;
+        const auto& task = tape.tasks[index];
+        if (task.index == kInvalidIndex)
+            return;
+        const auto v = tape.load(lane, d);
+        Step s;
+        v.restoreVertex(s);
+        const auto m = materialAt(sink.scene, settings, s);
+        const auto guide = guideAt(settings, lights, s, m, d);
+        ShadingAdjoint bar;
+        auto light = directConnection(sink, settings, s.hit, m, s.hit.position, m.n, s.offset, task.index, task.light,
+                                      task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
+        tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal + bar.shadowNormal,
+                               bar.outgoing};
+    }
+    inline void reverseShort(const GradientSink& sink, const PathTracerSettings& settings, float3 adjoint,
+                             uint32_t sample, PathTape tape, size_t lane) {
+        const auto count = tape.counts[lane];
+        if (!count)
+            return;
+        float3 incident[cachedScatters + 1];
+        double tail[3]{};
+        for (uint32_t i = count; i > 0; --i) {
+            const auto v = tape.load(lane, i - 1);
+            const auto idx = (i - 1) * tape.stride + lane;
+            const auto source = tape.tasks[idx].index == kInvalidIndex ? v.source.value() : tape.results[idx].source;
+            for (int c = 0; c < 3; ++c) {
+                incident[i - 1][c] = float(tail[c]);
+                tail[c] = v.segment.value() * (source[c] + v.continuation.value()[c] * tail[c]);
+            }
+        }
+        const uint32_t limit = sycl::min(count, settings.maxAdjointBounces + 1u);
+        Reconnection vertices[cachedScatters + 1];
+        float3 prefix = adjoint, nextDirectionBar{};
+        for (uint32_t d = 0; d < limit; ++d) {
+            const auto v = tape.load(lane, d);
+            Step s;
+            v.restore(s);
+            const auto idx = d * tape.stride + lane;
+            if (tape.tasks[idx].index != kInvalidIndex) {
+                const auto& direct = tape.results[idx];
+                s.source = direct.source;
+                if (d < settings.maxAdjointBounces) {
+                    s.bar.position += direct.position;
+                    s.bar.normal += s.normalSign * direct.normal;
+                    s.barRayDirection -= direct.outgoing;
+                }
+            }
+            s.barRayDirection += nextDirectionBar;
+            differentiateStep(sink, settings, sample, d, s, d ? &vertices[d - 1] : nullptr, prefix, incident[d],
+                              nextDirectionBar);
+            prefix *= s.segment.value() * s.continuation;
+            vertices[d] = static_cast<const Reconnection&>(s);
+        }
+        reconnect(sink, vertices, limit);
+    }
+
+    // All material and propagation pullbacks depend only on this vertex, its
+    // path prefix/suffix and the neighboring chart. Keep chart reconnection in
+    // a separate path-local pass, after these independent derivative jobs.
+    template <bool camera>
+    inline void pullRecordedVertex(const GradientSink& sink, const PathTracerSettings& settings, PathTape tape,
+                                   uint32_t lane, uint32_t depth, uint32_t sample, float3 prefix) {
+        const uint32_t count = tape.counts[lane];
+        if (depth >= count || depth > settings.maxAdjointBounces)
+            return;
+        double tail[3]{};
+        for (uint32_t i = count; i > depth + 1; --i) {
+            const size_t index = size_t(i - 1) * tape.stride + lane;
+            const auto v = tape.load(lane, i - 1);
+            const auto source =
+                tape.tasks[index].index == kInvalidIndex ? v.source.value() : tape.results[index].source;
+            const auto continuation = v.continuation.value();
+            for (int c = 0; c < 3; ++c)
+                tail[c] = v.segment.value() * (source[c] + continuation[c] * tail[c]);
+        }
+        Reconnection parent;
+        if constexpr (!camera) {
+            for (uint32_t i = 0; i < depth; ++i) {
+                const auto v = tape.load(lane, i);
+                prefix *= v.segment.value() * v.continuation.value();
+                if (i + 1 == depth) {
+                    parent.hit.normal = v.normal.value();
+                    parent.offset = v.offset;
+                    parent.delta = (v.flags & RecordedBounce::delta) != 0;
+                }
+            }
+        }
+        const auto v = tape.load(lane, depth);
+        const size_t index = size_t(depth) * tape.stride + lane;
+        Step s;
+        v.restore(s);
+        if (tape.tasks[index].index != kInvalidIndex) {
+            const auto& direct = tape.results[index];
+            s.source = direct.source;
+            if (depth < settings.maxAdjointBounces) {
+                s.bar.position += direct.position;
+                s.bar.normal += s.normalSign * direct.normal;
+            }
+        }
+        const float3 incident{float(tail[0]), float(tail[1]), float(tail[2])};
+        float3 nextDirection{};
+        differentiateStep<camera>(sink, settings, sample, depth, s, camera ? nullptr : &parent, prefix, incident,
+                                  nextDirection);
+        tape.pulls[index] = {s.bar.position, s.bar.normal,        s.barRayDirection,
+                             nextDirection,  parent.bar.position, s.barLogArea};
+    }
+
+    inline void reconnectRecordedVertices(const GradientSink& sink, const PathTracerSettings& settings, PathTape tape,
+                                          uint32_t lane) {
+        const uint32_t limit = sycl::min(tape.counts[lane], settings.maxAdjointBounces + 1u);
+        Reconnection vertices[cachedScatters + 1];
+        float3 nextDirection{};
+        for (uint32_t d = 0; d < limit; ++d) {
+            const auto v = tape.load(lane, d);
+            const size_t index = d * tape.stride + lane;
+            const auto pull = tape.pulls[index];
+            Step s;
+            v.restoreVertex(s);
+            s.bar.position = pull.position.value();
+            s.bar.normal = pull.normal.value();
+            s.delta = (v.flags & RecordedBounce::delta) != 0;
+            s.refracted = (v.flags & RecordedBounce::refracted) != 0;
+            s.barLogArea = pull.logArea;
+            if (d < settings.maxAdjointBounces && tape.tasks[index].index != kInvalidIndex)
+                s.barRayDirection -= tape.results[index].outgoing;
+            s.barRayDirection += nextDirection;
+            s.barRayDirection += pull.rayScatter.value();
+            if (d)
+                addRayOriginAdjoint(vertices[d - 1], s.ray.direction, pull.parentStart.value());
+            vertices[d] = static_cast<const Reconnection&>(s);
+            nextDirection = pull.nextDirection.value();
+        }
+        reconnect(sink, vertices, limit);
+    }
