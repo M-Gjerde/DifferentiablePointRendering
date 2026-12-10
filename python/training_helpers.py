@@ -666,8 +666,10 @@ def compute_normal_consistency_loss_and_adjoints(
         depth_normal_rgba: np.ndarray,
         weight: float,
         world_to_camera_rotation: np.ndarray | None = None,
+        *,
+        normal_consistency_mode: str = "pgsr",
 ) -> tuple[float, np.ndarray, np.ndarray]:
-    """Unweighted PGSR normal loss. Inputs without a rotation are in camera axes."""
+    """Compute normal consistency and its normal adjoints in the input axes."""
     vis_rgba = np.asarray(visible_normal_rgba, dtype=np.float32, order="C")
     dep_rgba = np.asarray(depth_normal_rgba, dtype=np.float32, order="C")
     vis = vis_rgba[..., :3]
@@ -675,6 +677,22 @@ def compute_normal_consistency_loss_and_adjoints(
     opacity = vis_rgba[..., 3]
     valid = (opacity > 0) & np.isfinite(opacity) & np.isfinite(vis).all(axis=-1)
     has_target = valid & (dep_rgba[..., 3] > 0) & np.isfinite(dep).all(axis=-1)
+    if normal_consistency_mode == "2dgs":
+        mask = has_target & np.isfinite(dep_rgba[..., 3])
+        vis_valid = vis[mask]
+        dep_valid = dep[mask]
+        opacity_valid = opacity[mask]
+        scale = float(weight) / max(int(mask.sum()), 1)
+        loss = float((1.0 - opacity_valid * np.sum(vis_valid * dep_valid, axis=-1)).sum(dtype=np.float64) * scale)
+        # The opacity multiplier is detached. Only the two normal vectors receive seeds.
+        weighted_scale = -scale * opacity_valid[:, None]
+        visible_adjoint = np.zeros_like(vis)
+        depth_adjoint = np.zeros_like(dep)
+        visible_adjoint[mask] = weighted_scale * dep_valid
+        depth_adjoint[mask] = weighted_scale * vis_valid
+        return loss, visible_adjoint, depth_adjoint
+    if normal_consistency_mode != "pgsr":
+        raise ValueError(f"Unknown normal_consistency_mode {normal_consistency_mode!r}")
     # Missing depth stencils have zero target. The visible normal still receives
     # a gradient there. Opacity scales the target with its gradient stopped.
     residual = np.where(valid[..., None], vis, 0)
@@ -1141,6 +1159,7 @@ def compute_initial_losses_and_save_outputs(
         save_linear_raw: bool = False,
         alpha_loss_weighted: float = 0.0,
         *,
+        normal_consistency_mode: str = "pgsr",
         save_rgb: bool = True,
         save_rgb_denoised: bool = False,
         rgb_asinh_scale: float = 0.0,
@@ -1212,6 +1231,7 @@ def compute_initial_losses_and_save_outputs(
                 normal_from_depth,
                 1.0,
                 initial_images[camera_name]["world_to_camera_rotation"],
+                normal_consistency_mode=normal_consistency_mode,
             )
             initial_normal_loss_raw += raw_normal_loss_value
 
@@ -1286,6 +1306,8 @@ def compute_surface_regularizer_losses_and_adjoints(
         use_depth_distortion: bool,
         use_normal_consistency: bool,
         use_intra_slab_depth: bool,
+        *,
+        normal_consistency_mode: str = "pgsr",
 ) -> dict[str, Any]:
     result: dict[str, Any] = make_zero_loss_values()
     result.update({
@@ -1326,6 +1348,7 @@ def compute_surface_regularizer_losses_and_adjoints(
                     normal_from_depth,
                     1.0,
                     forward_out[camera_name]["world_to_camera_rotation"],
+                    normal_consistency_mode=normal_consistency_mode,
                 )
             )
 

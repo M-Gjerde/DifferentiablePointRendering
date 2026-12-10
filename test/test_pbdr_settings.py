@@ -155,6 +155,32 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual({key: getattr(restored, key) for key in expected},
                              expected | {"depth_distort_squared": True})
 
+    def test_normal_consistency_mode(self):
+        key, flag = "normal_consistency_mode", "--normal-consistency-mode"
+        default = OptimizationConfig().normal_consistency_mode
+        selected = "2dgs" if default == "pgsr" else "pgsr"
+        self.assertEqual(parse().normal_consistency_mode, default)
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            preset = run / "normal.yaml"
+            preset.write_text(f"{key}: {selected}\n")
+            cfg = parse("--config", str(preset))
+            self.assertEqual(cfg.renderer_settings.as_dict(cfg)[key], selected)
+            self.assertEqual(parse("--config", str(preset), flag, default).normal_consistency_mode, default)
+            save_run_config(run, cfg, "test")
+            (run / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertEqual(parse(*resume).normal_consistency_mode, selected)
+            path = run / "run_config.json"
+            saved = json.loads(path.read_text())
+            del saved["optimization_config"][key], saved["renderer_settings"][key]
+            path.write_text(json.dumps(saved))
+            self.assertEqual(parse(*resume).normal_consistency_mode, default)
+            preset.write_text(f"{key}: invalid\n")
+            with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                parse("--config", str(preset))
+            self.assertIn(key, error.getvalue())
+
     def test_rebuild_only_at_densification_and_never_twice_after_edits(self):
         from training import update_bvh_at_densification
 
@@ -275,6 +301,50 @@ def write_scene(root, old_ply=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_normal_consistency_matches_host_loss_and_adjoints(self):
+        import pale
+        from training_helpers import compute_normal_consistency_loss_and_adjoints
+
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            write_scene(Path(tmp))
+            settings = dict(integrator="direct", logging=4, normal_consistency_mode="2dgs",
+                            normal_consistency_weight=0.25)
+            try:
+                renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    camera = "camera"
+                    image = renderer.render_forward()[camera]
+                    visible, depth = image["visible_normal"], image["normal_from_depth"]
+                    valid = (visible[..., 3] > 0) & (depth[..., 3] > 0)
+                    self.assertGreater(valid.sum(), 0)
+                    self.assertLess(valid.sum(), (visible[..., 3] > 0).sum())
+                    renderer.upload_training_targets({camera: image["raw"]})
+                    options = dict(use_normal_consistency=True, normal_consistency_weight=0.25)
+                    for mode in ("2dgs", "pgsr"):
+                        with self.subTest(mode=mode):
+                            # The 2DGS case inherits the renderer setting. PGSR overrides it for one call.
+                            if mode == "pgsr":
+                                options["normal_consistency_mode"] = mode
+                            loss, visible_seed, depth_seed = compute_normal_consistency_loss_and_adjoints(
+                                visible, depth, 0.25, image["world_to_camera_rotation"], normal_consistency_mode=mode)
+                            native = renderer.render_forward_surface_regularizer_loss_and_adjoint([camera], options)
+                            self.assertAlmostEqual(native["total_normal_loss_weighted"], loss, places=6)
+                            seeded = renderer.render_surface_regularizers_backward_from_current_adjoint(
+                                [camera], True)["normal_consistency"]
+                            explicit = renderer.render_surface_regularizers_backward(
+                                [camera], {}, {camera: visible_seed}, {camera: depth_seed}, {}
+                            )["normal_consistency"]
+                            for key in ("position", "rotation", "scale"):
+                                np.testing.assert_allclose(seeded[key], explicit[key], atol=1e-6, rtol=2e-5)
+                            step = renderer.render_training_step([camera], options)
+                            self.assertAlmostEqual(step["regularizer_loss_state"]["total_normal_loss_weighted"],
+                                                   loss, places=6)
+                finally:
+                    del renderer
+            finally:
+                os.chdir(cwd)
+
     def test_primary_cache_matches_single_samples_after_refit(self):
         import pale
         from losses import compute_l2_grad

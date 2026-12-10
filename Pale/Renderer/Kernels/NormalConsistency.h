@@ -4,6 +4,19 @@
 
 namespace Pale {
 
+enum class NormalConsistencyMode { Pgsr, TwoDgs };
+
+// The historical 2DGS-style loss uses only pixels with both normals and treats
+// the visible normal's accumulated opacity as a detached multiplier.
+inline float twoDgsNormalTargetOpacity(const float4& visible, const float4& depth)
+{
+    const auto valid = [](const float4& normal) {
+        return normal.w() > 0.0f && sycl::isfinite(normal.w()) &&
+               sycl::isfinite(normal.x()) && sycl::isfinite(normal.y()) && sycl::isfinite(normal.z());
+    };
+    return valid(visible) && valid(depth) ? visible.w() : 0.0f;
+}
+
 inline float3x3 cameraNormalRotation(const SensorGPU& sensor)
 {
     auto rotation = linearPart(sensor.camera.view);

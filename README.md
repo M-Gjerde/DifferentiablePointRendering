@@ -278,6 +278,14 @@ and fully Lambertian surfels. It uses PGSR's single-view L1 normal loss with
 uniform pixel weights (weight `0.001` from iteration 3,000) and absolute
 world-space depth distortion (weight `0.0005` from iteration 2,000).
 
+Set `normal_consistency_mode: 2dgs` in the training YAML or pass
+`--normal-consistency-mode 2dgs` to use the pre-PGSR normal alignment loss
+from `71eca52`. It averages `1 - opacity * dot(visible_normal, depth_normal)`
+over pixels with valid visible and depth normals, with detached opacity.
+Choose `pgsr` to average camera-space componentwise L1 over all pixels.
+`normal_consistency_weight` and `normal_consistency_start_iteration` control
+both modes.
+
 Run from the repository root with the rebuilt `pale` module on `PYTHONPATH`.
 Set `dataset` to a folder containing `scene.xml`, the target images and the
 initial `points.ply`. To start from a different cloud, pass `--ply /path/to/points.ply`.
@@ -287,6 +295,7 @@ mkdir -p output
 ACPP_VISIBILITY_MASK=cuda python python/main.py --assets-root "$PWD/Assets" \
   -s "$dataset" -o "$(mktemp -d "$PWD/output/geometry-trial.XXXXXX")" \
   --surfel-bsdf lambertian --lr-roughness 0 --lr-metalness 0 \
+  --normal-consistency-mode pgsr \
   --mesh-extraction-interval 10000 --no-save-final-mesh --geometry-samples 160000 --no-metrics
 ```
 

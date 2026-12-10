@@ -586,6 +586,7 @@ def compute_iteration_gradients(
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         denoise_adjoint_source: bool = False,
+        normal_consistency_mode: str = "pgsr",
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -626,6 +627,7 @@ def compute_iteration_gradients(
                 {
                     "depth_distortion_weight": active_depth_distortion_weight,
                     "normal_consistency_weight": normal_consistency_weight,
+                    "normal_consistency_mode": normal_consistency_mode,
                     "intra_slab_depth_weight": intra_slab_depth_weight,
                     "use_depth_distortion": use_depth_distortion,
                     "use_normal_consistency": use_normal_consistency,
@@ -650,6 +652,7 @@ def compute_iteration_gradients(
                 training_camera_ids=list(active_training_camera_ids),
                 depth_distortion_weight=active_depth_distortion_weight,
                 normal_consistency_weight=normal_consistency_weight,
+                normal_consistency_mode=normal_consistency_mode,
                 intra_slab_depth_weight=intra_slab_depth_weight,
                 use_depth_distortion=use_depth_distortion,
                 use_normal_consistency=use_normal_consistency,
@@ -802,7 +805,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         f"depth_distortion={use_depth_distortion} "
         f"base_weight={depth_distortion_base_weight:.3e} "
         f"start_iter={depth_distortion_start_iteration}, "
-        f"normal_consistency={use_normal_consistency} weight={normal_consistency_weight:.3e} "
+        f"normal_consistency={use_normal_consistency} mode={config.normal_consistency_mode} "
+        f"weight={normal_consistency_weight:.3e} "
         f"start_iter={normal_consistency_start_iteration}, "
         f"intra_slab_depth={use_intra_slab_depth} weight={intra_slab_depth_weight:.3e}, "
     )
@@ -947,6 +951,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         scales=scales, albedos=albedos, opacities=opacities, betas=betas, powers=powers,
         depth_distortion_weight=initial_depth_distortion_weight,
         normal_consistency_weight=initial_normal_consistency_weight,
+        normal_consistency_mode=config.normal_consistency_mode,
         intra_slab_depth_weight=intra_slab_depth_weight,
         use_depth_distortion=use_depth_distortion,
         use_normal_consistency=use_normal_consistency,
@@ -1388,6 +1393,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         "alpha_loss_weight": active_alpha_loss_weight,
                         "depth_distortion_weight": active_depth_distortion_weight,
                         "normal_consistency_weight": active_normal_consistency_weight,
+                        "normal_consistency_mode": config.normal_consistency_mode,
                         "intra_slab_depth_weight": intra_slab_depth_weight,
                         "use_depth_distortion": use_depth_distortion_gradients,
                         "use_normal_consistency": use_normal_consistency_gradients,
@@ -2062,6 +2068,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     use_intra_slab_depth=use_intra_slab_depth,
                     active_depth_distortion_weight=active_depth_distortion_weight,
                     normal_consistency_weight=active_normal_consistency_weight,
+                    normal_consistency_mode=config.normal_consistency_mode,
                     intra_slab_depth_weight=intra_slab_depth_weight,
                     densification_relative_error=bool(config.densification_relative_error and densification_interval > 0),
                     densification_radiance_floor=float(config.densification_radiance_floor),
@@ -2800,7 +2807,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             visible_normal = render.get_forward_visible_normal(final_images, camera_name)
             normal_from_depth = render.get_forward_normal_from_depth(final_images, camera_name)
             normal_loss_cam_raw, _, _ = helpers.compute_normal_consistency_loss_and_adjoints(
-                visible_normal, normal_from_depth, 1.0, final_images[camera_name]["world_to_camera_rotation"])
+                visible_normal, normal_from_depth, 1.0, final_images[camera_name]["world_to_camera_rotation"],
+                normal_consistency_mode=config.normal_consistency_mode,
+            )
             normal_loss_cam_weighted = final_normal_consistency_weight * normal_loss_cam_raw
 
             final_normal_loss_raw += normal_loss_cam_raw
