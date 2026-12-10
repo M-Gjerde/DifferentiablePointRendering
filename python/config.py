@@ -6,7 +6,9 @@ import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from config_cli import ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, build_parser, parse_overrides
+from config_cli import (
+    ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, NORMAL_CONSISTENCY_MODES, build_parser, parse_overrides,
+)
 
 
 @dataclass(kw_only=True)
@@ -150,7 +152,8 @@ NATIVE_RENDERER_FIELDS = tuple(
 )
 REGULARIZER_FIELDS = (
     "depth_distort_weight", "depth_distort_world_space", "depth_distort_squared",
-    "normal_consistency_weight", "normal_from_depth_use_mean_depth", "intra_slab_depth_weight",
+    "normal_consistency_mode", "normal_consistency_weight", "normal_from_depth_use_mean_depth",
+    "intra_slab_depth_weight",
 )
 
 
@@ -224,7 +227,8 @@ class OptimizationConfig:
     depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
     depth_distort_squared: bool = True  # Square world-space depth differences. NDC is always squared.
     depth_distort_start_iteration: int = 2_000
-    normal_consistency_weight: float = 0.01  # PGSR single-view componentwise L1, with uniform pixel weights.
+    normal_consistency_mode: str = "2dgs"
+    normal_consistency_weight: float = 0.002
     normal_from_depth_use_mean_depth: bool = False
     normal_consistency_start_iteration: int = 2_000
     # Differentiates opacity and footprint geometry; zero disables this term.
@@ -328,6 +332,8 @@ class OptimizationConfig:
 
     def validate(self) -> None:
         self.renderer_settings.validate(self)
+        if self.normal_consistency_mode not in NORMAL_CONSISTENCY_MODES:
+            raise ValueError(f"normal_consistency_mode must be one of {NORMAL_CONSISTENCY_MODES}")
         if self.densification_split_method not in DENSIFICATION_SPLIT_METHODS:
             raise ValueError(f"densification_split_method must be one of {DENSIFICATION_SPLIT_METHODS}")
         if type(self.rebuild_bvh_interval) is not int or self.rebuild_bvh_interval < 0:

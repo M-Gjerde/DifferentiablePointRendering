@@ -95,6 +95,13 @@ static inline std::string get_s(const py::dict& d, const char* k, const std::str
     return def;
 }
 
+static Pale::NormalConsistencyMode parseNormalConsistencyMode(const std::string& mode)
+{
+    if (mode == "pgsr") return Pale::NormalConsistencyMode::Pgsr;
+    if (mode == "2dgs") return Pale::NormalConsistencyMode::TwoDgs;
+    throw std::invalid_argument("normal_consistency_mode must be pgsr or 2dgs");
+}
+
 static inline glm::quat normalizeQuaternionOrIdentity(glm::quat q)
 {
     const bool finite = std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
@@ -353,6 +360,8 @@ public:
                 read("depth_distort_squared", m_settings.depthDistortionSquared);
             m_settings.normalConsistencyWeight =
                 read("normal_consistency_weight", m_settings.normalConsistencyWeight);
+            defaultNormalConsistencyMode =
+                parseNormalConsistencyMode(read("normal_consistency_mode", std::string{"pgsr"}));
             m_settings.surfaceDepthUseSlabConsensus = read("surface_depth_use_slab_consensus", false);
             m_settings.normalFromDepthUseMeanDepth =
                 read("normal_from_depth_use_mean_depth", m_settings.normalFromDepthUseMeanDepth);
@@ -1508,6 +1517,7 @@ public:
     {
         bool depth = false, normal = false, intra = false;
         float depthWeight = 0.0f, normalWeight = 0.0f, intraWeight = 0.0f;
+        Pale::NormalConsistencyMode normalMode = Pale::NormalConsistencyMode::Pgsr;
     };
 
     struct SurfaceRegularizerHostValues
@@ -1516,7 +1526,7 @@ public:
         std::vector<std::uint32_t> counts;
     };
 
-    static SurfaceRegularizerOptions parseSurfaceRegularizerOptions(const py::dict& d)
+    SurfaceRegularizerOptions parseSurfaceRegularizerOptions(const py::dict& d) const
     {
         SurfaceRegularizerOptions o;
         o.depthWeight = get_f(d, "depth_distortion_weight", 0.0f);
@@ -1525,6 +1535,9 @@ public:
         o.depth = get_b(d, "use_depth_distortion", false);
         o.normal = get_b(d, "use_normal_consistency", false);
         o.intra = get_b(d, "use_intra_slab_depth", false);
+        o.normalMode = d.contains("normal_consistency_mode")
+            ? parseNormalConsistencyMode(d["normal_consistency_mode"].cast<std::string>())
+            : defaultNormalConsistencyMode;
         return o;
     }
 
@@ -1544,23 +1557,21 @@ public:
         auto* sums = surfaceRegularizerScratch.sums;
         auto* counts = surfaceRegularizerScratch.counts;
         queue.fill(sums, 0.0f, 3u * capacity);
-        queue.fill(counts, 0u, capacity);
+        queue.fill(counts, 0u, 2u * capacity);
         for (std::size_t i = 0; i < sensors.size(); ++i)
         {
             launchSurfaceRegularizerLossAccumulationKernel(queue, sensors[i],
                 sums + i, sums + capacity + i, sums + 2u * capacity + i,
-                counts + i, o.depth, o.normal, o.intra);
+                counts + i, counts + capacity + i, o);
             // In-order queue: the fill consumes the completed device counts.
-            launchSurfaceRegularizerAdjointFillKernel(queue, sensors[i],
-                o.depthWeight, o.normalWeight, o.intraWeight,
-                counts + i, o.depth, o.normal, o.intra);
+            launchSurfaceRegularizerAdjointFillKernel(queue, sensors[i], counts + i, counts + capacity + i, o);
         }
     }
 
     void enqueueSurfaceRegularizerLogging(sycl::queue queue, SurfaceRegularizerHostValues& host)
     {
         host.sums.resize(3u * surfaceRegularizerScratch.cameraCapacity);
-        host.counts.resize(surfaceRegularizerScratch.cameraCapacity);
+        host.counts.resize(2u * surfaceRegularizerScratch.cameraCapacity);
         queue.memcpy(host.sums.data(), surfaceRegularizerScratch.sums, host.sums.size() * sizeof(float));
         queue.memcpy(host.counts.data(), surfaceRegularizerScratch.counts, host.counts.size() * sizeof(std::uint32_t));
     }
@@ -1581,7 +1592,9 @@ public:
             const auto& sensor = sensors[i];
             const float pixels = std::max(1.0f, float(sensor.width) * float(sensor.height));
             const float depth = o.depth ? host.sums[i] / pixels : 0.0f;
-            const float normal = o.normal ? host.sums[capacity + i] / pixels : 0.0f;
+            const float normalDenominator = o.normalMode == Pale::NormalConsistencyMode::TwoDgs
+                ? float(std::max(1u, host.counts[capacity + i])) : pixels;
+            const float normal = o.normal ? host.sums[capacity + i] / normalDenominator : 0.0f;
             const float intra = o.intra ? host.sums[2u * capacity + i] / float(std::max(1u, host.counts[i])) : 0.0f;
             auto values = makeZeroLossValuesDictionary();
             values["total_depth_distortion_loss_raw"] = depth;
@@ -5386,9 +5399,8 @@ private:
         float* normalConsistencySum,
         float* intraSlabDepthSum,
         std::uint32_t* intraSlabDepthActiveSlabCount,
-        bool useDepthDistortion,
-        bool useNormalConsistency,
-        bool useIntraSlabDepth)
+        std::uint32_t* normalConsistencyValidCount,
+        const SurfaceRegularizerOptions& options)
     {
         const std::uint32_t pixelCount = sensor.width * sensor.height;
         if (pixelCount == 0u)
@@ -5396,20 +5408,21 @@ private:
             return;
         }
 
-        if (useDepthDistortion && (!sensor.depthDistortionBuffer || !depthDistortionSum))
+        if (options.depth && (!sensor.depthDistortionBuffer || !depthDistortionSum))
         {
             throw std::runtime_error(
                 "launchSurfaceRegularizerLossAccumulationKernel: missing depth distortion buffers");
         }
-        if (useNormalConsistency &&
+        if (options.normal &&
             (!sensor.visibleNormalBuffer ||
                 !sensor.normalFromDepthBuffer ||
-                !normalConsistencySum))
+                !normalConsistencySum ||
+                (options.normalMode == Pale::NormalConsistencyMode::TwoDgs && !normalConsistencyValidCount)))
         {
             throw std::runtime_error(
                 "launchSurfaceRegularizerLossAccumulationKernel: missing normal consistency buffers");
         }
-        if (useIntraSlabDepth &&
+        if (options.intra &&
             (!sensor.intraSlabDepthBuffer || !sensor.intraSlabDepthActiveSlabCountBuffer ||
                 !intraSlabDepthSum || !intraSlabDepthActiveSlabCount))
         {
@@ -5429,9 +5442,11 @@ private:
                 intraSlabDepthSum,
                 normalRotation = Pale::cameraNormalRotation(sensor),
                 intraSlabDepthActiveSlabCount,
-                useDepthDistortion,
-                useNormalConsistency,
-                useIntraSlabDepth](sycl::id<1> pixelId)
+                normalConsistencyValidCount,
+                useDepthDistortion = options.depth,
+                useNormalConsistency = options.normal,
+                useIntraSlabDepth = options.intra,
+                normalMode = options.normalMode](sycl::id<1> pixelId)
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
 
@@ -5473,15 +5488,27 @@ private:
 
                 if (useNormalConsistency)
                 {
-                    float targetOpacity;
-                    const auto residual = Pale::cameraNormalResidual(normalRotation, visibleNormalBuffer[pixelIndex],
-                        normalFromDepthBuffer[pixelIndex], targetOpacity);
-                    const float loss = Pale::sum(sycl::fabs(residual.v));
-                    if (loss > 0.0f) {
-                        auto normalAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
-                            sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencySum);
-                        normalAtomic.fetch_add(loss);
+                    const auto visible = visibleNormalBuffer[pixelIndex];
+                    const auto depth = normalFromDepthBuffer[pixelIndex];
+                    float loss;
+                    if (normalMode == Pale::NormalConsistencyMode::TwoDgs) {
+                        const float opacity = Pale::twoDgsNormalTargetOpacity(visible, depth);
+                        if (opacity == 0.0f) return;
+                        loss = 1.0f - opacity * Pale::dot(
+                            Pale::float3{visible.x(), visible.y(), visible.z()},
+                            Pale::float3{depth.x(), depth.y(), depth.z()});
+                        auto countAtomic = sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                            sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencyValidCount);
+                        countAtomic.fetch_add(1u);
+                    } else {
+                        float targetOpacity;
+                        const auto residual = Pale::cameraNormalResidual(normalRotation, visible, depth, targetOpacity);
+                        loss = Pale::sum(sycl::fabs(residual.v));
+                        if (!(loss > 0.0f)) return;
                     }
+                    auto normalAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
+                        sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencySum);
+                    normalAtomic.fetch_add(loss);
                 }
             });
     }
@@ -5489,13 +5516,9 @@ private:
     static void launchSurfaceRegularizerAdjointFillKernel(
         sycl::queue queue,
         const Pale::SensorGPU& sensor,
-        float depthDistortionWeight,
-        float normalConsistencyWeight,
-        float intraSlabDepthWeight,
         const std::uint32_t* intraSlabDepthActiveSlabCount,
-        bool useDepthDistortion,
-        bool useNormalConsistency,
-        bool useIntraSlabDepth)
+        const std::uint32_t* normalConsistencyValidCount,
+        const SurfaceRegularizerOptions& options)
     {
         const std::uint32_t pixelCount = sensor.width * sensor.height;
         if (pixelCount == 0u)
@@ -5512,15 +5535,15 @@ private:
             throw std::runtime_error(
                 "launchSurfaceRegularizerAdjointFillKernel: missing surface regularizer adjoint buffers");
         }
-        if (useNormalConsistency &&
+        if (options.normal &&
             (!sensor.visibleNormalBuffer || !sensor.normalFromDepthBuffer))
         {
             throw std::runtime_error(
                 "launchSurfaceRegularizerAdjointFillKernel: missing normal consistency forward buffers");
         }
 
-        const float depthScale = useDepthDistortion
-                                     ? depthDistortionWeight / static_cast<float>(pixelCount)
+        const float depthScale = options.depth
+                                     ? options.depthWeight / static_cast<float>(pixelCount)
                                      : 0.0f;
         queue.parallel_for<class SurfaceRegularizerAdjointFillKernelTag>(
             sycl::range<1>(pixelCount),
@@ -5533,11 +5556,15 @@ private:
                 normalFromDepthAdjointBuffer = sensor.normalFromDepthAdjointBuffer,
                 medianDepthAdjointBuffer = sensor.medianDepthAdjointBuffer,
                 depthScale,
-                normalScale = normalConsistencyWeight / static_cast<float>(pixelCount),
+                normalPixelScale = options.normalWeight / static_cast<float>(pixelCount),
                 normalRotation = Pale::cameraNormalRotation(sensor),
-                intraSlabDepthWeight, intraSlabDepthActiveSlabCount,
-                useIntraSlabDepth,
-                useNormalConsistency](sycl::id<1> pixelId)
+                intraSlabDepthWeight = options.intraWeight,
+                normalWeight = options.normalWeight,
+                intraSlabDepthActiveSlabCount,
+                normalConsistencyValidCount,
+                useIntraSlabDepth = options.intra,
+                useNormalConsistency = options.normal,
+                normalMode = options.normalMode](sycl::id<1> pixelId)
             {
                 const float intraSlabDepthScale = useIntraSlabDepth
                     ? intraSlabDepthWeight / static_cast<float>(sycl::max(*intraSlabDepthActiveSlabCount, 1u)) : 0.0f;
@@ -5555,8 +5582,22 @@ private:
 
                 if (useNormalConsistency)
                 {
-                    Pale::normalConsistencyAdjoints(normalRotation, visibleNormalBuffer[pixelIndex],
-                        normalFromDepthBuffer[pixelIndex], normalScale, visibleAdjoint, depthAdjoint);
+                    const auto visible = visibleNormalBuffer[pixelIndex];
+                    const auto depth = normalFromDepthBuffer[pixelIndex];
+                    if (normalMode == Pale::NormalConsistencyMode::TwoDgs) {
+                        const float opacity = Pale::twoDgsNormalTargetOpacity(visible, depth);
+                        if (opacity > 0.0f) {
+                            const float scale = normalWeight / float(sycl::max(*normalConsistencyValidCount, 1u));
+                            const float opacityScale = -scale * opacity;
+                            visibleAdjoint = Pale::float4{opacityScale * depth.x(), opacityScale * depth.y(),
+                                opacityScale * depth.z(), 0.0f};
+                            depthAdjoint = Pale::float4{opacityScale * visible.x(), opacityScale * visible.y(),
+                                opacityScale * visible.z(), 0.0f};
+                        }
+                    } else {
+                        Pale::normalConsistencyAdjoints(normalRotation, visible, depth, normalPixelScale,
+                            visibleAdjoint, depthAdjoint);
+                    }
                 }
 
                 visibleNormalAdjointBuffer[pixelIndex] = visibleAdjoint;
@@ -5719,7 +5760,7 @@ private:
         try
         {
             sums = sycl::malloc_device<float>(3u * capacity, queue);
-            counts = sycl::malloc_device<std::uint32_t>(capacity, queue);
+            counts = sycl::malloc_device<std::uint32_t>(2u * capacity, queue);
             if (!sums || !counts)
             {
                 throw std::runtime_error("Failed to allocate surface regularizer loss buffers");
@@ -5898,6 +5939,7 @@ private:
     std::shared_ptr<Pale::Scene> scene{};
     std::unique_ptr<Pale::DeviceSelector> deviceSelector{};
     Pale::PathTracerSettings m_settings{};
+    Pale::NormalConsistencyMode defaultNormalConsistencyMode = Pale::NormalConsistencyMode::Pgsr;
 
     std::vector<Pale::SensorGPU> sensorsForward{};
     std::unique_ptr<Pale::PathTracer> pathTracer{};

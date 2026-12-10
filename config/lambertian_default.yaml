@@ -33,7 +33,7 @@ learning_rate: 1
 learning_rate_position: 0.00012
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.002
-learning_rate_scale: 0.004
+learning_rate_scale: 0.003
 learning_rate_albedo: 0.001
 learning_rate_opacity: 0.001
 learning_rate_beta: 0.001
@@ -51,8 +51,9 @@ position_lr_scale_final: 0.01
 lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
-# PGSR normals from median depth, with depth distortion disabled
-normal_consistency_weight: 0.001
+# Normal consistency from median depth. Choose 2dgs or pgsr.
+normal_consistency_mode: 2dgs
+normal_consistency_weight: 0.01
 normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.0005
@@ -82,11 +83,11 @@ densification_full_gradient_norm: false
 densification_relative_error: true
 densification_radiance_floor: 0.1
 densification_full_position: false
-densification_downweight_normal_gradients: true
+densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0004
-densification_grad_abs_min_final: 0.0004
+densification_grad_abs_min: 0.0005
+densification_grad_abs_min_final: 0.0005
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: beta_footprint
@@ -117,7 +118,7 @@ geometry_seed: 0
 save_final_mesh: true
 
 renderer_settings:
-  integrator: path_tracing
+  integrator: direct
   logging: 3
   surfel_bsdf: lambertian
   minimum_roughness: 0.16
@@ -135,7 +136,7 @@ renderer_settings:
   adjoint_bounces: null
   adjoint_short_path_cache: true
   path_roulette_start: 3
-  path_light_samples: 1
+  path_light_samples: 3
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
   max_splat_events_per_ray: 12

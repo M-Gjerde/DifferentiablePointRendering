@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
+NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs")
 
 
 def _add_typed_fields(parser, value_type, *field_names: str) -> None:
@@ -224,6 +225,8 @@ def _add_objective_arguments(parser) -> None:
     objective.add_argument("--alpha-loss-start-iteration", type=int)
     objective.add_argument("--depth-distort-start-iteration", type=int)
     objective.add_argument("--normal-consistency-start-iteration", type=int)
+    objective.add_argument("--normal-consistency-mode", choices=NORMAL_CONSISTENCY_MODES,
+                           help="Use PGSR camera-space L1 or 2DGS opacity-weighted normal alignment.")
     _add_boolean_argument(
         objective,
         "--depth-distort-world-space",
