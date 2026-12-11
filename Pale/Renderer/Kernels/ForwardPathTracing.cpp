@@ -131,12 +131,17 @@ namespace Pale::forward_path {
     // gather. Only rays leaving those members sample opacity.
     inline float3 hybridSample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                const PlanarLightGuide& lights, Ray ray, uint32_t pixel, uint32_t sampleIndex) {
-        float3 radiance{};
+        struct CameraBranch {
+            Hit hit;
+            float weight;
+            uint32_t index;
+        };
+        CameraBranch branches[kMaxSplatEventsPerRay * kMaxLocalSurfelHits + 1];
         float transmission = 1.f;
         uint32_t branch = 0;
+        uint32_t count = 0;
         const auto add = [&](const Hit& hit, float weight, uint32_t index) {
-            const uint64_t pathId = (uint64_t(index) << 32) | pixel;
-            radiance += weight * hybridMember(scene, settings, lights, ray, hit, pathId, sampleIndex);
+            branches[count++] = {hit, weight, index};
         };
         walkLayers(scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
@@ -152,6 +157,14 @@ namespace Pale::forward_path {
                 return transmission == 0.f;
             },
             [&](const WorldHit& world) { add(meshHit(world), transmission, branch); });
+        // Keep continuation transport at one call site. The device compiler
+        // otherwise inlines it into both traversal loops and both hit visitors.
+        float3 radiance{};
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& member = branches[i];
+            const uint64_t pathId = (uint64_t(member.index) << 32) | pixel;
+            radiance += member.weight * hybridMember(scene, settings, lights, ray, member.hit, pathId, sampleIndex);
+        }
         return radiance;
     }
 }

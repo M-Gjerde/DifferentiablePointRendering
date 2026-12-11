@@ -66,7 +66,7 @@ namespace Pale::replay {
         return {};
     }
 
-    template <bool pathWithoutRims>
+    template <bool withRims>
     inline float3 pathDirect(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
                              const Material& m, const fp::DiffuseGuide& guide, rng::Xorshift128& rng,
                              bool differentiate, float3 barValue, ShadingAdjoint& bar) {
@@ -79,7 +79,7 @@ namespace Pale::replay {
             const float inv = 1.f / (settings.pathLightSamples * fp::selectPdf(sink.scene, index));
             sum += directConnection(sink, settings, s.hit, m, s.hit.position, m.n, s.offset,
                                     index, light, inv, guide, true, differentiate, barValue, bar);
-            if (!pathWithoutRims && differentiate && sink.sampleRims) {
+            if (withRims && differentiate && sink.sampleRims) {
                 rng::Xorshift128 shadowRng(rng::hashCombine64(
                     (uint64_t(rng.stateX) << 32) | rng.stateY, (uint64_t(rng.stateZ) << 32) | rng.stateW));
                 shadowRimAdjoint(sink, settings, m, s.hit.position, m.n, s.offset, index, inv, guide,
@@ -323,6 +323,7 @@ namespace Pale::replay {
 
     // The hybrid primal composites all camera layers. Sampling one member with
     // w/q gives the same expectation and lets its suffix be replayed as one path.
+    template <bool withRims>
     inline float3 gatheredLighting(const GradientSink& sink, const PathTracerSettings& settings, Step& s,
                                    uint32_t sample, bool differentiate, float3 barValue) {
         auto point = surfacePoint(sink.scene, s.hit);
@@ -348,7 +349,7 @@ namespace Pale::replay {
                 sum += directConnection(
                     sink, settings, s.hit, m, s.gatherPosition, shadowNormal, eps, l, light,
                     1.f / settings.emitterSamples, {}, false, differentiate, barValue, s.gatherBar);
-                if (differentiate && sink.sampleRims)
+                if (withRims && differentiate && sink.sampleRims)
                     shadowRimAdjoint(sink, settings, m, s.gatherPosition, shadowNormal, eps, l,
                                      1.f / settings.emitterSamples, {}, false, barValue, shadowRng,
                                      s.gatherBar.position, s.gatherBar.shadowNormal);
@@ -387,7 +388,8 @@ namespace Pale::replay {
     // termination, or the prescribed forward depth without scattering again.
     // A material-chart suffix estimates radiance only. Keep its GPU call stack
     // free of the shadow adjoint and its traversal workspaces.
-    template <bool allowAdjoint = true, bool pathWithoutRims = false, bool deferShadow = false>
+    template <bool allowAdjoint = true, bool pathWithoutRims = false, bool deferShadow = false,
+              bool directOnly = false, bool withRims = allowAdjoint && !pathWithoutRims>
     [[gnu::noinline]] inline bool advanceReplay(const GradientSink& sink, const PathTracerSettings& settings,
                                                 const PlanarLightGuide& lights, uint32_t sample, uint32_t depth,
                                                 bool previousDelta, ForwardPathRay& path, Step& s, bool differentiate,
@@ -397,7 +399,8 @@ namespace Pale::replay {
         s.incomingMediumCount = path.mediumCount;
         s.terminal = depth == settings.pathBounces;
         rng::Xorshift128 rng(traversalSeed(settings.seed, sink.pixel, depth, sample));
-        const bool primaryGather = !pathWithoutRims && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing;
+        const bool primaryGather = directOnly ||
+            (!pathWithoutRims && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing);
         if (!selectHit(sink, settings, rng, s, primaryGather, footprint))
             return false;
         s.normalSign = dot(s.hit.normal, -s.ray.direction) >= 0.f ? 1.f : -1.f;
@@ -413,7 +416,7 @@ namespace Pale::replay {
         const bool localGradient = allowAdjoint && differentiate && depth < settings.maxAdjointBounces;
         const auto barOutput = prefix * s.segment.value();
         if (!pathWithoutRims && s.gatherVisible && settings.includesScatteringOrder(1u)) {
-            s.directLighting = gatheredLighting(sink, settings, s, sample, localGradient, barOutput);
+            s.directLighting = gatheredLighting<withRims>(sink, settings, s, sample, localGradient, barOutput);
             s.source += s.directLighting;
             if (localGradient) {
                 s.bar.normal += s.normalSign * s.gatherBar.normal;
@@ -424,6 +427,8 @@ namespace Pale::replay {
             }
         }
         s.roulette = path.nextScatterWeight;
+        if constexpr (directOnly)
+            return true;
         if (settings.integratorKind == IntegratorKind::direct || s.terminal || s.roulette == 0.f ||
             (s.hit.mesh &&
              sink.scene.materials[sink.scene.instances[s.hit.instance].materialIndex].isEmissive()))
@@ -458,8 +463,8 @@ namespace Pale::replay {
                 ShadingAdjoint direct;
                 const bool retain = settings.includesScatteringOrder(depth + 1u);
                 const auto light =
-                    s.roulette * pathDirect<pathWithoutRims>(sink, settings, s, m, guide, rng, localGradient && retain,
-                                                             barOutput * s.roulette, direct);
+                    s.roulette * pathDirect<withRims>(sink, settings, s, m, guide, rng, localGradient && retain,
+                                                     barOutput * s.roulette, direct);
                 if (retain) {
                     s.source += light;
                     s.directLighting += light;
@@ -759,10 +764,27 @@ namespace Pale::replay {
 
 #include "PathReplayPhases.inl"
 
+    template <bool withRims>
+    inline void differentiateDirect(const GradientSink& sink, const PathTracerSettings& settings,
+                                    Ray cameraRay, float3 adjoint, uint32_t sample) {
+        ForwardPathRay path;
+        path.ray = cameraRay;
+        path.includeHitEmission = false;
+        Step step;
+        // Direct lighting has one vertex. Keep continuation transport out of
+        // its kernel so the device compiler can discard the unused replay work.
+        if (!advanceReplay<true, false, false, true, withRims>(
+                sink, settings, {}, sample, 0, false, path, step, true, adjoint))
+            return;
+        float3 nextDirectionBar{};
+        differentiateStep(sink, settings, sample, 0, step, nullptr, adjoint, {}, nextDirectionBar);
+        reconnect(sink, &step, 1);
+    }
+
     // At short depths four complete steps fit in less private storage than
     // the long-path reconnections. Evaluate local light derivatives on the
     // first visit, while the prefix and medium stack are available.
-    template <bool pathWithoutRims>
+    template <bool pathWithoutRims, bool withRims>
     inline void differentiateShortPath(const GradientSink& sink, const PathTracerSettings& settings,
                                        const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
                                        uint32_t sample) {
@@ -775,10 +797,11 @@ namespace Pale::replay {
         for (uint32_t d = 0; d <= settings.pathBounces; ++d) {
             auto& s = steps[d];
             const bool delta = d && steps[d - 1].scatter.delta;
-            if (!advanceReplay<true, pathWithoutRims>(sink, settings, lights, sample, d, delta, path, s, true, prefix))
+            if (!advanceReplay<true, pathWithoutRims, false, false, withRims>(
+                    sink, settings, lights, sample, d, delta, path, s, true, prefix))
                 break;
             ++count;
-            if (!pathWithoutRims && d < settings.maxAdjointBounces)
+            if (withRims && d < settings.maxAdjointBounces)
                 continuationRimAdjoint(sink, settings, lights, s, path, sample, d,
                                        prefix * s.segment.value() * s.roulette);
             if (!s.hasScatter) break;
@@ -809,7 +832,7 @@ namespace Pale::replay {
         reconnect(sink, steps, limit);
     }
 
-    template <bool pathWithoutRims>
+    template <bool pathWithoutRims, bool withRims>
     inline void differentiatePath(const GradientSink& sink, const PathTracerSettings& settings,
                                   const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
                                   uint32_t sample) {
@@ -835,8 +858,8 @@ namespace Pale::replay {
             const bool differentiating = pass == Pass::Differentiate;
             if (differentiating)
                 s.barRayDirection = nextDirectionBar;
-            const bool hit = advanceReplay<true, pathWithoutRims>(sink, settings, lights, sample, d,
-                                                                  previousDelta, path, s, differentiating, prefix);
+            const bool hit = advanceReplay<true, pathWithoutRims, false, false, withRims>(
+                sink, settings, lights, sample, d, previousDelta, path, s, differentiating, prefix);
             if (!differentiating) {
                 if (hit) {
                     remaining.accumulate(s, d);
@@ -873,7 +896,7 @@ namespace Pale::replay {
                 ++d;
                 continue;
             }
-            if (!pathWithoutRims && d < settings.maxAdjointBounces)
+            if (withRims && d < settings.maxAdjointBounces)
                 continuationRimAdjoint(sink, settings, lights, s, path, sample, d,
                                        prefix * s.segment.value() * s.roulette);
             differentiateStep(sink, settings, sample, d, s, d ? &vertices[d - 1] : nullptr,
@@ -1214,10 +1237,13 @@ namespace Pale {
         if (groupCamera && !cameraDraws)
             cameraDraws = static_cast<replay::CameraAdjointDraw*>(
                 pkg.replayWorkspace->acquire(pkg.queue, slots * sizeof(replay::CameraAdjointDraw)));
-        auto launch = [&]<bool shortPath, bool pathWithoutRims>() {
+        auto launch = [&]<bool shortPath, bool pathWithoutRims, bool directOnly = false,
+                          bool withRims = !pathWithoutRims>() {
             const uint32_t dispatchPixels = pathWithoutRims ? activePixels : pixels;
             const size_t total = size_t(dispatchPixels) * settings.adjointSamplesPerPixel;
             const char* name = shortPath ? "Short-path replay" : "Long-path replay";
+            if constexpr (directOnly)
+                name = "Direct-light replay";
             if constexpr (pathWithoutRims)
                 name = shortPath ? "Short-path replay (pure path tracing)" : "Long-path replay (pure path tracing)";
             const AdjointKernelDispatch dispatch(name);
@@ -1267,22 +1293,32 @@ namespace Pale {
                         sensor.cameraSlotIndex,
                         settings.surfelIndexForDebugImages,
                         sycl::max(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages),
-                        sampleRims, primary, cameraDraw};
+                        withRims && sampleRims, primary, cameraDraw};
                     const auto ray = makePrimaryRayFromPixelJitteredFov(
                         sensor.camera, float(pixel % sensor.width), float(pixel / sensor.width), 0.f, 0.f);
-                    if constexpr (shortPath)
-                        replay::differentiateShortPath<pathWithoutRims>(sink, settings, lights, ray, adjoint, sample);
+                    if constexpr (directOnly)
+                        replay::differentiateDirect<withRims>(sink, settings, ray, adjoint, sample);
+                    else if constexpr (shortPath)
+                        replay::differentiateShortPath<pathWithoutRims, withRims>(sink, settings, lights, ray, adjoint, sample);
                     else
-                        replay::differentiatePath<pathWithoutRims>(sink, settings, lights, ray, adjoint, sample);
+                        replay::differentiatePath<pathWithoutRims, withRims>(sink, settings, lights, ray, adjoint, sample);
                 });
                 if (first == 0) dispatch.submitted(event);
             }
         };
-        if (cached) {
-            if (!specialize || rims) launch.template operator()<true, false>();
+        // A disabled rim sampler excludes its transport and pullbacks from
+        // compilation even when primary gather needs the generic replay path.
+        if (settings.integratorKind == IntegratorKind::direct) {
+            if (rims) launch.template operator()<false, false, true>();
+            else launch.template operator()<false, false, true, false>();
+        } else if (cached) {
+            if (rims) launch.template operator()<true, false>();
+            else if (!specialize) launch.template operator()<true, false, false, false>();
             if (specialize) launch.template operator()<true, true>();
         } else if (settings.integratorKind == IntegratorKind::pathTracing && !rims) {
             launch.template operator()<false, true>();
+        } else if (!rims) {
+            launch.template operator()<false, false, false, false>();
         } else {
             launch.template operator()<false, false>();
         }

@@ -826,7 +826,7 @@ namespace Pale {
             addRenderProfileCounter(&counters->forwardGatherMaxSplatTerminations, reachedSplatLimit);
         }
 
-        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides, bool BatchedTraversal>
         inline void renderCameraGatherPixel(const GPUSceneBuffers& sceneCapture, const PathTracerSettings& settings,
                                             const SensorGPU& sensor, const PrimalActivityStats& primalActivityStats,
                                             uint32_t pixelIndex, PrimaryHitCache cache) {
@@ -843,8 +843,7 @@ namespace Pale {
                 sensor.camera, static_cast<float>(pixelX), static_cast<float>(pixelY), 0.0f, 0.0f);
             pixel.surface.keepTracing = settings.computeSurfaceDiagnostics;
 
-            uint32_t pointInstanceIndex = kInvalidIndex;
-            if (inputs.pointHitBatchSize > 1u && tryGetSinglePointCloudInstance(scene, pointInstanceIndex)) {
+            if constexpr (BatchedTraversal) {
                 traceBatchedCameraSlabs<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
             } else {
                 traceCameraScene<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel, cache);
@@ -861,9 +860,9 @@ namespace Pale {
         }
     } // namespace
 
-    // Host-selected variants remove unused lighting branches and profiling state
-    // from each work item without changing samples, hit limits, or transport.
-    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides = false>
+    // Select traversal on the host as well as lighting and profiling. Inlining
+    // both traversals into one kernel duplicates the whole shadow gather.
+    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides, bool BatchedTraversal>
     struct CameraRgbGatherKernel {
         GPUSceneBuffers scene;
         PathTracerSettings settings;
@@ -872,17 +871,31 @@ namespace Pale {
         PrimaryHitCache cache{};
 
         void operator()(sycl::id<1> tid) const {
-            renderCameraGatherPixel<SharedLighting, ProfileCounters, WriteGuides>(
+            renderCameraGatherPixel<SharedLighting, ProfileCounters, WriteGuides, BatchedTraversal>(
                 scene, settings, sensor, primalActivityStats, static_cast<uint32_t>(tid[0]), cache);
         }
     };
 
+    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+    static sycl::event submitCameraGather(sycl::queue& queue, const GPUSceneBuffers& scene,
+                                         const PathTracerSettings& settings, const SensorGPU& sensor,
+                                         const PrimalActivityStats& activity, PrimaryHitCache cache) {
+        const sycl::range<1> pixels(size_t(sensor.width) * sensor.height);
+        // The TLAS has one leaf per instance. A sole point cloud and one TLAS
+        // node identify the same scene as tryGetSinglePointCloudInstance().
+        if (rendererDebugPointHitBatchSize(settings) > 1u && scene.triangleCount == 0u &&
+            scene.tlasNodeCount == 1u && scene.soleCloudInstance != kInvalidIndex) {
+            using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, WriteGuides, true>;
+            return queue.parallel_for<Kernel>(pixels, Kernel{scene, settings, sensor, activity, cache});
+        }
+        using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, WriteGuides, false>;
+        return queue.parallel_for<Kernel>(pixels, Kernel{scene, settings, sensor, activity, cache});
+    }
+
     static void submitGuidedCoverage(sycl::queue& queue, const GPUSceneBuffers& scene,
                                      const PathTracerSettings& settings, const SensorGPU& sensor,
                                      PrimaryHitCache cache = {}) {
-        using Kernel = CameraRgbGatherKernel<false, false, true>;
-        queue.parallel_for<Kernel>(sycl::range<1>(size_t(sensor.width) * sensor.height),
-                                   Kernel{scene, settings, sensor, {}, cache});
+        submitCameraGather<false, false, true>(queue, scene, settings, sensor, {}, cache);
     }
 
     void submitCameraDenoiseGuides(sycl::queue& queue, const GPUSceneBuffers& scene,
@@ -899,13 +912,10 @@ namespace Pale {
     template<bool SharedLighting, bool ProfileCounters>
     static void launchCameraRgbGatherKernel(RenderPackage &pkg, uint32_t cameraIndex) {
         const auto &sensor = pkg.sensors[cameraIndex];
-        const uint32_t pixelCount = sensor.camera.width * sensor.camera.height;
 
         ScopedTimer gatherTimer("Forward camera: RGB gather", spdlog::level::debug);
-        using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters>;
-        sycl::event event = pkg.queue.parallel_for<Kernel>(
-            sycl::range<1>(pixelCount),
-            Kernel{pkg.scene, pkg.settings, sensor, pkg.primalActivityStats, pkg.primaryHits});
+        sycl::event event = submitCameraGather<SharedLighting, ProfileCounters, false>(
+            pkg.queue, pkg.scene, pkg.settings, sensor, pkg.primalActivityStats, pkg.primaryHits);
         waitForForwardKernelTiming(event);
         gatherTimer.stop();
     }

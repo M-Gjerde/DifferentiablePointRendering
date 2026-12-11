@@ -50,11 +50,11 @@ namespace Pale::forward_path {
 
     // Each cached camera slab retains all members and weights, including
     // zero-weight derivatives. Resume at the original depth and visit count.
-    template <bool countQueries = true, bool computeWeights = true, class VisitLayer, class VisitMesh>
+    template <bool countQueries = true, class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
                            uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
-                           bool onlyEmission = false) {
+                           bool onlyEmission = false, bool computeWeights = true) {
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -97,8 +97,9 @@ namespace Pale::forward_path {
                 uint32_t i = 0;
                 float last = 0.f;
                 while (i < sycl::min(count, batch) && visits < layers) {
-                    const auto layer = buildPointCloudLocalLayerFromHits<computeWeights>(
-                        ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode, &transform, !hasKnownEndpoint);
+                    const auto layer = buildPointCloudLocalLayerFromHits(
+                        ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode, &transform,
+                        !hasKnownEndpoint, computeWeights);
                     if (visitLayer(layer, instanceId))
                         return true;
                     ++visits;
@@ -214,44 +215,40 @@ namespace Pale::forward_path {
         const auto& record = scene.lights[index];
         const float distance = meshTarget ? std::numeric_limits<float>::infinity()
                                           : dot(light.positionW - ray.origin, ray.direction);
-        auto walk = [&]<bool meshLamp>() {
-            walkLayers<countQueries, !meshLamp>(
-                scene, settings, ray,
-                [&](const PointCloudLocalLayer& layer, uint32_t instance) {
-                    uint32_t member = kInvalidIndex;
-                    if (!meshLamp && record.lightType == LightType::Surfel &&
-                        scene.instances[instance].transformIndex == record.transformIndex)
-                        for (uint32_t j = 0; j < layer.hitCount; ++j)
-                            if (layer.hits[j].primitiveIndex == record.primitiveIndex)
-                                member = j;
-                    if (member == kInvalidIndex && layer.hitCount &&
-                        dot(layer.hits[0].hitPositionW - ray.origin, ray.direction) > distance + RayEpsilon)
-                        return true;
-                    const float w = member == kInvalidIndex ? layer.transmission : layer.weight[member];
-                    result.hasLayers = true;
-                    result.multiply(w);
-                    visit(layer, instance, member, w);
-                    result.connected = member != kInvalidIndex;
-                    return result.connected;
-                },
-                [&](const WorldHit& hit) {
-                    result.connected = record.lightType == LightType::Mesh &&
-                                       scene.instances[hit.instanceIndex].lightCount != 0 &&
-                                       scene.instances[hit.instanceIndex].firstLight == index &&
-                                       (meshTarget || hit.primitiveIndex == light.meshTriangleIndex);
-                    if (result.connected && meshTarget) {
-                        meshTarget->positionW = hit.hitPositionW;
-                        meshTarget->normalW = hit.geometricNormalW;
-                        meshTarget->twoSided = record.twoSided;
-                        meshTarget->meshTriangleIndex = hit.primitiveIndex;
-                    }
-                },
-                materialHit, materialInstance);
-        };
-        if (record.lightType == LightType::Mesh)
-            walk.template operator()<true>();
-        else
-            walk.template operator()<false>();
+        // Share the BVH walk between emitter types so the device compiler only
+        // has one traversal to optimize. Mesh lamps need only layer transmission.
+        walkLayers<countQueries>(
+            scene, settings, ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                uint32_t member = kInvalidIndex;
+                if (record.lightType == LightType::Surfel &&
+                    scene.instances[instance].transformIndex == record.transformIndex)
+                    for (uint32_t j = 0; j < layer.hitCount; ++j)
+                        if (layer.hits[j].primitiveIndex == record.primitiveIndex)
+                            member = j;
+                if (member == kInvalidIndex && layer.hitCount &&
+                    dot(layer.hits[0].hitPositionW - ray.origin, ray.direction) > distance + RayEpsilon)
+                    return true;
+                const float w = member == kInvalidIndex ? layer.transmission : layer.weight[member];
+                result.hasLayers = true;
+                result.multiply(w);
+                visit(layer, instance, member, w);
+                result.connected = member != kInvalidIndex;
+                return result.connected;
+            },
+            [&](const WorldHit& hit) {
+                result.connected = record.lightType == LightType::Mesh &&
+                                   scene.instances[hit.instanceIndex].lightCount != 0 &&
+                                   scene.instances[hit.instanceIndex].firstLight == index &&
+                                   (meshTarget || hit.primitiveIndex == light.meshTriangleIndex);
+                if (result.connected && meshTarget) {
+                    meshTarget->positionW = hit.hitPositionW;
+                    meshTarget->normalW = hit.geometricNormalW;
+                    meshTarget->twoSided = record.twoSided;
+                    meshTarget->meshTriangleIndex = hit.primitiveIndex;
+                }
+            },
+            materialHit, materialInstance, {}, 0, false, record.lightType != LightType::Mesh);
         return result;
     }
 

@@ -1,17 +1,9 @@
-# Lambertian GI, full PRB, five random points (seed 29).
-# V100 CD × 100 on the original EG meshes at 5k / 10k / 15k / 20k:
-# Horse  0.6119 / 0.4402 / 0.3654 / 0.3442
-# Plant  1.2245 / 0.9129 / 0.8777 / 0.8380
+# Lambertian GI, full PRB, supplied five-point initialization.
+# V100 results on the earlier five-point captures with fixed-direction replay at 07e3fba1.
+# At 20k, seed-29 CD × 100 against EG was Horse 0.4452, Teapot 0.3904, Plant 0.9604, Dragon 0.5118.
+# Plant seeds 17 and 43 scored 1.2085 and 0.7824. A repeat of seed 29 scored 0.7699.
 # Scores use saved post-topology PLYs. Local in-training meshes use pre-pruning geometry.
-# These runs used the beta-corrected normal gradients and fixed-direction replay.
-# Recorded settings: output/lambertian_eg/gi_prb8_fixed_cd96b026_init29_n5_rot0025_v100/
-#
-# Reproduce the renderer and OIDN build from python/ in DifferentiablePointRendering:
-# ACPP_VISIBILITY_MASK=cuda LD_LIBRARY_PATH="$HOME/projects/oidn-2.3.3.x86_64.linux/lib" \
-# PYTHONPATH=../output/lambertian_eg/aau_fixed_cd96b026 python main.py --config ../config/lambertian_default.yaml
-# Horse is the default input. For another scene, pass -s with its gi_init_29 folder.
-# The trainer creates a timestamped run under python/OptimizationOutput/.
-dataset_path: /home/magnus/ValeDrive/phd/pbdr/datasets/blender/output/horse_lambertian/gi_init_29
+# Run records: output/lambertian_eg/checks/aau/eg_object_comparison/normal_regularizer_07e3fba1.md
 
 iterations: 20000
 one_camera_per_iteration: true
@@ -50,6 +42,7 @@ lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
 # PGSR normals from median depth, with depth distortion disabled
+normal_consistency_mode: pgsr
 normal_consistency_weight: 0.001
 normal_consistency_start_iteration: 1000
 normal_from_depth_use_mean_depth: false
