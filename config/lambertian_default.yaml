@@ -62,12 +62,12 @@ min_surfel_area: 0.0003141592653589793
 min_surfel_opacity: 0.2
 topology_freeze_last_iterations: 0
 prune_interval: 100
-prune_after: 500
+prune_after: 400
 inactive_transport_min_score: 10
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
-densify_after: 500
+densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
 densification_full_gradient_norm: false
