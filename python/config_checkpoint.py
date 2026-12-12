@@ -10,6 +10,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from config import NATIVE_RENDERER_FIELDS, REGULARIZER_FIELDS, RENDERER_FIELDS, OptimizationConfig
+from run_config import load_run_config
 from terminal_output import print_status
 
 
@@ -44,12 +45,7 @@ def saved_renderer_settings(run: dict) -> dict:
 
 
 def _load_checkpoint_run_config(checkpoint_dir: Path) -> dict:
-    run_config_path = checkpoint_dir / "run_config.json"
-    if not run_config_path.is_file():
-        raise FileNotFoundError(f"--checkpoint run directory is missing run_config.json: {run_config_path}")
-
-    with run_config_path.open("r", encoding="utf-8") as run_config_file:
-        run = json.load(run_config_file)
+    run = load_run_config(checkpoint_dir)
     previous = run.get("renderer_settings") or {}
     if "rebuild_bvh_interval" in previous:
         run.setdefault("optimization_config", {}).setdefault("rebuild_bvh_interval", previous["rebuild_bvh_interval"])
@@ -210,10 +206,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         value = _checkpoint_config_value(run_config, field_name)
         if value is None:
             if required:
-                raise KeyError(
-                    f"Checkpoint run_config.json is missing {field_name}: "
-                    f"{checkpoint_dir / 'run_config.json'}"
-                )
+                raise KeyError(f"Checkpoint run config is missing {field_name}: {checkpoint_dir}")
             continue
         setattr(config, field_name, convert(value))
 

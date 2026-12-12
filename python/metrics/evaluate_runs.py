@@ -28,6 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from run_paths import default_optimization_output_root as default_run_root
+from run_config import find_run_config, read_run_config
 
 RUN_CONFIG_PARAMETERS = [
     "iterations",
@@ -333,11 +334,8 @@ def write_dict_csv(csv_path: Path, rows: list[dict[str, Any]], fieldnames: list[
 
 
 def load_run_config(run_dir: Path) -> dict[str, Any]:
-    config_path = run_dir / "run_config.json"
-    if not config_path.is_file():
-        return {}
-    with config_path.open("r", encoding="utf-8") as config_file:
-        return json.load(config_file)
+    config_path = find_run_config(run_dir)
+    return read_run_config(config_path) if config_path is not None else {}
 
 
 def optimization_config_from_run_config(run_config: dict[str, Any]) -> dict[str, Any]:
@@ -458,7 +456,7 @@ def find_run_dirs(run_dirs: list[Path], run_roots: list[Path], recursive: bool) 
 
     for run_root in run_roots:
         root = resolve_path(run_root)
-        if (root / "metrics.csv").is_file() or (root / "run_config.json").is_file():
+        if (root / "metrics.csv").is_file() or find_run_config(root) is not None:
             discovered.append(root)
             continue
 
@@ -468,7 +466,7 @@ def find_run_dirs(run_dirs: list[Path], run_roots: list[Path], recursive: bool) 
             children = [path for path in root.iterdir() if path.is_dir()]
 
         for child in children:
-            if (child / "metrics.csv").is_file() or (child / "run_config.json").is_file():
+            if (child / "metrics.csv").is_file() or find_run_config(child) is not None:
                 discovered.append(child.resolve())
 
     unique: dict[Path, Path] = {}

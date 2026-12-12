@@ -249,6 +249,7 @@
             const auto pull = tape.pulls[index];
             Step s;
             v.restoreVertex(s);
+            s.fixedDirection = fixedIncidentDirection(sink, settings, s.hit, d ? &vertices[d - 1] : nullptr);
             s.bar.position = pull.position.value();
             s.bar.normal = pull.normal.value();
             s.delta = (v.flags & RecordedBounce::delta) != 0;

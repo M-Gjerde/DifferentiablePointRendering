@@ -364,7 +364,7 @@ namespace viewer {
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
-        enum { DefaultObjective, Linear, Asinh, Target };
+        enum { DefaultObjective, Linear, Asinh, Target, Huber };
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
@@ -372,6 +372,7 @@ namespace viewer {
         int forwardBounces = 0, adjointBounces = -1; // Inherit Python. Adjoint 0 selects full PRB.
         int forwardSamples = 0, adjointSamples = 0; // Each zero independently inherits Python.
         int objective = DefaultObjective;
+        std::array<char, 24> huberDelta{}; // Empty inherits the configured threshold.
         int denoise = DefaultSwitch, denoiseAdjointSource = DefaultSwitch;
         int snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
@@ -397,8 +398,12 @@ namespace viewer {
             if (!material.empty()) args.insert(args.end(), {"--surfel-bsdf", material});
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
-            if (objective != DefaultObjective)
-                args.insert(args.end(), {"--rgb-objective", objective == Linear ? "linear" : objective == Target ? "target" : "asinh"});
+            if (objective != DefaultObjective) {
+                constexpr std::array objectives{"", "linear", "asinh", "target", "huber"};
+                args.insert(args.end(), {"--rgb-objective", objectives.at(objective)});
+                if (objective == Huber && huberDelta[0])
+                    args.insert(args.end(), {"--rgb-huber-delta", huberDelta.data()});
+            }
             if (denoise != DefaultSwitch)
                 args.push_back(denoise == On ? "--denoise-forward" : "--no-denoise-forward");
             if (denoiseAdjointSource != DefaultSwitch)
@@ -489,9 +494,16 @@ namespace viewer {
                     return false;
                 });
             }
-            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0",
+            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0Huber\0",
                     "Target weighting uses fixed HDR weights from the original reference.\n"
-                    "Asinh compresses the prediction and reference before taking their difference.");
+                    "Asinh compresses the prediction and reference before taking their difference.\n"
+                    "Huber limits each channel's gradient on large radiance errors.");
+            if (objective == Huber) {
+                ui::property("Huber delta", [&] {
+                    return ImGui::InputTextWithHint("##delta", "From config (default 5)",
+                        huberDelta.data(), huberDelta.size(), ImGuiInputTextFlags_CharsScientific);
+                });
+            }
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
                     "Use the OIDN prediction to report the forward RGB loss. The adjoint source is independent.");
             choices("Denoise adjoint source", denoiseAdjointSource, "Python default\0Off\0On\0",
@@ -547,7 +559,7 @@ namespace viewer {
             const auto metadata = readJson(directory / "rgb_objective.json");
             auto objective = metadata.IsMap() ? metadata["objective"].as<std::string>("") : "";
             if (objective.empty()) {
-                const auto config = readJson(directory / "run_config.json");
+                const auto config = readJson(findRunConfig(directory));
                 if (config.IsMap()) {
                     const auto recorded = reconstructionSetting(config, "rgb_objective");
                     // Checkpoints from before HDR objectives used linear half-MSE.
@@ -563,6 +575,7 @@ namespace viewer {
                 legacy ? "Filtered linear half-MSE" : "Linear half-MSE";
             if (objective == "target") label = oidn ? "OIDN weighted half-MSE" :
                 legacy ? "Filtered weighted half-MSE" : "Weighted half-MSE";
+            if (objective == "huber") label = oidn ? "OIDN Huber" : "Huber";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -575,7 +588,7 @@ namespace viewer {
                     *this = {};
                     directory = source;
                     if (!directory.empty()) {
-                        const auto config = readJson(directory / "run_config.json");
+                        const auto config = readJson(findRunConfig(directory));
                         const auto recorded = reconstructionSetting(config, "dataset_path");
                         dataset = recorded.IsScalar() ? std::filesystem::path(recorded.as<std::string>()).lexically_normal().string()
                                                       : directory.string();
@@ -875,7 +888,7 @@ namespace viewer {
             const auto& saved=*openedReconstruction;
             if(!saved.checkpointIterationKnown)return "The saved point cloud has no recorded iteration.";
             if(!saved.config.IsMap()||!reconstructionSetting(saved.config,"dataset_path").IsScalar())
-                return "Continuing requires run_config.json with the original dataset path.";
+                return "Continuing requires a saved run config with the original dataset path.";
             return nullptr;
         }
         [[nodiscard]] std::string progressState() const {
@@ -1072,7 +1085,7 @@ namespace viewer {
             adjointKernelStatus = process.active() && adjointProgress.IsMap()
                 ? adjointProgress["message"].as<std::string>("") : "";
             updateTrainingActivity(now);
-            if (!runConfig.IsMap()) runConfig = readJson(process.runDirectory / "run_config.json");
+            if (!runConfig.IsMap()) runConfig = readJson(findRunConfig(process.runDirectory));
             if (integer("iteration") != plottedIteration && status["iteration_ms"].IsScalar()) {
                 try {
                     const auto rate=TrainingMetrics::iterationsPerSecond(status["iteration_ms"].as<float>(0.f) * 0.001f);

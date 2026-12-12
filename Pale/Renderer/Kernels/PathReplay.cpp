@@ -23,6 +23,7 @@ namespace Pale::replay {
         float3 barRayDirection{};
         float eta = 1.f, normalSign = 1.f, offset = 0.f, barLogArea = 0.f;
         bool delta = false, refracted = false;
+        bool fixedDirection = false;
     };
 
     struct Step : Reconnection {
@@ -43,6 +44,12 @@ namespace Pale::replay {
         uint32_t instance;
         float weightOverPdf = 0.f, derivativeOverPdf = 0.f;
     };
+
+    inline bool fixedIncidentDirection(const GradientSink& sink, const PathTracerSettings& settings,
+                                       const Vertex& endpoint, const Reconnection* parent) {
+        return parent && !parent->delta && !endpoint.mesh && !sink.scene.points[endpoint.primitive].isEmissive()
+               && settings.adjointShadowFootprintSamples == 0u;
+    }
 
     inline Point surfacePoint(const GPUSceneBuffers& scene, const Vertex& v) {
         if (!v.mesh)
@@ -691,7 +698,8 @@ namespace Pale::replay {
             s.barRayDirection -= g.outgoing;
         }
         float3 start{}, end{};
-        const bool fixedUV = parent && !parent->delta;
+        s.fixedDirection = fixedIncidentDirection(sink, settings, s.hit, parent);
+        const bool fixedUV = parent && !parent->delta && !s.fixedDirection;
         const bool separateRim = fixedUV && supportsShadowRim(sink.scene, settings);
         if (guaranteedDeferredCamera || (d == 0 && sink.deferredCamera)) {
             auto& draw = *sink.deferredCamera;
@@ -705,7 +713,10 @@ namespace Pale::replay {
                            traversalSeed(settings.seed, sink.pixel, d, sample), dot(prefix, outgoing),
                            start, end, d == 0, separateRim);
         }
-        s.bar.position += end;
+        if (s.fixedDirection)
+            start += end;
+        else
+            s.bar.position += end;
         if (parent)
             addRayOriginAdjoint(*parent, s.ray.direction, start);
         s.barLogArea = dot(barOutput, outgoing);
@@ -727,7 +738,11 @@ namespace Pale::replay {
             }
             const auto wi = s.ray.direction;
             const float r = length(s.hit.position - s.ray.origin);
-            if (i > 1 && !vertices[i - 2].delta) {
+            if (s.fixedDirection) {
+                const auto free = intersectPlaneAdjoint(sink.scene, s.hit, wi, s.bar);
+                writeVertex(sink, s.hit, s.bar, false);
+                addRayOriginAdjoint(vertices[i - 2], wi, free);
+            } else if (i > 1 && !vertices[i - 2].delta) {
                 const float cosine = dot(s.hit.normal, -wi);
                 if (cosine != 0.f && r > 0.f) {
                     const float barLog = s.barLogArea;

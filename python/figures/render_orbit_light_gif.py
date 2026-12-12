@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import sys
 import colorsys
-import json
 import math
 import re
 from datetime import datetime
@@ -17,6 +16,7 @@ from PIL import Image
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config_checkpoint import saved_renderer_settings
+from run_config import load_run_config
 
 import pale
 
@@ -83,13 +83,6 @@ def find_run_dir_by_index(optimization_output_root: Path, run_index: int) -> Pat
         )
 
     return candidate_run_dirs[run_index]["run_dir"]
-
-
-def load_run_config(run_config_path: Path) -> dict:
-    if not run_config_path.exists():
-        raise FileNotFoundError(f"Missing run_config.json: {run_config_path}")
-    with open(run_config_path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
 
 
 def normalize(v: np.ndarray, eps: float = 1e-8) -> np.ndarray:
@@ -551,7 +544,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="../Assets/view_cameras.xml",
         help=(
-            "Optional scene XML override. If omitted, uses scene_xml from run_config.json. "
+            "Optional scene XML override. If omitted, uses scene_xml from the saved run config. "
             "Example: cbox_custom_alt_views.xml"
         ),
     )
@@ -679,7 +672,7 @@ def main() -> None:
     if frame_count <= 0:
         raise ValueError("--frames must be positive.")
 
-    run_config = load_run_config(run_dir / "run_config.json")
+    run_config = load_run_config(run_dir)
 
     renderer_settings = saved_renderer_settings(run_config)
 

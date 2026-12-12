@@ -469,6 +469,7 @@ def make_device_training_step_options(
         include_intra_slab_depth: bool = False,
         rgb_asinh_scale: float = 0.0,
         rgb_target_scale: float = 0.0,
+        rgb_huber_delta: float = 0.0,
 ) -> dict[str, Any]:
     renderer_settings = config.renderer_settings
     return {
@@ -476,6 +477,7 @@ def make_device_training_step_options(
         "minimum_roughness": renderer_settings.minimum_roughness,
         "rgb_asinh_scale": rgb_asinh_scale,
         "rgb_target_scale": rgb_target_scale,
+        "rgb_huber_delta": rgb_huber_delta,
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
@@ -587,6 +589,7 @@ def compute_iteration_gradients(
         rgb_target_scale: float = 0.0,
         denoise_adjoint_source: bool = False,
         normal_consistency_mode: str = "pgsr",
+        rgb_huber_delta: float = 0.0,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -597,6 +600,7 @@ def compute_iteration_gradients(
         {
             "rgb_asinh_scale": rgb_asinh_scale,
             "rgb_target_scale": rgb_target_scale,
+            "rgb_huber_delta": rgb_huber_delta,
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
             "densification_relative_error": densification_relative_error,
@@ -744,6 +748,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
     )
     rgb_target_scale = 0.0
+    rgb_huber_delta = config.rgb_huber_delta if config.rgb_objective == "huber" else 0.0
+    if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
+        raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if config.rgb_objective == "target":
         if not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
             raise RuntimeError(f"Fixed-target HDR requires a newer pale module than {pale.__file__}. Rebuild pale.")
@@ -768,7 +775,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "denoiser": "oidn_rt_hdr" if needs_denoiser else None,
         "resolved_asinh_scale": rgb_asinh_scale,
         "resolved_target_scale": rgb_target_scale,
+        "resolved_huber_delta": rgb_huber_delta,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
+                         "rgb_huber_delta" if config.rgb_objective == "huber" else
                          "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
     }, indent=2))
 
@@ -796,9 +805,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     use_normal_consistency = normal_consistency_weight != 0.0
     use_intra_slab_depth = intra_slab_depth_weight != 0.0
 
+    rgb_description = (f"huber, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
+                       f"{config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}")
     print_status(
         "Loss terms: "
-        f"rgb={config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}, "
+        f"rgb={rgb_description}, "
         f"denoise_forward={renderer_settings.denoise_forward}, denoise_adjoint_source={renderer_settings.denoise_adjoint_source}, "
         f"alpha_weight={config.alpha_loss_weight:.3e}, "
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
@@ -962,6 +973,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         alpha_loss_weighted=initial_alpha_loss,
         rgb_asinh_scale=rgb_asinh_scale,
         rgb_target_scale=rgb_target_scale,
+        rgb_huber_delta=rgb_huber_delta,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         emitter_cone_angles=emitter_cone_angles,
@@ -1387,6 +1399,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         accumulate_densification_stats=accumulate_density,
                         rgb_asinh_scale=rgb_asinh_scale,
                         rgb_target_scale=rgb_target_scale,
+                        rgb_huber_delta=rgb_huber_delta,
                     )
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
@@ -1833,6 +1846,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 camera_ids=training_camera_ids,
                                 rgb_asinh_scale=rgb_asinh_scale,
                                 rgb_target_scale=rgb_target_scale,
+                                rgb_huber_delta=rgb_huber_delta,
                                 denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                             )
 
@@ -2074,6 +2088,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densification_radiance_floor=float(config.densification_radiance_floor),
                     rgb_asinh_scale=rgb_asinh_scale,
                     rgb_target_scale=rgb_target_scale,
+                    rgb_huber_delta=rgb_huber_delta,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
@@ -2527,6 +2542,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             camera_ids=training_camera_ids,
                             rgb_asinh_scale=rgb_asinh_scale,
                             rgb_target_scale=rgb_target_scale,
+                            rgb_huber_delta=rgb_huber_delta,
                             denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                         )
 
@@ -2783,6 +2799,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             tgt_np[..., :3],
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
+            rgb_huber_delta=rgb_huber_delta,
         )
         final_rgb_loss += rgb_loss_cam
         final_total_loss += rgb_loss_cam

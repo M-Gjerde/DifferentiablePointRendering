@@ -52,10 +52,16 @@ namespace viewer {
     inline bool reconstructionFile(const std::filesystem::path& path) {
         std::error_code error;return std::filesystem::is_regular_file(path,error);
     }
+    inline std::filesystem::path findRunConfig(const std::filesystem::path& directory) {
+        const auto yaml = directory / "run_config.yaml";
+        if (reconstructionFile(yaml)) return yaml;
+        const auto json = directory / "run_config.json";
+        return reconstructionFile(json) ? json : std::filesystem::path{};
+    }
     inline constexpr uint64_t reconstructionCompletionIteration=30'000;
     inline constexpr char reconstructionCompletionMarker[]=".viewer_completed";
     inline bool isReconstructionDirectory(const std::filesystem::path& path) {
-        return reconstructionFile(path/"run_config.json")||reconstructionFile(path/"metrics.csv")||
+        return !findRunConfig(path).empty()||reconstructionFile(path/"metrics.csv")||
             reconstructionFile(path/"points_final.ply");
     }
     inline std::filesystem::path reconstructionDirectory(std::filesystem::path path) {
@@ -66,7 +72,7 @@ namespace viewer {
     inline ReconstructionEntry reconstructionEntry(const std::filesystem::path& directory) {
         ReconstructionEntry entry;entry.directory=reconstructionDirectory(directory);
         entry.created=folderTimestamp(entry.directory);
-        const auto config=reconstructionJson(entry.directory/"run_config.json");
+        const auto config=reconstructionJson(findRunConfig(entry.directory));
         const auto dataset=reconstructionSetting(config,"dataset_path");
         entry.label=dataset.IsScalar()?std::filesystem::path(dataset.as<std::string>()).filename().string():entry.directory.filename().string();
         if(entry.label.empty())entry.label=entry.directory.filename().string();
@@ -124,8 +130,8 @@ namespace viewer {
     inline SavedReconstruction loadSavedReconstruction(const std::filesystem::path& folder) {
         SavedReconstruction saved;saved.entry=reconstructionEntry(folder);
         const auto& root=saved.entry.directory;
-        if(!isReconstructionDirectory(root))throw std::runtime_error("Choose a reconstruction folder containing run_config.json or metrics.csv");
-        saved.config=reconstructionJson(root/"run_config.json");
+        if(!isReconstructionDirectory(root))throw std::runtime_error("Choose a reconstruction folder containing a saved run config or metrics.csv");
+        saved.config=reconstructionJson(findRunConfig(root));
         if(reconstructionFile(root/"scene.xml"))saved.scene=root/"scene.xml";
         else if(const auto scene=reconstructionSetting(saved.config,"scene_xml");scene.IsScalar()) {
             const std::filesystem::path path=scene.as<std::string>();

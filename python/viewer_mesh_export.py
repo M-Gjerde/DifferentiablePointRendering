@@ -14,6 +14,8 @@ import shutil
 import sys
 import xml.etree.ElementTree as ET
 
+from run_config import read_run_config, write_run_config
+
 
 def ascii_surfel_copy(source: Path, destination: Path) -> Path:
     """Convert viewer binary packets to the extractor's ASCII checkpoint format."""
@@ -105,7 +107,7 @@ def prepare_export(workspace: Path, destination: Path, source_config: Path | Non
     points = ascii_surfel_copy(Path(state["pointcloud"]), destination / "points.ply")
     if source_config and source_config.is_file():
         from config_checkpoint import saved_renderer_settings
-        config = json.loads(source_config.read_text())
+        config = read_run_config(source_config)
         config["renderer_settings"] = saved_renderer_settings(config)
     else:
         from config import OptimizationConfig, RendererSettingsConfig
@@ -117,7 +119,7 @@ def prepare_export(workspace: Path, destination: Path, source_config: Path | Non
     if "emitter_response_matrix" in state:
         settings["emitter_response_matrix"] = state["emitter_response_matrix"]
     config.update(assets_root=str(assets), scene_xml=str(scene), pointcloud_ply=str(points))
-    (destination / "run_config.json").write_text(json.dumps(config, indent=2))
+    write_run_config(destination, config)
     return destination, points
 
 

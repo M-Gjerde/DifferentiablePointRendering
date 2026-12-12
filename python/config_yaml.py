@@ -1,4 +1,4 @@
-"""Load optimization and renderer dataclass fields from a training preset."""
+"""Load optimization and renderer dataclass fields from a preset or saved run."""
 
 from dataclasses import fields
 import os
@@ -7,6 +7,34 @@ import re
 from typing import get_args, get_origin, get_type_hints
 
 import yaml
+
+
+def _saved_run_preset(document):
+    settings = document["optimization_config"]
+    renderer = document["renderer_config"]
+    if not isinstance(settings, dict) or not isinstance(renderer, dict):
+        raise ValueError("optimization_config and renderer_config must be mappings")
+    settings = settings.copy()
+    renderer = renderer.copy()
+
+    # Preserve explicit input overrides while letting a new dataset supply its own defaults.
+    for field in ("scene_xml", "pointcloud_ply"):
+        if not settings.pop(f"{field}_is_explicit", False):
+            settings.pop(field, None)
+    for field in ("output_dir", "output_dir_is_explicit", "checkpoint", "viewer_workspace",
+                  "viewer_session", "viewer_live_interval"):
+        settings.pop(field, None)
+
+    # Run snapshots store the resolved rates. The CLI applies the multiplier again.
+    multiplier = _typed_value(settings.get("learning_rate", 1.0), float) or 1.0
+    for field, value in settings.items():
+        if field.startswith("learning_rate_"):
+            settings[field] = _typed_value(value, float) / multiplier
+
+    # Direct lighting uses one bounce even for runs saved with the inactive defaults.
+    if renderer.get("integrator") == "direct":
+        renderer.update(path_bounces=1, adjoint_bounces=None)
+    return settings | {"renderer_settings": renderer}
 
 
 def _typed_value(value, annotation):
@@ -40,6 +68,8 @@ def load_yaml_overrides(path, config, parser):
             document = yaml.safe_load(source)
         if not isinstance(document, dict):
             raise ValueError("expected a mapping of optimization settings")
+        if "optimization_config" in document and "renderer_config" in document:
+            document = _saved_run_preset(document)
         renderer = document.pop("renderer_settings", {})
         if not isinstance(renderer, dict):
             raise ValueError("renderer_settings must be a mapping")

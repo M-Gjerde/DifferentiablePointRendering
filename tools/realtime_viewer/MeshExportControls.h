@@ -87,8 +87,10 @@ namespace viewer {
             args.push_back(python.find('/')==std::string::npos?python:expandedPath(python,cwd).string());
             args.insert(args.end(),{"-u",bridge.string(),"--workspace",frozen.string(),"--surfel-bsdf",surfelBsdf});
             if(!runConfig.empty()&&std::filesystem::is_regular_file(runConfig)) {
-                std::filesystem::copy_file(runConfig,input/"source_run_config.json");
-                args.insert(args.end(),{"--run-config",(input/"source_run_config.json").string()});
+                auto sourceConfig = input / "source_run_config";
+                sourceConfig += runConfig.extension();
+                std::filesystem::copy_file(runConfig, sourceConfig);
+                args.insert(args.end(),{"--run-config",sourceConfig.string()});
             }
             args.insert(args.end(),options.begin(),options.end());
             process.launch(output,cwd,args);

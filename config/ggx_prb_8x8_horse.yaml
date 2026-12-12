@@ -1,4 +1,5 @@
 # Authored GGX on Blender GI targets. Three scattering vertices include the primary hit.
+dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/synthetic/specular/horse/visible
 
 iterations: 20000
 one_camera_per_iteration: true

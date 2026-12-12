@@ -24,6 +24,7 @@ from PIL import Image
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config_checkpoint import saved_renderer_settings
+from run_config import load_run_config
 
 if __package__:
     from .orbit_maps import depth_display_range, geometry_video_path, save_geometry_frame, write_geometry_metadata
@@ -378,7 +379,7 @@ def resolve_run_path(raw_path: Path, *, base: Path = PROJECT_ROOT) -> Path:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", type=Path, required=True, help="Completed run containing run_config.json and points_final.ply")
+    parser.add_argument("--run-dir", type=Path, required=True, help="Completed run containing a saved run config and points_final.ply")
     parser.add_argument("--points", type=Path, default=None, help="Surfel PLY override")
     parser.add_argument("--poses", type=Path, default=None, help="Consume an existing shared orbit pose JSON instead of generating one")
     parser.add_argument("--poses-output", type=Path, default=None, help="Generated pose JSON path (default: OUTPUT/orbit_poses.json)")
@@ -418,10 +419,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     run_dir = resolve_run_path(args.run_dir)
-    run_config_path = run_dir / "run_config.json"
-    if not run_config_path.is_file():
-        raise FileNotFoundError(f"Missing run config: {run_config_path}")
-    run_config = json.loads(run_config_path.read_text(encoding="utf-8"))
+    run_config = load_run_config(run_dir)
 
     output_dir = resolve_run_path(args.output_dir) if args.output_dir else run_dir / "orbit"
     output_dir.mkdir(parents=True, exist_ok=True)

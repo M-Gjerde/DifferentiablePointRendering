@@ -176,10 +176,11 @@ class OptimizationConfig:
     pointcloud_ply: str = "initial.ply"
     dataset_path: Path = Path("./Output/target")
     target_color_space: str = "linear"
-    rgb_objective: str = "linear"  # Choose linear, asinh or fixed reference weights (target).
+    rgb_objective: str = "linear"  # linear, asinh, target (fixed reference weights), or huber.
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
     # across the training images. rgb_objective.json records the resolved scale for the active objective.
     rgb_asinh_scale: float | None = None
+    rgb_huber_delta: float = 5.0  # Absolute per-channel residual where Huber switches to linear growth.
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 
@@ -350,6 +351,8 @@ class OptimizationConfig:
 
         if self.rgb_asinh_scale is not None and (not math.isfinite(self.rgb_asinh_scale) or self.rgb_asinh_scale <= 0):
             raise ValueError("--rgb-asinh-scale must be finite and positive")
+        if not math.isfinite(self.rgb_huber_delta) or self.rgb_huber_delta <= 0:
+            raise ValueError("--rgb-huber-delta must be finite and positive")
         if self.densification_seed is not None and not 0 <= self.densification_seed < 2**64:
             raise ValueError("--densification-seed must be an unsigned 64-bit integer")
         if not math.isfinite(self.min_surfel_opacity) or not 0.0 <= self.min_surfel_opacity <= 1.0:

@@ -138,7 +138,7 @@ or a double-click to open it; Up/Down moves the selection. **Choose folder** ope
 outputs saved elsewhere and lists folders by creation time, newest first. Dates
 use local time; `*` marks modification time on filesystems without creation time.
 Folder navigation keeps the dialog open. Select the run
-folder containing `run_config.json`, `scene.xml`, `metrics.csv` and its saved
+folder containing `run_config.yaml`, `scene.xml`, `metrics.csv` and its saved
 PLYs (a `points/` folder is also accepted).
 
 Opening restores the latest saved PLY, all available loss and regularizer
@@ -244,6 +244,8 @@ are omitted from the rate chart.
 - **RGB objective → Linear** uses the mean half-squared linear RGB error.
   **Asinh** compresses high radiances before taking the difference.
   **Target-weighted** uses fixed weights from the original reference.
+  **Huber** uses half-squared error up to **Huber delta** and grows linearly beyond it.
+  Set the positive threshold in linear radiance units with `--rgb-huber-delta` (default 5).
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported
@@ -340,8 +342,8 @@ open until the optimizer exits. **Force shutdown** terminates the optimizer and
 its mesh/glTF workers and can require kernel recompilation on the next run.
 Closing the viewer during reconstruction opens the same dialog and closes the
 window when the optimizer exits. Normal completion performs the configured
-mesh/glTF export. The objective graph plots the run’s image loss
-(asinh or linear half-MSE) on the left axis and total loss on the right.
+mesh/glTF export. The objective graph plots the selected RGB loss on the left
+axis and total loss on the right.
 **Metrics** retains the full history, with an optional rolling iteration window.
 **Log vertical scale** is enabled by default for loss, distance, and gradient plots.
 Weighted normal and depth regularizers share a separate plot with independent
@@ -452,7 +454,7 @@ show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
 
 The viewport reads the lighting integrator, path settings and surfel shading
-model from `run_config.json` for live reconstructions, saved runs and dropped
+model from the saved run config for live reconstructions, saved runs and dropped
 checkpoints. Older configurations that omit these fields use direct lighting
 and Lambertian reflection.
 
@@ -488,7 +490,7 @@ Controls:
 - Mouse wheel in the orbit view: zoom the camera
 - Calibrated scene-camera images are centered with their aspect ratio preserved. Wheel zooms the displayed image around the pointer; right/middle-drag pans it without changing camera calibration. **Fit camera image** restores the fitted view. Left-drag switches to orbit navigation.
 - **Window → Ground truth comparison** splits a calibrated camera view into the current render or diagnostic on the left and the matching dataset image on the right. The comparison follows the displayed camera as you cycle through views. Pan and zoom in either pane apply to both.
-- Ground truth is matched by camera name and native image dimensions in the dataset's `images/` folder. Reconstructions use the dataset path and target color space from `run_config.json` when available. The reference is displayed in sRGB at unity exposure.
+- Ground truth is matched by camera name and native image dimensions in the dataset's `images/` folder. Reconstructions use the dataset path and target color space from the saved run config when available. The reference is displayed in sRGB at unity exposure.
 - `Space`: center the free viewport camera on world origin
 - `\`: enter walk navigation from the current viewport or selected scene camera
 - In walk mode: mouse look, `W/A/S/D` move, `Q/E` down/up, `Shift` faster, `Alt` slower, wheel adjusts speed
@@ -747,8 +749,8 @@ the config value.
 ### Target image loss in 3D
 
 Select **Display → Target RGB loss (projected into 3D)**. The viewer discovers the
-dataset and explicit target color space from the loaded snapshot's
-`run_config.json`, or looks for `images/` beside the scene XML. You can enter a
+dataset and explicit target color space from the loaded snapshot's saved run
+config, or looks for `images/` beside the scene XML. You can enter a
 dataset or images directory and choose **Linear** or **sRGB**, then **Apply targets**.
 Image stems must match scene camera names exactly, and dimensions must match.
 EXR, HDR, PNG (including 16-bit), JPEG, BMP and TGA are supported. Unsupported
@@ -1046,7 +1048,7 @@ beyond this display limit. Geometry from other point clouds is scored and drawn,
 but picking follows the viewer's existing first editable point-cloud convention.
 
 By default analysis reads traversal, lighting-sharing and sampling settings from
-`run_config.json` beside the loaded snapshot (or a parent directory). Disable
+the saved run config beside the loaded snapshot (or a parent directory). Disable
 **Use saved run settings** to analyze current viewer settings instead. **Recompute
 contributions** refreshes the analysis; geometry and renderer-setting changes
 invalidate it automatically. This is a preview: it does not change opacity,
@@ -1104,7 +1106,8 @@ source. When both are on, the training step shares a single OIDN result.
 For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
 target and $N$ is the pixel count. Target weighting multiplies this by
 $s^2/(s^2+T^2)$ per channel. Asinh uses the transformed residual and the
-derivative of the transform at $P$. Relative densification weights follow $P$.
+derivative of the transform at $P$. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
+Relative densification weights follow $P$.
 
 PRB measures and replays independent paths with this source held fixed.
 There is no differentiation through OIDN or spatial filtering of the signed

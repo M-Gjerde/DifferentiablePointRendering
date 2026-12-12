@@ -135,7 +135,7 @@ Use `beta_footprint` for the baseline. Both modes produce two children per split
 and use the same gradient score, clone boundary and new-point budget. EV placement
 is deterministic. With cloning enabled, EV advances the sampling generator by the
 same number of draws per split as the baseline, so matching event histories
-and seeds give matching clone draws. The run's `run_config.json` records the method.
+and seeds give matching clone draws. The run's `run_config.yaml` records the method.
 
 The EV variant bisects the parent through its center, perpendicular to its
 longest tangent axis (local `u` wins a tie). Each child fits the opacity mass,

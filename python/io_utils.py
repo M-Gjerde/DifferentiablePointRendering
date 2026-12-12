@@ -12,9 +12,9 @@ import torch
 import OpenEXR
 import Imath
 from PIL import Image, ImageCms
-import json
 from dataclasses import asdict, is_dataclass
 
+from run_config import write_run_config
 from terminal_output import print_status
 
 
@@ -609,8 +609,5 @@ def save_run_config(
     }
 
     run_config["training_path_sample_stride"] = renderer_settings.path_stride()
-    run_config_path = output_dir / "run_config.json"
-    with open(run_config_path, "w", encoding="utf-8") as json_file:
-        json.dump(run_config, json_file, indent=2)
-
+    run_config_path = write_run_config(output_dir, run_config)
     print_status(f"Saved run config: {run_config_path}")

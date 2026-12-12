@@ -172,7 +172,7 @@ namespace viewer {
                             catch(const std::exception& error) {error_=error.what();}
                         }
                         if(ImGui::Button("Up"))navigate(folder_.parent_path());
-                        ImGui::SameLine();ImGui::TextUnformatted(control?"Select the folder containing geometry_metrics.csv.":"Select the folder containing run_config.json and the saved outputs.");
+                        ImGui::SameLine();ImGui::TextUnformatted(control?"Select the folder containing geometry_metrics.csv.":"Select the folder containing the run config and saved outputs.");
                         const bool valid=enabled&&(control?reconstructionFile(folder_/"geometry_metrics.csv"):isReconstructionDirectory(folder_));
                         if(!valid)ImGui::BeginDisabled();
                         if(ImGui::Button(control?"Use this control":"Open this reconstruction",ImVec2(-1,30)))selected=folder_;

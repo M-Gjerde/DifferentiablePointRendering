@@ -10,6 +10,7 @@ import numpy as np
 import open3d as o3d
 import imageio.v3 as iio
 
+from run_config import find_run_config, load_run_config
 from tsdf_settings import (
     DepthFrame, add_tsdf_arguments, clean_depth, post_process_mesh,
     print_tsdf_settings, resolve_tsdf_settings, validate_options,
@@ -179,7 +180,7 @@ def find_run_and_points(args: argparse.Namespace) -> tuple[Path, Path]:
         candidates = [
             metrics_path
             for metrics_path in output_root.rglob("metrics.csv")
-            if (metrics_path.parent / "run_config.json").is_file()
+            if find_run_config(metrics_path.parent) is not None
         ]
         if not candidates:
             raise FileNotFoundError(
@@ -196,8 +197,8 @@ def find_run_and_points(args: argparse.Namespace) -> tuple[Path, Path]:
 
     if not run_dir.is_dir():
         raise NotADirectoryError(f"--run-dir is not a directory: {run_dir}")
-    if not (run_dir / "run_config.json").is_file():
-        raise FileNotFoundError(f"--run-dir is missing run_config.json: {run_dir}")
+    if find_run_config(run_dir) is None:
+        raise FileNotFoundError(f"--run-dir is missing a saved run config: {run_dir}")
 
     if args.ply is None:
         points_path = run_dir / "points_final.ply"
@@ -426,12 +427,7 @@ def resolve_extraction_consensus(run_config: dict, override: bool | None) -> boo
 def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_hit: bool = False,
                   surface_depth_use_slab_consensus: bool | None = None):
     import pale
-    config_path = run_dir / "run_config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"Missing {config_path}")
-
-    with config_path.open("r", encoding="utf-8") as file:
-        run_config = json.load(file)
+    run_config = load_run_config(run_dir)
 
     assets_root = Path(run_config["assets_root"]).resolve()
     scene_xml = run_config["scene_xml"]
@@ -657,7 +653,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         type=Path,
         default=None,
         help=(
-            "Optimization run directory containing run_config.json. If omitted, "
+            "Optimization run directory containing a saved run config. If omitted, "
             "the run with the most recently updated metrics.csv is selected."
         ),
     )
@@ -778,8 +774,7 @@ if __name__ == "__main__":
         if not reuse_path.is_file():
             raise FileNotFoundError(reuse_path)
         if args.export_gltf:
-            with (run_dir / "run_config.json").open(encoding="utf-8") as file:
-                saved_config = json.load(file)
+            saved_config = load_run_config(run_dir)
             export_cameras = []
             if args.export_cameras:
                 available_cameras = load_scene_xml_cameras(infer_cameras_xml(args, saved_config))

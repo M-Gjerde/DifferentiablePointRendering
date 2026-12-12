@@ -201,9 +201,12 @@ def _add_optimizer_arguments(parser, config) -> None:
 
 def _add_objective_arguments(parser) -> None:
     objective = parser.add_argument_group("objective and regularizers")
-    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target"),
+    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target", "huber"),
                            help="Asinh compresses highlight residuals. Target weights linear residuals "
-                                "using the asinh slope at the reference. Linear uses radiance half-MSE.")
+                                "using the asinh slope at the reference. Linear uses radiance half-MSE. "
+                                "Huber caps the gradient of each linear radiance residual at rgb_huber_delta.")
+    objective.add_argument("--rgb-huber-delta", type=float,
+                           help="Positive Huber threshold in linear radiance units (default: 5).")
     objective.add_argument("--rgb-asinh-scale", type=float,
                            help="Positive radiance scale. By default use training luminance percentile 75.")
     _add_boolean_argument(

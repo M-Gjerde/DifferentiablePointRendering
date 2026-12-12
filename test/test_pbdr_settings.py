@@ -12,10 +12,12 @@ import unittest
 from unittest.mock import Mock
 
 import numpy as np
+import yaml
 
 from config import OptimizationConfig, RendererSettingsConfig, parse_args
 from config_checkpoint import saved_renderer_settings
 from io_utils import save_gaussians_to_ply, save_run_config
+from run_config import RUN_CONFIG_FILENAME, load_run_config
 
 
 RETIRED = {
@@ -32,6 +34,33 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_huber_objective_and_radiance_threshold(self):
+        from losses import compute_l2_grad, compute_l2_loss
+
+        self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, 5.)
+        with TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "huber.yaml"
+            preset.write_text("rgb_objective: huber\nrgb_huber_delta: 2.5\n")
+            cfg = parse("--config", str(preset))
+            self.assertEqual((cfg.rgb_objective, cfg.rgb_huber_delta), ("huber", 2.5))
+            self.assertEqual(parse("--config", str(preset), "--rgb-huber-delta", "3").rgb_huber_delta, 3.)
+        for invalid in ("0", "-1", "inf", "nan"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse("--rgb-objective", "huber", "--rgb-huber-delta", invalid)
+
+        target = np.array([200., 5., 5., 5., 5., 5.])
+        image = np.array([5., 0., 5., 6., 10., 200.])
+        options = {"rgb_huber_delta": 5.}
+        gradient = compute_l2_grad(image, target, **options)
+        np.testing.assert_allclose(gradient, np.array([-5., -5., 0., 1., 5., 5.]) / image.size)
+        self.assertAlmostEqual(compute_l2_loss(image, target, **options),
+                               np.mean([962.5, 12.5, 0., .5, 12.5, 962.5]))
+        for direction in np.eye(image.size):
+            step = 1.e-5 * direction
+            fd = (compute_l2_loss(image + step, target, **options) -
+                  compute_l2_loss(image - step, target, **options)) / 2.e-5
+            self.assertAlmostEqual(fd, float(gradient @ direction), places=6)
+
     def test_split_method_yaml_cli_and_checkpoint(self):
         key = "densification_split_method"
         flag = "--densification-split-method"
@@ -48,10 +77,10 @@ class ConfigurationTests(unittest.TestCase):
             (run / "points_final.ply").write_text("ply\n")
             resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
             self.assertEqual(parse(*resume).densification_split_method, "ev_split")
-            path = run / "run_config.json"
-            saved = json.loads(path.read_text())
+            path = run / RUN_CONFIG_FILENAME
+            saved = load_run_config(run)
             del saved["optimization_config"][key]
-            path.write_text(json.dumps(saved))
+            path.write_text(yaml.safe_dump(saved))
             self.assertEqual(parse(*resume).densification_split_method, "beta_footprint")
             self.assertEqual(parse(*resume, flag, "ev_split").densification_split_method, "ev_split")
 
@@ -72,6 +101,31 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(cfg.renderer_settings.path_samples, 8)
         self.assertIsNone(cfg.renderer_settings.adjoint_bounces)
         self.assertFalse(cfg.save_final_mesh)
+
+    def test_saved_run_yaml_can_be_reused_as_a_preset(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "successful-run"
+            cfg = parse("-s", tmp, "-o", str(run), "--iterations", "123",
+                        "--lr", "0.5", "--lr-pos", "0.001",
+                        "--integrator", "direct", "--no-denoise-forward", "--viewer-session", tmp)
+            save_run_config(run, cfg, run.name)
+            self.assertFalse((run / "run_config.json").exists())
+            preset = root / "config" / "reusable.yaml"
+            preset.parent.mkdir()
+            preset.write_bytes((run / RUN_CONFIG_FILENAME).read_bytes())
+
+            restored = parse("--config", str(preset), "--forward-spp", "7")
+            self.assertEqual(restored.dataset_path, root)
+            self.assertEqual(restored.iterations, cfg.iterations)
+            self.assertEqual(restored.learning_rate, cfg.learning_rate)
+            self.assertEqual(restored.learning_rate_position, cfg.learning_rate_position)
+            self.assertEqual(restored.renderer_settings.path_samples, 7)
+            self.assertEqual(restored.renderer_settings.forward_depth, 1)
+            self.assertFalse(restored.renderer_settings.denoise_forward)
+            self.assertFalse(restored.output_dir_is_explicit)
+            self.assertNotEqual(restored.output_dir, run)
+            self.assertIsNone(restored.viewer_session)
 
     def test_legacy_preset_paths_require_separate_launch_arguments(self):
         with TemporaryDirectory() as tmp:
@@ -107,6 +161,7 @@ class ConfigurationTests(unittest.TestCase):
             self.assertFalse(resumed.renderer_settings.denoise_adjoint_source)
             self.assertTrue(resumed.save_snapshot_rgb_denoised)
             legacy = dict(renderer_config={"denoise_forward": True}, scene_xml="scene.xml", dataset_path=tmp)
+            (run / RUN_CONFIG_FILENAME).unlink()
             (run / "run_config.json").write_text(json.dumps(legacy))
             self.assertTrue(parse(*args).renderer_settings.denoise_adjoint_source)
             self.assertFalse(parse(*args, "--no-denoise-adjoint-source").renderer_settings.denoise_adjoint_source)
@@ -171,10 +226,10 @@ class ConfigurationTests(unittest.TestCase):
             (run / "points_final.ply").write_text("ply\n")
             resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
             self.assertEqual(parse(*resume).normal_consistency_mode, selected)
-            path = run / "run_config.json"
-            saved = json.loads(path.read_text())
+            path = run / RUN_CONFIG_FILENAME
+            saved = load_run_config(run)
             del saved["optimization_config"][key], saved["renderer_settings"][key]
-            path.write_text(json.dumps(saved))
+            path.write_text(yaml.safe_dump(saved))
             self.assertEqual(parse(*resume).normal_consistency_mode, default)
             preset.write_text(f"{key}: invalid\n")
             with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
@@ -239,7 +294,7 @@ class ConfigurationTests(unittest.TestCase):
             run = Path(tmp)
             cfg = parse("--integrator", "hybrid", "--path-bounces", "2", "--forward-spp", "3", "--adjoint-spp", "6")
             save_run_config(run, cfg, "test")
-            original = (run / "run_config.json").read_text()
+            original = (run / RUN_CONFIG_FILENAME).read_text()
             (run / "points_final.ply").write_text("ply\n")
             resumed = parse("--checkpoint", tmp, "--iterations", str(cfg.iterations + 1),
                             "--path-bounces", "5", "--adjoint-spp", "2")
@@ -248,8 +303,8 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(resumed.renderer_settings.as_dict(resumed)["adjoint_bounces"], 5)
             self.assertEqual(resumed.renderer_settings.adjoint_spp, 2)
             self.assertEqual(resumed.renderer_settings.path_samples, 3)
-            self.assertEqual((run / "run_config.json").read_text(), original)
-            self.assertEqual(json.loads(original)["training_path_sample_stride"], 8)
+            self.assertEqual((run / RUN_CONFIG_FILENAME).read_text(), original)
+            self.assertEqual(load_run_config(run)["training_path_sample_stride"], 8)
 
     def test_old_run_import_only_keeps_working_settings(self):
         saved = dict(photons=100, bounces=0, forward_passes=5, path_samples=2, gather_passes=7,
@@ -530,7 +585,7 @@ class OidnTrainingTests(unittest.TestCase):
                     r.upload_training_targets({"camera": target})
                     raw_loss = compute_l2_loss(raw[..., :3], target[..., :3])
                     alpha = raw[..., 3] - target[..., 3]
-                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2})
+                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2}, {"rgb_huber_delta": .2})
                     for forward, adjoint, hdr in product((False, True), (True, False), modes):
                         rgb = dict(denoise_forward=forward, denoise_adjoint_source=adjoint, **hdr)
                         opts = dict(rgb, alpha_loss_weight=.25)

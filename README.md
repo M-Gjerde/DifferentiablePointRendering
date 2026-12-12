@@ -175,6 +175,12 @@ field names under `renderer_settings`. Omitted fields inherit the training
 defaults or the restored checkpoint. Explicit CLI flags override the file.
 Repository presets contain hyperparameters. Choose the dataset with `-s` and
 the output directory with `-o` for each run.
+To reuse a run, copy its `run_config.yaml` into `config/` and pass that file to
+`--config`. Edit training values under `optimization_config` and renderer
+options under `renderer_config`. The saved `renderer_settings` block records
+the effective values sent to the renderer. Reuse starts in a fresh output
+directory by default. Pass `-o` to choose another destination.
+
 The [config folder](config) contains Lambertian and GGX presets. The horse run
 that reached 0.24477 CD × 100 used a native PRB build that holds the sampled
 world direction fixed on continuous paths hitting a non-emitting surfel.

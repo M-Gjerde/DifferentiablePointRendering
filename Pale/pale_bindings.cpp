@@ -214,6 +214,7 @@ class PythonRenderer
     {
         float rgbAsinhScale = 0.0f;
         float rgbTargetScale = 0.0f;
+        float rgbHuberDelta = 0.0f;
         bool denoiseForward = false;
         bool denoiseAdjointSource = false;
         float alphaLossWeight = 0.0f;
@@ -4282,6 +4283,10 @@ private:
         if (!std::isfinite(options.rgbTargetScale) || options.rgbTargetScale < 0.0f ||
             (options.rgbAsinhScale > 0.0f && options.rgbTargetScale > 0.0f))
             throw std::invalid_argument("rgb_target_scale must be finite, nonnegative and exclusive with asinh");
+        options.rgbHuberDelta = get_f(optionsDictionary, "rgb_huber_delta", 0.0f);
+        if (!std::isfinite(options.rgbHuberDelta) || options.rgbHuberDelta < 0.0f ||
+            (options.rgbHuberDelta > 0.0f && (options.rgbAsinhScale > 0.0f || options.rgbTargetScale > 0.0f)))
+            throw std::invalid_argument("rgb_huber_delta must be finite, nonnegative and exclusive with other RGB scales");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
@@ -5851,7 +5856,8 @@ private:
                 alphaLossAbsolute = options.alphaLossAbsolute,
                 invElementCount, relativeDensification = options.relativeDensification,
                 floorSquared, rgbAsinhScale = options.rgbAsinhScale,
-                rgbTargetScale = options.rgbTargetScale, writeAdjoints](sycl::id<1> pixelId)
+                rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
+                writeAdjoints](sycl::id<1> pixelId)
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
                 const auto raw = framebuffer[pixelIndex];
@@ -5878,15 +5884,20 @@ private:
                 const float diffR = residual(rendered.x(), reference.x());
                 const float diffG = residual(rendered.y(), reference.y());
                 const float diffB = residual(rendered.z(), reference.z());
-                const float l2Contribution =
-                    0.5f * (diffR * diffR + diffG * diffG + diffB * diffB) * invElementCount;
+                auto channelLoss = [rgbHuberDelta](float diff) {
+                    if (rgbHuberDelta > 0.0f && sycl::fabs(diff) > rgbHuberDelta)
+                        return rgbHuberDelta * (sycl::fabs(diff) - 0.5f * rgbHuberDelta);
+                    return 0.5f * diff * diff;
+                };
+                const float rgbContribution =
+                    (channelLoss(diffR) + channelLoss(diffG) + channelLoss(diffB)) * invElementCount;
 
                 auto lossAtomic = sycl::atomic_ref<
                     float,
                     sycl::memory_order::relaxed,
                     sycl::memory_scope::device,
                     sycl::access::address_space::global_space>(lossOut[0]);
-                lossAtomic.fetch_add(l2Contribution);
+                lossAtomic.fetch_add(rgbContribution);
                 const float rawR = raw.x() - reference.x();
                 const float rawG = raw.y() - reference.y();
                 const float rawB = raw.z() - reference.z();
@@ -5924,6 +5935,8 @@ private:
 
                 auto source = [&](float value, float target, float forwardResidual) {
                     const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
+                    if (rgbHuberDelta > 0.0f)
+                        return sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * invElementCount;
                     return diff * pullback(value, target) * invElementCount;
                 };
                 framebuffer[pixelIndex] = Pale::float4{
@@ -5988,6 +6001,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
+    m.attr("SUPPORTS_HUBER_RGB") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;

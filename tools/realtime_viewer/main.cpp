@@ -2423,7 +2423,7 @@ namespace {
             const std::filesystem::path& repositoryRoot) {
         auto dataset = request.scene.parent_path();
         auto colorSpace = std::string(viewer::defaults::targetColorSpace);
-        const auto configPath = request.runConfig.empty() ? dataset / "run_config.json" : request.runConfig;
+        const auto configPath = request.runConfig.empty() ? viewer::findRunConfig(dataset) : request.runConfig;
         if (std::filesystem::is_regular_file(configPath)) {
             const auto config = YAML::LoadFile(configPath.string());
             if (const auto path = runDatasetPath(config, configPath.parent_path(), repositoryRoot); !path.empty()) dataset = path;
@@ -3152,7 +3152,7 @@ int main(int argc, char** argv) {
         Pale::PathTracerSettings settings = makeDefaultSettings();
         const auto loadPointCloudShading = [&](const std::filesystem::path& cloud) {
             const auto directory = viewer::reconstructionDirectory(std::filesystem::absolute(cloud).parent_path());
-            const auto config = viewer::readJson(directory / "run_config.json");
+            const auto config = viewer::readJson(viewer::findRunConfig(directory));
             settings.emitterResponse = Pale::spectrum::relativeResponse();
             settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
             if (config.IsMap()) {
@@ -4615,8 +4615,8 @@ int main(int argc, char** argv) {
                     std::filesystem::path dataset;
                     auto directory = currentPointCloudPath.parent_path();
                     for (int level = 0; level < 3 && !directory.empty(); ++level, directory = directory.parent_path()) {
-                        const auto configPath = directory / "run_config.json";
-                        if (!std::filesystem::is_regular_file(configPath)) continue;
+                        const auto configPath = viewer::findRunConfig(directory);
+                        if (configPath.empty()) continue;
                         const auto config = YAML::LoadFile(configPath.string());
                         dataset = runDatasetPath(config, directory, repositoryRoot);
                         if (!dataset.empty()) copyPathToBuffer(dataset, targetDatasetBuffer);
@@ -4724,8 +4724,8 @@ int main(int argc, char** argv) {
                     YAML::Node saved;
                     auto directory = currentPointCloudPath.parent_path();
                     for (int level = 0; level < 3 && !directory.empty(); ++level, directory = directory.parent_path()) {
-                        const auto path = directory / "run_config.json";
-                        if (std::filesystem::is_regular_file(path)) { saved = YAML::LoadFile(path.string()); break; }
+                        const auto path = viewer::findRunConfig(directory);
+                        if (!path.empty()) { saved = YAML::LoadFile(path.string()); break; }
                     }
                     if (!saved || !saved.IsMap()) throw std::runtime_error("No saved renderer settings found. Load a run with R, or disable Use saved run settings.");
                     // Start from the same native defaults as the Python renderer.
@@ -6720,7 +6720,7 @@ int main(int argc, char** argv) {
             displayedExportMetadata=captureExportMetadata();
             displayedExportRunConfig.clear();
             if(training.status["scene"].IsScalar()&&currentScenePath==std::filesystem::path(training.status["scene"].as<std::string>()))
-                displayedExportRunConfig=training.runDirectory()/"run_config.json";
+                displayedExportRunConfig=viewer::findRunConfig(training.runDirectory());
             displayedLivePacket=livePacketLeases.retain(currentPointCloudPath);
             displayedRevision = sceneRevision;
             displayedViewingCamera = displayedCameraSource == CameraSource::SceneXml ? selectedSceneCameraIndex : -1;

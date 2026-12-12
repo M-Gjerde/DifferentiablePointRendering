@@ -26,6 +26,7 @@ import os
 import numpy as np
 import open3d as o3d
 from extract_mesh import PaleExtractor, load_scene_xml_cameras
+from run_config import load_run_config
 from tsdf_settings import clean_depth, post_process_mesh
 
 
@@ -204,7 +205,7 @@ def main():
     args = parser.parse_args()
     run, out = args.run.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    config = json.loads((run/'run_config.json').read_text())
+    config = load_run_config(run)
     checkpoint = run/f'mesh_checkpoints/iter_{args.iteration:05d}'
     metadata = json.loads((checkpoint/'extraction.json').read_text())
     if metadata['depth_key'] != 'median_depth':
