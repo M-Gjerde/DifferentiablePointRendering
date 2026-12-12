@@ -1294,13 +1294,13 @@ namespace Pale {
         return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depthMode);
     }
 
-    template <bool computeWeights = true>
     SYCL_EXTERNAL static PointCloudLocalLayer
     buildPointCloudLocalLayerFromHits(const Ray& rayWorld, const LocalSurfelLayerHit& firstHit,
                                       const LocalSurfelLayerHit* candidateHits, uint32_t candidateCount,
                                       const GPUSceneBuffers& scene, float localLayerDepthEpsilon,
                                       uint32_t maxLocalSurfelHits, float localLayerNormalCosineThreshold,
-                                      LocalLayerDepthMode depthMode, const Transform* transform = nullptr, bool sortedAtAnchor = false) {
+                                      LocalLayerDepthMode depthMode, const Transform* transform = nullptr,
+                                      bool sortedAtAnchor = false, bool computeWeights = true) {
         PointCloudLocalLayer layer{};
         layer.hitCount = 0u;
         layer.furthestT = firstHit.tWorld;
@@ -1396,7 +1396,7 @@ namespace Pale {
             layer.transmission *= sycl::fmax(0.0f, 1.0f - alphaEff);
         }
 
-        if constexpr (computeWeights) {
+        if (computeWeights) {
             layer.opacity = computeSlabOpacity(layer.alphaEff, layer.hitCount);
             computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
         }
