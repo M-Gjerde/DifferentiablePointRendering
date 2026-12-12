@@ -180,7 +180,7 @@ class OptimizationConfig:
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
     # across the training images. rgb_objective.json records the resolved scale for the active objective.
     rgb_asinh_scale: float | None = None
-    rgb_huber_delta: float = 5.0  # Absolute per-channel residual where Huber switches to linear growth.
+    rgb_huber_delta: float = 0.1  # Absolute per-channel residual where Huber switches to linear growth.
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 

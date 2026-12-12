@@ -1,10 +1,8 @@
-# Shared 20k full-PRB preset for the December 11 diffuse GI captures.
-# Five supplied seed-13 points, known visible mesh lamps, RTX 4090, fixed-direction replay.
-# EG-reference symmetric CD × 100 at 20k: Teapot 0.4637, Horse 0.5429, Plant 1.4031, Dragon 0.6113.
-# From python/ in DifferentiablePointRendering, use the archived benchmark binary:
-# ACPP_VISIBILITY_MASK=cuda LD_LIBRARY_PATH="$PWD/../output/lambertian_eg/checks/aau/oidn-volta/oidn-2.3.3.x86_64.linux/lib:${LD_LIBRARY_PATH:-}" PYTHONPATH="$PWD/../output/lambertian_eg/aau_fixed_07e3fba1" python main.py --config ../config/lambertian_default.yaml
-# Override -s for Teapot, Plant or Dragon. Each launch creates its own output directory.
-# The reported meshes were fused offline from post-topology snapshots and scored against the original EG meshes.
+# Default 30k Lambertian GI fit on the December 11 diffuse captures.
+# Uses the supplied five points and known visible mesh emitters.
+# From python/ in the DifferentiablePointRendering environment:
+# ACPP_VISIBILITY_MASK=cuda PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training python main.py --config ../config/lambertian_default.yaml
+# Use -s to select another scene.
 dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/synthetic/diffuse/horse
 
 iterations: 30000
@@ -44,17 +42,17 @@ position_lr_scale_final: 0.01
 lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
-# PGSR normals from median depth, with depth distortion disabled
+# PGSR normals from median depth and squared world-space depth distortion
 normal_consistency_mode: pgsr
 normal_consistency_weight: 0.001
-normal_consistency_start_iteration: 1000
+normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.005
-depth_distort_start_iteration: 1000
+depth_distort_weight: 0.001
+depth_distort_start_iteration: 0
 depth_distort_world_space: true
-depth_distort_squared: true
+depth_distort_squared: false
 alpha_loss_weight: 0.0005
-alpha_loss_start_iteration: 0
+alpha_loss_start_iteration: 10_000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0.0
@@ -64,12 +62,12 @@ min_surfel_area: 0.0003141592653589793
 min_surfel_opacity: 0.2
 topology_freeze_last_iterations: 0
 prune_interval: 100
-prune_after: 0
+prune_after: 500
 inactive_transport_min_score: 10
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
-densify_after: 0
+densify_after: 500
 densification_stats_skip_interval_start: false
 densification_image_space: true
 densification_full_gradient_norm: false
@@ -79,16 +77,16 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0002
-densification_grad_abs_min_final: 0.0002
+densification_grad_abs_min: 0.00015
+densification_grad_abs_min_final: 0.00015
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
-densification_split_method: beta_footprint
+densification_split_method: ev_split
 densification_split_scale_factor: 1.6
 densification_scale_min: 0.01
 densification_use_cloning: true
 densification_clone_scale_fraction: 0.005
-densification_clone_second_view_ratio: 0.3
+densification_clone_second_view_ratio: 0.4
 densification_clone_second_view_start_iteration: 0
 
 # Snapshots and final mesh evaluation

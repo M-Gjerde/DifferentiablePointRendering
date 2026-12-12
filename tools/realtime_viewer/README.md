@@ -465,7 +465,7 @@ The Properties rail opens six tabs.
 - Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and default to a limit of 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
-- **Camera** contains orbit and calibrated camera settings and orbit video export.
+- **Camera → Render 360° orbit** exports an MP4. With Path tracing or Hybrid lighting, choose **Use viewport settings**, **Draft**, **Preview**, **Balanced**, or **Final** under **Quality preset**. Enable **Denoise video (GPU)** to filter each frame before compositing. Exports default to viewport quality with video denoising off.
 - **Files** provides scene and snapshot loading.
 
 Open renderer profiling from **Window → Profiling** or **Engine → Scene statistics & profiling**.

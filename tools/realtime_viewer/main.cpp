@@ -205,6 +205,8 @@ namespace {
         int fps = 30;
         int seconds = 6;
         int resolution = 1;
+        int qualityChoice = 0; // 0 uses the viewport settings, followed by kRenderQualityPresets.
+        bool denoise = false;
         float elevation = 20.0f;
         int lookAt = ModelCenter;
         glm::vec3 customLookAt{0.0f};
@@ -2238,6 +2240,15 @@ namespace {
         }
     }
 
+    std::vector<float> renderDenoisedFrame(Pale::PathTracer& tracer, sycl::queue& queue,
+                                           const Pale::SensorGPU& sensor, int grid, viewer::ViewportPathFilm& film) {
+        grid = effectiveAaGrid(sensor.camera, tracer.getSettings(), grid);
+        film.resize(sensor.width, sensor.height);
+        film.prepareDenoiser(grid * grid);
+        renderPathFilmBatch(tracer, queue, sensor, grid, 0, film, true, false);
+        return film.denoise();
+    }
+
     std::vector<float> renderDisplayFrame(Pale::PathTracer& tracer, sycl::queue queue,
                                           Pale::SensorGPU& sensor, int grid) {
         auto rgb = renderSurfelAa(tracer, queue, sensor, grid);
@@ -3178,11 +3189,7 @@ int main(int argc, char** argv) {
                     if (!Pale::usesForwardPaths(settings.integratorKind) || settings.sharedHeightEnabled)
                         throw std::runtime_error("--denoise needs a path-tracing or hybrid preset");
                     viewer::ViewportPathFilm film(queue);
-                    film.resize(capture.width, capture.height);
-                    const int grid = effectiveAaGrid(capture.camera, settings, aaGrid);
-                    film.prepareDenoiser(grid * grid);
-                    renderPathFilmBatch(tracer, queue, capture, grid, 0, film, true, false);
-                    raw = film.denoise();
+                    raw = renderDenoisedFrame(tracer, queue, capture, aaGrid, film);
                     Pale::Log::PA_INFO("OIDN {} denoised {} samples per pixel", film.backend(), settings.pathSamples);
                 } else {
                     raw = renderDisplayFrame(tracer, queue, capture, aaGrid);
@@ -7942,6 +7949,18 @@ int main(int argc, char** argv) {
             ImGui::SliderInt("Duration", &orbitVideoSettings.seconds, 1, 60, "%d s", clamp);
             ImGui::Combo("Resolution", &orbitVideoSettings.resolution, "854 × 480\0" "1280 × 720\0"
                 "1920 × 1080\0" "3840 × 2160\0");
+            if (Pale::usesForwardPaths(settings.integratorKind) && !settings.sharedHeightEnabled) {
+                ImGui::Combo("Quality preset", &orbitVideoSettings.qualityChoice, [](void*, int i) {
+                    return i == 0 ? "Use viewport settings" : viewer::kRenderQualityPresets[i - 1].label;
+                }, nullptr, static_cast<int>(viewer::kRenderQualityPresets.size()) + 1);
+#ifdef PALE_VIEWER_OIDN
+                ImGui::Checkbox("Denoise video (GPU)", &orbitVideoSettings.denoise);
+#else
+                ImGui::TextDisabled("GPU denoising unavailable in this build");
+#endif
+            } else {
+                ImGui::TextDisabled("Quality presets and denoising require path tracing or hybrid lighting.");
+            }
             ImGui::EndDisabled();
             if (!orbitVideoDirectory.empty()) {
                 ImGui::TextWrapped("MP4 output folder\n%s", orbitVideoDirectory.c_str());
@@ -8003,7 +8022,13 @@ int main(int argc, char** argv) {
             }
             const auto modelBounds = orbitVideoBounds.model;
             const auto initialOffset = Pale::sycl2glm(displayedCamera.pos) - camera.target;
-            const auto renderSettings = makeViewerDebugSettings(settings, ViewImageMode::Rendered);
+            auto renderSettings = makeViewerDebugSettings(settings, ViewImageMode::Rendered);
+            const bool pathRendering = Pale::usesForwardPaths(renderSettings.integratorKind);
+            if (pathRendering && orbitVideoSettings.qualityChoice > 0) {
+                const auto& preset = viewer::kRenderQualityPresets[orbitVideoSettings.qualityChoice - 1];
+                preset.forIntegrator(renderSettings.integratorKind).apply(renderSettings);
+            }
+            const bool denoise = pathRendering && orbitVideoSettings.denoise;
             const viewer::DisplayTransform display{exposure, gamma, useSrgbEncoding, useBlenderAgx ? blenderAgx : nullptr};
             const auto background = viewportBackgroundColor;
             const bool forceOpacity = forceRenderOpacity;
@@ -8012,7 +8037,7 @@ int main(int argc, char** argv) {
             orbitVideoFrames.store(0);
             cancelOrbitVideo.store(false);
             startPreviewJob([&, directory, width, height, fps, frameCount, elevation, initialOffset, camera = camera, grid = aaGrid,
-                    modelBounds, renderSettings, display, background, forceOpacity, result]() mutable {
+                    modelBounds, renderSettings, denoise, display, background, forceOpacity, result]() mutable {
                 try {
                     viewer::OrbitVideoEncoder encoder(cancelOrbitVideo);
                     encoder.start(directory, width, height, fps);
@@ -8030,12 +8055,14 @@ int main(int argc, char** argv) {
                     exportSensor.gammaCorrection = display.gamma;
                     exportSensor.useSrgbEncoding = display.srgb;
                     viewer::ViewportBackgroundCache backgroundCache;
+                    viewer::ViewportPathFilm exportFilm(queue);
                     std::vector<uint8_t> framePixels;
                     Pale::ScopedTimerDetail::setProfilingEnabled(false);
                     for (int frame = 0; frame < frameCount && !cancelOrbitVideo.load(); ++frame) {
                         camera.lookAlong(-viewer::orbitVideoEyeDirection(initialOffset, elevation, frame, frameCount));
                         exportSensor.camera = camera.makeGpuCamera(width, height);
-                        auto rgb = renderDisplayFrame(exportTracer, queue, exportSensor, grid);
+                        auto rgb = denoise ? renderDenoisedFrame(exportTracer, queue, exportSensor, grid, exportFilm)
+                                           : renderDisplayFrame(exportTracer, queue, exportSensor, grid);
                         composeViewportPixels(rgb, display, camera,
                             exportSensor.camera, modelBounds, width, height, false, forceOpacity,
                             background, backgroundCache, framePixels);
