@@ -1045,6 +1045,7 @@ def compute_snapshot_adjoint_images(
         denoise_adjoint_source: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
+        rgb_weights: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
 
@@ -1058,6 +1059,7 @@ def compute_snapshot_adjoint_images(
             current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_adjoint_source=denoise_adjoint_source,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
 
     if not loss_grad_images:
@@ -1168,6 +1170,7 @@ def compute_initial_losses_and_save_outputs(
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
+        rgb_weights: dict[str, np.ndarray] | None = None,
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
@@ -1217,6 +1220,7 @@ def compute_initial_losses_and_save_outputs(
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
         initial_rgb_loss += rgb_loss_value
         io_utils.save_render(

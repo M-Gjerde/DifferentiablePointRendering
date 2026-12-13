@@ -1,6 +1,6 @@
 """Configuration and transport regressions. Put the current build and python/ on PYTHONPATH."""
 
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr
 from dataclasses import asdict
 from io import StringIO
 from itertools import product
@@ -34,6 +34,47 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_rgb_highlight_weights_follow_camera_bounds_and_config(self):
+        from losses import compute_rgb_highlight_weights
+
+        preset_dir = Path(__file__).resolve().parents[1] / "config"
+        for bsdf, weighting in (("ggx", True), ("lambertian", False)):
+            with self.subTest(bsdf=bsdf):
+                config = parse("--config", str(preset_dir / f"{bsdf}_default.yaml"))
+                self.assertEqual(config.rgb_highlight_weighting, weighting)
+
+        floor = parse("--rgb-highlight-floor", "0").rgb_highlight_floor
+        self.assertEqual(floor, 0.0)
+        with TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "settings.yaml"
+            preset.write_text("rgb_highlight_weighting: true\nrgb_highlight_floor: 0.02\nrgb_highlight_bound_fraction: 0.2\n")
+            config = parse("--config", str(preset))
+            self.assertTrue(config.rgb_highlight_weighting)
+            self.assertEqual(config.rgb_highlight_floor, 0.02)
+            self.assertEqual(config.rgb_highlight_bound_fraction, 0.2)
+            self.assertFalse(parse("--config", str(preset), "--no-rgb-highlight-weighting").rgb_highlight_weighting)
+            self.assertEqual(parse("--config", str(preset), "--rgb-highlight-floor", "0.1").rgb_highlight_floor, 0.1)
+            self.assertEqual(parse("--config", str(preset), "--rgb-highlight-bound-fraction", "1").rgb_highlight_bound_fraction, 1.)
+        for invalid in ("-0.1", "1.1", "nan"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse("--rgb-highlight-floor", invalid)
+        for invalid in ("0", "nan", "1.1"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse("--rgb-highlight-bound-fraction", invalid)
+
+        # Same RGB in both cameras. The second sample exercises the asymptote and alpha is ignored.
+        image = np.repeat(np.array([[[1.99], [1.e20]]]), 4, axis=-1)
+        image[..., 3] = 0.
+        bounds = {"B": np.array([[1.99, 0.99]]), "A": np.array([[0.99, 0.49]])}
+        weights = compute_rgb_highlight_weights({"A": image, "B": image}, bounds, floor)
+        np.testing.assert_allclose(weights["A"], [[0.5, 0.0]])
+        np.testing.assert_allclose(weights["B"], [[16./17., 0.0]])
+        with_floor = compute_rgb_highlight_weights({"A": image}, bounds, 0.005)
+        np.testing.assert_allclose(with_floor["A"], [[0.5025, 0.005]])
+        self.assertEqual(compute_rgb_highlight_weights({"A": image}, {}, floor), {})
+        with self.assertRaisesRegex(ValueError, "Missing.*'C'"):
+            compute_rgb_highlight_weights({"C": image}, bounds, floor)
+
     def test_huber_objective_and_radiance_threshold(self):
         from losses import compute_l2_grad, compute_l2_loss
 
@@ -356,6 +397,81 @@ def write_scene(root, old_ply=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_direct_diffuse_bound_from_initialized_mesh_and_surfel_emitters(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            write_scene(root)
+            (root / "square.obj").write_text("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3\nf 1 3 4\n")
+            mesh = """<shape type="obj" id="square">
+                <string name="filename" value="square.obj"/>
+                <transform name="to_world"><translate x="1" z="1"/><scale x="0.1" y="0.2"/></transform>
+                <emitter type="area"><rgb name="radiance" value="10,20,30"/></emitter></shape>"""
+            (root / "scene.xml").write_text(SCENE.replace('value="24"', 'value="2"').replace("</scene>", mesh + "</scene>"))
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(
+                integrator="path_tracing", logging=5, emitter_response_matrix=np.eye(3).tolist()))
+            try:
+                bound = renderer.get_rgb_highlight_reference_luminance()["camera"]
+                fraction = .05
+                reference = renderer.get_rgb_highlight_reference_luminance(fraction)["camera"]
+                self.assertEqual(bound.shape, (5, 5))
+                luma = np.array([.2126, .7152, .0722])
+                mesh_y, surfel_y = luma @ [10, 20, 30], luma @ [40, 30, 20]
+                # Centre ray misses both lights. The two rays to its right pass through their centres.
+                r = np.hypot(.1, .2)
+                self.assertAlmostEqual(bound[2, 2], mesh_y * .08 / (np.pi * (1.-r)**2)
+                                       + surfel_y * .01 / .4**2, places=5)
+                self.assertAlmostEqual(bound[2, 3], mesh_y * .08 / (np.pi * (.5/np.hypot(1.,.5)-r)**2)
+                                       + surfel_y, places=5)
+                self.assertAlmostEqual(bound[2, 4], mesh_y + surfel_y * .01 / (.5/np.sqrt(2.)-.1)**2, places=5)
+                self.assertAlmostEqual(reference[2, 2], fraction * bound[2, 2], places=5)
+                self.assertAlmostEqual(reference[2, 3], fraction * (bound[2, 3] - surfel_y) + surfel_y, places=5)
+                self.assertAlmostEqual(reference[2, 4], fraction * (bound[2, 4] - mesh_y) + mesh_y, places=5)
+            finally:
+                del renderer
+
+    def test_rgb_pixel_weights_scale_the_camera_source_for_all_ggx_parameters(self):
+        import pale
+        from losses import compute_l2_grad, compute_l2_loss
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp))
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(
+                integrator="path_tracing", surfel_bsdf="ggx", renderer_seed=137, path_bounces=2,
+                path_samples=8, adjoint_spp=8, adjoint_shadow_footprint_samples=0, logging=5))
+            try:
+                params = renderer.get_point_parameters()
+                params["roughness"][0] = .45
+                params["metalness"][0] = .6
+                renderer.apply_point_optimization(params)
+                raw = renderer.render_forward()["camera"]["raw"].copy()
+                target = np.random.default_rng(42).uniform(.05, .6, raw.shape).astype(np.float32)
+                rgb, ref = raw[..., :3], target[..., :3]
+                weights = np.linspace(.1, .95, raw.shape[0]*raw.shape[1], dtype=np.float32).reshape(raw.shape[:2])
+                renderer.upload_training_targets({"camera": target}, rgb_weights={"camera": weights})
+                options = dict(rgb_huber_delta=.1, alpha_loss_weight=.25)
+                native, info = renderer.render_rgb_loss_backward(["camera"], options)
+                expected_loss = compute_l2_loss(rgb, ref, rgb_huber_delta=.1, rgb_weights=weights)
+                self.assertAlmostEqual(info["rgb_loss_values"]["camera"], expected_loss, places=6)
+                self.assertAlmostEqual(info["l2_loss_values"]["camera"], compute_l2_loss(rgb, ref), places=6)
+                source = np.empty_like(raw)
+                source[..., :3] = np.clip(rgb-ref, -.1, .1) * weights[..., None] / rgb.size
+                source[..., 3] = .25 * (raw[..., 3]-target[..., 3]) / weights.size
+                np.testing.assert_allclose(compute_l2_grad(rgb, ref, rgb_huber_delta=.1, rgb_weights=weights),
+                                           source[..., :3], rtol=2e-6)
+                explicit, _ = renderer.render_backward({"camera": source})
+                for key in ("position", "rotation", "scale", "opacity", "beta", "albedo", "roughness", "metalness", "emission"):
+                    self.assertGreater(np.linalg.norm(explicit[key]), 0, key)
+                    np.testing.assert_allclose(native[key], explicit[key], rtol=2e-4, atol=2e-7, err_msg=key)
+                renderer.upload_training_targets({"camera": target})
+                renderer.render_forward()
+                plain = renderer.evaluate_loss_from_current_forward(["camera"], options)
+                self.assertAlmostEqual(plain["rgb_loss_values"]["camera"], compute_l2_loss(rgb, ref, rgb_huber_delta=.1), places=6)
+                self.assertAlmostEqual(plain["alpha_loss_values"]["camera"], info["alpha_loss_values"]["camera"], places=6)
+            finally:
+                del renderer
+
     def test_normal_consistency_matches_host_loss_and_adjoints(self):
         import pale
         from training_helpers import compute_normal_consistency_loss_and_adjoints

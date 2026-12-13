@@ -4,6 +4,31 @@ from collections.abc import Iterable
 
 import numpy as np
 
+_REC709_LUMINANCE = (0.2126, 0.7152, 0.0722)
+
+
+def compute_rgb_highlight_weights(
+    targets: dict[str, np.ndarray], references: dict[str, np.ndarray], floor: float,
+) -> dict[str, np.ndarray]:
+    """Weight HDR target luminance above the fixed brightness reference for each ray."""
+    if not 0.0 <= floor <= 1.0:
+        raise ValueError("RGB highlight floor must be in [0, 1]")
+    if not references:
+        return {}  # No positive initialized light. Keep the ordinary RGB objective.
+    weights = {}
+    for camera, target in targets.items():
+        if camera not in references:
+            raise ValueError(f"Missing highlight reference for training camera '{camera}'")
+        reference = np.asarray(references[camera], dtype=np.float64)
+        if reference.shape != target.shape[:2]:
+            raise ValueError(f"Highlight reference {reference.shape} differs from target {target.shape[:2]} for '{camera}'")
+        luminance = target[..., :3] @ _REC709_LUMINANCE
+        if not np.isfinite(luminance).all() or not np.isfinite(reference).all() or (reference < 0.0).any():
+            raise ValueError(f"Expected finite target luminance and finite nonnegative highlight references for '{camera}'")
+        ratio = np.maximum(1.0, (luminance + 0.01) / (reference + 0.01))
+        weights[camera] = (floor + (1.0 - floor) / (1.0 + (ratio / 2.0) ** 4)).astype(np.float32)
+    return weights
+
 
 def resolve_rgb_asinh_scale(
     images: Iterable[np.ndarray], objective: str, explicit_scale: float | None = None,
@@ -17,7 +42,7 @@ def resolve_rgb_asinh_scale(
         if not np.isfinite(explicit_scale) or explicit_scale <= 0.0:
             raise ValueError("The RGB asinh scale must be finite and positive")
         return float(explicit_scale)
-    weights = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    weights = np.array(_REC709_LUMINANCE, dtype=np.float32)
     positive = []
     for image in images:
         luminance = image[..., :3] @ weights
@@ -59,7 +84,7 @@ def _validate_huber_delta(delta: float, asinh_scale: float, target_scale: float)
 def compute_l2_grad(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
     denoise_adjoint_source: bool | None = None, rgb_target_scale: float = 0.0, denoise_forward: bool = False,
-    rgb_huber_delta: float = 0.0,
+    rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """Camera source for independent replay. Evaluate the loss derivative at
     the estimated linear RGB, treating OIDN as a radiance estimate only.
@@ -74,13 +99,15 @@ def compute_l2_grad(
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
     if rgb_target_scale:
         diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale) ** 2
+    if rgb_weights is not None:
+        diff *= rgb_weights[..., None]
     return (diff / diff.size).astype(np.float32)
 
 
 def compute_l2_loss(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
     denoise_forward: bool = False, rgb_target_scale: float = 0.0, denoise_adjoint_source: bool | None = None,
-    rgb_huber_delta: float = 0.0,
+    rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
 ) -> float:
     """Mean forward RGB objective. Only denoise_forward affects the reported prediction."""
     prediction = _prediction(rendered, denoise_forward)
@@ -89,7 +116,11 @@ def compute_l2_loss(
         _validate_huber_delta(rgb_huber_delta, rgb_asinh_scale, rgb_target_scale)
         magnitude = np.abs(diff)
         quadratic = np.minimum(magnitude, rgb_huber_delta)
-        return float(np.mean(quadratic * (magnitude - 0.5 * quadratic)))
-    if rgb_target_scale:
-        diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale)
-    return float(0.5 * np.mean(diff ** 2))
+        contributions = quadratic * (magnitude - 0.5 * quadratic)
+    else:
+        if rgb_target_scale:
+            diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale)
+        contributions = 0.5 * diff ** 2
+    if rgb_weights is not None:
+        contributions *= rgb_weights[..., None]
+    return float(np.mean(contributions))

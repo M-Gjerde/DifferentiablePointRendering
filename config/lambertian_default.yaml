@@ -14,6 +14,9 @@ target_color_space: linear
 rgb_objective: huber
 rgb_asinh_scale: 5
 rgb_huber_delta: 0.1
+rgb_highlight_weighting: false
+rgb_highlight_bound_fraction: 0.025
+rgb_highlight_floor: 0.001
 
 # Adam and learning rates
 optimizer_type: adam

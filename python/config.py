@@ -181,6 +181,11 @@ class OptimizationConfig:
     # across the training images. rgb_objective.json records the resolved scale for the active objective.
     rgb_asinh_scale: float | None = None
     rgb_huber_delta: float = 0.1  # Absolute per-channel residual where Huber switches to linear growth.
+    # Weight every RGB camera adjoint once using target luminance and the initial lights' direct diffuse bound.
+    rgb_highlight_weighting: bool = True
+    rgb_highlight_floor: float = 0.001
+    # Smaller fractions of the white diffuse bound attenuate less intense highlights.
+    rgb_highlight_bound_fraction: float = 0.025
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 
@@ -353,6 +358,10 @@ class OptimizationConfig:
             raise ValueError("--rgb-asinh-scale must be finite and positive")
         if not math.isfinite(self.rgb_huber_delta) or self.rgb_huber_delta <= 0:
             raise ValueError("--rgb-huber-delta must be finite and positive")
+        if not 0.0 <= self.rgb_highlight_floor <= 1.0:
+            raise ValueError("--rgb-highlight-floor must be in [0, 1]")
+        if not 0.0 < self.rgb_highlight_bound_fraction <= 1.0:
+            raise ValueError("--rgb-highlight-bound-fraction must be in (0, 1]")
         if self.densification_seed is not None and not 0 <= self.densification_seed < 2**64:
             raise ValueError("--densification-seed must be an unsigned 64-bit integer")
         if not math.isfinite(self.min_surfel_opacity) or not 0.0 <= self.min_surfel_opacity <= 1.0:

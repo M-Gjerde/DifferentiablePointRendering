@@ -207,6 +207,14 @@ def _add_objective_arguments(parser) -> None:
                                 "Huber caps the gradient of each linear radiance residual at rgb_huber_delta.")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units (default: 5).")
+    _add_boolean_argument(objective, "--rgb-highlight-weighting",
+                          help="Weight each pixel's RGB loss and adjoint using its target luminance "
+                               "and the initialized emitters' direct diffuse bound.")
+    objective.add_argument("--rgb-highlight-floor", type=float,
+                           help="Minimum RGB adjoint weight for bright highlights throughout the run (default: 0).")
+    objective.add_argument("--rgb-highlight-bound-fraction", type=float,
+                           help="Fraction of the direct white diffuse bound used as the brightness reference. "
+                                "Smaller values dampen fainter highlights. Use 1 for the full bound.")
     objective.add_argument("--rgb-asinh-scale", type=float,
                            help="Positive radiance scale. By default use training luminance percentile 75.")
     _add_boolean_argument(

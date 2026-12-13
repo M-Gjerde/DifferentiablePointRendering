@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <filesystem>
+#include <numbers>
 #include <entt/entt.hpp>
 #include <cmath>
 #include <cstring>
@@ -200,6 +201,67 @@ static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, py::object 
 }
 #endif
 
+struct DiffuseBoundEmitter
+{
+    glm::dvec3 center{};
+    double radius = 0.0;
+    double areaOverPi = 0.0;
+    double luminance = 0.0;
+    bool cameraVisible = true;
+
+    double referenceLuminance(const glm::dvec3& origin, const glm::dvec3& direction, double diffuseFraction) const
+    {
+        const auto offset = center - origin;
+        const double t = std::max(0.0, glm::dot(offset, direction));
+        const double distance = std::max(0.0, glm::length(offset - t * direction) - radius);
+        // A ray entering a visible lamp's sphere could image the emitter itself.
+        if (cameraVisible && distance == 0.0) return luminance;
+        // The projected solid angle is at most pi and at most area / distance^2.
+        return diffuseFraction * luminance * (areaOverPi / std::max(areaOverPi, distance * distance));
+    }
+};
+
+static DiffuseBoundEmitter diffuseBoundEmitter(const Pale::SceneBuild::BuildProducts& scene,
+                                               const Pale::GPULightRecord& light,
+                                               const Pale::spectrum::Response& response)
+{
+    const auto& transform = scene.transforms.at(light.transformIndex);
+    DiffuseBoundEmitter emitter;
+    Pale::float3 rgb;
+    if (light.lightType == Pale::LightType::Mesh) {
+        const auto& range = scene.meshRanges.at(light.geometryIndex);
+        const auto worldVertex = [&](uint32_t i) -> glm::dvec3 {
+            return Pale::sycl2glm(Pale::toWorldPoint(scene.vertices[range.firstVert + i].pos, transform));
+        };
+        auto lower = worldVertex(0), upper = lower;
+        for (uint32_t i = 1; i < range.vertCount; ++i) {
+            const auto v = worldVertex(i);
+            lower = glm::min(lower, v);
+            upper = glm::max(upper, v);
+        }
+        emitter.center = 0.5 * (lower + upper);
+        for (uint32_t i = 0; i < range.vertCount; ++i)
+            emitter.radius = std::max(emitter.radius, glm::length(worldVertex(i) - emitter.center));
+        emitter.areaOverPi = light.totalAreaWorld / std::numbers::pi;
+        rgb = light.radiance;
+    } else {
+        const auto& p = scene.points.at(light.primitiveIndex);
+        if (p.opacity <= 0.f || p.minEmissionCosine >= 1.f) return emitter;
+        const auto axis = [&](const Pale::float3& v) -> glm::dvec3 {
+            return Pale::sycl2glm(Pale::transformDisplacement(transform.objectToWorld, v));
+        };
+        const auto u = axis(p.scale.x() * p.tanU), v = axis(p.scale.y() * p.tanV);
+        emitter.center = Pale::sycl2glm(Pale::toWorldPoint(p.position, transform));
+        // Largest singular value of the two world-space axes encloses the full ellipse.
+        const double uu = glm::dot(u, u), vv = glm::dot(v, v);
+        emitter.radius = std::sqrt(0.5 * (uu + vv + std::hypot(uu - vv, 2.0 * glm::dot(u, v))));
+        emitter.areaOverPi = glm::length(glm::cross(u, v));
+        rgb = Pale::projectEmission(response, p.emission);
+    }
+    emitter.luminance = 0.2126 * rgb.x() + 0.7152 * rgb.y() + 0.0722 * rgb.z();
+    return emitter;
+}
+
 class PythonRenderer
 {
     struct TrainingTargetDevice
@@ -208,6 +270,7 @@ class PythonRenderer
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         Pale::float4* rgba = nullptr;
+        float* rgbWeights = nullptr; // Optional fixed weight per pixel, shared by all three RGB channels.
         // Optimized RGB objective, weighted alpha loss and raw linear RGB half-MSE.
         float* loss = nullptr;
     };
@@ -1054,7 +1117,7 @@ public:
         return result;
     }
 
-    void upload_training_targets(const py::dict& targetImagesDictionary)
+    void upload_training_targets(const py::dict& targetImagesDictionary, const py::dict& rgbWeights)
     {
         auto syclQueue = deviceSelector->getQueue();
 
@@ -1096,6 +1159,18 @@ public:
             const auto* rgbPointer = contiguous.data();
             const auto channels = static_cast<std::size_t>(bufferInfo.shape[2]);
             const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+            using WeightImage = py::array_t<float, py::array::c_style | py::array::forcecast>;
+            std::optional<WeightImage> weights;
+            if (rgbWeights.size()) {
+                if (!rgbWeights.contains(py::str(cameraName)))
+                    throw std::invalid_argument("Missing RGB weights for camera '" + cameraName + "'");
+                weights = rgbWeights[py::str(cameraName)].cast<WeightImage>();
+                if (weights->ndim() != 2 || weights->shape(0) != height || weights->shape(1) != width)
+                    throw std::invalid_argument("RGB weights must match the HxW target for camera '" + cameraName + "'");
+                if (!std::all_of(weights->data(), weights->data() + pixelCount,
+                                 [](float w) { return w >= 0.f && w <= 1.f; }))
+                    throw std::invalid_argument("RGB weights must be finite and in [0, 1]");
+            }
             std::vector<Pale::float4> targetRgba(pixelCount);
             for (std::size_t pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex)
             {
@@ -1112,6 +1187,17 @@ public:
 
             TrainingTargetDevice& target = trainingTargets[cameraName];
             ensureTrainingTargetCapacity(target, cameraName, width, height, syclQueue);
+            if (weights) {
+                if (!target.rgbWeights) {
+                    target.rgbWeights = sycl::malloc_device<float>(pixelCount, syclQueue);
+                    if (!target.rgbWeights) throw std::bad_alloc();
+                }
+                syclQueue.memcpy(target.rgbWeights, weights->data(), pixelCount * sizeof(float)).wait_and_throw();
+            } else if (target.rgbWeights) {
+                syclQueue.wait_and_throw();
+                sycl::free(target.rgbWeights, syclQueue);
+                target.rgbWeights = nullptr;
+            }
             // targetRgba owns the upload source and is destroyed each iteration.
             // Complete the asynchronous copy while that host storage is alive.
             syclQueue.memcpy(
@@ -3822,6 +3908,46 @@ public:
         return names;
     }
 
+    py::dict get_rgb_highlight_reference_luminance(double diffuseFraction)
+    {
+        if (!(diffuseFraction > 0.0 && diffuseFraction <= 1.0))
+            throw std::invalid_argument("Diffuse bound fraction must be in (0, 1]");
+        syncPointParametersFromGpuIfDirty();
+        std::vector<DiffuseBoundEmitter> emitters;
+        for (const auto& instance : buildProducts.instances) {
+            for (uint32_t j = 0; j < instance.lightCount; ++j) {
+                const auto& light = buildProducts.lights[instance.firstLight + j];
+                auto emitter = diffuseBoundEmitter(buildProducts, light, m_settings.emitterResponse);
+                emitter.cameraVisible = instance.cameraVisible;
+                if (emitter.areaOverPi > 0.0 && emitter.luminance > 0.0)
+                    emitters.push_back(emitter);
+            }
+        }
+        py::dict maps;
+        if (emitters.empty()) return maps;
+        for (const auto& sensor : sensorsForward) {
+            if (!sensor.camera.useForAdjointPass) continue;
+            py::array_t<double> image({sensor.height, sensor.width});
+            auto bounds = image.mutable_unchecked<2>();
+            {
+                py::gil_scoped_release release;
+                for (uint32_t y = 0; y < sensor.height; ++y) {
+                    for (uint32_t x = 0; x < sensor.width; ++x) {
+                        const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(sensor.camera, x, y, 0.f, 0.f);
+                        const glm::dvec3 origin = Pale::sycl2glm(ray.origin);
+                        const auto direction = glm::normalize(glm::dvec3(Pale::sycl2glm(ray.direction)));
+                        double sum = 0.0;
+                        for (const auto& emitter : emitters)
+                            sum += emitter.referenceLuminance(origin, direction, diffuseFraction);
+                        bounds(y, x) = sum;
+                    }
+                }
+            }
+            maps[py::str(sensor.name)] = std::move(image);
+        }
+        return maps;
+    }
+
     void set_point_opacity(float newOpacity, int index)
     {
         syncPointParametersFromGpuIfDirty();
@@ -5690,6 +5816,10 @@ private:
 
     static void freeTrainingTarget(TrainingTargetDevice& target, sycl::queue queue)
     {
+        if (target.rgbWeights) {
+            sycl::free(target.rgbWeights, queue);
+            target.rgbWeights = nullptr;
+        }
         if (target.rgba)
         {
             sycl::free(target.rgba, queue);
@@ -5851,7 +5981,7 @@ private:
             [framebuffer = sensor.framebuffer, denoisedRgb,
                 denoiseForward = options.denoiseForward, denoiseSource = options.denoiseAdjointSource,
                 densificationWeights = sensor.relativeDensificationWeightBuffer,
-                targetRgba = target.rgba,
+                targetRgba = target.rgba, rgbWeights = target.rgbWeights,
                 lossOut = target.loss,
                 camera = sensor.camera, coverageSettings, coverageScene,
                 alphaLossWeight = options.alphaLossWeight,
@@ -5870,6 +6000,7 @@ private:
                 }
                 const auto rendered = denoiseForward ? denoised : raw;
                 const auto reference = targetRgba[pixelIndex];
+                const float rgbNormalization = (rgbWeights ? rgbWeights[pixelIndex] : 1.f) * invElementCount;
 
                 auto weight = [rgbTargetScale](float value) {
                     return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
@@ -5892,7 +6023,7 @@ private:
                     return 0.5f * diff * diff;
                 };
                 const float rgbContribution =
-                    (channelLoss(diffR) + channelLoss(diffG) + channelLoss(diffB)) * invElementCount;
+                    (channelLoss(diffR) + channelLoss(diffG) + channelLoss(diffB)) * rgbNormalization;
 
                 auto lossAtomic = sycl::atomic_ref<
                     float,
@@ -5938,8 +6069,8 @@ private:
                 auto source = [&](float value, float target, float forwardResidual) {
                     const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
                     if (rgbHuberDelta > 0.0f)
-                        return sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * invElementCount;
-                    return diff * pullback(value, target) * invElementCount;
+                        return sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * rgbNormalization;
+                    return diff * pullback(value, target) * rgbNormalization;
                 };
                 framebuffer[pixelIndex] = Pale::float4{
                     source(prediction.x(), reference.x(), diffR),
@@ -6017,6 +6148,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;
+    m.attr("SUPPORTS_RGB_PIXEL_WEIGHTS") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
@@ -6073,7 +6205,8 @@ PYBIND11_MODULE(pale, m)
              "Optional median_primitive_index identifies the hard surfel that selects the surface or slab. Missing and mesh owners return UINT32_MAX.")
         .def("upload_training_targets",
              &PythonRenderer::upload_training_targets,
-             py::arg("target_images"))
+             py::arg("target_images"), py::arg("rgb_weights") = py::dict(),
+             "Upload training targets and optional per-camera HxW RGB loss weights. An empty map restores unit weights for these targets.")
         .def("evaluate_loss_from_current_forward", &PythonRenderer::evaluate_loss_from_current_forward,
              py::arg("camera_names"), py::arg("options") = py::dict(),
              "Evaluate RGB and masked alpha losses from the current RAW forward framebuffer without overwriting it.")
@@ -6103,6 +6236,9 @@ PYBIND11_MODULE(pale, m)
              &PythonRenderer::apply_device_training_step,
              py::arg("options") = py::dict())
         .def("get_training_camera_names", &PythonRenderer::getTrainingCameras)
+        .def("get_rgb_highlight_reference_luminance", &PythonRenderer::get_rgb_highlight_reference_luminance,
+             py::arg("diffuse_fraction") = 1.0,
+             "Per-ray reference from the initialized lights. At fraction 1 this is the direct white diffuse bound.")
         .def("get_camera_names", &PythonRenderer::getCameraNames)
         .def("render_backward", &PythonRenderer::render_backward, py::arg("targetRgb32f"))
         .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)

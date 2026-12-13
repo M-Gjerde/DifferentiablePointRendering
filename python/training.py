@@ -742,7 +742,19 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         Path(config.dataset_path),
         target_color_space=config.target_color_space,
     )
-
+    rgb_weights = {}
+    if config.rgb_highlight_weighting:
+        if not hasattr(renderer, "get_rgb_highlight_reference_luminance"):
+            raise RuntimeError(f"RGB highlight weighting requires rebuilding the pale module at {pale.__file__}")
+        rgb_weights = losses.compute_rgb_highlight_weights(
+            target_images, renderer.get_rgb_highlight_reference_luminance(config.rgb_highlight_bound_fraction),
+            config.rgb_highlight_floor,
+        )
+        if rgb_weights:
+            print_status(f"Computed RGB highlight weights from initialized emitters for {len(rgb_weights)} cameras "
+                         f"(bound fraction {config.rgb_highlight_bound_fraction:g}, floor {config.rgb_highlight_floor:g}).")
+        else:
+            print_status("No initialized emitter has positive radiance and area. Using uniform RGB weights.")
 
     rgb_asinh_scale = losses.resolve_rgb_asinh_scale(
         target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
@@ -776,6 +788,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_asinh_scale": rgb_asinh_scale,
         "resolved_target_scale": rgb_target_scale,
         "resolved_huber_delta": rgb_huber_delta,
+        "rgb_highlight_weighting": config.rgb_highlight_weighting,
+        "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if rgb_weights else None,
+        "rgb_highlight_floor": config.rgb_highlight_floor,
+        "rgb_highlight_bound_fraction": config.rgb_highlight_bound_fraction,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
                          "rgb_huber_delta" if config.rgb_objective == "huber" else
                          "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
@@ -828,7 +844,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             "statistics. Rebuild the pale module to expose "
             "get_primal_activity_stats()."
         )
-    renderer.upload_training_targets(target_images)
+    if rgb_weights:
+        renderer.upload_training_targets(target_images, rgb_weights=rgb_weights)
+    else:
+        renderer.upload_training_targets(target_images)
 
     initial_params = render.fetch_parameters(renderer)
     print_status(f"Fetched {initial_params['position'].shape[0]} initial points from PLY.")
@@ -971,6 +990,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         save_rgb_denoised=config.save_snapshot_rgb_denoised,
         save_linear_raw=config.save_snapshot_linear_raw,
         alpha_loss_weighted=initial_alpha_loss,
+        rgb_weights=rgb_weights,
         rgb_asinh_scale=rgb_asinh_scale,
         rgb_target_scale=rgb_target_scale,
         rgb_huber_delta=rgb_huber_delta,
@@ -1843,6 +1863,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 renderer=renderer,
                                 forward_out=save_forward_out,
                                 target_images=target_images,
+                                rgb_weights=rgb_weights,
                                 camera_ids=training_camera_ids,
                                 rgb_asinh_scale=rgb_asinh_scale,
                                 rgb_target_scale=rgb_target_scale,
@@ -2539,6 +2560,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             renderer=renderer,
                             forward_out=save_forward_out,
                             target_images=target_images,
+                            rgb_weights=rgb_weights,
                             camera_ids=training_camera_ids,
                             rgb_asinh_scale=rgb_asinh_scale,
                             rgb_target_scale=rgb_target_scale,
@@ -2800,6 +2822,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_weights=rgb_weights.get(camera_name),
         )
         final_rgb_loss += rgb_loss_cam
         final_total_loss += rgb_loss_cam
