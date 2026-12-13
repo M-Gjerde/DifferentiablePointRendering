@@ -21,9 +21,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00012
+learning_rate_position: 0.00010
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.003
+learning_rate_rotation: 0.0081
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
@@ -44,14 +44,14 @@ lr_decay_max_steps: 30000
 
 # PGSR normals from median depth and squared world-space depth distortion
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.003
+normal_consistency_weight: 0.0005
 normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.005
 depth_distort_start_iteration: 0
 depth_distort_world_space: true
 depth_distort_squared: false
-alpha_loss_weight: 0.0002
+alpha_loss_weight: 0.002
 alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
@@ -77,8 +77,8 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.00025
-densification_grad_abs_min_final: 0.00025
+densification_grad_abs_min: 0.0005
+densification_grad_abs_min_final: 0.0005
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split
@@ -118,15 +118,15 @@ renderer_settings:
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 6
-  adjoint_spp: 6
+  path_samples: 8
+  adjoint_spp: 8
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
   adjoint_bounces: null
   adjoint_short_path_cache: true
   path_roulette_start: 3
-  path_light_samples: 3
+  path_light_samples: 1
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
   max_splat_events_per_ray: 12

@@ -544,7 +544,7 @@ namespace viewer {
         DensificationControls densification;
         ReconstructionLighting lighting;
         bool overrideSavedLighting = false;
-        bool rollingMetrics=false,logMetrics=true;
+        bool rollingMetrics=false,logMetrics=false;
         int metricWindow=5'000;
         int requestedMonitorTab=-1;
         TrainingMetrics metrics,geometryMetrics,statusLossMetrics;

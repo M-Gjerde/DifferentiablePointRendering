@@ -345,7 +345,8 @@ window when the optimizer exits. Normal completion performs the configured
 mesh/glTF export. The objective graph plots the selected RGB loss on the left
 axis and total loss on the right.
 **Metrics** retains the full history, with an optional rolling iteration window.
-**Log vertical scale** is enabled by default for loss, distance, and gradient plots.
+Loss, distance, and gradient plots use a linear vertical scale by default. Enable
+**Log vertical scale** to switch them to a logarithmic scale.
 Weighted normal and depth regularizers share a separate plot with independent
 left (normal) and right (depth) Y-axes. Alpha/slab losses have their own plot under
 **Other regularizers / raw terms / gradients**. Population, pruning, runtime, gradients and all recorded latest
