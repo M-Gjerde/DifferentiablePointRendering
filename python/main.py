@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 from pathlib import Path
 
 import pale
@@ -8,7 +7,7 @@ from config import OptimizationConfig, parse_args
 from render_hooks import get_training_camera_names
 from run_setup import prepare_run, print_run_configuration, start_companions, stop_companions
 from training import run_optimization
-from viewer_session import ViewerSession, materialize_workspace
+from viewer_session import ViewerSession, materialize_workspace, monitor_adjoint_kernels
 
 
 def main(config: OptimizationConfig | None = None) -> None:
@@ -52,7 +51,7 @@ def main(config: OptimizationConfig | None = None) -> None:
         companions = start_companions(config)
 
         try:
-            with session.monitor_adjoint_kernels(pale) if session else nullcontext():
+            with monitor_adjoint_kernels(pale, session.directory if session else None):
                 run_optimization(renderer, config, viewer_session=session)
         finally:
             stop_companions(companions)

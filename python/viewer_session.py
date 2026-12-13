@@ -31,6 +31,44 @@ def atomic_json(path: Path, value: dict) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+@contextmanager
+def monitor_adjoint_kernels(renderer_module, session_dir: Path | None = None):
+    # Older locally selected modules can still launch training.
+    message = getattr(renderer_module, "adjoint_kernel_progress_message", None)
+    if message is None:
+        yield
+        return
+
+    stop = threading.Event()
+    path = session_dir / "adjoint_progress.json" if session_dir is not None else None
+
+    def publish_progress():
+        previous = ""
+        while not stop.wait(0.1):
+            current = message()
+            if current == previous:
+                continue
+            if current:
+                print(f"[training] {current}", flush=True)
+            if path is not None:
+                with suppress(OSError):
+                    atomic_json(path, {"message": current})
+            previous = current
+
+    renderer_module.enable_adjoint_kernel_progress(True)
+    worker = threading.Thread(target=publish_progress, name="adjoint-progress", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+        renderer_module.enable_adjoint_kernel_progress(False)
+        if path is not None:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+
+
 def validate_patch(patch: Any) -> dict[str, float]:
     if not isinstance(patch, dict) or not patch or set(patch) - set(TUNABLE_FIELDS):
         raise ValueError("Unsupported training parameter patch")
@@ -135,40 +173,6 @@ class ViewerSession:
         self.state.update(activity=activity, message=activity)
         self._write_status(force=True)
         print(f"[training] {activity}", flush=True)
-
-    @contextmanager
-    def monitor_adjoint_kernels(self, renderer_module):
-        # Older locally selected modules can still launch training.
-        message = getattr(renderer_module, "adjoint_kernel_progress_message", None)
-        if message is None:
-            yield
-            return
-
-        stop = threading.Event()
-        path = self.directory / "adjoint_progress.json"
-
-        def publish_progress():
-            previous = ""
-            while not stop.wait(0.1):
-                current = message()
-                if current != previous:
-                    try:
-                        atomic_json(path, {"message": current})
-                    except OSError:
-                        return
-                    previous = current
-
-        renderer_module.enable_adjoint_kernel_progress(True)
-        worker = threading.Thread(target=publish_progress, name="adjoint-progress", daemon=True)
-        worker.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            worker.join()
-            renderer_module.enable_adjoint_kernel_progress(False)
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
 
     def boundary(self, config, iteration: int) -> dict[str, float]:
         """Commands are consumed at iteration boundaries, never inside kernels."""

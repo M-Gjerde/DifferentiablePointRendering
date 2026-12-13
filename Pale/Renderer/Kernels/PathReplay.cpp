@@ -968,7 +968,8 @@ namespace Pale {
 
     static void submitGroupedCameraAdjoints(sycl::queue& queue, const ReplayLaunchArguments* args,
                     const uint32_t* activeIds, uint32_t activePixels, const replay::CameraAdjointDraw* draws) {
-        queue.parallel_for<class GroupCameraFootprintAdjoints>(sycl::range<1>(activePixels), [=](sycl::id<1> id) {
+        const AdjointKernelDispatch dispatch("Group camera footprint adjoints");
+        const auto event = queue.parallel_for<class GroupCameraFootprintAdjoints>(sycl::range<1>(activePixels), [=](sycl::id<1> id) {
             const uint32_t local = id[0], pixel = activeIds[local];
             const auto& sensor = args->sensor;
             const auto& settings = args->settings;
@@ -979,6 +980,7 @@ namespace Pale {
                                                                  float(pixel / sensor.width), 0.f, 0.f);
             replay::groupedCameraAdjoint(sink, settings, draws + local, activePixels, ray);
         });
+        dispatch.submitted(event);
     }
 
     // Spill memory is reused by successive shadow launches on the in-order renderer queue.
@@ -996,10 +998,10 @@ namespace Pale {
 
     // The light sampler and continuation share the original stream. Recording draws the
     // light immediately, then evaluates visibility after the independent scatter choices.
-    static sycl::event submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
-                                           const uint32_t* activeIds, uint32_t activePixels, size_t first, size_t count,
-                                           uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
-                                           replay::CameraAdjointDraw* draws) {
+    static void submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
+                                    const uint32_t* activeIds, uint32_t activePixels, size_t first, size_t count,
+                                    uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
+                                    replay::CameraAdjointDraw* draws) {
         queue.fill(tape.bucketCounts, 0u, lightCount);
         const auto makeSink = [=](uint32_t pixel, replay::CameraAdjointDraw* draw) {
             const auto& settings = args->settings;
@@ -1017,7 +1019,9 @@ namespace Pale {
                 draw};
         };
         auto transport = [&]<bool record>() {
-            return queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const AdjointKernelDispatch dispatch(record ? "Short-path replay · Record paths" :
+                                                           "Short-path replay · Differentiate recorded paths");
+            const auto event = queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
                 const size_t lane = id[0], slot = first + lane;
                 auto* draw = draws ? draws + slot : nullptr;
                 if constexpr (record) {
@@ -1040,12 +1044,14 @@ namespace Pale {
                     replay::reverseShort(sink, args->settings, adjoint, sample, tape, lane);
                 }
             });
+            dispatch.submitted(event);
         };
         transport.template operator()<true>();
         const size_t shadowStride = std::min(maxShadowBatch, tape.stride * bounces);
         for (size_t firstShadow = 0; firstShadow < count * bounces; firstShadow += shadowStride) {
             const size_t work = std::min(count * bounces - firstShadow, shadowStride);
-            queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
+            const AdjointKernelDispatch dispatch("Short-path replay · Evaluate shadow visibility");
+            const auto event = queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
                 size_t offset = firstShadow + id[0];
                 uint32_t lamp = 0;
                 for (; lamp < lightCount; ++lamp) {
@@ -1065,6 +1071,7 @@ namespace Pale {
                 sink.shadowStride = uint32_t(shadowStride);
                 replay::shadeSaved(sink, args->settings, args->lights, tape, lane, depth);
             });
+            dispatch.submitted(event);
         }
         if (!tape.pulls || !draws)
             return transport.template operator()<false>();
@@ -1072,7 +1079,8 @@ namespace Pale {
         // Each entry retains its original path lane, tape location and random samples.
         constexpr uint32_t sortTile = 2048, groupSize = 128, slots = sortTile / groupSize;
         const size_t sortTiles = (count + sortTile - 1) / sortTile;
-        queue.submit([&](sycl::handler& cgh) {
+        const AdjointKernelDispatch sortDispatch("Short-path replay · Sort secondary vertices");
+        const auto sortEvent = queue.submit([&](sycl::handler& cgh) {
             sycl::local_accessor<uint32_t, 1> bins{sycl::range<1>{16}, cgh};
             cgh.parallel_for(
                 sycl::nd_range<1>{{sortTiles * bounces * groupSize}, {groupSize}}, [=](sycl::nd_item<1> item) {
@@ -1115,9 +1123,12 @@ namespace Pale {
                     }
                 });
         });
+        sortDispatch.submitted(sortEvent);
         auto reverseVertices = [&]<bool camera>() {
             const size_t jobs = camera ? count : count * bounces;
-            queue.parallel_for(sycl::range<1>(jobs), [=](sycl::id<1> id) {
+            const AdjointKernelDispatch dispatch(camera ? "Short-path replay · Differentiate camera vertices" :
+                                                           "Short-path replay · Differentiate secondary vertices");
+            const auto event = queue.parallel_for(sycl::range<1>(jobs), [=](sycl::id<1> id) {
                 uint32_t lane = camera ? id[0] : id[0] % count;
                 const uint32_t depth = camera ? 0u : (1u + id[0] / count);
                 if constexpr (!camera) {
@@ -1137,16 +1148,19 @@ namespace Pale {
                 replay::pullRecordedVertex<camera>(makeSink(pixel, draws + slot), args->settings, tape, lane, depth,
                                                    sample, adjoint);
             });
+            dispatch.submitted(event);
         };
         reverseVertices.template operator()<true>();
         reverseVertices.template operator()<false>();
-        return queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+        const AdjointKernelDispatch reconnectDispatch("Short-path replay · Reconnect vertices");
+        const auto reconnectEvent = queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
             const size_t slot = first + id[0];
             const uint32_t pixel = activeIds[slot % activePixels];
             if (!tape.counts[id[0]])
                 return;
             replay::reconnectRecordedVertices(makeSink(pixel, draws + slot), args->settings, tape, id[0]);
         });
+        reconnectDispatch.submitted(reconnectEvent);
     }
     void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide,
                                 ReplayLaunchArguments* arguments) {
@@ -1256,24 +1270,23 @@ namespace Pale {
                           bool withRims = !pathWithoutRims>() {
             const uint32_t dispatchPixels = pathWithoutRims ? activePixels : pixels;
             const size_t total = size_t(dispatchPixels) * settings.adjointSamplesPerPixel;
+            if (!total) return;
+            if constexpr (shortPath && pathWithoutRims) {
+                if (tape.words) {
+                    for (size_t first = 0; first < total; first += tape.stride) {
+                        submitShadowBuckets(pkg.queue, arguments, activeIds, activePixels, first,
+                                            std::min(total - first, tape.stride), scene.lightCount,
+                                            settings.pathBounces, tape, cameraDraws);
+                    }
+                    return;
+                }
+            }
             const char* name = shortPath ? "Short-path replay" : "Long-path replay";
             if constexpr (directOnly)
                 name = "Direct-light replay";
             if constexpr (pathWithoutRims)
                 name = shortPath ? "Short-path replay (pure path tracing)" : "Long-path replay (pure path tracing)";
             const AdjointKernelDispatch dispatch(name);
-            if constexpr (shortPath && pathWithoutRims) {
-                if (tape.words) {
-                    for (size_t first = 0; first < total; first += tape.stride) {
-                        auto event = submitShadowBuckets(pkg.queue, arguments, activeIds, activePixels, first,
-                                                         std::min(total - first, tape.stride), scene.lightCount,
-                                                         settings.pathBounces, tape, cameraDraws);
-                        if (!first)
-                            dispatch.submitted(event);
-                    }
-                    return;
-                }
-            }
             for (size_t first = 0; first < total; first += batchSize) {
                 const size_t work = std::min(total - first, batchSize);
                 const size_t padded = ((work + groupSize - 1) / groupSize) * groupSize;

@@ -27,6 +27,8 @@
 #include <entt/entt.hpp>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -5996,6 +5998,19 @@ private:
 // ---- pybind11 module ----
 PYBIND11_MODULE(pale, m)
 {
+    py::register_local_exception_translator([](std::exception_ptr failure) {
+        if (!failure) return;
+        constexpr auto gpuHint = "If using a GPU, it is likely out of memory (VRAM).";
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::bad_alloc& error) {
+            PyErr_Format(PyExc_MemoryError, "%s. %s", error.what(), gpuHint);
+        } catch (const sycl::exception& error) {
+            if (error.code() != sycl::errc::memory_allocation) throw;
+            PyErr_Format(PyExc_RuntimeError, "%s. %s", error.what(), gpuHint);
+        }
+    });
+
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;

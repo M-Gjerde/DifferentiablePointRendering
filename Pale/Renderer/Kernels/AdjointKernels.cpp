@@ -85,20 +85,30 @@ namespace Pale {
         using Status = sycl::info::event_command_status;
         std::lock_guard lock(adjointProgressMutex);
         const TrackedAdjointKernel* pending = nullptr;
+        bool pendingDispatch = false;
         for (auto& kernel : adjointKernelDispatches) {
+            bool dispatched = false;
             if (kernel.event) {
                 const auto status = kernel.event->get_info<sycl::info::event::command_execution_status>();
-                // On GPUs AdaptiveCpp submits after JIT/cache work. Its CPU
-                // backend queues that work on a worker, so wait for completion.
-                if (status == Status::complete || (!waitForKernelCompletion && status == Status::running)) {
+                dispatched = status == Status::running;
+                if (status == Status::complete || (!waitForKernelCompletion && dispatched)) {
                     kernel.ready = true;
                     kernel.event.reset();
                 }
             }
-            if (!kernel.ready && !pending) pending = &kernel;
+            if (!kernel.ready && !pending) {
+                pending = &kernel;
+                pendingDispatch = !dispatched;
+            }
         }
         // A dispatch can also be pending behind earlier work on a warm queue.
         if (!pending || ProgressClock::now() - pending->started < std::chrono::milliseconds(200)) return {};
+        if (pendingDispatch) {
+            // GPU submission follows AdaptiveCpp's JIT or cache load. SYCL only
+            // exposes submission state, so it cannot tell which is underway.
+            return "Adjoint pass · Waiting for kernel dispatch (JIT compilation or cache load) · " +
+                   std::string(pending->name);
+        }
         return "Adjoint pass · " + std::string(pending->name);
     }
 
