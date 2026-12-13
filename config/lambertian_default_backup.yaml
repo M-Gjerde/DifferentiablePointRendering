@@ -1,22 +1,19 @@
-# Shared 20k full-PRB preset for Horse, Teapot, Plant and Dragon.
-# Lowest equal-weight mean CD × 100 among completed four-scene linear GI presets.
-# V100, five random points, seed 29: Horse 0.5416, Teapot 0.4076,
-# Plant 0.6941, Dragon 0.4492. These are individual runs.
-# Recorded settings: output/lambertian_eg/oidn233_gi_prb8_alpha001_init29_adj8_depth0_normal001_v100/
-#
-# From python/: python main.py --config ../config/lambertian_default.yaml
-# Plant is the default input. For another scene, pass -s with its gi_init_29 folder.
-# The trainer creates a timestamped run under python/OptimizationOutput/.
-dataset_path: /home/magnus/ValeDrive/phd/pbdr/datasets/blender/output/plant_lambertian/gi_init_29
+# Default 30k Lambertian GI fit on the December 11 diffuse captures.
+# Uses the supplied five points and known visible mesh emitters.
+# From python/ in the DifferentiablePointRendering environment:
+# ACPP_VISIBILITY_MASK=cuda PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training python main.py --config ../config/lambertian_default.yaml
+# Use -s to select another scene.
+dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/synthetic/diffuse/horse
 
-iterations: 20000
+iterations: 30000
 one_camera_per_iteration: true
 camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 scale_single_camera_gradients: false
 target_color_space: linear
-rgb_objective: asinh
-rgb_asinh_scale: 1
+rgb_objective: huber
+rgb_asinh_scale: 5
+rgb_huber_delta: 0.1
 
 # Adam and learning rates
 optimizer_type: adam
@@ -24,9 +21,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.000012
+learning_rate_position: 0.00012
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.008
+learning_rate_rotation: 0.003
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
@@ -35,7 +32,7 @@ learning_rate_roughness: 0
 learning_rate_metalness: 0
 learning_rate_emission: 0
 optimize_emitter_geometry: false
-use_global_lr_decay: true
+use_global_lr_decay: false
 global_lr_scale_init: 1
 global_lr_scale_final: 0.5
 use_position_lr_decay: true
@@ -45,31 +42,32 @@ position_lr_scale_final: 0.01
 lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
-# PGSR normals from median depth, with depth distortion disabled
-normal_consistency_weight: 0.002
-normal_consistency_start_iteration: 3000
+# PGSR normals from median depth and squared world-space depth distortion
+normal_consistency_mode: pgsr
+normal_consistency_weight: 0.001
+normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.05
-depth_distort_start_iteration: 3000
+depth_distort_weight: 0.001
+depth_distort_start_iteration: 0
 depth_distort_world_space: true
-depth_distort_squared: true
-alpha_loss_weight: 0.0
-alpha_loss_start_iteration: 0
+depth_distort_squared: false
+alpha_loss_weight: 0.0005
+alpha_loss_start_iteration: 10_000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
-intra_slab_depth_weight: 0
+intra_slab_depth_weight: 0.0
 
 # Surfel pruning, cloning and splitting
 min_surfel_area: 0.0003141592653589793
 min_surfel_opacity: 0.2
 topology_freeze_last_iterations: 0
 prune_interval: 100
-prune_after: 0
+prune_after: 400
 inactive_transport_min_score: 10
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
-densify_after: 0
+densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
 densification_full_gradient_norm: false
@@ -79,16 +77,16 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0004
-densification_grad_abs_min_final: 0.0004
+densification_grad_abs_min: 0.00015
+densification_grad_abs_min_final: 0.00015
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
-densification_split_method: ev_split  # ev_split matches the parent beta footprint's moments.
-densification_split_scale_factor: 1.6      # beta_footprint only
+densification_split_method: ev_split
+densification_split_scale_factor: 1.6
 densification_scale_min: 0.01
 densification_use_cloning: true
 densification_clone_scale_fraction: 0.005
-densification_clone_second_view_ratio: 0.3
+densification_clone_second_view_ratio: 0.4
 densification_clone_second_view_start_iteration: 0
 
 # Snapshots and final mesh evaluation
@@ -107,7 +105,6 @@ mesh_extraction_mesh_res: 2048
 mesh_extraction_num_cluster: 0
 geometry_samples: 5000000
 geometry_seed: 0
-# Score the finished fit with the dataset gt.ply. The study scored the saved PLY offline.
 save_final_mesh: true
 
 renderer_settings:

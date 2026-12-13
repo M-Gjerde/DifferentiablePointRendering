@@ -29,7 +29,7 @@ learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
 learning_rate_beta: 0.0005
 learning_rate_roughness: 0.001
-learning_rate_metalness: 0.0005
+learning_rate_metalness: 0.0003
 learning_rate_emission: 0
 optimize_emitter_geometry: false
 use_global_lr_decay: false
@@ -44,15 +44,15 @@ lr_decay_max_steps: 30000
 
 # PGSR normals from median depth and squared world-space depth distortion
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.0005
+normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 0
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.002
+depth_distort_weight: 0.005
 depth_distort_start_iteration: 0
 depth_distort_world_space: true
 depth_distort_squared: false
 alpha_loss_weight: 0.0002
-alpha_loss_start_iteration: 10_000
+alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0.0
@@ -111,22 +111,22 @@ renderer_settings:
   integrator: path_tracing
   logging: 3
   surfel_bsdf: ggx
-  minimum_roughness: 0.16
+  minimum_roughness: 0.12
   stable_ggx: true
   denoise_forward: true
   denoise_adjoint_source: true
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 8
-  adjoint_spp: 8
+  path_samples: 6
+  adjoint_spp: 6
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
   adjoint_bounces: null
   adjoint_short_path_cache: true
   path_roulette_start: 3
-  path_light_samples: 1
+  path_light_samples: 3
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
   max_splat_events_per_ray: 12
