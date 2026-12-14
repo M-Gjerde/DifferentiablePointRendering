@@ -198,6 +198,7 @@ set(KERNEL_SOURCES
         ${TRANSPORT_KERNEL_SOURCES})
 
 set(ENGINE_SOURCES
+        "${PALE_ROOT}/Pale/Asset/GltfSceneLoader.cpp"
         "${PALE_ROOT}/Pale/Core/DeviceSelector.cpp"
         "${PALE_ROOT}/Pale/Core/ScopedTimer.cpp"
         "${PALE_ROOT}/Pale/Core/UUID.cpp"
@@ -211,6 +212,8 @@ set(ENGINE_SOURCES
         ${KERNEL_SOURCES})
 
 add_library(PaleLibRealtime ${ENGINE_SOURCES})
+set_source_files_properties("${PALE_ROOT}/Pale/Asset/GltfSceneLoader.cpp" PROPERTIES
+        INCLUDE_DIRECTORIES "${PALE_ROOT}/vendor/assimp/contrib/rapidjson/include")
 target_sources(PaleLibRealtime
         PUBLIC
         FILE_SET CXX_MODULES
@@ -396,6 +399,31 @@ pale_add_sycl_to_target(PaleRealtimeViewer)
 
 option(REALTIME_VIEWER_BUILD_TESTS "Build real-time viewer test executables" OFF)
 if(REALTIME_VIEWER_BUILD_TESTS)
+    enable_testing()
+    add_executable(PaleViewer_gltf_controls EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_gltf_controls.cpp")
+    target_include_directories(PaleViewer_gltf_controls PRIVATE "${PALE_ROOT}" "${PALE_ROOT}/Pale")
+    target_compile_options(PaleViewer_gltf_controls PRIVATE -UNDEBUG)
+    target_link_libraries(PaleViewer_gltf_controls PRIVATE imgui)
+    add_test(NAME gltf_controls COMMAND PaleViewer_gltf_controls)
+    add_executable(PaleViewer_mesh_open EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_viewer_mesh_open.cpp")
+    target_include_directories(PaleViewer_mesh_open PRIVATE "${PALE_ROOT}")
+    target_compile_options(PaleViewer_mesh_open PRIVATE -UNDEBUG)
+    add_test(NAME mesh_open COMMAND PaleViewer_mesh_open)
+    add_custom_target(PaleViewerGltfTests DEPENDS PaleViewer_gltf_controls PaleViewer_mesh_open)
+    # Opt in separately because this runs the device's forward and backward kernels.
+    add_executable(PaleViewer_path_coverage EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_viewer_path_coverage.cpp")
+    target_include_directories(PaleViewer_path_coverage PRIVATE "${PALE_ROOT}" "${PALE_ROOT}/vendor/stb_image")
+    target_link_libraries(PaleViewer_path_coverage PRIVATE PaleLibRealtime)
+    pale_add_sycl_to_target(PaleViewer_path_coverage)
+    foreach(check gltf_scene_loader gltf_switch mesh_bsdf pbr_surface pbr_lights pbr_traversal)
+        add_executable(PaleViewer_${check} EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_${check}.cpp")
+        target_include_directories(PaleViewer_${check} PRIVATE "${PALE_ROOT}" "${PALE_ROOT}/vendor/stb_image")
+        target_compile_options(PaleViewer_${check} PRIVATE -UNDEBUG)
+        target_link_libraries(PaleViewer_${check} PRIVATE PaleLibRealtime)
+        pale_add_sycl_to_target(PaleViewer_${check})
+        add_test(NAME ${check} COMMAND PaleViewer_${check})
+        add_dependencies(PaleViewerGltfTests PaleViewer_${check})
+    endforeach()
     # Explicit CPU-only launch/protocol/native-loader integration check; no GPU work.
     add_executable(PaleViewerTrainingIntegration EXCLUDE_FROM_ALL
             "${PALE_ROOT}/test/test_viewer_training_integration.cpp")
@@ -440,7 +468,11 @@ if(REALTIME_VIEWER_BUILD_TESTS)
     target_include_directories(PaleViewerMetricsPlots PRIVATE "${PALE_ROOT}")
     target_link_libraries(PaleViewerMetricsPlots PRIVATE imgui)
 
-    foreach(check IN ITEMS responsive_work preview_recovery adjoint_target)
+    set(viewer_checks responsive_work preview_recovery)
+    if(EXISTS "${PALE_ROOT}/test/test_viewer_adjoint_target.cpp")
+        list(APPEND viewer_checks adjoint_target)
+    endif()
+    foreach(check IN LISTS viewer_checks)
         add_executable(PaleViewer_${check} EXCLUDE_FROM_ALL "${PALE_ROOT}/test/test_viewer_${check}.cpp")
         target_compile_options(PaleViewer_${check} PRIVATE -UNDEBUG)
         target_include_directories(PaleViewer_${check} PRIVATE "${PALE_ROOT}")
@@ -467,6 +499,6 @@ if(REALTIME_VIEWER_BUILD_TESTS)
         add_executable(PaleViewerWorkspacePreview EXCLUDE_FROM_ALL "${PALE_ROOT}/test/viewer_workspace_preview.cpp")
         target_compile_options(PaleViewerWorkspacePreview PRIVATE -UNDEBUG)
         target_include_directories(PaleViewerWorkspacePreview PRIVATE "${PALE_ROOT}" "${PALE_ROOT}/vendor/stb_image")
-        target_link_libraries(PaleViewerWorkspacePreview PRIVATE yaml-cpp imgui OpenGL::GL "${PALE_VIEWER_EGL}")
+        target_link_libraries(PaleViewerWorkspacePreview PRIVATE yaml-cpp imgui spdlog::spdlog_header_only OpenGL::GL "${PALE_VIEWER_EGL}")
     endif()
 endif()

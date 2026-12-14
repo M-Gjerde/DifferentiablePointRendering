@@ -5,7 +5,7 @@ This project is a **SYCL 2020 compliant** physically based differentiable render
 The [PBdR development context](README_PBDR_CONTEXT.md) describes the renderer and training code, benchmark conventions, and measured behavior of sparse surfel reconstruction.
 
 The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
-With the optional [interior scenes](Assets/PathTracing/README.md) installed, open **File → Path tracing examples → Modern home theater**.
+Open **File → Example scenes** to explore the [path tracing examples](Assets/PathTracing/README.md).
 
 To render the included test scene, the required steps are:
 
@@ -370,8 +370,10 @@ examining numeric values. Snapshots follow the existing render timing: manual
 and scheduled snapshots may re-render the current parameters; they are not a
 capture of an earlier optimizer step's stochastic sample.
 
-The real-time viewer also offers **Display → Raw linear RGB**. Its screen/PNG
-preview clips to [0,1]; the training EXRs preserve the original float values.
+For a linear display in the viewer, choose **Primal Render** and turn off
+**sRGB output** under **Appearance**. Disable **Blender AgX** first if enabled,
+and set **Exposure** and **Gamma** to 1. Training EXRs preserve the original
+float values, including those outside the display range.
 
 ### Monitor optimization metrics
 

@@ -118,6 +118,23 @@ namespace viewer {
         }
     };
 
+    inline constexpr const char* renderPreviewActivity = "Rendering preview";
+
+    [[nodiscard]] inline std::string previewProgressLabel(const WorkProgressTimer& timer,
+            const std::string& activity, const char* stage, bool firstPreview, bool usesGpu,
+            WorkProgressTimer::Clock::time_point now = WorkProgressTimer::Clock::now()) {
+        std::string label = std::to_string(timer.elapsedMilliseconds(now) / 1000) + " s  ·  ";
+        const bool rendering = activity == renderPreviewActivity;
+        label += rendering && firstPreview ? "Preparing first preview" : activity;
+        if (stage) label += std::string("\n") + stage;
+        // SYCL doesn't distinguish compilation, a cache load and execution during a device call.
+        if (rendering && (firstPreview || timer.longRunning())) {
+            label += usesGpu ? "\nCompiling GPU kernels" : "\nCompiling CPU kernels";
+            label += " can take a few minutes on first use.";
+        }
+        return label;
+    }
+
     // A frame-loop worker: start() never waits for GPU work and finish() is
     // called only after ready(), before handing the scene back to the UI.
     class PreviewWork {

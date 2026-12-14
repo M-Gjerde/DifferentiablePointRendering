@@ -3,8 +3,11 @@
 //
 module;
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <vector>
 #include <sycl/sycl.hpp>
 
 #include "Renderer/GPUDataStructures.h"
@@ -19,6 +22,53 @@ import Pale.Log;
 
 export namespace Pale {
     class SceneUpload {
+        static bool samePbrSizes(const SceneBuild::BuildProducts &cpu, const GPUSceneBuffers &gpu) {
+            return cpu.pbrVertices.size() == gpu.pbrVertexCount &&
+                cpu.pbrMaterials.size() == gpu.pbrMaterialCount &&
+                cpu.pbrTextures.size() == gpu.pbrTextureCount &&
+                cpu.pbrTexels.size() == gpu.pbrTexelCount &&
+                cpu.pbrLights.size() == gpu.pbrLightCount &&
+                cpu.pbrEnvironmentWidth == gpu.pbrEnvironmentWidth &&
+                cpu.pbrEnvironmentHeight == gpu.pbrEnvironmentHeight &&
+                cpu.pbrEnvironment.size() == size_t(gpu.pbrEnvironmentWidth) * gpu.pbrEnvironmentHeight;
+        }
+
+        static void allocatePbr(const SceneBuild::BuildProducts &cpu, GPUSceneBuffers &gpu,
+                                sycl::queue queue) {
+            const auto resize = [&]<class T>(T *&ptr, uint32_t &count, const std::vector<T> &values) {
+                if (values.size() > UINT32_MAX)
+                    throw std::overflow_error("PBR data exceeds GPU index range");
+                reallocCountedDeviceArray(ptr, count, static_cast<uint32_t>(values.size()), queue);
+            };
+            resize(gpu.pbrVertices, gpu.pbrVertexCount, cpu.pbrVertices);
+            resize(gpu.pbrMaterials, gpu.pbrMaterialCount, cpu.pbrMaterials);
+            resize(gpu.pbrTextures, gpu.pbrTextureCount, cpu.pbrTextures);
+            resize(gpu.pbrTexels, gpu.pbrTexelCount, cpu.pbrTexels);
+            resize(gpu.pbrLights, gpu.pbrLightCount, cpu.pbrLights);
+            if (cpu.pbrEnvironment.size() != size_t(cpu.pbrEnvironmentWidth) * cpu.pbrEnvironmentHeight)
+                throw std::runtime_error("Mismatched environment map dimensions");
+            auto pixelCount = gpu.pbrEnvironmentWidth * gpu.pbrEnvironmentHeight;
+            resize(gpu.pbrEnvironment, pixelCount, cpu.pbrEnvironment);
+            gpu.pbrEnvironmentWidth = cpu.pbrEnvironmentWidth;
+            gpu.pbrEnvironmentHeight = cpu.pbrEnvironmentHeight;
+        }
+
+        static void uploadPbr(const SceneBuild::BuildProducts &cpu, GPUSceneBuffers &gpu,
+                              sycl::queue queue) {
+            const auto copy = [&]<class T>(T *ptr, const std::vector<T> &values) {
+                if (!values.empty()) queue.memcpy(ptr, values.data(), values.size() * sizeof(T));
+            };
+            copy(gpu.pbrVertices, cpu.pbrVertices);
+            copy(gpu.pbrMaterials, cpu.pbrMaterials);
+            copy(gpu.pbrTextures, cpu.pbrTextures);
+            copy(gpu.pbrTexels, cpu.pbrTexels);
+            copy(gpu.pbrLights, cpu.pbrLights);
+            copy(gpu.pbrEnvironment, cpu.pbrEnvironment);
+            gpu.pbrEnvironmentIntensity = cpu.pbrEnvironmentIntensity;
+            gpu.hasBlend = std::any_of(cpu.pbrMaterials.begin(), cpu.pbrMaterials.end(),
+                [](const pbr::Material& mat) { return mat.alphaMode == pbr::Alpha::Blend; });
+        }
+
     public:
         // ---------------------------------------------------------------------
         // Helper utilities (no lambdas)
@@ -73,6 +123,12 @@ export namespace Pale {
             freeDeviceArray(gpuSceneBuffers.tlasNodes, queue);
             freeDeviceArray(gpuSceneBuffers.transforms, queue);
             freeDeviceArray(gpuSceneBuffers.materials, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrVertices, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrMaterials, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrTextures, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrTexels, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrLights, queue);
+            freeDeviceArray(gpuSceneBuffers.pbrEnvironment, queue);
             freeDeviceArray(gpuSceneBuffers.instances, queue);
             freeDeviceArray(gpuSceneBuffers.pointPermutation, queue);
             // lights
@@ -81,6 +137,15 @@ export namespace Pale {
 
             // reset counts
             gpuSceneBuffers.vertexCount = 0;
+            gpuSceneBuffers.pbrVertexCount = 0;
+            gpuSceneBuffers.pbrMaterialCount = 0;
+            gpuSceneBuffers.pbrTextureCount = 0;
+            gpuSceneBuffers.pbrTexelCount = 0;
+            gpuSceneBuffers.pbrLightCount = 0;
+            gpuSceneBuffers.pbrEnvironmentWidth = 0;
+            gpuSceneBuffers.pbrEnvironmentHeight = 0;
+            gpuSceneBuffers.pbrEnvironmentIntensity = 0.f;
+            gpuSceneBuffers.hasBlend = false;
             gpuSceneBuffers.pointCount = 0;
             gpuSceneBuffers.pointTraversalDataCount = 0;
             gpuSceneBuffers.pointPackedBvhNodeCount = 0;
@@ -119,6 +184,7 @@ export namespace Pale {
         static void allocateOrReallocate(const SceneBuild::BuildProducts &buildProducts,
                                          GPUSceneBuffers &gpuSceneBuffers,
                                          sycl::queue queue) {
+            allocatePbr(buildProducts, gpuSceneBuffers, queue);
             // Geometry sizes
             const std::uint32_t newVertexCount =
                     static_cast<std::uint32_t>(buildProducts.vertices.size());
@@ -309,7 +375,8 @@ export namespace Pale {
                            GPUSceneBuffers &gpuSceneBuffers,
                            sycl::queue queue) {
             // Optional: sanity checks – you can tighten/relax as you wish
-            if (gpuSceneBuffers.vertexCount != buildProducts.vertices.size() ||
+            if (!samePbrSizes(buildProducts, gpuSceneBuffers) ||
+                gpuSceneBuffers.vertexCount != buildProducts.vertices.size() ||
                 gpuSceneBuffers.pointCount != buildProducts.points.size() ||
                 gpuSceneBuffers.pointTraversalDataCount != buildProducts.pointTraversalData.size() ||
                 gpuSceneBuffers.triangleCount != buildProducts.triangles.size() ||
@@ -323,6 +390,8 @@ export namespace Pale {
                 throw std::runtime_error(
                     "SceneUpload::upload: GPU buffer sizes do not match BuildProducts sizes");
             }
+
+            uploadPbr(buildProducts, gpuSceneBuffers, queue);
 
             if (gpuSceneBuffers.vertexCount > 0 &&
                 gpuSceneBuffers.vertices != nullptr &&
@@ -510,6 +579,7 @@ export namespace Pale {
                                        GPUSceneBuffers &gpuSceneBuffers,
                                        sycl::queue queue) {
             const bool sameSizes =
+                samePbrSizes(buildProducts, gpuSceneBuffers) &&
                 gpuSceneBuffers.vertexCount == buildProducts.vertices.size() &&
                 gpuSceneBuffers.pointCount == buildProducts.points.size() &&
                 gpuSceneBuffers.triangleCount == buildProducts.triangles.size() &&

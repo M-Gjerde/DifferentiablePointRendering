@@ -5,6 +5,7 @@
 module;
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -18,6 +19,7 @@ module;
 #define GLM_ENABLE_EXPERIMENTAL
 #include "glm/gtx/quaternion.hpp"
 #include "glm/gtx/string_cast.hpp"
+#include "Asset/PbrScene.h"
 #include "Renderer/GPUDataStructures.h"
 #include "Renderer/Kernels/KernelHelpers.h"
 
@@ -258,26 +260,20 @@ namespace Pale {
                                      BuildProducts &outBuildProducts) {
         std::vector<Vertex> vertices;
         std::vector<Triangle> triangles;
-        // 1) Gather unique mesh IDs in scene order
-        std::vector<UUID> uniqueMeshIds; {
-            std::unordered_set<UUID> seen;
-            for (auto [e, mesh]: scene->getAllEntitiesWith<MeshComponent>().each()) {
-                if (seen.insert(mesh.meshID).second) uniqueMeshIds.push_back(mesh.meshID);
-            }
-        }
-        // 2) For each unique mesh, append geometry once and record ALL ranges
-        for (const UUID &meshId: uniqueMeshIds) {
-            const auto meshAsset = assetAccess.getMesh(meshId);
+        auto &attributes = outBuildProducts.pbrVertices;
+        // Build one shared BLAS per asset or per glTF primitive.
+        std::unordered_set<UUID> seen;
+        for (auto [e, component] : scene->getAllEntitiesWith<MeshComponent>().each()) {
+            const auto &meshId = component.meshID;
+            if (!seen.insert(meshId).second) continue;
             const uint32_t vertexBaseIndex = static_cast<uint32_t>(vertices.size());
             const uint32_t triangleBaseIndex = static_cast<uint32_t>(triangles.size());
-            if (!meshAsset) {
-                std::ostringstream errorStream;
-                errorStream << "Mesh asset does not exist. Mesh id: " << std::string(meshId);
-                throw std::runtime_error(errorStream.str());
-            }
 
             constexpr float oneThird = 1.0f / 3.0f;
-            for (const Submesh &mesh: meshAsset->submeshes) {
+            const auto append = [&](const auto &mesh) {
+                if (vertices.size() + mesh.positions.size() > UINT32_MAX ||
+                    triangles.size() + mesh.indices.size() / 3 > UINT32_MAX)
+                    throw std::overflow_error("Mesh exceeds GPU index range");
                 const uint32_t submeshVertexBaseIndex = static_cast<uint32_t>(vertices.size());
                 for (size_t i = 0; i < mesh.positions.size(); ++i) {
                     const glm::vec3 normal =
@@ -288,6 +284,9 @@ namespace Pale {
                     vertices.push_back(gpuVertex);
                 }
                 for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                    if (mesh.indices[i] >= mesh.positions.size() || mesh.indices[i+1] >= mesh.positions.size() ||
+                        mesh.indices[i+2] >= mesh.positions.size())
+                        throw std::runtime_error("Mesh vertex index out of bounds");
                     const uint32_t i0 = mesh.indices[i + 0] + submeshVertexBaseIndex;
                     const uint32_t i1 = mesh.indices[i + 1] + submeshVertexBaseIndex;
                     const uint32_t i2 = mesh.indices[i + 2] + submeshVertexBaseIndex;
@@ -301,6 +300,19 @@ namespace Pale {
                     tri.centroid = (p0 + p1 + p2) * oneThird;
                     triangles.push_back(tri);
                 }
+            };
+            if (const auto &primitive = component.primitive) {
+                if (primitive->indices.empty()) continue;
+                append(*primitive);
+                if (primitive->vertices.size() != primitive->positions.size())
+                    throw std::runtime_error("Mismatched glTF vertex attribute count");
+                attributes.resize(vertexBaseIndex);
+                attributes.insert(attributes.end(), primitive->vertices.begin(), primitive->vertices.end());
+            } else {
+                const auto meshAsset = assetAccess.getMesh(meshId);
+                if (!meshAsset)
+                    throw std::runtime_error("Mesh asset does not exist. Mesh id: " + std::string(meshId));
+                for (const auto &submesh : meshAsset->submeshes) append(submesh);
             }
             MeshRange meshRange{};
             meshRange.firstVert = vertexBaseIndex;
@@ -316,8 +328,148 @@ namespace Pale {
             outBuildProducts.meshRanges.push_back(meshRange);
             outBuildProducts.meshIndexById[meshId] = rangeIndex;
         }
+        if (!attributes.empty()) attributes.resize(vertices.size());
         outBuildProducts.vertices = std::move(vertices);
         outBuildProducts.triangles = std::move(triangles);
+    }
+
+    namespace {
+        // The texture table stores tightly packed RGBA8 levels. Filtering must
+        // happen in linear space, including when generating lower resolutions.
+        void appendImage(const pbr::Image &image, pbr::Texture &texture, bool srgb,
+                         std::vector<uint32_t> &texels) {
+            const auto width = image.width, height = image.height;
+            if (!width || !height || image.pixels.size() != size_t(width) * height)
+                throw std::runtime_error("Invalid glTF image dimensions");
+            size_t count = image.pixels.size();
+            texture.width = width;
+            texture.height = height;
+            texture.levels = 1;
+            texture.offset = static_cast<uint32_t>(texels.size());
+            if (texture.minFilter >= 9984) {
+                for (uint32_t w = width, h = height; w > 1 || h > 1;) {
+                    w = std::max(1u, w / 2);
+                    h = std::max(1u, h / 2);
+                    count += size_t(w) * h;
+                    ++texture.levels;
+                }
+            }
+            if (count > UINT32_MAX - texels.size())
+                throw std::overflow_error("Texture table exceeds GPU index range");
+            texels.resize(texels.size() + count);
+            uint32_t *source = texels.data() + texture.offset;
+            std::copy(image.pixels.begin(), image.pixels.end(), source);
+            if (texture.levels == 1) return;
+
+            static const auto decoded = [] {
+                std::array<float, 256> lut{};
+                for (unsigned i = 0; i < lut.size(); ++i) {
+                    const float t = float(i) / 255.f;
+                    lut[i] = t <= .04045f ? t / 12.92f : std::pow((t + .055f) / 1.055f, 2.4f);
+                }
+                return lut;
+            }();
+            uint32_t w = width, h = height;
+            for (uint32_t level = 1; level < texture.levels; ++level) {
+                const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
+                auto *dest = source + size_t(w) * h;
+                for (uint32_t y = 0; y < nh; ++y) {
+                    const uint32_t endY = y + 1 == nh ? h : 2 * y + 2;
+                    for (uint32_t x = 0; x < nw; ++x) {
+                        // Include the last row/column for odd-sized images.
+                        const uint32_t endX = x + 1 == nw ? w : 2 * x + 2;
+                        const float weight = 1.f / float((endX - 2*x) * (endY - 2*y));
+                        uint32_t result = 0;
+                        for (unsigned shift = 0; shift < 32; shift += 8) {
+                            const bool decode = srgb && shift < 24;
+                            float sum = 0.f;
+                            for (uint32_t j = 2*y; j < endY; ++j)
+                                for (uint32_t i = 2*x; i < endX; ++i) {
+                                    const auto b = (source[j*w + i] >> shift) & 255u;
+                                    sum += decode ? decoded[b] : float(b) / 255.f;
+                                }
+                            float t = weight * sum;
+                            if (decode)
+                                t = t <= .0031308f ? 12.92f * t : 1.055f * std::pow(t, 1.f/2.4f) - .055f;
+                            result |= uint32_t(t * 255.f + .5f) << shift;
+                        }
+                        dest[y*nw + x] = result;
+                    }
+                }
+                source = dest;
+                w = nw;
+                h = nh;
+            }
+        }
+
+        struct PbrTable {
+            SceneBuild::BuildProducts &out;
+            explicit PbrTable(SceneBuild::BuildProducts &products) : out(products) {}
+
+            std::unordered_map<const pbr::MaterialAsset *, uint32_t> materials;
+            std::unordered_map<const pbr::TextureAsset *, uint32_t> textures[2];
+            // Same image with distinct samplers can share one texel allocation.
+            // Only mipmapped images need separate color and data pyramids.
+            std::unordered_map<const pbr::Image *, uint32_t> images[3];
+
+            uint32_t textureIndex(const pbr::TextureAsset &asset, bool srgb) {
+                if (!asset.image) throw std::runtime_error("Missing glTF image");
+                const auto [it, added] = textures[srgb].emplace(&asset, out.pbrTextures.size());
+                if (added) {
+                    auto desc = asset.sampler;
+                    const unsigned kind = desc.minFilter >= 9984 ? (srgb ? 2u : 1u) : 0u;
+                    auto [prev, fresh] = images[kind].emplace(asset.image.get(), it->second);
+                    if (fresh) appendImage(*asset.image, desc, srgb, out.pbrTexels);
+                    else {
+                        const auto &shared = out.pbrTextures.at(prev->second);
+                        desc.offset = shared.offset;
+                        desc.width = shared.width;
+                        desc.height = shared.height;
+                        desc.levels = shared.levels;
+                    }
+                    out.pbrTextures.push_back(desc);
+                }
+                return it->second;
+            }
+
+            uint32_t materialIndex(const pbr::MaterialAsset &asset) {
+                const auto [it, added] = materials.emplace(&asset, out.materials.size());
+                if (!added) return it->second;
+                auto m = asset.data;
+                const auto bind = [&](pbr::Slot &slot, bool srgb = false) {
+                    if (!m.texturesEnabled) slot.texture = UINT32_MAX;
+                    if (slot.texture == UINT32_MAX) return;
+                    if (!asset.textures || slot.texture >= asset.textures->size())
+                        throw std::runtime_error("Missing texture for material " + asset.name);
+                    slot.texture = textureIndex((*asset.textures)[slot.texture], srgb);
+                };
+                bind(m.baseColorTex, true);
+                bind(m.metallicRoughnessTex);
+                bind(m.normalTex);
+                bind(m.occlusionTex);
+                bind(m.emissiveTex, true);
+                bind(m.specularTex);
+                bind(m.specularColorTex, true);
+                bind(m.clearcoatTex);
+                bind(m.clearcoatRoughnessTex);
+                bind(m.clearcoatNormalTex);
+                bind(m.transmissionTex);
+                bind(m.thicknessTex);
+                bind(m.sheenColorTex, true);
+                bind(m.sheenRoughnessTex);
+                bind(m.anisotropyTex);
+
+                GPUMaterial material{};
+                material.baseColor = float3{m.baseColor[0], m.baseColor[1], m.baseColor[2]};
+                material.pbrIndex = static_cast<uint32_t>(out.pbrMaterials.size());
+                if (!m.unlit && m.emissiveStrength > 0.f &&
+                    (m.emissive[0] > 0.f || m.emissive[1] > 0.f || m.emissive[2] > 0.f))
+                    material.power = 1.f; // mark as sampled emitter, retain scattering
+                out.pbrMaterials.push_back(m);
+                out.materials.push_back(material);
+                return it->second;
+            }
+        };
     }
 
     void SceneBuild::collectInstances(const std::shared_ptr<Pale::Scene> &scene,
@@ -325,6 +477,10 @@ namespace Pale {
                                       const std::unordered_map<UUID, uint32_t> &meshIndexById,
                                       BuildProducts &outBuildProducts) {
         std::unordered_map<UUID, uint32_t> materialIndexByUuid;
+        outBuildProducts.pbrMaterials.clear();
+        outBuildProducts.pbrTextures.clear();
+        outBuildProducts.pbrTexels.clear();
+        PbrTable pbrTable{outBuildProducts};
         std::optional<uint32_t> defaultMaterialIndex;
         auto getDefaultMaterialIndex = [&]() -> uint32_t {
             if (!defaultMaterialIndex.has_value()) {
@@ -333,7 +489,6 @@ namespace Pale {
                 gpuMaterial.specular = 0.0f;
                 gpuMaterial.diffuse = 0.65f;
                 gpuMaterial.power = 0.0f;
-                gpuMaterial.phongExp = 16.0f;
                 defaultMaterialIndex = static_cast<uint32_t>(outBuildProducts.materials.size());
                 outBuildProducts.materials.push_back(gpuMaterial);
             }
@@ -350,7 +505,12 @@ namespace Pale {
             Entity entity(entityId, scene.get());
             const auto* area = entity.hasComponent<AreaLightComponent>() ?
                                &entity.getComponent<AreaLightComponent>() : nullptr;
-            if (area && area->radianceSpecified) {
+            const auto *primitive = meshComponent.primitive.get();
+            if (primitive) {
+                if (!primitive->material)
+                    throw std::runtime_error("Missing glTF material for " + tagComponent.tag);
+                materialIndex = pbrTable.materialIndex(*primitive->material);
+            } else if (area && area->radianceSpecified) {
                 GPUMaterial material{};
                 material.baseColor = float3{area->radiance.x, area->radiance.y, area->radiance.z};
                 material.power = 1.f; // terminal emitter, including a black lamp
@@ -376,7 +536,6 @@ namespace Pale {
                     gpuMaterial.specular = materialAsset->metallic;
                     gpuMaterial.diffuse = materialAsset->roughness;
                     gpuMaterial.power = materialAsset->power;
-                    gpuMaterial.phongExp = 16;
                     materialIndex = static_cast<uint32_t>(outBuildProducts.materials.size());
                     outBuildProducts.materials.push_back(gpuMaterial);
                     materialIndexByUuid.emplace(materialComponent.materialID, materialIndex);
@@ -384,7 +543,8 @@ namespace Pale {
             }
             // transform
             Transform gpuTransform{};
-            const glm::mat4 objectToWorldGLM = transformComponent.getTransform();
+            auto objectToWorldGLM = transformComponent.getTransform();
+            if (primitive) objectToWorldGLM *= meshComponent.primitiveTransform;
             gpuTransform.objectToWorld = glm2sycl(objectToWorldGLM);
             gpuTransform.worldToObject = glm2sycl(glm::inverse(objectToWorldGLM));
             const uint32_t transformIndex = static_cast<uint32_t>(outBuildProducts.transforms.size());
@@ -395,8 +555,9 @@ namespace Pale {
                 .geometryIndex = geometryIndex,
                 .materialIndex = materialIndex,
                 .transformIndex = transformIndex,
-                .radianceSpecified = area && area->radianceSpecified,
-                .twoSided = area && area->twoSided,
+                .radianceSpecified = primitive ? outBuildProducts.materials[materialIndex].isEmissive()
+                                               : area && area->radianceSpecified,
+                .twoSided = primitive ? primitive->material->data.doubleSided : area && area->twoSided,
                 .cameraVisible = !area || area->cameraVisible,
             };
             copyName(record.name, tagComponent.tag);
@@ -414,12 +575,16 @@ namespace Pale {
                                                IAssetAccess &assetAccess,
                                                BuildProducts &outBuildProducts) {
         std::vector<Point> collectedPoints;
-        std::vector<UUID> uniquePointCloudIds; {
+        std::vector<UUID> uniquePointCloudIds;
+        std::unordered_map<UUID, bool> emittersOnly;
+        {
             // de-dup assets
-            std::unordered_set<UUID> seen;
             for (auto [e, pc]: scene->getAllEntitiesWith<PointCloudComponent>().each()) {
-                if (seen.insert(pc.pointCloudID).second)
+                const auto [it, inserted] = emittersOnly.emplace(pc.pointCloudID, pc.emittersOnly);
+                if (inserted)
                     uniquePointCloudIds.push_back(pc.pointCloudID);
+                else if (it->second != pc.emittersOnly)
+                    throw std::runtime_error("Instances of one point cloud need the same emitter filter");
             }
         }
 
@@ -435,9 +600,11 @@ namespace Pale {
             if (pointGeometry.positions.empty()) continue;
 
             const uint32_t firstPointIndex = static_cast<uint32_t>(collectedPoints.size());
-            collectedPoints.reserve(firstPointIndex + static_cast<uint32_t>(pointGeometry.positions.size()));
+            const bool filter = emittersOnly.at(pointCloudID);
+            if (!filter) collectedPoints.reserve(firstPointIndex + pointGeometry.positions.size());
 
             for (size_t i = 0; i < pointGeometry.positions.size(); ++i) {
+                if (filter && !(pointGeometry.powers.at(i) > 0.f)) continue;
                 Point gpuPoint{};
                 gpuPoint.position = pointGeometry.positions[i];
                 if (pointGeometry.quat.size() != pointGeometry.positions.size()) {
@@ -474,7 +641,8 @@ namespace Pale {
                 collectedPoints.push_back(gpuPoint);
             }
 
-            const uint32_t pointCount = static_cast<uint32_t>(pointGeometry.positions.size());
+            const uint32_t pointCount = static_cast<uint32_t>(collectedPoints.size()) - firstPointIndex;
+            if (!pointCount) continue;
             const uint32_t rangeIndex = static_cast<uint32_t>(outBuildProducts.pointCloudRanges.size());
             outBuildProducts.pointCloudRanges.push_back(PointCloudRange{firstPointIndex, pointCount});
             outBuildProducts.pointCloudIndexById.emplace(pointCloudID, rangeIndex);
@@ -522,6 +690,26 @@ namespace Pale {
                                    BuildProducts &out) {
         out.lights.clear();
         out.emissiveTriangles.clear();
+        out.pbrLights.clear();
+        for (auto [id, source] : scene->getAllEntitiesWith<PbrLightComponent>().each())
+            out.pbrLights.push_back(source.light);
+
+        out.pbrEnvironment.clear();
+        out.pbrEnvironmentWidth = out.pbrEnvironmentHeight = 0;
+        out.pbrEnvironmentIntensity = 0.f;
+        for (auto [id, source] : scene->getAllEntitiesWith<PbrEnvironmentComponent>().each()) {
+            out.pbrEnvironmentIntensity = source.intensity;
+            if (const auto &env = source.environment) {
+                if (size_t(env->width) * env->height != env->pixels.size() || env->pixels.size() > UINT32_MAX)
+                    throw std::runtime_error("Invalid environment map dimensions");
+                out.pbrEnvironmentWidth = env->width;
+                out.pbrEnvironmentHeight = env->height;
+                out.pbrEnvironment.reserve(env->pixels.size());
+                for (const auto &pixel : env->pixels)
+                    out.pbrEnvironment.emplace_back(pixel.r, pixel.g, pixel.b);
+            }
+            break;
+        }
 
         for (InstanceRecord &instanceRecord: out.instances) {
             instanceRecord.firstLight = 0;
@@ -592,8 +780,15 @@ namespace Pale {
             light.triangleCount = meshRange.triCount;
 
             light.twoSided = instanceRecord.twoSided;
-            light.radiance = instanceRecord.radianceSpecified ? gpuMaterial.baseColor :
-                gpuMaterial.baseColor * float(gpuMaterial.power / (M_PI * totalAreaWorld * (light.twoSided ? 2.0 : 1.0)));
+            if (gpuMaterial.pbrIndex != UINT32_MAX) {
+                // Used as a power estimate for light selection. The kernel
+                // evaluates emission textures and alpha at the sampled hit.
+                const auto &m = out.pbrMaterials.at(gpuMaterial.pbrIndex);
+                light.radiance = float3{m.emissive[0], m.emissive[1], m.emissive[2]} * m.emissiveStrength;
+            } else {
+                light.radiance = instanceRecord.radianceSpecified ? gpuMaterial.baseColor :
+                    gpuMaterial.baseColor * float(gpuMaterial.power / (M_PI * totalAreaWorld * (light.twoSided ? 2.0 : 1.0)));
+            }
 
             // IMPORTANT: WORLD area, not object area.
             light.totalAreaWorld = totalAreaWorld;

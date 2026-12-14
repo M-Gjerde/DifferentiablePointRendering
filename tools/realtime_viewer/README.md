@@ -3,8 +3,9 @@
 The v1 reconstruction workspace launches the existing Python PBdR optimizer,
 inspects its current scene, tunes supported hyperparameters, and edits independent
 snapshots. The viewport remains the main work area, with a searchable scene tree,
-an icon inspector on the right, and a collapsible bottom run monitor. The **Console**
-tab beside **Run monitor** shows timestamped viewer and renderer messages, with
+an icon inspector on the right, and a collapsible bottom panel. The viewer opens
+with **Run monitor** selected and **Console** available beside it. The console
+shows timestamped viewer and renderer messages, with
 warnings and errors highlighted. It retains the latest 2,000 lines, including
 startup output. Reopen it from **Window → Console**. Styling
 follows the approved Figma/SVG palette, proportions and compact controls.
@@ -70,14 +71,24 @@ cmake -S tools/realtime_viewer -B build-realtime \
   -DGLFW_SOURCE_DIR=/path/to/glfw
 ```
 
-## Open the starter scene
+## Open a scene
 
-Choose **File → New scene** for a small editable setup. The free viewport opens on three surfels near the origin. A single area light illuminates the matte clay and glazed teal surfels and casts their shadows onto the ground surfel. The scene camera frames the same view.
+Drop a reconstruction folder into the viewport to open **Beta surfels**.
+Select **Extracted mesh** in the viewport dropdown to load the matching mesh
+on demand. Switching back keeps the camera and lighting.
 
-Launching the viewer opens **The Clearing** in free orbit with **Path tracing** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Path tracing examples** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Restore default scene** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
+To open the mesh directly, drop a `.glb`, `.gltf` or `mesh/` folder into the
+viewport, or use **File → Open mesh file…**.
+Choose **File → Open mesh folder…** to select a run, its `mesh/` folder or
+a checkpoint folder. Both menu actions and the **Browse** buttons in Scene files
+use the native picker through `zenity` on Linux. Press **Ctrl+L** to paste a path.
+See [texture discovery and matched captures](../../docs/viewer_gltf.md).
 
-Choose **File → Path tracing examples → Modern home theater** to open an architectural interior from its calibrated lounge camera. The scene tree includes a second camera facing the projection screen and editable groups for the furnishings, windows, and fixtures. The menu item is enabled when the [optional scene preset](../../Assets/PathTracing/README.md) is installed.
+Choose **File → New empty scene** to start with just the viewport grid. Right-click in the viewport to add a surfel, a light or a camera.
 
+Choose **File → Example scenes → Default** for a small editable setup. The free viewport opens on three surfels near the origin. A single area light illuminates the matte clay and glazed teal surfels and casts their shadows onto the ground surfel. The scene camera frames the same view.
+
+Launching the viewer opens **The Clearing** in free orbit with **Path tracing** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Example scenes** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Example scenes → The Clearing** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
 ## Inspect finite-difference checks
 
@@ -95,7 +106,8 @@ Open **Reconstruction → Training setup** or the sliders icon in Properties.
 **Optimization config** lists the `.yaml` and `.yml` files in the repository's
 [`config/` folder](../../config). The list refreshes when opened and every five
 seconds. Click the refresh icon beside the dropdown to rescan immediately.
-Select a config and a dataset, then click **Start reconstruction**. The viewer
+Select a config and a dataset, then choose **Reconstruction → Start reconstruction**
+or click **Start reconstruction** in Training setup. The viewer
 passes the preset with `--config`, the selected dataset with `-s`, and a fresh
 run directory under **Output root** with `-o`.
 Choose **Manual (config.py defaults)** to edit individual launch settings.
@@ -303,22 +315,21 @@ The viewport's scene-source dropdown offers these modes:
   Turn on **Include mesh + GLB** to also extract the mesh and bake a textured
   GLB. The option starts off. GGX exports include base color, roughness, and
   metalness for Blender's Principled BSDF.
-- **Edit latest saved snapshot** copies the latest checkpoint into a private
-  editable workspace. Geometry, material, and emitter edits do not pause or alter
-  training. Switching to a training view preserves the edits; **Return to edits**
-  restores them. **File → Save editable snapshot** stores the working PLY, added
-  cameras, surfel BSDF, camera spectral response, and mesh emitter edits under
-  `output/viewer_snapshots`. Starting a reconstruction from that snapshot uses its
-  selected BSDF and spectral response.
-
-Selection controls and transform gizmos also work in read-only training views.
-The first actual property/gizmo change creates an independent editable copy of
-the displayed scene, preserving selection and camera. Training keeps running.
-**R** preserves those edits and returns to live data; **Return to edits** restores
-the private copy.
+- Edit a checkpoint or live preview directly with the selection controls or
+  transform gizmos. The first change automatically creates a private snapshot
+  under `output/viewer_snapshots`, preserving your camera and selection. The
+  original checkpoint stays intact and training continues. You can also choose
+  **Edit latest saved snapshot** from the viewport's scene source menu.
+- Switching back to a training view saves your changes, including the working
+  PLY, added cameras, surfel BSDF, camera spectral response and mesh emitter
+  edits. Press **R** to return to live data and choose **Return to edits** to
+  restore the private copy. Closing the viewer also saves pending checkpoint
+  edits to that copy.
 
 To use edits for another reconstruction, select **Initialize from edited snapshot**
-and launch after the previous process finishes. The viewer freezes the input PLY
+under **Training setup** and launch after the previous process finishes. Outside
+a reconstruction the checkbox reads **Initialize from current scene**.
+The viewer freezes the input PLY
 and scene metadata in `.viewer_seeds`, so subsequent editing cannot change the
 new run's initialization. This starts a new optimizer; it does not resume Adam moments.
 
@@ -370,10 +381,10 @@ arrives; clearing it resumes display updates.
 Dataset selection remains available while stopping. After launch, **Start
 reconstruction** becomes **Reconstructing...** with a spinner and remains disabled.
 It shows **Paused**, **Stopping...** or **Finalizing...** during those stages, then
-returns to **Start reconstruction** after the process exits. A **Stop** button
-appears immediately beside it in both the top bar and Reconstruction panel while
-the run is active, and remains available during finalization. New reconstructions cannot be queued; starting the next one always requires
-another click. Editing never sends a pause command. No command forcibly kills an
+returns to **Start reconstruction** after the process exits. Use the **Stop**
+button in Training setup or **Reconstruction → Stop reconstruction** while the
+run is active, including during finalization. Starting another reconstruction
+requires a new click after the current process exits. Editing never sends a pause command. No command forcibly kills an
 unrelated process.
 
 ## Open the viewer
@@ -394,7 +405,9 @@ process before waiting for in-flight preview work to release its resources.
 Preview exceptions retain the last good image and retry up to three times with
 backoff. Repeated failures leave a stable notice with **Retry preview** and
 **Copy error**. After a short delay, the viewport shows a spinner, the active
-operation and elapsed time, including before the first image arrives. After two
+operation and elapsed time, including before the first image arrives. The first
+preview and longer renders also explain that compiling kernels for the selected
+GPU or CPU can take a few minutes on first use. After two
 seconds the viewer also logs the stage, then reports every five seconds and
 records when the work finishes or fails. Records are written beneath
 `output/viewer_diagnostics/preview_*.jsonl`. A persistent renderer worker avoids
@@ -402,10 +415,13 @@ creating a new OS thread and device thread-local state for every preview.
 A GPU call that never returns still requires process/context recovery; the UI
 can report that condition but cannot safely cancel an in-process device call.
 
-**File → Export mesh…** extracts the currently inspected PLY using the existing
-TSDF script. Textured glTF (`.glb`) is optional and off by default; enabling it
+**Reconstruction → Export mesh** opens the **Export mesh** tab beside
+**Training setup** in the Reconstruction inspector. Click **Extract mesh** to
+run the TSDF script on the currently inspected PLY. Textured glTF (`.glb`)
+is optional and off by default. Enabling it
 reveals texture size, UV partitions/threads, lights/cameras and scene-unit
 settings. Export freezes its inputs and leaves the viewport on its point cloud.
+Choose **View extracted mesh** after a textured export to inspect the result.
 The optimizer's existing final PLY and textured GLB export remains controlled by
 `config.py`; completion does not open a mesh in the viewport. See
 [mesh export details](../../docs/viewer_mesh_export.md).
@@ -464,7 +480,7 @@ The Properties rail opens six tabs.
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
 - **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting**. Hybrid composites every visible camera layer up to the traversal limit. It weights each surfel’s direct light, emission and bounced light by its coverage and the transmission through earlier layers. Reflected objects and diffuse color bleeding can still look noisy at one sample per pixel.
 - Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and default to a limit of 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
-- **Reconstruction** groups datasets, launch settings, hyperparameters and densification.
+- **Reconstruction** contains **Training setup** for datasets, launch settings, hyperparameters and densification, and **Export mesh** for TSDF and optional textured glTF export.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera → Render 360° orbit** exports an MP4. With Path tracing or Hybrid lighting, choose **Use viewport settings**, **Draft**, **Preview**, **Balanced**, or **Final** under **Quality preset**. Enable **Denoise video (GPU)** to filter each frame before compositing. Exports default to viewport quality with video denoising off.
 - **Files** provides scene and snapshot loading.
@@ -490,7 +506,7 @@ Controls:
 - Right-drag or middle-drag: pan target
 - Mouse wheel in the orbit view: zoom the camera
 - Calibrated scene-camera images are centered with their aspect ratio preserved. Wheel zooms the displayed image around the pointer; right/middle-drag pans it without changing camera calibration. **Fit camera image** restores the fitted view. Left-drag switches to orbit navigation.
-- **Window → Ground truth comparison** splits a calibrated camera view into the current render or diagnostic on the left and the matching dataset image on the right. The comparison follows the displayed camera as you cycle through views. Pan and zoom in either pane apply to both.
+- **Camera → Ground truth comparison** in the inspector splits a calibrated camera view into the current render or diagnostic on the left and the matching dataset image on the right. The comparison follows the displayed camera as you cycle through views. Pan and zoom in either pane apply to both.
 - Ground truth is matched by camera name and native image dimensions in the dataset's `images/` folder. Reconstructions use the dataset path and target color space from the saved run config when available. The reference is displayed in sRGB at unity exposure.
 - `Space`: center the free viewport camera on world origin
 - `\`: enter walk navigation from the current viewport or selected scene camera
@@ -499,14 +515,12 @@ Controls:
 - Walk navigation has no gravity or collision detection; losing window focus cancels it
 - Debug-view shortcuts (`1`–`0`, `+`/`-`) and point-cloud shortcuts (`R`, `F`, `L`, `N`, `M`, arrows) remain available while walking
 - Walk movement uses the latest input state after each render; released keys are not replayed across later frames. Short exit and viewer-shortcut taps still register.
-- `Refresh preview`: request a fresh viewport preview
+- At the bottom left of the viewport, **Auto preview** refreshes after camera or control changes. Click the adjacent **Refresh preview** icon to request a new frame at any time.
 - `Save screenshot (PNG)`: save the currently displayed render with transparent background
-- `Auto preview`: refresh after camera/control changes
 - `Median depth settings`: adjust the accumulated-opacity threshold from 0.001 to 0.999 (default 0.5). `Retain last accepted depth` keeps the last surface hit when the threshold is never reached (default on). Empty rays still produce zero depth; the existing traversal-limit fallback is unchanged. Both controls request a fresh render, including depth-derived diagnostics.
 - **Add surfel** in the inspector creates a Z-up surfel with opacity `1` at the current viewport focus and selects it for editing.
-- **File → Save editable snapshot** saves the private working scene without overwriting the source PLY
 - Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
-- Drop a training run, its `points` folder, or a parent such as `output/pbdr_blade` to load its latest checkpoint and open **Run monitor → Metrics**. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
+- Drop a training run to load `points_final.ply` or its latest numbered checkpoint and open **Run monitor → Metrics**. Drop the `points` folder to go straight to the latest numbered checkpoint. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder such as `output/pbdr_blade` selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
 - `R`: load the selected run's latest scene (live while its owned optimizer is active; newest saved PLY otherwise). With no selected run, open the newest loadable reconstruction beneath the configured output root or anchored folder, including its plots.
 - `N` / `M`: jump to the saved checkpoint nearest the previous/next 1,000-iteration boundary
 - `F`: jump to the earliest saved checkpoint in the selected reconstruction or active optimization folder. If a preview is rendering, the jump runs as soon as the viewer can switch scenes. During training, the view stays on that checkpoint until you resume following with `R`.
@@ -560,7 +574,7 @@ environment with the built `pale` module on `PYTHONPATH`.
 
 ### Background compositing
 
-The Rendered view composites the selected raw or denoised linear RGB as `C + (1-A)*B`,
+**Primal Render** composites the selected raw or denoised linear RGB as `C + (1-A)*B`,
 then applies display encoding. `C` already contains surfel attenuation; it is
 never multiplied by coverage again. Both viewport and scene cameras display an
 opaque composited texture, preventing a second blend in ImGui. Background/grid
@@ -570,7 +584,7 @@ when changing scene exposure.
 **Force opacity = 1** hides the background behind contributing rays without
 changing primal RGB or geometry. Over black with the grid off, toggling it has
 no effect on rendered RGB. The primal is captured before any backward pass
-reuses its framebuffer. Raw-linear preview and training loss are unchanged.
+reuses its framebuffer. Display settings do not affect training loss.
 
 ### Ground grid
 
@@ -583,15 +597,15 @@ Click **Save screenshot (PNG)** in **Display**. Images are saved to
 root; the full saved path appears below the button. Each capture gets a new name.
 
 The PNG uses the last displayed render's native resolution, RGB/exposure, and
-rendered surface alpha, including partial opacity at footprint edges. Rendered
+rendered surface alpha, including partial opacity at footprint edges. **Primal Render**
 screenshots convert premultiplied linear RGB to straight alpha before encoding,
 so coverage is not baked into RGB twice. As with any 8-bit transparent PNG,
 straight HDR colors may clip; use raw EXRs for exact radiance. A viewer that
 blends PNGs in encoded rather than linear space can still display them differently. It excludes
 the gray viewport background, grid, gizmos, and UI. **Force opacity = 1** affects
 the viewport display only and is ignored for screenshots. Diagnostic views save
-their selected colors with the rendered surface alpha. If auto-render is off,
-click **Render** first to capture camera or scene edits that have not yet rendered.
+their selected colors with the rendered surface alpha. If **Auto preview** is off,
+click **Refresh preview** first to capture recent camera or scene edits.
 
 ### Responsive navigation
 
@@ -607,7 +621,7 @@ renders at the configured quality. Hover the viewport footer for preview timing.
 
 Choose a preset under **Engine → Render quality → Quality preset**.
 Both integrators default to **Draft** unless the scene specifies other settings.
-The starter scene selects **Draft** on launch and after **File → Restore default scene**.
+The starter scene selects **Draft** on launch and after **File → Example scenes → The Clearing**.
 **Preview** keeps the former eight-sample Draft settings.
 Each integrator remembers its settings when you switch. The selector shows **Custom**
 when the sampling settings differ from every preset.
@@ -630,7 +644,7 @@ Explicit numeric settings in the same file override the preset.
 
 ### GPU viewport denoising
 
-Select **Path tracing** or **Hybrid lighting** under **Engine → Render quality → Integrator**. In the **Rendered** view,
+Select **Path tracing** or **Hybrid lighting** under **Engine → Render quality → Integrator**. In **Primal Render**,
 **Viewport denoise (GPU)** filters the accumulated linear HDR image using surfel
 and mesh albedo and normal guides. By default, the first stationary sample is
 denoised. Adjust **Denoise start sample** to change that threshold.
@@ -641,9 +655,9 @@ shows the active backend, filtered sample count and filter time.
 Toggle the checkbox to compare the denoised image with its raw input at the
 same exposure. Screenshots use the displayed image and preserve the original
 coverage alpha. Pixels fully covered by a front-facing emitter retain its raw
-radiance, with coverage-weighted blending at the silhouette. Raw linear RGB,
-EXR training snapshots and reconstruction losses use the renderer's original
-radiance. Presets accept `viewport_denoise` and `denoise_start_sample`.
+radiance, with coverage-weighted blending at the silhouette. Viewport denoising
+does not affect training snapshots or reconstruction losses.
+Presets accept `viewport_denoise` and `denoise_start_sample`.
 
 OIDN uses the renderer's NVIDIA GPU through CUDA or a supported AMD GPU through
 HIP. On AMD, use a HIP-enabled AdaptiveCpp installation. On a system with multiple
@@ -698,11 +712,18 @@ the mean ray-depth alternative is a diagnostic preview only.
 
 ### Diagnostic shortcuts
 
-Number keys select the first ten display modes: **1** Rendered, **2** Median depth,
-**3** Depth distortion, **4** Mean depth, **5** Visible normal, **6** Mean depth normal,
-**7** Median depth normal, **8** Surface overlap, **9** Position primitive
-score, and **0** Intra-slab mean ray depth. Other diagnostics remain available
-in **Display** and the **+/-** cycle.
+The viewport and **View → Display** list the same 18 surfel views. Press
+**1–9** to select the corresponding view or **0** for view **10**.
+Use **+** and **-** to cycle through all 18 in order.
+
+| Section | Views in order |
+|---|---|
+| At the top | **1** Primal Render · **2** Median depth · **3** Median depth normal · **4** Adjoint transport (signed) |
+| Geometry | **5** Surface normals · **6** Mean depth · **7** Mean depth normal · **8** Surface overlap |
+| Surfel scores | **9** Transport contribution score · **10** Position primitive score |
+| Losses | **11** Target RGB loss · **12** Depth distortion · **13** Intra-slab depth (plane distance) · **14** Intra-slab depth (mean ray depth) · **15** Terminal transmittance loss |
+| Surfel properties | **16** Surfel density · **17** Primitive age · **18** Densification split origin |
+
 Shortcuts remain active while rendering or orbiting. Rapid selections are
 processed in order and the latest choice takes effect at the renderer handoff;
 the viewport mode dropdown immediately reflects that choice. Numeric text fields
@@ -710,8 +731,8 @@ retain keyboard input while being edited.
 
 ### Comparing intra-slab losses
 
-The **Display** menu offers **Intra-slab depth (plane distance)** (shortcut **7**)
-and **Intra-slab depth (mean ray depth)**. The latter previews
+The **Display** menu offers **13 Intra-slab depth (plane distance)**
+and **14 Intra-slab depth (mean ray depth)**. The latter previews
 `mean_i(((t_i - mean_j(t_j)) / h)^2)` for each slab, with equal weight for all
 members. Here `t_i` is world-space distance along the camera ray and `h` is the
 slab distance tolerance. Slab losses are summed per pixel, just as in the
@@ -720,8 +741,7 @@ existing plane-distance view.
 Both views use the selected slab membership rule and normal filter. They share
 a logarithmic color scale from zero to the maximum of both maps for the current
 frame, so equal colors represent equal loss values. The viewer also displays
-both means over all pixels, including zero-loss pixels. Select the ray-depth view from **Display** or cycle with **+/-**. Number keys
-**1–9, then 0** select the first ten views in that same menu/cycle order.
+both means over all pixels, including zero-loss pixels.
 
 This is a forward-only comparison: training losses, their gradients, and the
 shared point used for shading are unchanged. These slab diagnostics are
@@ -733,12 +753,10 @@ by default and has no backward output.
 
 ### Training debug defaults
 
-Debug computations follow the selected **Display** view. Normal RGB browsing
-skips surface diagnostics and regularizer backward passes. Select a diagnostic directly from **Display** (or cycle
-with `+`/`-`) to compute it; selecting **Rendered** stops that work again.
-Regularizer gradient views compute only their selected loss and share one
-gradient allocation. Dominant primitive IDs are computed only for views that
-need them. Explicit **Adjoint profiling → Every render** remains an opt-in
+Debug computations follow the selected **Display** view. Select a diagnostic
+from **Display** or cycle with `+`/`-` to compute it. **Primal Render** stops
+that work. Only split origin and primitive age need dominant primitive IDs.
+**Adjoint profiling → Every render** remains an opt-in
 background profiling operation.
 
 The position threshold and transport cutoff defaults are generated from
@@ -777,7 +795,7 @@ colormap color. Colors remain fixed while orbiting. **Loss color maximum**,
 
 The first projection renders all matching targets and may take a while. It is
 cached until geometry or renderer settings change; **Reproject target loss**
-refreshes targets edited on disk. Switching back to **Rendered** stops diagnostic
+refreshes targets edited on disk. Switching back to **Primal Render** stops diagnostic
 work. Disable the shared surface experiment for this view. It uses current geometry and lighting, so
 matching the saved training renderer settings matters when comparing losses.
 
@@ -792,10 +810,9 @@ Regression checks: `python3 -m unittest discover -s python/test -p test_target_l
 
 ### Depth-derived normal previews
 
-Press **6** or choose **6 Mean depth normal** from the view selector to see normals
-reconstructed from the mean depth map. Press **7** or choose **7 Median depth normal**
-for normals reconstructed from the median depth map. Both use the renderer's
-depth-to-normal calculation and the same normal colors. Switching views recomputes the selected map.
+Press **3** for **Median depth normal** or **7** for **Mean depth normal**.
+Both use the renderer's depth-to-normal calculation and the same normal colors.
+Switching views recomputes the selected map.
 
 ### Depth-distortion previews
 
@@ -804,12 +821,9 @@ Under **Display → View options → Depth distortion**, choose
 World modes use camera-forward depth in scene units. Match the training run's
 `depth_distort_world_space` and `depth_distort_squared` settings.
 Enable squared world-space training with `--depth-distort-world-space --depth-distort-squared`;
-absolute remains the default. Retune `--depth-distort-weight` when switching. Both the loss image and position-gradient
-preview use the selected mode.
-
-The loss image shows raw per-pixel distortion; the position-gradient image uses
-mean image loss with unit regularizer weight. Colors rescale separately each
-frame, so equal colors across frames do not imply equal loss values.
+absolute remains the default. Retune `--depth-distort-weight` when switching.
+The loss image shows raw per-pixel distortion in the selected mode.
+Colors rescale each frame, so equal colors across frames can represent different loss values.
 
 ### Surface overlap and slab capacity
 
@@ -850,7 +864,7 @@ controls do not affect training or densification selection.
 
 In **Renderer debug**, enable **Shared surface experiment**. Leave the
 two indices at `-1` to join the first two non-emissive surfels, or select their
-GPU indices explicitly. Use **Display → Rendered** and the **Height shading**
+GPU indices explicitly. Use **Display → Primal Render** and the **Height shading**
 selector for unshadowed area lights, albedo, or reconstructed surface normals.
 The pair shares one height field with no depth-slab membership threshold.
 
@@ -993,9 +1007,9 @@ GPU-memory stalls inside a kernel.
 ### Adjoint radiance derivative
 
 Open **Properties → Engine → Adjoint profiling**, choose a target and a
-**Derivative property**, then enable **Show derivative image**. Selecting
-**Adjoint radiance derivative (signed)** in the viewport or Display menu also
-opens these controls. Turn off **Show derivative image** to return to Prediction.
+**Derivative property**, then enable **Show derivative image**. Press **4** or
+select **Adjoint transport (signed)** in either view selector to open these
+controls. Turn off **Show derivative image** to return to **Primal Render**.
 
 - Under **Scene hierarchy**, choose a named group such as **#1 Fox** in The
   Clearing. You can also select Fox in the Scene Tree and press **Use selected
@@ -1080,14 +1094,12 @@ established, rather than reporting a misleading loss. This diagnostic uses the
 ordinary surfel slab representation, including when inspecting experimental
 rendering modes.
 
-### Raw linear RGB preview
+### Linear display
 
-Select **Raw linear RGB** under **Display** to inspect primal
-RGB before exposure, sRGB/gamma encoding or alpha compositing. The framebuffer
-is captured before adjoint profiling can overwrite it. Values are mapped directly
-to an opaque 8-bit preview: 0.2 becomes 51/255, with no normalization. Only the
-preview clips values outside [0,1]; non-finite RGB is magenta. Appearance controls
-are disabled in this mode. PNG screenshots save this same opaque, clipped preview.
+Select **Primal Render** and open **View → Appearance**. Disable **Blender AgX**
+if enabled, turn off **sRGB output**, and use **Gamma** and **Exposure** of 1.
+The viewport still composites the background and grid. PNGs retain surface
+alpha and clip to the 8-bit display range. For exact radiance, use a training EXR.
 
 The training shortcut **s** always saves the original linear render to
 `renders/linear_raw_final_<camera>.exr`. Enable `save_snapshot_linear_raw` for

@@ -112,42 +112,45 @@ namespace viewer {
                 else message="Extraction finished without a post-processed mesh. See its log below.";
             }
         }
-        bool draw(bool& visible,bool canExport,const std::string& sourceLabel={}) {
-            if(!visible)return false;
-            bool requested=false;
-            ImGui::SetNextWindowSize(ImVec2(490,580),ImGuiCond_FirstUseEver);
-            ImGui::Begin("Export mesh",&visible);
-            ImGui::TextWrapped("Extract a TSDF mesh from the currently inspected point cloud.");
-            if(!sourceLabel.empty())ImGui::TextDisabled("%s",sourceLabel.c_str());
+        bool draw(bool canExport, const std::string& sourceLabel = {}) {
+            const auto integer = [](const char* label, int& value) {
+                ui::property(label, [&] { return ImGui::InputInt("##value", &value); });
+            };
+            ImGui::TextDisabled("Source point cloud");
+            if (canExport) ImGui::TextWrapped("%s", sourceLabel.c_str());
+            else ImGui::TextWrapped("Waiting for a point cloud preview.");
             ImGui::Separator();
             ImGui::Checkbox("Textured glTF (.glb)",&texturedGltf);
             if(texturedGltf) {
-                ImGui::InputInt("Texture size (pixels)",&textureSize);
-                ImGui::InputInt("UV partitions (0 = auto)",&uvPartitions);
-                ImGui::InputInt("UV threads (0 = auto)",&uvThreads);
-                ImGui::Checkbox("Include lights",&includeLights);ImGui::SameLine();ImGui::Checkbox("Include cameras",&includeCameras);
-                ImGui::DragFloat("Meters per scene unit",&metersPerUnit,.01f,.000001f,1000000.f,"%.6g");
-                ImGui::TextWrapped("UV unwrapping and texture baking add substantial work. Leave this off for TSDF extraction only.");
+                integer("Texture size (px)", textureSize);
+                integer("UV partitions", uvPartitions);
+                integer("UV threads", uvThreads);
+                ImGui::TextDisabled("Set either UV value to 0 for automatic.");
+                ui::scalar("Meters per unit", &metersPerUnit, .01f, .000001f, 1000000.f, "%.6g");
+                ImGui::Checkbox("Include lights",&includeLights);
+                ImGui::Checkbox("Include cameras",&includeCameras);
+                ImGui::TextWrapped("UV unwrapping and texture baking increase export time.");
             }
-            if(ImGui::TreeNode("TSDF settings")) {
-                ImGui::InputInt("Mesh resolution",&meshResolution);
-                const char* depths[]={"Median depth","Mean depth"};ImGui::Combo("Depth source",&depthKind,depths,2);
-                ImGui::DragFloat("Voxel size",&voxelSize,.001f,-1.f,10000.f,"%.6g");
-                ImGui::DragFloat("SDF truncation",&sdfTrunc,.001f,-1.f,10000.f,"%.6g");
-                ImGui::DragFloat("Depth cutoff",&depthTrunc,.01f,-1.f,1000000.f,"%.6g");
-                ImGui::TextDisabled("Negative distances select automatic values.");
-                ImGui::InputInt("Keep largest components",&components);
-                ImGui::InputInt("Minimum component triangles",&minTriangles);
-                ImGui::TreePop();
+            if(ui::section("TSDF settings")) {
+                integer("Mesh resolution", meshResolution);
+                ui::property("Depth source", [&] {
+                    return ImGui::Combo("##value", &depthKind, "Median depth\0Mean depth\0");
+                });
+                ui::scalar("Voxel size", &voxelSize, .001f, -1.f, 10000.f, "%.6g");
+                ui::scalar("SDF truncation", &sdfTrunc, .001f, -1.f, 10000.f, "%.6g");
+                ui::scalar("Depth cutoff", &depthTrunc, .01f, -1.f, 1000000.f, "%.6g");
+                ImGui::TextWrapped("Negative distances select automatic values.");
+                integer("Keep largest components", components);
+                integer("Minimum component triangles", minTriangles);
             }
-            if(ImGui::TreeNode("Output location")) {ui::pathInput("Export root",outputRoot);ImGui::TreePop();}
+            if (ui::section("Output location")) ui::pathInput("Export root", outputRoot);
             const bool disabled=!canExport||process.active();
-            if(disabled)ImGui::BeginDisabled();
-            if(ImGui::Button("Extract mesh",ImVec2(-1,32)))requested=true;
-            if(disabled)ImGui::EndDisabled();
+            ImGui::BeginDisabled(disabled);
+            const bool requested = ImGui::Button("Extract mesh", ImVec2(-1,32));
+            ImGui::EndDisabled();
             if(process.active()) {
-                const auto p=ImGui::GetCursorScreenPos();const float angle=static_cast<float>(ImGui::GetTime())*5;
-                auto* draw=ImGui::GetWindowDrawList();draw->PathArcTo(ImVec2(p.x+8,p.y+8),5,angle,angle+4.8f,18);draw->PathStroke(ImGui::GetColorU32(ui::accent),2.f,ImDrawFlags_None);
+                const auto p = ImGui::GetCursorScreenPos();
+                ui::drawSpinner(ImVec2(p.x+8,p.y+8), 5);
                 ImGui::Dummy(ImVec2(18,16));ImGui::SameLine();ImGui::TextUnformatted("Exporting mesh");
                 ImGui::SameLine();if(ImGui::SmallButton("Cancel export")) {cancelled=true;process.shutdown();}
             }
@@ -168,7 +171,7 @@ namespace viewer {
                 ImGui::InputTextMultiline("##MeshExportLog",selectableLog.data(),selectableLog.size()+1,
                     ImVec2(-1,std::max(80.f,ImGui::GetContentRegionAvail().y)),ImGuiInputTextFlags_ReadOnly);
             }
-            ImGui::End();return requested&&!disabled;
+            return requested && !disabled;
         }
     };
 }

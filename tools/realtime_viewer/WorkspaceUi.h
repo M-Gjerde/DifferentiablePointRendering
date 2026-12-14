@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <optional>
 #include <tuple>
 
 namespace viewer::ui {
@@ -164,12 +165,31 @@ namespace viewer::ui {
         for (const auto& [page, symbol, label] : std::array<std::tuple<Inspector,Icon,const char*>,6>{{
             {Inspector::Selection,Icon::Select,"Selection properties"},
             {Inspector::Engine,Icon::Tools,"Engine · render quality, traversal and debugging"},
-            {Inspector::Reconstruction,Icon::Tune,"Reconstruction setup & hyperparameters"},
+            {Inspector::Reconstruction,Icon::Tune,"Reconstruction setup & mesh export"},
             {Inspector::View,Icon::View,"Viewport appearance & diagnostics"},
             {Inspector::Camera,Icon::Camera,"Viewport & calibrated cameras"},
             {Inspector::Files,Icon::Folder,"Scene files & saved snapshots"}}}) {
             if(iconButton(label,symbol,selected==page)) selected=page;
         }
+    }
+    enum class ReconstructionTab { TrainingSetup, ExportMesh };
+    template<class Draw>
+    void reconstructionTabs(std::optional<ReconstructionTab>& requested, Draw draw) {
+        if (!ImGui::BeginTabBar("ReconstructionTabs")) return;
+        for (const auto tab : {ReconstructionTab::TrainingSetup, ReconstructionTab::ExportMesh}) {
+            const char* label = tab == ReconstructionTab::TrainingSetup ? "Training setup" : "Export mesh";
+            if (!ImGui::BeginTabItem(label, nullptr, requested == tab ? ImGuiTabItemFlags_SetSelected : 0)) continue;
+            // Keep the tabs visible and give each tool its own scroll position.
+            if (ImGui::BeginChild(label)) {
+                ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * .52f);
+                draw(tab);
+                ImGui::PopItemWidth();
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        requested.reset();
+        ImGui::EndTabBar();
     }
     inline void defaultDockLayout(ImGuiID id, ImGuiViewport* viewport) {
         ImGui::DockBuilderRemoveNode(id); ImGui::DockBuilderAddNode(id,ImGuiDockNodeFlags_DockSpace);

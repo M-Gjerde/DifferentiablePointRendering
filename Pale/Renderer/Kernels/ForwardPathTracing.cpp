@@ -3,12 +3,21 @@
 #include "Core/ScopedTimer.h"
 #include "PrimalKernels.h"
 #include "PostprocessKernel.h"
-#include "PathTransport.h"
+#include "PbrLighting.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 
 namespace Pale::forward_path {
+    inline float3 environmentMiss(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                  const ForwardPathRay& path, uint32_t depth) {
+        // A primary miss remains transparent. Hybrid gathers already include
+        // the first environment connection for their non-glossy members.
+        if (!depth || !path.includeHitEmission || !settings.includesScatteringOrder(depth) ||
+            !(scene.pbrEnvironmentIntensity > 0.f)) return {};
+        return path.throughput * path.environmentOcclusion * pbrEnvironmentRadiance(scene, path.ray.direction);
+    }
+
     template <bool countQueries = true>
     inline float3 direct(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const Hit& hit,
                          const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, float eps) {
@@ -19,7 +28,12 @@ namespace Pale::forward_path {
             const auto light=sampleAreaLightByIndex(scene,settings,index,rng);
             if (!light.valid) continue;
             const float side=dot(m.n,light.positionW-hit.position)>0.f ? 1.f : -1.f;
-            const auto start=hit.position+(side*eps)*m.n;
+            auto offsetNormal = m.n;
+            if (m.mesh) {
+                offsetNormal = dot(hit.normal, m.wo) >= 0.f ? hit.normal : -hit.normal;
+                if (dot(offsetNormal, light.positionW - hit.position) * side <= 0.f) continue;
+            }
+            const auto start=hit.position+(side*eps)*offsetNormal;
             const auto displacement=light.positionW-start;
             const float distance2=dot(displacement,displacement);
             if (distance2<=0.f || light.pdfArea<=0.f) continue;
@@ -42,28 +56,51 @@ namespace Pale::forward_path {
 
     template <bool countQueries = true>
     inline bool bounce(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
-                       const Hit& hit, uint32_t depth, ForwardPathRay& path, float3& radiance, rng::Xorshift128& rng) {
-        if (path.includeHitEmission && settings.includesScatteringOrder(depth))
-            radiance+=path.throughput*emitted(scene,settings,hit,path);
+                       const CameraGPU& camera, const Hit& hit, uint32_t depth, ForwardPathRay& path,
+                       float3& radiance, rng::Xorshift128& rng) {
+        const auto& instance=scene.instances[hit.instance];
+        const auto pbr = hit.mesh ? meshPbrIndex(scene, instance.materialIndex) : kInvalidIndex;
+        const bool unlit = pbr != kInvalidIndex && scene.pbrMaterials[pbr].unlit;
+        const bool includeEmission = path.includeHitEmission && settings.includesScatteringOrder(depth);
+        const bool scatterAllowed = depth < settings.pathBounces && path.nextScatterWeight != 0.f;
+        // The SSCP JIT fully inlines device calls. Share texture evaluation
+        // across unlit and scattering surfaces at this hit.
+        MeshSurface surface;
+        if (pbr != kInvalidIndex && (unlit ? includeEmission : scatterAllowed)) {
+            const float footprint = depth == 0 ? meshPixelFootprint(camera, hit.position) : 0.f;
+            surface = evaluateMeshSurface(scene, instance, hit.primitive, hit.barycentric, hit.normal, footprint);
+        }
+        if (unlit) {
+            if (includeEmission) radiance += path.throughput * surface.baseColor;
+            return false;
+        }
+        if (includeEmission) radiance += path.throughput * emitted(scene, settings, hit, path);
         // The BSDF ray also samples direct emission for MIS. Integrate that term before
         // roulette, which only thins the subsequent scattering contribution at this hit.
-        if (depth>=settings.pathBounces || path.nextScatterWeight==0.f) return false;
+        if (!scatterAllowed) return false;
         path.throughput*=path.nextScatterWeight;
         path.nextScatterWeight=1.f;
-        const auto& instance=scene.instances[hit.instance];
+        const auto wo=-path.ray.direction;
+        const bool front=dot(hit.normal,wo)>=0.f;
+        const auto geometric=front ? hit.normal : -hit.normal;
+        auto normal = geometric;
+        auto kind = settings.surfelBrdfKind;
         Point point;
-        if (hit.mesh) {
+        if (pbr != kInvalidIndex) {
+            orientMeshSurface(surface, hit.normal, wo);
+            point = meshBsdfPoint(surface);
+            normal = surface.normal;
+            kind = SurfelBrdfKind::Ggx;
+        } else if (hit.mesh) {
             const auto& mat=scene.materials[instance.materialIndex];
             if (mat.isEmissive()) return false;
             point.albedo=mat.baseColor;
             point.alpha_r=1.f;
+            kind=SurfelBrdfKind::Lambertian;
         } else point=scene.points[hit.primitive];
-        const auto wo=-path.ray.direction;
-        const bool front=dot(hit.normal,wo)>=0.f;
-        const auto normal=front ? hit.normal : -hit.normal;
         const float current=path.mediumCount ? path.mediumIor[path.mediumCount-1] : (front ? 1.f : point.ior);
         const float next=front ? point.ior : (path.mediumCount>1 ? path.mediumIor[path.mediumCount-2] : 1.f);
-        Material material(point,hit.mesh?SurfelBrdfKind::Lambertian:settings.surfelBrdfKind,normal,wo,next/current);
+        Material material(point, kind, normal, wo, next/current, pbr != kInvalidIndex ? &surface : nullptr);
         const bool gatheredDirect = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
                                     !traceHybridPrimaryLighting(settings, point, material.kind);
         if (gatheredDirect && settings.pathBounces == 1) return false;
@@ -74,17 +111,23 @@ namespace Pale::forward_path {
             guide=reflectedLightDirections(lights,hit.position,normal);
         if (!gatheredDirect && !material.idealConductor()) {
             // Consume the same random numbers even for a suppressed source.
-            const auto light = direct<countQueries>(scene, settings, hit, material, guide, rng, eps);
+            auto light = direct<countQueries>(scene, settings, hit, material, guide, rng, eps);
+            if (scene.pbrLightCount) {
+                light += estimatePbrLights<countQueries>(scene, settings, hit.position, normal, eps,
+                    [&](float3 wi) { return evaluate(material, wi, guide).f; }, geometric);
+            }
             if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
         }
         // A scatter straight to a lamp is also direct light. Later scatters can
         // still shade this same hit, even when the hit is itself emissive.
         path.includeHitEmission = !gatheredDirect;
         const auto scatter=sample(material,rng,guide);
+        if (material.mesh && dot(scatter.wi, geometric) * dot(scatter.wi, normal) <= 0.f) return false;
+        path.environmentOcclusion = material.mesh ? surface.occlusion : 1.f;
         path.throughput*=scatter.weight;
         if (!(peak(path.throughput)>0.f) || !sycl::isfinite(path.throughput.x()) ||
             !sycl::isfinite(path.throughput.y()) || !sycl::isfinite(path.throughput.z())) return false;
-        if (scatter.refracted) {
+        if (scatter.refracted && !material.thinSheet()) {
             if (front) path.mediumIor[path.mediumCount++]=next;
             else if (path.mediumCount) --path.mediumCount;
             path.rouletteEtaScale*=square(material.eta);
@@ -98,7 +141,7 @@ namespace Pale::forward_path {
             path.nextScatterWeight=rng.nextFloat()<survival ? 1.f/survival : 0.f;
         }
         path.previousPdf=scatter.marginalPdf;
-        path.ray={hit.position+(dot(normal,scatter.wi)>0.f?eps:-eps)*normal,normalize(scatter.wi)};
+        path.ray={hit.position+(dot(geometric,scatter.wi)>0.f?eps:-eps)*geometric,normalize(scatter.wi)};
         path.previousVertex=path.ray.origin;
         return true;
     }
@@ -107,7 +150,7 @@ namespace Pale::forward_path {
     // the path so that low coverage cannot thin it again through roulette.
     [[gnu::noinline]] inline float3 hybridMember(
         const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
-        Ray cameraRay, Hit hit, uint64_t pathId, uint32_t sampleIndex) {
+        const CameraGPU& camera, Ray cameraRay, Hit hit, uint64_t pathId, uint32_t sampleIndex) {
         ForwardPathRay path;
         path.ray = cameraRay;
         path.includeHitEmission = false; // Camera gather already owns visible emission.
@@ -119,9 +162,10 @@ namespace Pale::forward_path {
                 // identical on a single opaque surfel. No visibility test here.
                 if (!hit.mesh) rng.nextUint();
             } else if (!intersect(scene, settings, path.ray, rng, hit, {}, 0, depth == settings.pathBounces)) {
+                radiance += environmentMiss(scene, settings, path, depth);
                 break;
             }
-            if (!bounce(scene, settings, lights, hit, depth, path, radiance, rng)) break;
+            if (!bounce(scene, settings, lights, camera, hit, depth, path, radiance, rng)) break;
             if (!path.includeHitEmission && path.nextScatterWeight == 0.f) break;
         }
         return radiance;
@@ -130,7 +174,8 @@ namespace Pale::forward_path {
     // Enumerate the same members and transmission prefixes as the camera
     // gather. Only rays leaving those members sample opacity.
     inline float3 hybridSample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                               const PlanarLightGuide& lights, Ray ray, uint32_t pixel, uint32_t sampleIndex) {
+                               const PlanarLightGuide& lights, const CameraGPU& camera, Ray ray,
+                               uint32_t pixel, uint32_t sampleIndex) {
         struct CameraBranch {
             Hit hit;
             float weight;
@@ -156,14 +201,18 @@ namespace Pale::forward_path {
                 transmission *= layer.transmission;
                 return transmission == 0.f;
             },
-            [&](const WorldHit& world) { add(meshHit(world), transmission, branch); });
+            [&](const WorldHit& world) {
+                add(meshHit(world), transmission * world.alphaGeom, branch++);
+                transmission *= 1.f - world.alphaGeom;
+                return transmission <= 0.f;
+            });
         // Keep continuation transport at one call site. The device compiler
         // otherwise inlines it into both traversal loops and both hit visitors.
         float3 radiance{};
         for (uint32_t i = 0; i < count; ++i) {
             const auto& member = branches[i];
             const uint64_t pathId = (uint64_t(member.index) << 32) | pixel;
-            radiance += member.weight * hybridMember(scene, settings, lights, ray, member.hit, pathId, sampleIndex);
+            radiance += member.weight * hybridMember(scene, settings, lights, camera, ray, member.hit, pathId, sampleIndex);
         }
         return radiance;
     }
@@ -336,20 +385,25 @@ namespace Pale {
             if (!pixels) continue;
             // Keep deterministic primary coverage and the existing depth/picking outputs.
             auto primary = preparePrimaryHits(pkg, w, sensor);
+            // The camera upload also supplies the following path kernels on
+            // this in-order queue. Compaction fills the list after gathering.
+            if (primary.instances)
+                primary.activePixelIds = CameraPixelList(primary, pixels).pixels;
             auto coverage=pkg;
             coverage.primaryHits = primary;
             if (!hybrid || !settings.includesScatteringOrder(1u)) coverage.settings.emitterSamples=0;
             {
                 ScopedTimer gather("Forward paths: coverage and gather");
-                launchCameraGatherKernel(coverage,cameraIndex);
+                launchCameraGatherKernel(coverage, cameraIndex, !hybrid);
                 if (ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             ScopedTimer paths(hybrid ? "Forward paths: hybrid continuation" : "Forward paths: transport");
             if (primary.instances) {
                 primary.activePixelCount = compactCameraPixels(queue, sensor, primary, pixels);
-                primary.activePixelIds = CameraPixelList(primary, pixels).pixels;
             }
             if (pkg.sensors.size() == 1) pkg.primaryHits = primary;
+            const auto* arguments = pkg.cameraArguments;
+            const auto camera = sensor.camera;
             const auto* activeIds = primary.activePixelIds;
             const uint32_t activePixels = activeIds ? primary.activePixelCount : pixels;
             for (uint32_t first=0; first<activePixels;) {
@@ -359,16 +413,18 @@ namespace Pale {
                     const uint32_t batch=std::min(settings.pathSamples-base,w.capacity/tile);
                     const uint32_t count=tile*batch;
                     auto* samples=w.samples;
+                    const auto width = sensor.width;
                     const auto cameraRay = [=](uint32_t pixel) {
-                        return makePrimaryRayFromPixelJitteredFov(sensor.camera, float(pixel % sensor.width),
-                                                                  float(pixel / sensor.width), 0.f, 0.f);
+                        return makePrimaryRayFromPixelJitteredFov(camera, float(pixel % width),
+                                                                 float(pixel / width), 0.f, 0.f);
                     };
                     if (hybrid) {
+                        const auto* framebuffer = sensor.framebuffer;
                         queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
                             const uint32_t slot = id[0], pixel = first + slot % tile;
                             const uint32_t sample = settings.pathSampleOffset + base + slot / tile;
-                            samples[slot] = sensor.framebuffer[pixel].w() > 0.f
-                                ? forward_path::hybridSample(scene, settings, guide, cameraRay(pixel), pixel, sample)
+                            samples[slot] = framebuffer[pixel].w() > 0.f
+                                ? forward_path::hybridSample(arguments->scene, settings, guide, camera, cameraRay(pixel), pixel, sample)
                                 : float3{0.f};
                         });
                     } else {
@@ -384,8 +440,10 @@ namespace Pale {
                         });
                         for (uint32_t d=0;d<=settings.pathBounces;++d) {
                             auto* in=w.rays[d%2]; auto* out=w.rays[(d+1)%2];
-                            auto* active=w.counts+d%2; auto* next=w.counts+(d+1)%2;
-                            queue.fill(next,0u,1);
+                            // Capturing the two offset pointers separately makes
+                            // odd and even bounces compile identical kernels twice.
+                            auto* counts = w.counts;
+                            queue.fill(counts + (d+1)%2, 0u, 1);
                             auto trace = [&]<bool countQueries>() {
                                 constexpr uint32_t group = 64;
                                 const uint32_t padded = (count + group - 1) / group * group;
@@ -393,21 +451,24 @@ namespace Pale {
                                     const uint32_t slot = it.get_global_linear_id();
                                     ForwardPathRay ray;
                                     uint32_t survives = 0;
-                                    if (slot < *active) {
+                                    if (slot < counts[d%2]) {
+                                        const auto& scene = arguments->scene;
+                                        const auto& primary = arguments->cache;
                                         ray = in[slot];
-                                        const uint32_t pixel = pixelId(ray.sampleSlot % tile);
+                                        const uint32_t local = first + ray.sampleSlot % tile;
+                                        const uint32_t pixel = primary.activePixelIds ? primary.activePixelIds[local] : local;
                                         const uint32_t sample =
                                             settings.pathSampleOffset + base + ray.sampleSlot / tile;
                                         rng::Xorshift128 rng(
                                             rng::makeSeed(settings.seed, pixel, d, rng::kStreamTraversal, sample));
                                         auto color = samples[ray.sampleSlot];
                                         forward_path::Hit hit;
-                                        survives =
-                                            forward_path::intersect<countQueries>(scene, settings, ray.ray, rng, hit,
-                                                                                  d == 0 ? primary : PrimaryHitCache{},
-                                                                                  pixel, d == settings.pathBounces) &&
-                                            forward_path::bounce<countQueries>(scene, settings, guide, hit, d, ray,
-                                                                               color, rng);
+                                        if (forward_path::intersect<countQueries>(scene, settings, ray.ray, rng, hit,
+                                                d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces))
+                                            survives = forward_path::bounce<countQueries>(scene, settings, guide,
+                                                camera, hit, d, ray, color, rng);
+                                        else
+                                            color += forward_path::environmentMiss(scene, settings, ray, d);
                                         samples[ray.sampleSlot] = color;
                                     }
                                     const auto subgroup = it.get_sub_group();
@@ -420,7 +481,7 @@ namespace Pale {
                                         sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
                                                          sycl::memory_scope::device,
                                                          sycl::access::address_space::global_space>
-                                            counter(*next);
+                                            counter(counts[(d+1)%2]);
                                         start = counter.fetch_add(total);
                                     }
                                     start = sycl::group_broadcast(subgroup, start);

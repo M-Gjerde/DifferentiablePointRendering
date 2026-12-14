@@ -58,6 +58,7 @@ set(KERNEL_SOURCES
 )
 
 set(ENGINE_SOURCES
+        Pale/Asset/GltfSceneLoader.cpp
         Pale/Core/DeviceSelector.cpp
         Pale/Core/ScopedTimer.cpp
         Pale/Core/UUID.cpp
@@ -72,6 +73,8 @@ set(ENGINE_SOURCES
 )
 
 add_library(PaleLib ${ENGINE_SOURCES})
+set_source_files_properties(Pale/Asset/GltfSceneLoader.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/vendor/assimp/contrib/rapidjson/include")
 
 # C++20 module interfaces belong to the library
 target_sources(PaleLib

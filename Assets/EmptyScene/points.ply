@@ -1,0 +1,23 @@
+ply
+format ascii 1.0
+element vertex 0
+property float x
+property float y
+property float z
+property float rot_w
+property float rot_x
+property float rot_y
+property float rot_z
+property float su
+property float sv
+property float albedo_r
+property float albedo_g
+property float albedo_b
+property float opacity
+property float beta
+property float roughness
+property float metalness
+property float emission_r
+property float emission_g
+property float emission_b
+end_header

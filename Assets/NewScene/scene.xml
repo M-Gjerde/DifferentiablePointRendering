@@ -1,0 +1,15 @@
+<scene version="3.0.0">
+  <sensor type="perspective" id="Camera">
+    <string name="camera_model" value="pinhole_intrinsics"/>
+    <float name="fx" value="820"/><float name="fy" value="820"/>
+    <float name="cx" value="320"/><float name="cy" value="200"/>
+    <float name="near_clip" value="0.005"/><float name="far_clip" value="100"/>
+    <transform name="to_world">
+      <lookat origin="0,-4.4,2.45" target="0,0,0.30" up="0,0,1"/>
+    </transform>
+    <film type="hdrfilm">
+      <integer name="width" value="640"/><integer name="height" value="400"/>
+      <rfilter type="box"/>
+    </film>
+  </sensor>
+</scene>

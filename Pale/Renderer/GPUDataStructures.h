@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "entt/entity/entity.hpp"
+#include "Asset/PbrTypes.h"
 #include "Renderer/OptimizationConstraints.h"
 #include "Renderer/EmitterSpectrum.h"
 #include "Renderer/GPUDataTypes.h"
@@ -175,7 +176,7 @@ namespace Pale {
         float power{};
         float diffuse{};
         float specular{};
-        float phongExp{}; // 16
+        uint32_t pbrIndex = UINT32_MAX;
 
         bool isEmissive() const {
             return power > 0.f;
@@ -328,6 +329,20 @@ namespace Pale {
         Vertex *vertices{nullptr};
         Transform *transforms{nullptr};
         GPUMaterial *materials{nullptr};
+        pbr::Vertex *pbrVertices{};
+        pbr::Material *pbrMaterials{};
+        pbr::Texture *pbrTextures{};
+        uint32_t *pbrTexels{};
+        pbr::Light *pbrLights{};
+        uint32_t pbrVertexCount{};
+        uint32_t pbrMaterialCount{};
+        uint32_t pbrTextureCount{};
+        uint32_t pbrTexelCount{};
+        uint32_t pbrLightCount{};
+        float3 *pbrEnvironment{};
+        uint32_t pbrEnvironmentWidth{}, pbrEnvironmentHeight{};
+        float pbrEnvironmentIntensity = 0.f;
+        bool hasBlend = false;
         Point *points{nullptr};
         SurfelTraversalData *pointTraversalData{nullptr};
         PackedPointBVHNode *pointPackedBvhNodes{nullptr};
@@ -429,6 +444,7 @@ namespace Pale {
         float alpha = 0.0f;
         uint32_t primitiveIndex = UINT32_MAX; // triangle or prim id within the BLAS geometry
         uint32_t geometryIndex = UINT32_MAX; // mesh/geometry id within scene
+        float2 barycentric{};
 
     };
 
@@ -444,6 +460,7 @@ namespace Pale {
         uint32_t instanceIndex = UINT32_MAX;
         float3 hitPositionW = float3(0.0f);
         float3 geometricNormalW = float3(0.0f);
+        float2 barycentric{};
     };
 
     struct AreaLightSample {
@@ -490,6 +507,7 @@ namespace Pale {
 
     struct alignas(16) PathTracerSettings {
         IntegratorKind integratorKind = IntegratorKind::direct;
+        pbr::Display meshDisplay{pbr::Display::Rendered};
         uint64_t seed = 42;
         uint32_t pathBounces = 4;
         // Diagnostic only. -1 retains every source, k selects exactly k scatters.

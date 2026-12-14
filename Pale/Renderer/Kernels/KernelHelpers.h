@@ -7,6 +7,7 @@
 #include "Renderer/GPUDataStructures.h"
 #include "Renderer/GPUDataTypes.h"
 #include "Renderer/OptimizationConstraints.h"
+#include "MeshSurface.h"
 
 namespace Pale::rng {
     // ---------- SplitMix64 for robust seeding ----------
@@ -259,9 +260,9 @@ namespace Pale {
     SYCL_EXTERNAL inline float3 safeInvDir(const float3 &dir) {
         constexpr float HUGE = 1e20f; // 2^100 ≃ 1.27e30 still fits in float
         float3 inv;
-        inv.x() = (abs(dir.x()) < RayEpsilon) ? HUGE : 1.f / dir.x();
-        inv.y() = (abs(dir.y()) < RayEpsilon) ? HUGE : 1.f / dir.y();
-        inv.z() = (abs(dir.z()) < RayEpsilon) ? HUGE : 1.f / dir.z();
+        inv.x() = (sycl::fabs(dir.x()) < RayEpsilon) ? HUGE : 1.f / dir.x();
+        inv.y() = (sycl::fabs(dir.y()) < RayEpsilon) ? HUGE : 1.f / dir.y();
+        inv.z() = (sycl::fabs(dir.z()) < RayEpsilon) ? HUGE : 1.f / dir.z();
         return inv;
     }
 
@@ -435,7 +436,7 @@ namespace Pale {
         float y = r * sycl::sin(phi);
 
         // build an ONB around n
-        float3 up = abs(n.z()) < .999f ? float3{0, 0, 1} : float3{1, 0, 0};
+        float3 up = sycl::fabs(n.z()) < .999f ? float3{0, 0, 1} : float3{1, 0, 0};
         float3 tang = normalize(cross(up, n));
         float3 bit = cross(n, tang);
 
@@ -443,6 +444,10 @@ namespace Pale {
         outPdf = max(0.f, dot(outDir, n)) / M_PIf; // cosθ/π
     }
 
+
+    inline uint32_t meshPbrIndex(const GPUSceneBuffers& scene, uint32_t materialIndex) {
+        return scene.pbrMaterials ? scene.materials[materialIndex].pbrIndex : kInvalidIndex;
+    }
 
     inline void buildIntersectionNormal(const GPUSceneBuffers &scene, WorldHit &worldHit) {
         if (!worldHit.hit)
@@ -459,7 +464,10 @@ namespace Pale {
             const float3 worldP1 = toWorldPoint(vertex1.pos, objectWorldTransform);
             const float3 worldP2 = toWorldPoint(vertex2.pos, objectWorldTransform);
             const float3 canonicalNormalW = normalize(cross(worldP1 - worldP0, worldP2 - worldP0));
-            worldHit.geometricNormalW = canonicalNormalW;
+            // A reflected glTF node changes the winding, not the outward side.
+            const bool flip = meshPbrIndex(scene, instance.materialIndex) != kInvalidIndex &&
+                              det(linearPart(objectWorldTransform.objectToWorld)) < 0.f;
+            worldHit.geometricNormalW = flip ? -canonicalNormalW : canonicalNormalW;
         } else if (instance.geometryType == GeometryType::PointCloud) {
             const auto &surfel = scene.points[worldHit.primitiveIndex];
             // Canonical surfel normal from tangents (no face-forwarding)
@@ -797,7 +805,19 @@ namespace Pale {
             sample.normalW = normalWorld;
             sample.meshTriangleIndex = emissive_triangle.globalTriangleIndex;
             sample.pdfArea = 1.0f / light.totalAreaWorld;
-            sample.radianceOverPdf = light.radiance * light.totalAreaWorld;
+            const uint32_t material = meshPbrIndex(scene, light.materialIndex);
+            auto radiance = light.radiance;
+            if (material != kInvalidIndex) {
+                if (det(linearPart(transform.objectToWorld)) < 0.f) sample.normalW = -sample.normalW;
+                // Light sampling is uniform in area. Fold the emitting
+                // surface's coverage into radiance exactly once, including
+                // the vertex-alpha profile of exported PALE emitters.
+                const float2 barycentric{b1, b2};
+                const float alpha = meshOpacity(scene, material, sample.meshTriangleIndex, barycentric);
+                if (!(alpha > 0.f)) return sample;
+                radiance = meshEmission(scene, material, sample.meshTriangleIndex, barycentric) * alpha;
+            }
+            sample.radianceOverPdf = radiance * light.totalAreaWorld;
             sample.twoSided = light.twoSided;
         } else {
             const Point& p = scene.points[light.primitiveIndex];

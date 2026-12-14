@@ -1,5 +1,6 @@
 #pragma once
 #include "KernelHelpers.h"
+#include "MeshBsdf.h"
 #include "ReflectedLightSampling.h"
 
 namespace Pale::forward_path {
@@ -12,25 +13,35 @@ namespace Pale::forward_path {
         float3 n, wo;
         float eta;  // transmitted / incident index of refraction
         float opaque, thin, glass, opaqueSpec, alpha;
+        const MeshSurface* mesh; // owned by the caller for this scatter
 
-        Material(const Point& p, SurfelBrdfKind model, float3 normal, float3 outgoing, float etaRatio)
-            : point(p), kind(model), n(normal), wo(outgoing), eta(etaRatio) {
+        Material(const Point& p, SurfelBrdfKind model, float3 normal, float3 outgoing, float etaRatio,
+                 const MeshSurface* meshSurface = nullptr)
+            : point(p), kind(model), n(normal), wo(outgoing), eta(etaRatio), mesh(meshSurface) {
             const float transmission = p.alpha_t * (1.f - p.metalness);
             opaque = 1.f - transmission;
             thin = transmission * p.diffuseTransmission;
             glass = transmission - thin;
-            const float diffuseWeight = (1.f - p.metalness) * peak(p.albedo);
-            const float specWeight = .04f * (1.f - p.metalness) + p.metalness * peak(p.albedo);
+            float diffuseWeight = (1.f - p.metalness) * peak(p.albedo);
+            float specWeight = .04f * (1.f - p.metalness) + p.metalness * peak(p.albedo);
+            if (mesh) {
+                diffuseWeight = diffuseWeight * (1.f - p.alpha_t) + peak(mesh->sheenColor);
+                specWeight = (1.f - p.metalness) * (1.f - p.alpha_t) * mesh->specular *
+                                 peak(meshDielectricF0(*mesh)) +
+                             p.metalness * peak(p.albedo) + .04f * mesh->clearcoat;
+            }
             opaqueSpec = model == SurfelBrdfKind::Ggx
                 ? specWeight / sycl::fmax(1.e-10f, diffuseWeight + specWeight) : 0.f;
             alpha = square(sycl::fmax(p.roughness, kMinimumGgxRoughness));
         }
-        bool smoothGlass() const { return point.roughness <= .001f || sycl::fabs(eta - 1.f) < 1.e-6f; }
+        bool thinSheet() const { return mesh && mesh->thickness <= 0.f; }
+        bool smoothGlass() const { return point.roughness <= .001f || sycl::fabs(eta - 1.f) < 1.e-6f || thinSheet(); }
         // The exact zero-roughness, opaque metal endpoint is an atomic
         // reflector. Nonzero roughness retains the finite GGX lobe.
         bool idealConductor() const {
             return kind == SurfelBrdfKind::Ggx && point.alpha_t == 0.f &&
-                   point.metalness == 1.f && point.roughness == 0.f;
+                   point.metalness == 1.f && point.roughness == 0.f &&
+                   (!mesh || (mesh->anisotropy == 0.f && mesh->clearcoat == 0.f && peak(mesh->sheenColor) == 0.f));
         }
         float rayOffset(bool mesh, float slabWidth) const {
             // The offset of a planar mirror shifts the virtual camera.
@@ -104,7 +115,8 @@ namespace Pale::forward_path {
         if (absI < 1.e-7f || co < 1.e-7f) return result;
         const bool reflection = ci > 0.f;
         if (reflection) {
-            result.f = m.opaque * evaluateSurfelBrdf(true,m.kind,m.point,m.n,wi,m.wo);
+            result.f = m.mesh ? meshReflectance(*m.mesh, m.point, wi, m.wo)
+                              : m.opaque * evaluateSurfelBrdf(true,m.kind,m.point,m.n,wi,m.wo);
             const float diffuse = m.opaque*(1.f-m.opaqueSpec);
             result.guidePdf = guide.count ? diffuse*guide.fraction*guide.density(wi) : 0.f;
             result.pdf = diffuse*(1.f-guide.fraction)*ci*M_1_PIf + result.guidePdf;
@@ -135,10 +147,15 @@ namespace Pale::forward_path {
             if (denom < 1.e-18f) return result;
             const float jacobian = sycl::fabs(ih)/denom;
             result.pdf += dielectric*(1.f-F)*normalPdf*jacobian;
-            result.f += m.point.albedo * (dielectric*(1.f-F)*D*Gout*g1(absI,m.alpha)*
+            const auto tint = m.mesh ? meshTransmissionTint(*m.mesh) : m.point.albedo;
+            result.f += tint * (dielectric*(1.f-F)*D*Gout*g1(absI,m.alpha)*
                          oh*jacobian/(co*absI*square(m.eta)));
         }
         return result;
+    }
+
+    inline float3 meshOpaqueReflection(const Material& m, float3 wi) {
+        return m.glass > 0.f ? evaluate(m, wi, {}).f : meshReflectance(*m.mesh, m.point, wi, m.wo);
     }
 
     struct Scatter {
@@ -163,10 +180,21 @@ namespace Pale::forward_path {
         float cosT;
         const float F=fresnel(oh,m.eta,cosT,m.wo,h);
         s.refracted = rng.nextFloat() >= F;
+        if (m.thinSheet()) {
+            // The two interfaces of a zero-thickness sheet cancel refraction.
+            // The outgoing path stays in its current medium.
+            s.wi = s.refracted ? -m.wo : (2.f*oh*h-m.wo);
+            s.weight = s.refracted ? m.point.albedo : float3{1.f};
+            s.delta = true;
+            return s;
+        }
         s.wi = s.refracted ? (-m.wo/m.eta + (oh/m.eta-cosT)*h) : (2.f*oh*h-m.wo);
         if ((dot(s.wi,m.n)<0.f) != s.refracted) return {};
         s.delta=m.smoothGlass();
-        if (s.delta) s.weight=s.refracted ? m.point.albedo/square(m.eta) : float3{1.f};
+        if (s.delta) {
+            const auto tint = m.mesh ? meshTransmissionTint(*m.mesh) : m.point.albedo;
+            s.weight=s.refracted ? tint/square(m.eta) : float3{1.f};
+        }
         return s;
     }
 

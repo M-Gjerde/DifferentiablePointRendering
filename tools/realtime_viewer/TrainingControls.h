@@ -877,6 +877,13 @@ namespace viewer {
         [[nodiscard]] bool initializingDataset() const {return initializedPointCloudRequest.has_value()||loadingInitializer;}
         [[nodiscard]] bool hasCurrentRun() const {return hasRun()&&view!=TrainingView::Initializer&&view!=TrainingView::SceneFiles&&!initializingDataset();}
         [[nodiscard]] bool viewingEditableScene() const {return view==TrainingView::Snapshot||view==TrainingView::Initializer||view==TrainingView::SceneFiles;}
+        [[nodiscard]] bool editingSnapshot() const { return view == TrainingView::Snapshot && hasRun(); }
+        [[nodiscard]] const char* sceneStatus() const {
+            if (view == TrainingView::Initializer) return "Initialized point cloud";
+            if (editingSnapshot()) return "Editable snapshot";
+            if (!hasRun() || view == TrainingView::SceneFiles) return "Editable scene";
+            return openedReconstruction ? "Read-only saved reconstruction" : "Read-only training view";
+        }
         [[nodiscard]] bool openingSaved() const {return reconstructionLoad.valid()||preparedReconstruction.has_value();}
         [[nodiscard]] bool continuesSavedRun(TrainingLaunch mode=TrainingLaunch::Primary) const {
             return mode==TrainingLaunch::Primary&&hasCurrentRun()&&openedReconstruction&&!openedReconstruction->completed();
@@ -1391,7 +1398,8 @@ namespace viewer {
                     if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
                     else ImGui::TextWrapped("Iterations and checkpoint cadence use config.py.");
                 }
-                if (hasWorkspace) { ImGui::Checkbox("Initialize from edited snapshot", &useWorkingSnapshot); }
+                if (hasWorkspace)
+                    ImGui::Checkbox(hasCurrentRun() ? "Initialize from edited snapshot" : "Initialize from current scene", &useWorkingSnapshot);
             }
             if (!hasWorkspace) useWorkingSnapshot = false;
             if ((manual || continuesSavedRun()) && ui::section("Lighting & gradients")) {
@@ -1522,9 +1530,7 @@ namespace viewer {
                         const float progress=integer("target_iteration") ? static_cast<float>(integer("iteration"))/integer("target_iteration") : 0;
                         ImGui::ProgressBar(progress,ImVec2(-1,7),"");
                         ImGui::TextDisabled("Viewing %llu  ·  Saved %llu",static_cast<unsigned long long>(viewedIteration),static_cast<unsigned long long>(integer("saved_iteration")));
-                        ImGui::TextDisabled("%s",view==TrainingView::SceneFiles?"Viewing scene files":
-                            view==TrainingView::Initializer?"Viewing initialized point cloud":
-                            view==TrainingView::Snapshot?"Editable snapshot · training independent":openedReconstruction?"Read-only saved reconstruction":"Read-only training view");
+                        ImGui::TextDisabled("%s", sceneStatus());
                         ImGui::TableNextColumn();
                         ImGui::TextColored(process.active()?ui::green:ui::muted,"%s",progressState().c_str());
                         if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",runDirectory().string().c_str(),openedReconstruction?"Saved output opened for inspection.":"Closing this viewer stops its reconstruction.");
@@ -1663,10 +1669,29 @@ namespace viewer {
             }
             ImGui::EndPopup();
         }
+        [[nodiscard]] const char* startUnavailable(bool previewBlocked) const {
+            if (process.active()) return "A reconstruction is running. You can launch another after it exits.";
+            if (openingSaved()) return "A saved reconstruction is loading.";
+            if (initializingDataset()) return "Loading the initialized point cloud.";
+            if (continuesSavedRun()) return continuationUnavailable();
+            return previewBlocked ? "Wait for the current preview before starting from an edited snapshot." : nullptr;
+        }
+        bool drawRunMenuItem(bool previewBlocked) {
+            if (process.active()) {
+                if (ImGui::MenuItem("Stop reconstruction", nullptr, false, !stopRequested)) send("stop");
+                return false;
+            }
+            const char* unavailable = startUnavailable(previewBlocked);
+            const char* label = continuesSavedRun() ? "Continue reconstruction" : "Start reconstruction";
+            const bool pressed = ImGui::MenuItem(label, nullptr, false, !unavailable);
+            if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", unavailable);
+            return pressed;
+        }
         bool drawStartButton(ImVec2 size, bool previewBlocked=false) {
             const bool running=process.active(),continuing=continuesSavedRun();
-            const char* unavailable=continuing?continuationUnavailable():nullptr;
-            const bool disabled=running||openingSaved()||initializingDataset()||unavailable||(!continuing&&previewBlocked);
+            const char* unavailable=startUnavailable(previewBlocked);
+            const bool disabled=unavailable!=nullptr;
             const auto phase=running?state():std::string{};
             const char* caption=!running?(continuing?"Continue reconstruction":"Start reconstruction"):
                 phase=="stopping"?"Stopping...":
@@ -1686,8 +1711,7 @@ namespace viewer {
                 ui::drawSpinner(center, 5.f);
             }
             if(disabled&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s",running?"A reconstruction is running. You can launch another after it exits.":openingSaved()?"A saved reconstruction is loading.":
-                    initializingDataset()?"Loading the initialized point cloud.":unavailable?unavailable:"Wait for the current preview before starting from an edited snapshot.");
+                ImGui::SetTooltip("%s",unavailable);
             else if(continuing&&ImGui::IsItemHovered())
                 ImGui::SetTooltip("Resume the saved checkpoint at iteration %llu using its recorded settings. Save the continuation in a new output folder.",
                     static_cast<unsigned long long>(openedReconstruction->checkpoints.back().iteration));
