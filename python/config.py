@@ -288,7 +288,7 @@ class OptimizationConfig:
     densification_clone_second_view_start_iteration: int = 0
 
     # Mesh extraction and evaluation
-    mesh_extraction_interval: int = 1_000
+    mesh_extraction_interval: int = 0  # Final export is controlled separately by save_final_mesh.
     mesh_tsdf_settings: Path | None = None
     mesh_extraction_depth_key: str = "median_depth"
     mesh_extraction_use_slab_consensus: bool | None = None

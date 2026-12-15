@@ -100,7 +100,7 @@ save_interval: 0
 enable_metrics: false
 enable_image_preview: false
 auto_dataset_ground_truth: true
-mesh_extraction_interval: 1000
+mesh_extraction_interval: 0
 mesh_extraction_depth_key: median_depth
 mesh_extraction_use_slab_consensus: null
 mesh_extraction_median_depth_retain_last_hit: false

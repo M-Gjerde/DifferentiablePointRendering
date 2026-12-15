@@ -15,8 +15,8 @@ rgb_objective: huber
 rgb_asinh_scale: 5
 rgb_huber_delta: 0.1
 rgb_highlight_weighting: true
-rgb_highlight_bound_fraction: 0.01
-rgb_highlight_floor: 0.0
+rgb_highlight_bound_fraction: 0.025
+rgb_highlight_floor: 0.05
 
 # Adam and learning rates
 optimizer_type: adam
@@ -24,15 +24,15 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00016
+learning_rate_position: 0.00024
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
 learning_rate_beta: 0.0005
-learning_rate_roughness: 0.001
-learning_rate_metalness: 0.0003
+learning_rate_roughness: 0.002
+learning_rate_metalness: 0.001
 learning_rate_emission: 0
 optimize_emitter_geometry: false
 use_global_lr_decay: false
@@ -50,8 +50,8 @@ normal_consistency_mode: pgsr
 normal_consistency_weight: 0.0005
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.005
-depth_distort_start_iteration: 2000
+depth_distort_weight: 0.004
+depth_distort_start_iteration: 3000
 depth_distort_world_space: true
 depth_distort_squared: false
 alpha_loss_weight: 0.0006
@@ -80,8 +80,8 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.00020
-densification_grad_abs_min_final: 0.00020
+densification_grad_abs_min: 0.00030
+densification_grad_abs_min_final: 0.00030
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split

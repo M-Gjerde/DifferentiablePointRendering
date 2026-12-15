@@ -34,6 +34,18 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_final_only_mesh_scoring_defaults(self):
+        preset_dir = Path(__file__).resolve().parents[1] / "config"
+        for preset in (None, "ggx_default.yaml", "lambertian_default.yaml"):
+            with self.subTest(preset=preset):
+                args = ["--config", str(preset_dir / preset)] if preset else []
+                cfg = parse(*args)
+                self.assertEqual(cfg.mesh_extraction_interval, 0)
+                self.assertTrue(cfg.save_final_mesh)
+                self.assertTrue(cfg.auto_dataset_ground_truth)
+                self.assertEqual((cfg.geometry_samples, cfg.geometry_seed), (5_000_000, 0))
+                self.assertEqual(parse(*args, "--mesh-extraction-interval", "5000").mesh_extraction_interval, 5000)
+
     def test_rgb_highlight_weights_follow_camera_bounds_and_config(self):
         from losses import compute_rgb_highlight_weights
 
