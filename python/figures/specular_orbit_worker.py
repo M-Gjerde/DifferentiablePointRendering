@@ -10,20 +10,70 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 
+def radiosity_renderer(cloud):
+    """Solve hybrid GI once for the fixed rig. Evaluate the directional result at each pose."""
+    import ast
+    import random
+    import torch
+    from gaussian_renderer import renderGI
+    from scene import GaussianModel, LightModel
+
+    root = cloud.parents[2]
+    saved = ast.parse((root / "cfg_args").read_text(), mode="eval").body
+    if not (isinstance(saved, ast.Call) and isinstance(saved.func, ast.Name)
+            and saved.func.id == "Namespace" and not saved.args):
+        raise ValueError("Invalid RadiosityGS model configuration")
+    dataset = SimpleNamespace(**{kw.arg: ast.literal_eval(kw.value) for kw in saved.keywords})
+    dataset.model_path = str(root)
+    dataset.source_path = str(root / "input")
+    if dataset.lambertian or dataset.white_background:
+        raise ValueError("Expected a specular RadiosityGS fit with a black training background")
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    model = GaussianModel(dataset)
+    model.load_ply(str(cloud))
+    lights = LightModel(dataset)
+    if not lights.fixed_point_lights or len(lights.get_xyz) != 21:
+        raise ValueError("Expected the calibrated 21-point rig")
+    lights.load(str(cloud.with_name("light_sources.pth")))
+    pipe = SimpleNamespace(debug=False, compute_cov3D_python=False, convert_SHs_python=False,
+                           depth_ratio=0., solver_type="hybrid", not_use_cluster=False, use_tone_mapper=False)
+    solver = dict(num_walks=128, use_cluster=True, inverse_falloff_max=dataset.max_inverse_falloff)
+    cached = None
+
+    def draw(camera, background):
+        nonlocal cached
+        result = renderGI(camera, model, lights, pipe, background,
+                          override_solver_settings=solver, override_radiosities=cached)
+        if cached is None:
+            cached = result["radiosity"].detach()
+        return result["render"]
+
+    return draw
+
+
 def gaussian(method, work, job, repo, cloud):
     sys.path.insert(0, repo)
     import torch
-    from gaussian_renderer import render, GaussianModel
     from utils.graphics_utils import getProjectionMatrix
 
-    model = GaussianModel(3)  # all supplied baselines use degree-three SH
-    model.load_ply(cloud)
-    pipe = SimpleNamespace(debug=False, compute_cov3D_python=False, convert_SHs_python=False, depth_ratio=0)
+    if method == "radiosity_gs":
+        draw = radiosity_renderer(Path(cloud))
+    else:
+        from gaussian_renderer import render, GaussianModel
+        model = GaussianModel(3)
+        model.load_ply(cloud)
+        pipe = SimpleNamespace(debug=False, compute_cov3D_python=False, convert_SHs_python=False, depth_ratio=0)
+        options = dict(return_plane=False, return_depth_normal=False) if method == "pgsr" else {}
+
+        def draw(camera, background):
+            return render(camera, model, pipe, background, **options)["render"]
+
     size = job["size"]
     fov = 2 * math.atan(size / (2 * job["focal"]))
     proj = getProjectionMatrix(0.01, 1000., fov, fov).T.cuda()
     bg = torch.full((3,), job.get("background_gray", 0.0), device="cuda")
-    options = dict(return_plane=False, return_depth_normal=False) if method == "pgsr" else {}
     with torch.no_grad():
         for i, position in enumerate(job["positions"]):
             forward = np.subtract(job["center"], position)
@@ -37,8 +87,10 @@ def gaussian(method, work, job, repo, cloud):
             camera = SimpleNamespace(FoVx=fov, FoVy=fov, image_width=size, image_height=size,
                                      world_view_transform=view, full_proj_transform=view @ proj,
                                      camera_center=torch.tensor(position, dtype=torch.float32, device="cuda"))
-            rgb = render(camera, model, pipe, bg, **options)["render"].permute(1, 2, 0)
-            np.save(work / method / ("%05d.npy" % i), rgb.cpu().numpy())
+            rgb = draw(camera, bg).permute(1, 2, 0).cpu().numpy()
+            if rgb.shape != (size, size, 3) or not np.isfinite(rgb).all():
+                raise ValueError(f"{method} returned invalid RGB at frame {i}")
+            np.save(work / method / ("%05d.npy" % i), rgb)
 
 
 def pbdr(work, job):
@@ -117,7 +169,7 @@ def blender_orbit_camera(scene, job):
     return camera
 
 
-def blender(work, job):
+def blender(work, job, display_only=None):
     import bpy
     from mathutils import Vector
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -168,9 +220,10 @@ def blender(work, job):
         camera.location = position
         camera.rotation_euler = (target - camera.location).to_track_quat("-Z", "Y").to_euler()
         name = "%05d" % i
-        scene.render.filepath = str(work / "blender" / (name + ".png"))
-        bpy.ops.render.render(write_still=True)
-        for method in ("2dgs", "pgsr", "pbdr"):
+        if display_only is None:
+            scene.render.filepath = str(work / "blender" / (name + ".png"))
+            bpy.ops.render.render(write_still=True)
+        for method in ([display_only] if display_only else job.get("display_methods", ("2dgs", "pgsr", "pbdr"))):
             prefix = work / method / name
             save_display(scene, prefix.with_suffix(".npy"), prefix.with_suffix(".png"), 1.)
 
@@ -233,6 +286,8 @@ if __name__ == "__main__":
         pbdr(work, job)
     elif method == "blender":
         blender(work, job)
+    elif method == "display":
+        blender(work, job, display_only=argv[2])
     elif method == "mesh":
         mesh_orbit(work, job)
     else:

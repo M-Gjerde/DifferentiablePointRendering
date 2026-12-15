@@ -24,6 +24,7 @@ PANELS = (
     ("pgsr", "PGSR"),
     ("2dgs", "2DGS"),
 )
+RADIOSITY_PANELS = (*PANELS[:2], ("radiosity_gs", "RadiosityGS"), *PANELS[2:])
 
 
 def camera_path(cameras, count, size, elevation):
@@ -49,11 +50,11 @@ def header_height(size):
     return max(32, 2 * round(size * .055))
 
 
-def check_rgb_video(video, count, fps, size):
+def check_rgb_video(video, count, fps, size, panels=PANELS, *, mesh_row=False):
     probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
                             "-show_entries", "stream=width,height,avg_frame_rate,nb_read_frames",
                             "-of", "json", str(video)], check=True, stdout=subprocess.PIPE, text=True)
-    width, height = len(PANELS) * size, size + header_height(size)
+    width, height = len(panels) * size, size * (2 if mesh_row else 1) + header_height(size)
     streams = json.loads(probe.stdout)["streams"]
     if streams:
         stream = streams[0]
@@ -65,30 +66,30 @@ def check_rgb_video(video, count, fps, size):
     raise ValueError(f"--rgb-video must be {width}x{height} with {count} frames at {fps} fps")
 
 
-def encode(work, count, fps, size, output, *, mesh_row=False, rgb_video=None, background_gray=0.0):
+def encode(work, count, fps, size, output, *, mesh_row=False, rgb_video=None, background_gray=0.0, panels=PANELS):
     header = header_height(size)
     header_color = "0x292929" if background_gray else "black"
     filters = []
     inputs = []
     if rgb_video is None:
-        for i, (method, label) in enumerate(PANELS):
+        for i, (method, label) in enumerate(panels):
             inputs.extend(["-framerate", str(fps), "-i", str(work / method / "%05d.png")])
             filters.append(f"[{i}:v]pad=iw:ih+{header}:0:{header}:color={header_color},drawtext=text='{label}':"
                            f"fontsize={round(header*.54)}:fontcolor=white:x=(w-tw)/2:y=({header}-th)/2[p{i}]")
-        columns = "".join(f"[p{i}]" for i in range(len(PANELS)))
-        filters.append(f"{columns}hstack=inputs={len(PANELS)}:shortest=1[rgb]")
+        columns = "".join(f"[p{i}]" for i in range(len(panels)))
+        filters.append(f"{columns}hstack=inputs={len(panels)}:shortest=1[rgb]")
         rgb = "[rgb]"
-        mesh_input = len(PANELS)
+        mesh_input = len(panels)
     else:
         inputs.extend(["-i", str(rgb_video)])
         rgb = "[0:v]"
         mesh_input = 1
     output_stream = rgb
     if mesh_row:
-        for method, _ in PANELS:
+        for method, _ in panels:
             inputs.extend(["-framerate", str(fps), "-i", str(work / "mesh" / method / "%05d.png")])
-        columns = "".join(f"[{mesh_input+i}:v]" for i in range(len(PANELS)))
-        filters.append(f"{columns}hstack=inputs={len(PANELS)}:shortest=1[mesh]")
+        columns = "".join(f"[{mesh_input+i}:v]" for i in range(len(panels)))
+        filters.append(f"{columns}hstack=inputs={len(panels)}:shortest=1[mesh]")
         filters.append(f"{rgb}[mesh]vstack=inputs=2:shortest=1[v]")
         output_stream = "[v]"
     subprocess.run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex_threads", "1",
@@ -118,6 +119,10 @@ def main():
     parser.add_argument("--mesh-pbdr", type=Path, help="Override the PBdR fuse_post.ply next to the points checkpoint")
     parser.add_argument("--blender", default="blender")
     parser.add_argument("--python-pbdr", default=sys.executable)
+    parser.add_argument("--radiosity-model", type=Path,
+                        help="Include the 30k RadiosityGS model directory with its calibrated input rig")
+    parser.add_argument("--python-radiosity", default=sys.executable)
+    parser.add_argument("--repo-radiosity", type=Path, default=Path.home() / "phd/pbdr/RadiosityGS")
     for method, iteration in BASELINE_ITERATIONS.items():
         parser.add_argument(f"--python-{method}", default=sys.executable)
         parser.add_argument(f"--repo-{method}", type=Path)
@@ -130,6 +135,8 @@ def main():
     if not 0 <= a.background_gray <= 1:
         parser.error("--background-gray must be between 0 and 1")
     root = a.root.resolve()
+    radiosity = a.radiosity_model.resolve() if a.radiosity_model else None
+    panels = RADIOSITY_PANELS if radiosity else PANELS
     base = root / "results/specular_baselines"
     pbdr = root / "results/specular_pbdr" / a.scene
     blend_dir = root / "datasets/blender/specular" / a.scene
@@ -145,17 +152,24 @@ def main():
         if not rgb_video.is_file():
             parser.error(f"Missing RGB orbit: {rgb_video}")
         try:
-            check_rgb_video(rgb_video, a.frames, a.fps, a.size)
+            check_rgb_video(rgb_video, a.frames, a.fps, a.size, panels)
         except (ValueError, subprocess.CalledProcessError) as error:
             parser.error(str(error))
     else:
         cloud = {m: base / m / a.scene / "point_cloud" / f"iteration_{iteration}" / "point_cloud.ply"
                  for m, iteration in iterations.items()}
-        for path in [*cloud.values(), points, blend, scene_xml]:
+        extra = []
+        if radiosity:
+            cloud["radiosity_gs"] = radiosity / "point_cloud/iteration_30000/point_cloud.ply"
+            extra = [radiosity / "cfg_args", radiosity / "input/fixed_point_lights.json",
+                     cloud["radiosity_gs"].with_name("light_sources.pth")]
+        for path in [*cloud.values(), points, blend, scene_xml, *extra]:
             if not path.is_file():
                 parser.error(f"Missing comparison input: {path}")
         repos = {"2dgs": a.repo_2dgs or Path.home() / "phd/2d-gaussian-splatting",
                  "pgsr": a.repo_pgsr or base / "pgsr" / a.scene}
+        if radiosity:
+            repos["radiosity_gs"] = a.repo_radiosity
         for method, repo in repos.items():
             if not (repo / "gaussian_renderer/__init__.py").is_file():
                 parser.error(f"Supply --repo-{method} pointing to the {method} renderer checkout")
@@ -167,6 +181,8 @@ def main():
         meshes = {m: base / m / a.scene / "measure" / str(iteration) / "fuse_post.ply"
                   for m, iteration in iterations.items()}
         meshes.update(blender=scene_xml.with_name("gt.ply"), pbdr=a.mesh_pbdr or points.with_name("fuse_post.ply"))
+        if radiosity:
+            meshes["radiosity_gs"] = radiosity / "train/ours_30000/fuse_post.ply"
         for method, path in meshes.items():
             if not path.is_file():
                 parser.error(f"Missing {method} mesh: {path}")
@@ -179,15 +195,17 @@ def main():
         work = Path(tmp)
         job = dict(**path, meshes={m: str(p.resolve()) for m, p in meshes.items()})
         if rgb_video is None:
-            for method, _ in PANELS:
+            for method, _ in panels:
                 (work / method).mkdir()
-            job.update(xml=str(scene_xml), points=str(points), run=str((a.run_dir or pbdr).resolve()),
+            job.update(display_methods=[m for m, _ in panels if m != "blender"],
+                       xml=str(scene_xml), points=str(points), run=str((a.run_dir or pbdr).resolve()),
                        capture=json.loads((blend_dir / "capture.json").read_text()), ev=a.ev,
                        spp=a.pbdr_spp, pbdr_denoise=a.pbdr_denoise, background_gray=a.background_gray)
         (work / "job.json").write_text(json.dumps(job))
         if rgb_video is None:
             for method, repo in repos.items():
-                subprocess.run([getattr(a, "python_"+method), str(WORKER), method, str(work),
+                python = a.python_radiosity if method == "radiosity_gs" else getattr(a, "python_"+method)
+                subprocess.run([python, str(WORKER), method, str(work),
                                 str(repo.resolve()), str(cloud[method])], check=True)
             subprocess.run([a.python_pbdr, str(WORKER), "pbdr", str(work)], check=True)
             subprocess.run([a.blender, "--factory-startup", "-b", str(blend), "--python-exit-code", "1",
@@ -197,7 +215,8 @@ def main():
                             "-P", str(WORKER), "--", "mesh", str(work)], check=True)
         movie = work / "comparison.mp4"
         encode(work, a.frames, a.fps, a.size, movie, mesh_row=mesh_row, rgb_video=rgb_video,
-               background_gray=a.background_gray)
+               background_gray=a.background_gray, panels=panels)
+        check_rgb_video(movie, a.frames, a.fps, a.size, panels, mesh_row=mesh_row)
         movie.replace(output)
     print(output)
 
