@@ -133,7 +133,7 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
 
 
 class ViewerSession:
-    def __init__(self, directory: Path, interval: float = 1.0):
+    def __init__(self, directory: Path, interval: float = 10.0):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.interval = max(float(interval), 0.1)

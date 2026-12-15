@@ -420,7 +420,7 @@ def _add_output_arguments(parser) -> None:
                           help="Use gt.ply from the selected dataset when --gt is omitted.")
     output.add_argument("--viewer-workspace", type=Path, help=argparse.SUPPRESS)
     output.add_argument("--viewer-session", type=Path, help=argparse.SUPPRESS)
-    output.add_argument("--viewer-live-interval", type=float, default=1.0,
+    output.add_argument("--viewer-live-interval", type=float,
                         help="Minimum seconds between viewer live scene publications.")
     _add_typed_fields(output, int, "log_interval", "save_interval", "save_ply_files_interval")
     _add_boolean_argument(output, "--save-snapshot-rgb", help="Save the unfiltered forward render as PNG.")

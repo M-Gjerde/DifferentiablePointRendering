@@ -246,10 +246,7 @@ namespace Pale {
             if (w.primaryHits.instances) sycl::free(w.primaryHits.instances, pkg.queue);
             w.primaryHits = {};
             w.primaryCapacity = 0;
-            // Reserve enough 32-record ranges for half the pixels. Rays that land
-            // outside the pool still use ordinary traversal from their original depth.
-            const size_t recordsPerRay = PrimaryHitRecord::recordsPerRay;
-            const size_t recordCount = std::max(recordsPerRay, pixels * (recordsPerRay / 2));
+            const size_t recordCount = pixels * PrimaryHitRecord::recordsPerRay;
             PrimaryHitRecord* records = nullptr;
             uint32_t* instances = nullptr;
             try {
@@ -274,9 +271,7 @@ namespace Pale {
             w.primaryHits = {instances, records};
             w.primaryCapacity = static_cast<uint32_t>(pixels);
         }
-        const auto cache = w.primaryHits;
-        pkg.queue.fill(cache.instances + pixels, 0u, 1);
-        return cache;
+        return w.primaryHits;
     }
 
     // A center-camera geometric miss has zero path radiance at every sample.
@@ -444,7 +439,9 @@ namespace Pale {
                             // odd and even bounces compile identical kernels twice.
                             auto* counts = w.counts;
                             queue.fill(counts + (d+1)%2, 0u, 1);
-                            auto trace = [&]<bool countQueries>() {
+                            // Exclude the texture and environment branches from the
+                            // common training kernel only when the scene cannot use them.
+                            auto trace = [&]<bool countQueries, bool noPbr = false>() {
                                 constexpr uint32_t group = 64;
                                 const uint32_t padded = (count + group - 1) / group * group;
                                 queue.parallel_for(sycl::nd_range<1>{{padded}, {group}}, [=](sycl::nd_item<1> it) {
@@ -452,7 +449,13 @@ namespace Pale {
                                     ForwardPathRay ray;
                                     uint32_t survives = 0;
                                     if (slot < counts[d%2]) {
-                                        const auto& scene = arguments->scene;
+                                        auto scene = arguments->scene;
+                                        if constexpr (noPbr) {
+                                            scene.pbrMaterials = nullptr;
+                                            scene.pbrLightCount = 0;
+                                            scene.pbrEnvironmentIntensity = 0.f;
+                                            scene.hasBlend = false;
+                                        }
                                         const auto& primary = arguments->cache;
                                         ray = in[slot];
                                         const uint32_t local = first + ray.sampleSlot % tile;
@@ -491,6 +494,9 @@ namespace Pale {
                             };
                             if (scene.profileCounters)
                                 trace.template operator()<true>();
+                            else if (!scene.pbrMaterials && !scene.pbrLightCount && !scene.hasBlend &&
+                                     scene.pbrEnvironmentIntensity == 0.f)
+                                trace.template operator()<false, true>();
                             else
                                 trace.template operator()<false>();
                         }

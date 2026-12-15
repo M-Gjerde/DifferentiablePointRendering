@@ -409,6 +409,40 @@ def write_scene(root, old_ply=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_long_camera_ids_remain_distinct_in_sensor_selection(self):
+        import pale
+        import xml.etree.ElementTree as ET
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            write_scene(root)
+            names = ["Train_084_Pendant", "Train_084_Pendant_Front", "x" * 127]
+            scene = ET.Element("scene", version="3.0.0")
+            for name in names:
+                sensor = ET.fromstring(SCENE).find("sensor")
+                sensor.set("id", name)
+                scene.append(sensor)
+            ET.ElementTree(scene).write(root / "scene.xml")
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(logging=5, path_samples=1))
+            try:
+                self.assertCountEqual(renderer.get_camera_names(), names)
+                self.assertCountEqual(renderer.get_training_camera_names(), names)
+                for name in names:
+                    self.assertEqual(list(renderer.render_forward(camera_name=name)), [name])
+            finally:
+                del renderer
+
+    def test_oversized_camera_id_is_rejected_before_truncation(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            write_scene(root)
+            name = "ø" * 64  # 128 bytes in UTF-8.
+            (root / "scene.xml").write_text(SCENE.replace('id="camera"', f'id="{name}"'), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Camera ID exceeds 127 bytes"):
+                pale.Renderer(tmp, "scene.xml", "points.ply", dict(logging=5))
+
     def test_direct_diffuse_bound_from_initialized_mesh_and_surfel_emitters(self):
         import pale
 

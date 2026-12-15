@@ -263,14 +263,21 @@ private:
                                std::vector<uint32_t>& newOrder,
                                uint32_t nodeIndex,
                                uint32_t maxLeafSize,
-                               bool useBinnedSah)
+                               bool useBinnedSah,
+                               uint32_t depth = 0u)
     {
         const uint32_t first = nodes[nodeIndex].leftFirst;
         const uint32_t primitiveCount = nodes[nodeIndex].triCount;
         if (primitiveCount <= maxLeafSize) return;
 
         uint32_t leftCount = 0u;
-        if (useBinnedSah) {
+        // Each packed QBVH level consumes two binary levels and can leave
+        // three siblings pending. Keep 1 + 3 * 20 entries within the 64-slot
+        // traversal stack, even for very skewed distributions of surfel sizes.
+        // Accept an arbitrary SAH split only if median splits can still finish.
+        constexpr uint32_t maxDepth = 40u;
+        if (useBinnedSah && depth < maxDepth &&
+            primitiveCount <= (uint64_t{1} << (maxDepth - depth - 1u))) {
             const BoxSahSplit split = findBinnedSahSplit(localAabbs, localCentroids, newOrder, nodes[nodeIndex]);
             if (split.found) {
                 auto rangeBegin = newOrder.begin() + first;
@@ -309,8 +316,8 @@ private:
         updateBoundsFromBoxes(localAabbs, newOrder, nodes[leftChild]);
         updateBoundsFromBoxes(localAabbs, newOrder, nodes[rightChild]);
 
-        subdivideBoxes(localAabbs, localCentroids, nodes, newOrder, leftChild,  maxLeafSize, useBinnedSah);
-        subdivideBoxes(localAabbs, localCentroids, nodes, newOrder, rightChild, maxLeafSize, useBinnedSah);
+        subdivideBoxes(localAabbs, localCentroids, nodes, newOrder, leftChild,  maxLeafSize, useBinnedSah, depth + 1u);
+        subdivideBoxes(localAabbs, localCentroids, nodes, newOrder, rightChild, maxLeafSize, useBinnedSah, depth + 1u);
     }
 
     private:

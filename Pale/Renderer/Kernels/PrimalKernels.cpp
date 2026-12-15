@@ -693,7 +693,6 @@ namespace Pale {
             auto &profile = pixel.profile;
             Ray renderingRay = pixel.originalRay;
             uint32_t write = 0, end = 0;
-            const size_t pixels = size_t(inputs.sensor.width) * inputs.sensor.height;
             if (cache.instances)
                 cache.instances[inputs.pixelIndex] = kInvalidIndex;
 
@@ -712,16 +711,11 @@ namespace Pale {
                     break;
                 }
                 if (traversalIndex == 0 && cache.instances) {
-                    const size_t capacity = std::max(size_t(PrimaryHitRecord::recordsPerRay),
-                                                     pixels * (PrimaryHitRecord::recordsPerRay / 2));
-                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                     sycl::access::address_space::global_space>
-                        ticket(cache.instances[pixels]);
-                    write = ticket.fetch_add(PrimaryHitRecord::recordsPerRay);
+                    // A fixed prefix avoids atomic reservations and gives even
+                    // the last pixel in a dense view a cached starting point.
+                    write = inputs.pixelIndex * PrimaryHitRecord::recordsPerRay;
                     end = write + PrimaryHitRecord::recordsPerRay;
-                    if (end > capacity)
-                        end = write;
-                    cache.instances[inputs.pixelIndex] = write < end ? write : PrimaryHitRecord::resumeTraversal;
+                    cache.instances[inputs.pixelIndex] = write;
                 }
                 buildIntersectionNormal(scene, worldHit);
                 const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];

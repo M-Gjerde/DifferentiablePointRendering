@@ -334,7 +334,7 @@ class OptimizationConfig:
     resume_iteration_offset: int = 0
     viewer_workspace: Path | None = None
     viewer_session: Path | None = None
-    viewer_live_interval: float = 1.0
+    viewer_live_interval: float = 10.0
 
     def validate(self) -> None:
         self.renderer_settings.validate(self)

@@ -289,8 +289,8 @@ evaluation and viewer live publication settings are supplied by the viewer.
 The viewport's scene-source dropdown offers these modes:
 
 - **Live training** follows current optimizer parameters, read-only. Publications
-  use atomic binary PLY packets at the configured live interval (default one
-  second), independently of persistent checkpoints. A single serialization worker
+  use atomic binary PLY packets at the configured live interval (default 10
+  seconds), independently of persistent checkpoints. A single serialization worker
   owns its data and skips publication when busy; it retains only a small window
   of packets. GPU-to-CPU copies still have a cost, so increase the interval for
   larger scenes. Viewport rendering competes with training for GPU resources.
@@ -465,8 +465,10 @@ Right-click a named surfel group, mesh, emitter or camera
 and choose **Delete** to remove it from the editable scene. The **Surfels** row
 deletes every surfel in the cloud, including surfel emitters. Right-click a
 category heading to delete its entire contents, including items outside the current search. Deleting the active
-camera returns the viewport to free orbit at the same pose. Selecting a
-camera respects the **Ground truth comparison** toggle. Large surfel-emitter collections
+camera returns the viewport to free orbit at the same pose. By default, selecting a
+camera shows its matching ground truth image beside the render when available.
+Turn off **Camera → Ground truth comparison** to keep the render full width as you switch cameras.
+Large surfel-emitter collections
 show the first 256 plus an explicitly selected emitter. Viewport picking remains
 available beyond that list.
 
