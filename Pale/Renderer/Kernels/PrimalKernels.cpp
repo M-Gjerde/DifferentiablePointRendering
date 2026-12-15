@@ -9,6 +9,7 @@
 #include "SharedHeightForward.h"
 #include "Core/ScopedTimer.h"
 #include <cmath>
+#include <stdexcept>
 
 namespace Pale {
     static void waitForForwardKernelTiming(sycl::event &event) {
@@ -293,6 +294,13 @@ namespace Pale {
                         primalActivityStats.numPoints,
                         primalActivityStats.shadowOccluderScore,
                         compositeWeight);
+                } else if (settings.integratorKind != IntegratorKind::hybrid ||
+                           !traceHybridPrimaryLighting(settings, surfel, settings.surfelBrdfKind)) {
+                    // Area connections are shared by the slab below. Punctual
+                    // and environment connections still use each member's BSDF.
+                    directRadiance = cameraPbrLighting(scene, settings, inputs.pixelIndex,
+                        localHit.hitPositionW, normalW, surfel.albedo, localLayer.directLightEpsilon[localHitIndex],
+                        &surfel, -layerRay.direction);
                 }
                 rendering.radiance += compositeWeight * (emittedRadiance + directRadiance);
             }
@@ -400,7 +408,7 @@ namespace Pale {
             }
         }
 
-        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        template<bool SharedLighting, bool ProfileCounters, bool CoverageOnly>
         inline void renderPointLocalLayer(
             const CameraGatherInputs &inputs,
             const PointCloudLocalLayer &localLayer,
@@ -428,32 +436,33 @@ namespace Pale {
                 slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
                 accumulateSlabDepthDiagnostics(inputs, localLayer, slabConsensus, pixel);
             }
-            if constexpr (SharedLighting && !WriteGuides) {
+            if constexpr (SharedLighting && !CoverageOnly) {
                 slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene, chartTransform);
             }
 
-            if constexpr (WriteGuides) {
-                // This variant supplies the coverage pass of the path tracer. Path radiance
-                // is evaluated separately. Average the attributes of all possible primary hits.
-                const auto& scene = inputs.scene;
-                const auto& transform = scene.transforms[scene.instances[instanceIndex].transformIndex].objectToWorld;
-                for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
-                    const auto& point = scene.points[localLayer.hits[i].primitiveIndex];
-                    const float weight = rendering.transmittance * localLayer.weight[i];
-                    auto normal = normalize(cross(transformDisplacement(transform, point.tanU),
-                                                  transformDisplacement(transform, point.tanV)));
-                    const float cosine = dot(normal, layerRay.direction);
-                    if (cosine > 0.f) normal = -normal;
-                    const auto base = point.albedo * (1.f - point.alpha_t) + float3{point.alpha_t};
-                    const float3 albedo = point.isEmissive() ? float3{1.f} : float3{sycl::clamp(base.v, 0.f, 1.f)};
-                    const float emitter = point.isEmissive() && cosine < 0.f ? 1.f : 0.f;
-                    pixel.guides.albedo += float4{albedo, emitter} * weight;
-                    pixel.guides.normal += float4{normal, 0.f} * weight;
+            if constexpr (CoverageOnly) {
+                // Paths own RGB. Only the denoiser needs per-member attributes.
+                if (inputs.sensor.denoiseGuides) {
+                    const auto& scene = inputs.scene;
+                    const auto& transform = scene.transforms[scene.instances[instanceIndex].transformIndex].objectToWorld;
+                    for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
+                        const auto& point = scene.points[localLayer.hits[i].primitiveIndex];
+                        const float weight = rendering.transmittance * localLayer.weight[i];
+                        auto normal = normalize(cross(transformDisplacement(transform, point.tanU),
+                                                      transformDisplacement(transform, point.tanV)));
+                        const float cosine = dot(normal, layerRay.direction);
+                        if (cosine > 0.f) normal = -normal;
+                        const auto base = point.albedo * (1.f - point.alpha_t) + float3{point.alpha_t};
+                        const float3 albedo = point.isEmissive() ? float3{1.f} : float3{sycl::clamp(base.v, 0.f, 1.f)};
+                        const float emitter = point.isEmissive() && cosine < 0.f ? 1.f : 0.f;
+                        pixel.guides.albedo += float4{albedo, emitter} * weight;
+                        pixel.guides.normal += float4{normal, 0.f} * weight;
+                    }
                 }
             } else {
                 accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, chartTransform, pixel);
             }
-            if constexpr (SharedLighting && !WriteGuides) {
+            if constexpr (SharedLighting && !CoverageOnly) {
                 const float3 sharedSlabPositionW =
                         slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].hitPositionW;
                 accumulateSharedSlabDirectLighting<ProfileCounters>(
@@ -464,7 +473,7 @@ namespace Pale {
             rendering.transmittance *= localLayer.transmission;
         }
 
-        template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        template<bool SharedLighting, bool ProfileCounters, bool CoverageOnly>
         inline void traceBatchedCameraSlabs(const CameraGatherInputs &inputs, CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -517,7 +526,7 @@ namespace Pale {
                         inputs.localLayerNormalCosineThreshold,
                         settings.rendererDebugLocalLayerDepthMode, &scene.transforms[scene.instances[pointInstanceIndex].transformIndex]);
 
-                    renderPointLocalLayer<SharedLighting, ProfileCounters, WriteGuides>(
+                    renderPointLocalLayer<SharedLighting, ProfileCounters, CoverageOnly>(
                         inputs, localLayer, renderingRay, pointInstanceIndex, pixel);
                     ++traversalIndex;
                     furthestConsumedT = sycl::fmax(furthestConsumedT, localLayer.furthestT);
@@ -571,45 +580,109 @@ namespace Pale {
             }
         }
 
-        template<bool ProfileCounters>
-        inline void renderCameraMeshHit(
-            const CameraGatherInputs &inputs,
-            const WorldHit &worldHit,
-            const InstanceRecord &instance,
-            const Ray &renderingRay,
-            CameraGatherPixel &pixel) {
-            const auto &scene = inputs.scene;
-            const auto &settings = inputs.settings;
-            auto &rendering = pixel.rendering;
-            auto &profile = pixel.profile;
+        template<bool ProfileCounters, bool CoverageOnly>
+        inline void renderCameraMeshHit(const CameraGatherInputs& inputs, const WorldHit& hit,
+                                        const InstanceRecord& instance, CameraGatherPixel& pixel) {
+            const auto& scene = inputs.scene;
+            const auto& settings = inputs.settings;
+            auto& rendering = pixel.rendering;
+            // Use the exact same coverage test as the BVH and stochastic
+            // continuation, even if a coarser mip was used for the color.
+            const float weight = rendering.transmittance * hit.alphaGeom;
+            rendering.weight += weight;
+            rendering.transmittance *= 1.f - hit.alphaGeom;
+            if constexpr (ProfileCounters) {
+                ++pixel.profile.meshHits;
+                pixel.profile.stoppedByOpacity = rendering.transmittance <= 0.f;
+            }
+            if constexpr (CoverageOnly) {
+                if (!inputs.sensor.denoiseGuides && !pixel.surface.keepTracing) return;
+            }
+
+            const auto& camera = inputs.sensor.camera;
+            const float3 wo = -pixel.originalRay.direction;
+            const bool front = dot(hit.geometricNormalW, wo) >= 0.f;
+            const float3 geometric = front ? hit.geometricNormalW : -hit.geometricNormalW;
+            const auto& binding = scene.materials[instance.materialIndex];
+            const bool textured = meshPbrIndex(scene, instance.materialIndex) != kInvalidIndex;
+            MeshSurface surface;
+            if (textured) {
+                const float footprint = forward_path::meshPixelFootprint(camera, hit.hitPositionW);
+                surface = evaluateMeshSurface(scene, instance, hit.primitiveIndex,
+                                              hit.barycentric, hit.geometricNormalW, footprint);
+                forward_path::orientMeshSurface(surface, hit.geometricNormalW, wo);
+            } else {
+                surface.normal = geometric;
+                surface.baseColor = float3{sycl::clamp(binding.baseColor.v, 0.f, 1.f)};
+            }
+
+            if (textured && pixel.surface.keepTracing) {
+                auto& s = pixel.surface;
+                const float depth = dot(hit.hitPositionW - camera.pos, camera.forward);
+                const float coverage = s.transmittance * hit.alphaGeom;
+                s.weight += coverage;
+                s.weightedDepth += coverage * depth;
+                s.weightedNormal += coverage * surface.normal;
+                if (!s.medianFound) {
+                    s.medianDepth = depth;
+                    s.medianWorldPosition = hit.hitPositionW;
+                    s.medianPrimitiveIndex = kInvalidIndex; // not a surfel ID
+                    s.medianFound = s.weight >= settings.medianDepthThreshold;
+                }
+                s.transmittance *= 1.f - hit.alphaGeom;
+                ++s.hitCount;
+                s.keepTracing = s.transmittance > kAlphaEpsilon;
+            }
+            if constexpr (CoverageOnly) {
+                if (!inputs.sensor.denoiseGuides) return;
+                const bool emissive = textured ? forward_path::peak(surface.emission) > 0.f
+                                               : binding.isEmissive() && (instance.twoSided || front);
+                const auto albedo = (textured ? emissive : binding.isEmissive()) ? float3{1.f} : surface.baseColor;
+                pixel.guides.albedo += float4{albedo, emissive ? 1.f : 0.f} * weight;
+                pixel.guides.normal += float4{surface.normal, 0.f} * weight;
+                return;
+            }
+            if (textured && settings.meshDisplay != pbr::Display::Rendered) {
+                rendering.radiance += weight * meshDiagnostic(surface, geometric, hit.barycentric, settings.meshDisplay);
+                return;
+            }
+            if (!textured && binding.isEmissive()) {
+                if ((front || instance.twoSided) && settings.includesScatteringOrder(0u))
+                    rendering.radiance += weight * meshEmitterRadiance(scene, instance);
+                return;
+            }
+            if (textured && settings.includesScatteringOrder(0u)) {
+                if (surface.unlit) rendering.radiance += weight * surface.baseColor;
+                else if (front || instance.twoSided) rendering.radiance += weight * surface.emission;
+            }
+            if (surface.unlit || !settings.emitterSamples || !settings.includesScatteringOrder(1u)) return;
+            const auto point = forward_path::meshBsdfPoint(surface);
+            if (textured && settings.integratorKind == IntegratorKind::hybrid &&
+                traceHybridPrimaryLighting(settings, point, SurfelBrdfKind::Ggx)) return;
 
             if constexpr (ProfileCounters) {
-                profile.meshHits += 1u;
+                ++pixel.profile.directLightCalls;
+                pixel.profile.directLightLightVisits += scene.lightCount;
             }
-            const GPUMaterial &material = scene.materials[instance.materialIndex];
-            const bool isBackfaceHit = dot(renderingRay.direction, worldHit.geometricNormalW) > 0.0f;
-            const float3 normalW = isBackfaceHit ? -worldHit.geometricNormalW : worldHit.geometricNormalW;
-            rendering.weight += rendering.transmittance;
-            if (material.isEmissive()) {
-                if ((!isBackfaceHit || instance.twoSided) && settings.includesScatteringOrder(0u))
-                    rendering.radiance += rendering.transmittance * meshEmitterRadiance(scene, instance);
-            } else {
-                if constexpr (ProfileCounters) {
-                    profile.directLightCalls += 1u;
-                    profile.directLightLightVisits += scene.lightCount;
-                }
-                const float3 directRadiance = estimateDirectAreaLights(
-                    scene, settings, inputs.pixelIndex, worldHit.hitPositionW, normalW, material.baseColor,
-                    inputs.localLayerDepthEpsilon);
-                rendering.radiance += rendering.transmittance * directRadiance;
+            const forward_path::Material bsdf(point, SurfelBrdfKind::Ggx, surface.normal, wo,
+                                              front ? point.ior : 1.f / point.ior, &surface);
+            const float eps = textured ? bsdf.rayOffset(true, inputs.localLayerDepthEpsilon)
+                                       : inputs.localLayerDepthEpsilon;
+            // Keep a single area-shadow traversal in the compiled mesh gather.
+            auto radiance = estimateDirectAreaLights(scene, settings, inputs.pixelIndex, hit.hitPositionW,
+                surface.normal, binding.baseColor, eps, nullptr, 0, nullptr, weight, nullptr, wo,
+                textured ? &bsdf : nullptr, geometric);
+            if (textured) {
+                radiance += estimatePbrLights(scene, settings, hit.hitPositionW, surface.normal, eps, [&](float3 wi) {
+                    if (dot(wi, geometric) <= 0.f || dot(wi, surface.normal) <= 0.f) return float3{};
+                    return forward_path::meshOpaqueReflection(bsdf, wi);
+                }, geometric);
+                radiance += estimatePbrEnvironment(scene, settings, hit.hitPositionW, eps, bsdf, inputs.pixelIndex, geometric);
             }
-            rendering.transmittance = 0.0f;
-            if constexpr (ProfileCounters) {
-                profile.stoppedByOpacity = true;
-            }
+            rendering.radiance += weight * radiance;
         }
 
-        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+        template <bool SharedLighting, bool ProfileCounters, bool CoverageOnly>
         inline void traceCameraScene(const CameraGatherInputs& inputs, CameraGatherPixel& pixel,
                                      PrimaryHitCache cache) {
             const auto &scene = inputs.scene;
@@ -691,7 +764,7 @@ namespace Pale {
                             }
                         }
                     }
-                    renderPointLocalLayer<SharedLighting, ProfileCounters, WriteGuides>(
+                    renderPointLocalLayer<SharedLighting, ProfileCounters, CoverageOnly>(
                         inputs, localLayer, renderingRay, worldHit.instanceIndex, pixel);
                     advanceRayPast(renderingRay, localLayer.furthestT, RayEpsilon);
                     // Match batched traversal: later slabs cannot contribute
@@ -706,13 +779,21 @@ namespace Pale {
                     continue;
                 }
                 if (instance.geometryType == GeometryType::Mesh) {
+                    // A cached mesh record terminates the primary traversal.
+                    // Blended hits can reveal more geometry and must be sampled
+                    // afresh by each path.
+                    if (write < end && worldHit.alphaGeom < 1.f) {
+                        cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
+                        end = write;
+                    }
                     if (write < end) {
                         const auto p = worldHit.hitPositionW, n = worldHit.geometricNormalW;
                         cache.records[write].payload.mesh = {worldHit.instanceIndex,
                                                              PrimaryHitRecord::meshTag,
                                                              worldHit.primitiveIndex,
                                                              worldHit.t,
-                                                             worldHit.alphaGeom,
+                                                             worldHit.barycentric.x(),
+                                                             worldHit.barycentric.y(),
                                                              p.x(),
                                                              p.y(),
                                                              p.z(),
@@ -720,22 +801,9 @@ namespace Pale {
                                                              n.y(),
                                                              n.z()};
                     }
-                    if constexpr (WriteGuides) {
-                        const auto& material = scene.materials[instance.materialIndex];
-                        const float3 albedo = material.isEmissive() ? float3{1.f} :
-                            float3{sycl::clamp(material.baseColor.v, 0.f, 1.f)};
-                        auto normal = worldHit.geometricNormalW;
-                        const float cosine = dot(normal, renderingRay.direction);
-                        if (cosine > 0.f) normal = -normal;
-                        const float emitter = material.isEmissive() && (instance.twoSided || cosine < 0.f) ? 1.f : 0.f;
-                        pixel.guides.albedo += float4{albedo, emitter} * rendering.transmittance;
-                        pixel.guides.normal += float4{normal, 0.f} * rendering.transmittance;
-                        rendering.weight += rendering.transmittance;
-                        rendering.transmittance = 0.f;
-                    } else {
-                        renderCameraMeshHit<ProfileCounters>(inputs, worldHit, instance, renderingRay, pixel);
-                    }
-                    break;
+                    renderCameraMeshHit<ProfileCounters, CoverageOnly>(inputs, worldHit, instance, pixel);
+                    if (rendering.transmittance <= 0.f) break;
+                    advanceRayPast(renderingRay, worldHit.t, RayEpsilon);
                 }
             }
         }
@@ -826,7 +894,7 @@ namespace Pale {
             addRenderProfileCounter(&counters->forwardGatherMaxSplatTerminations, reachedSplatLimit);
         }
 
-        template <bool SharedLighting, bool ProfileCounters, bool WriteGuides, bool BatchedTraversal>
+        template <bool SharedLighting, bool ProfileCounters, bool CoverageOnly, bool BatchedTraversal>
         inline void renderCameraGatherPixel(const GPUSceneBuffers& sceneCapture, const PathTracerSettings& settings,
                                             const SensorGPU& sensor, const PrimalActivityStats& primalActivityStats,
                                             uint32_t pixelIndex, PrimaryHitCache cache) {
@@ -844,12 +912,12 @@ namespace Pale {
             pixel.surface.keepTracing = settings.computeSurfaceDiagnostics;
 
             if constexpr (BatchedTraversal) {
-                traceBatchedCameraSlabs<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel);
+                traceBatchedCameraSlabs<SharedLighting, ProfileCounters, CoverageOnly>(inputs, pixel);
             } else {
-                traceCameraScene<SharedLighting, ProfileCounters, WriteGuides>(inputs, pixel, cache);
+                traceCameraScene<SharedLighting, ProfileCounters, CoverageOnly>(inputs, pixel, cache);
             }
-            if constexpr (WriteGuides) {
-                sensor.denoiseGuides[pixelIndex] = pixel.guides;
+            if constexpr (CoverageOnly) {
+                if (sensor.denoiseGuides) sensor.denoiseGuides[pixelIndex] = pixel.guides;
                 if (!sensor.framebuffer) return; // Refresh guides for an already accumulated image.
             }
             storeCameraGatherOutputs(inputs, pixelIndex, pixel);
@@ -862,51 +930,66 @@ namespace Pale {
 
     // Select traversal on the host as well as lighting and profiling. Inlining
     // both traversals into one kernel duplicates the whole shadow gather.
-    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides, bool BatchedTraversal>
+    template<bool SharedLighting, bool ProfileCounters, bool CoverageOnly, bool BatchedTraversal>
     struct CameraRgbGatherKernel {
-        GPUSceneBuffers scene;
-        PathTracerSettings settings;
-        SensorGPU sensor;
-        PrimalActivityStats primalActivityStats;
-        PrimaryHitCache cache{};
+        const CameraGatherArguments* args;
 
         void operator()(sycl::id<1> tid) const {
-            renderCameraGatherPixel<SharedLighting, ProfileCounters, WriteGuides, BatchedTraversal>(
-                scene, settings, sensor, primalActivityStats, static_cast<uint32_t>(tid[0]), cache);
+            renderCameraGatherPixel<SharedLighting, ProfileCounters, CoverageOnly, BatchedTraversal>(
+                args->scene, args->settings, args->sensor, args->activity, static_cast<uint32_t>(tid[0]), args->cache);
         }
     };
 
-    template<bool SharedLighting, bool ProfileCounters, bool WriteGuides>
+    // AdaptiveCpp specializes on pointer alignment, including null vs. allocated.
+    // Keep that specialization in this tiny upload kernel, so adding a texture,
+    // caching primary hits or enabling guides does not recompile the traversal.
+    static void uploadCameraArguments(sycl::queue& queue, CameraGatherArguments* args,
+                                      const CameraGatherArguments& values) {
+        if (!args) throw std::invalid_argument("Camera gather needs device argument storage");
+        queue.single_task([=] { *args = values; });
+    }
+
+    template<bool SharedLighting, bool ProfileCounters, bool CoverageOnly>
     static sycl::event submitCameraGather(sycl::queue& queue, const GPUSceneBuffers& scene,
                                          const PathTracerSettings& settings, const SensorGPU& sensor,
-                                         const PrimalActivityStats& activity, PrimaryHitCache cache) {
+                                         const PrimalActivityStats& activity, PrimaryHitCache cache,
+                                         CameraGatherArguments* args) {
+        uploadCameraArguments(queue, args, {scene, settings, sensor, activity, cache});
         const sycl::range<1> pixels(size_t(sensor.width) * sensor.height);
         // The TLAS has one leaf per instance. A sole point cloud and one TLAS
         // node identify the same scene as tryGetSinglePointCloudInstance().
         if (rendererDebugPointHitBatchSize(settings) > 1u && scene.triangleCount == 0u &&
             scene.tlasNodeCount == 1u && scene.soleCloudInstance != kInvalidIndex) {
-            using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, WriteGuides, true>;
-            return queue.parallel_for<Kernel>(pixels, Kernel{scene, settings, sensor, activity, cache});
+            using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, CoverageOnly, true>;
+            return queue.parallel_for<Kernel>(pixels, Kernel{args});
         }
-        using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, WriteGuides, false>;
-        return queue.parallel_for<Kernel>(pixels, Kernel{scene, settings, sensor, activity, cache});
+        using Kernel = CameraRgbGatherKernel<SharedLighting, ProfileCounters, CoverageOnly, false>;
+        return queue.parallel_for<Kernel>(pixels, Kernel{args});
     }
 
-    static void submitGuidedCoverage(sycl::queue& queue, const GPUSceneBuffers& scene,
+    // Changing the run-time sample count to zero still makes the device
+    // compiler inline every direct-light shadow traversal. Use the same
+    // coverage kernel with and without guides, keeping diagnostics and cache.
+    static void submitCameraCoverage(sycl::queue& queue, const GPUSceneBuffers& scene,
                                      const PathTracerSettings& settings, const SensorGPU& sensor,
+                                     CameraGatherArguments* args, const PrimalActivityStats& activity = {},
                                      PrimaryHitCache cache = {}) {
-        submitCameraGather<false, false, true>(queue, scene, settings, sensor, {}, cache);
+        if (scene.profileCounters && sensor.framebuffer)
+            submitCameraGather<false, true, true>(queue, scene, settings, sensor, activity, cache, args);
+        else
+            submitCameraGather<false, false, true>(queue, scene, settings, sensor, activity, cache, args);
     }
 
     void submitCameraDenoiseGuides(sycl::queue& queue, const GPUSceneBuffers& scene,
-                                   PathTracerSettings settings, CameraGPU camera, DenoiseGuides* output) {
+                                   PathTracerSettings settings, CameraGPU camera, DenoiseGuides* output,
+                                   CameraGatherArguments* arguments) {
         SensorGPU sensor{};
         sensor.camera = camera;
         sensor.width = camera.width;
         sensor.height = camera.height;
         sensor.denoiseGuides = output;
         settings.computeSurfaceDiagnostics = false;
-        submitGuidedCoverage(queue, scene, settings, sensor);
+        submitCameraCoverage(queue, scene, settings, sensor, arguments);
     }
 
     template<bool SharedLighting, bool ProfileCounters>
@@ -915,7 +998,7 @@ namespace Pale {
 
         ScopedTimer gatherTimer("Forward camera: RGB gather", spdlog::level::debug);
         sycl::event event = submitCameraGather<SharedLighting, ProfileCounters, false>(
-            pkg.queue, pkg.scene, pkg.settings, sensor, pkg.primalActivityStats, pkg.primaryHits);
+            pkg.queue, pkg.scene, pkg.settings, sensor, pkg.primalActivityStats, pkg.primaryHits, pkg.cameraArguments);
         waitForForwardKernelTiming(event);
         gatherTimer.stop();
     }
@@ -1105,20 +1188,25 @@ namespace Pale {
         timer.stop();
     }
 
-    void launchCameraGatherKernel(RenderPackage &pkg, uint32_t cameraIndex) {
+    void launchCameraGatherKernel(RenderPackage &pkg, uint32_t cameraIndex, bool pathCoverage) {
         const auto &settings = pkg.settings;
+        const auto& sensor = pkg.sensors[cameraIndex];
         if (settings.sharedHeightEnabled) {
+            if (pathCoverage)
+                uploadCameraArguments(pkg.queue, pkg.cameraArguments,
+                                      {pkg.scene, settings, sensor, pkg.primalActivityStats, pkg.primaryHits});
             launchSharedHeightForward(pkg, cameraIndex);
             return;
         }
 
-        const auto& sensor = pkg.sensors[cameraIndex];
-        if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::pathTracing) {
-            submitGuidedCoverage(pkg.queue, pkg.scene, settings, sensor, pkg.primaryHits);
+        if (pathCoverage || (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::pathTracing)) {
+            submitCameraCoverage(pkg.queue, pkg.scene, settings, sensor, pkg.cameraArguments,
+                                 pkg.primalActivityStats, pkg.primaryHits);
         } else {
             launchCameraRgbGather(pkg, cameraIndex);
             if (sensor.denoiseGuides && settings.integratorKind == IntegratorKind::hybrid)
-                submitCameraDenoiseGuides(pkg.queue, pkg.scene, settings, sensor.camera, sensor.denoiseGuides);
+                submitCameraDenoiseGuides(pkg.queue, pkg.scene, settings, sensor.camera, sensor.denoiseGuides,
+                                           pkg.cameraArguments);
         }
 
         if (settings.computeDepthNormalDiagnostics || settings.normalConsistencyWeight != 0.0f) {

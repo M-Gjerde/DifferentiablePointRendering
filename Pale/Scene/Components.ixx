@@ -1,9 +1,11 @@
 //
 // Created by magnus on 8/28/25.
 module;
+#include <memory>
 #include <string>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include "Asset/PbrScene.h"
 
 export module Pale.Scene.Components;
 
@@ -185,6 +187,19 @@ export namespace Pale {
 
     struct MeshComponent {
         AssetHandle meshID{};
+        // A glTF primitive can be shared by multiple nodes. Keep the composed
+        // node transform intact, including reflections and parent shear.
+        std::shared_ptr<pbr::Primitive> primitive;
+        glm::mat4 primitiveTransform{1.f};
+    };
+
+    struct PbrLightComponent {
+        pbr::Light light; // position and direction already in world space
+    };
+
+    struct PbrEnvironmentComponent {
+        std::shared_ptr<pbr::Environment> environment; // null for a constant environment
+        float intensity{1.f};
     };
 
     struct MaterialComponent {
@@ -192,5 +207,8 @@ export namespace Pale {
     };
     struct PointCloudComponent {
         AssetHandle pointCloudID;
+        // A reconstruction mesh can replace the receivers while retaining
+        // the original calibrated beta emitters in this cloud.
+        bool emittersOnly = false;
     };
 }

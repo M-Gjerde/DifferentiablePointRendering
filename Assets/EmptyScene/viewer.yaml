@@ -1,0 +1,9 @@
+name: Empty scene
+scene: scene.xml
+pointcloud: points.ply
+orbit_eye: [3, -5, 3]
+show_grid: true
+surfel_bsdf: ggx
+integrator: path_tracing
+quality_preset: draft
+denoise_start_sample: 1

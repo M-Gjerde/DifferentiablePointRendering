@@ -1,0 +1,194 @@
+--- a/Pale/Renderer/Kernels/PathReplay.cpp
++++ b/Pale/Renderer/Kernels/PathReplay.cpp
+@@ -1,11 +1,87 @@
+ #include "PathReplayLighting.h"
+ #include <stdexcept>
++#include <cstdlib>
++#include <string_view>
++#include <charconv>
+ 
+ namespace Pale::replay {
+     using forward_path::Scatter;
+     namespace fp = forward_path;
+     constexpr uint32_t maxScatters = 12;
+     constexpr float supportMix = .05f;
++
++    enum class FilmFilter { Preweighted, Box, Tent, Gaussian };
++    struct FilmGrid {
++        FilmFilter filter = FilmFilter::Preweighted;
++        uint32_t grid = 1;
++    };
++
++    // Trial input: one coarse RGB loss cotangent per grid x grid block, stored
++    // at its first sample. All weights use continuous, full-film normalization.
++    inline FilmGrid readFilmGrid(const SensorGPU& sensor) {
++        const char* name = std::getenv("PBDR_TRIAL_FILM_FILTER");
++        if (!name || !*name) return {};
++        FilmGrid film;
++        const std::string_view kind(name);
++        if (kind == "box") film.filter = FilmFilter::Box;
++        else if (kind == "tent") film.filter = FilmFilter::Tent;
++        else if (kind == "gaussian") film.filter = FilmFilter::Gaussian;
++        else throw std::invalid_argument("Unknown trial film filter");
++        const char* grid = std::getenv("PBDR_TRIAL_FILM_GRID");
++        if (!grid) throw std::invalid_argument("Missing trial film grid");
++        const char* end = grid + std::string_view(grid).size();
++        const auto parsed = std::from_chars(grid, end, film.grid);
++        if (parsed.ec != std::errc{} || parsed.ptr != end || !film.grid ||
++            sensor.width % film.grid || sensor.height % film.grid)
++            throw std::invalid_argument("Trial film grid must divide both raster dimensions");
++        if (sensor.camera.orthographic || !sensor.camera.hasPinholeIntrinsics)
++            throw std::invalid_argument("The filtered trial requires calibrated pinhole intrinsics");
++        return film;
++    }
++
++    // (response, ordinary first derivative); the symmetric slope is zero at
++    // the tent's apex and we take zero at its support endpoints.
++    inline float2 smoothFilter(FilmFilter kind, float delta) {
++        if (kind == FilmFilter::Tent) {
++            if (sycl::fabs(delta) >= 1.f) return {};
++            return {1.f - sycl::fabs(delta), delta == 0.f ? 0.f : -sycl::copysign(1.f, delta)};
++        }
++        const float weight = sycl::sqrt(3.f / M_PIf) * sycl::exp(-3.f * delta * delta);
++        return {weight, -6.f * delta * weight}; // sigma² = 1/6 pixel²
++    }
++
++    struct FilmSource { float3 value{}, dx{}, dy{}; };
++
++    inline FilmSource filmSource(const SensorGPU& sensor, uint32_t pixel, FilmGrid film,
++                                 uint32_t spp, bool areaCamera) {
++        const float invSpp = 1.f / float(spp);
++        if (film.filter == FilmFilter::Preweighted)
++            return {float3(sensor.framebuffer[pixel]) * invSpp};
++        const uint32_t ix = pixel % sensor.width, iy = pixel / sensor.width;
++        const uint32_t g = film.grid;
++        const float invGrid = 1.f / float(g);
++        const float scale = invSpp * invGrid * invGrid;
++        if (film.filter == FilmFilter::Box) {
++            const auto corner = (iy / g * g) * sensor.width + ix / g * g;
++            return {float3(sensor.framebuffer[corner]) * scale};
++        }
++        const float u = (float(ix) + .5f) * invGrid - .5f;
++        const float v = (float(iy) + .5f) * invGrid - .5f;
++        FilmSource source;
++        for (uint32_t j = 0; j < sensor.height / g; ++j) {
++            const auto wy = smoothFilter(film.filter, v - float(j));
++            for (uint32_t i = 0; i < sensor.width / g; ++i) {
++                const auto wx = smoothFilter(film.filter, u - float(i));
++                const auto rgb = float3(sensor.framebuffer[j*g*sensor.width + i*g]) * scale;
++                source.value += rgb * (wx.x() * wy.x());
++                if (areaCamera) {
++                    source.dx += rgb * (wx.y() * wy.x() * invGrid);
++                    source.dy += rgb * (wx.x() * wy.y() * invGrid);
++                }
++            }
++        }
++        return source;
++    }
+ 
+     struct Choice {
+         uint32_t member;
+@@ -526,6 +602,19 @@
+         nextDirectionBar = {};
+         const auto barOutput = prefix * s.segment.value();
+         const auto outgoing = s.source + s.continuation * incident;
++        if (d == 0 && (sink.filmDx != float3{} || sink.filmDy != float3{})) {
++            // Pull back both filter slopes through the perspective projection
++            // of the material point, including its effect on projected depth.
++            const auto rgb = outgoing * s.segment.value();
++            const auto& cam = sink.sensor.camera;
++            const auto right = transformDirection(cam.invView, float3{1, 0, 0});
++            const auto down = transformDirection(cam.invView, float3{0, -1, 0});
++            const auto force = (dot(sink.filmDx, rgb) * cam.fx) * right +
++                               (dot(sink.filmDy, rgb) * cam.fy) * down;
++            const auto offset = s.hit.position - s.ray.origin;
++            const float depth = dot(cam.forward, offset);
++            s.bar.position += (force - (dot(force, offset) / depth) * cam.forward) / depth;
++        }
+         if (s.emissionWeight > 0.f && !s.hit.mesh)
+             accumulateEmissionGradient(sink.gradients.gradEmission, s.hit.primitive,
+                                        settings.emitterResponse, s.emissionWeight * barOutput);
+@@ -553,8 +642,8 @@
+             s.barRayDirection -= g.outgoing;
+         }
+         float3 start{}, end{};
+-        const bool fixedUV = parent && !parent->delta;
+-        const bool separateRim = fixedUV && supportsShadowRim(sink.scene, settings);
++        const bool fixedUV = parent ? !parent->delta : sink.areaCameraTrial;
++        const bool separateRim = parent && fixedUV && supportsShadowRim(sink.scene, settings);
+         segmentAdjoint(sink, settings, s, fixedUV,
+                        traversalSeed(settings.seed, sink.pixel, d, sample), dot(prefix, outgoing),
+                        start, end, d == 0, separateRim);
+@@ -575,16 +664,23 @@
+             auto& s = vertices[i - 1];
+             const auto wi = s.ray.direction;
+             const float r = length(s.hit.position - s.ray.origin);
+-            if (i > 1 && !vertices[i - 2].delta) {
++            const bool camera = i == 1;
++            if (camera ? sink.areaCameraTrial : !vertices[i - 2].delta) {
+                 const float cosine = dot(s.hit.normal, -wi);
+                 if (cosine != 0.f && r > 0.f) {
+                     const float barLog = s.barLogArea;
+                     s.bar.logArea += barLog;
+                     s.bar.normal -= (barLog / cosine) * wi;
+-                    const auto barDir = s.barRayDirection - (barLog / cosine) * s.hit.normal;
++                    auto barDir = s.barRayDirection - (barLog / cosine) * s.hit.normal;
++                    if (camera) {
++                        // d(film area)/d(solid angle) = fx*fy / cos(theta)^3.
++                        // The smooth film-filter pullback is in differentiateStep.
++                        const auto axis = sink.sensor.camera.forward;
++                        barDir -= (3.f * barLog / dot(wi, axis)) * axis;
++                    }
+                     const auto barDelta = (projectTangent(barDir, wi) - 2.f * barLog * wi) / r;
+                     s.bar.position += barDelta;
+-                    addRayOriginAdjoint(vertices[i - 2], wi, -barDelta);
++                    if (!camera) addRayOriginAdjoint(vertices[i - 2], wi, -barDelta);
+                 }
+                 writeVertex(sink, s.hit, s.bar, true);
+             } else {
+@@ -750,6 +846,11 @@
+         // cotangent.
+         settings.seed ^= 0x9e3779b9u;
+         const auto sensor = pkg.sensors[cameraIndex];
++        const auto filmGrid = replay::readFilmGrid(sensor);
++        const char* mode = std::getenv("PBDR_TRIAL_AREA_CAMERA");
++        const bool areaCameraTrial = mode && std::string_view(mode) == "1";
++        if (areaCameraTrial && sensor.camera.orthographic)
++            throw std::invalid_argument("The camera-area trial requires a pinhole camera.");
+         const auto gradients = pkg.gradients;
+         auto scene = pkg.scene;
+         scene.profileCounters = nullptr;
+@@ -798,9 +899,10 @@
+                     const size_t slot = first + lane;
+                     const uint32_t pixel = slot % pixels;
+                     const uint32_t sample = settings.pathSampleOffset + uint32_t(slot / pixels);
+-                    const auto adjoint =
+-                        float3(sensor.framebuffer[pixel]) / float(settings.adjointSamplesPerPixel);
+-                    if (adjoint == float3{})
++                    const auto film = replay::filmSource(sensor, pixel, filmGrid,
++                                                         settings.adjointSamplesPerPixel, areaCameraTrial);
++                    const auto adjoint = film.value;
++                    if (adjoint == float3{} && film.dx == float3{} && film.dy == float3{})
+                         return;
+                     const replay::GradientSink sink{
+                         scene,
+@@ -811,7 +913,7 @@
+                         sensor.cameraSlotIndex,
+                         settings.surfelIndexForDebugImages,
+                         sycl::max(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages),
+-                        sampleRims};
++                        sampleRims, areaCameraTrial, film.dx, film.dy};
+                     const auto ray = makePrimaryRayFromPixelJitteredFov(
+                         sensor.camera, float(pixel % sensor.width), float(pixel / sensor.width), 0.f, 0.f);
+                     if (pathWithoutRims || cached)
+--- a/Pale/Renderer/Kernels/PathReplayGeometry.h
++++ b/Pale/Renderer/Kernels/PathReplayGeometry.h
+@@ -22,6 +22,8 @@
+         DebugImages debug;
+         uint32_t pixel, cameraSlot, firstDebug, lastDebug;
+         bool sampleRims;
++        bool areaCameraTrial;
++        float3 filmDx{}, filmDy{}; // RGB cotangent slopes per native raster unit.
+ 
+         bool selected(uint32_t id) const {
+             return debugGradientSelects(firstDebug, lastDebug, id);

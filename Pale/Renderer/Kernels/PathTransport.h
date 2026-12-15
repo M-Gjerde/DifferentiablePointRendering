@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include "IntersectionKernels.h"
 #include "PathScattering.h"
 
@@ -11,6 +12,7 @@ namespace Pale {
         float previousPdf = 0.f, rouletteEtaScale = 1.f, nextScatterWeight = 1.f;
         uint32_t sampleSlot = 0, mediumCount = 0;
         bool includeHitEmission = true;
+        float environmentOcclusion = 1.f;
         float mediumIor[12]{}; // nested, oriented dielectric interfaces
     };
 } // namespace Pale
@@ -21,6 +23,7 @@ namespace Pale::forward_path {
         uint32_t primitive = kInvalidIndex, instance = kInvalidIndex;
         float profile = 1.f;
         bool mesh = false;
+        float2 barycentric{};
     };
 
     inline Hit surfelHit(const GPUSceneBuffers& scene, const LocalSurfelLayerHit& member, uint32_t instance) {
@@ -31,7 +34,8 @@ namespace Pale::forward_path {
     }
 
     inline Hit meshHit(const WorldHit& world) {
-        return {world.hitPositionW, world.geometricNormalW, world.primitiveIndex, world.instanceIndex, 1.f, true};
+        return {world.hitPositionW, world.geometricNormalW, world.primitiveIndex, world.instanceIndex,
+                1.f, true, world.barycentric};
     }
 
     inline bool selectMember(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
@@ -64,7 +68,8 @@ namespace Pale::forward_path {
         // The primary sampler must match camera gather and its coverage/guide
         // traversal, including tie breaking at slab boundaries.
         const bool mixedCamera = scene.triangleCount && ray.cameraRay;
-        if (rendererDebugPointHitBatchSize(settings) > 1 && instanceId != kInvalidIndex && !mixedCamera) {
+        if (rendererDebugPointHitBatchSize(settings) > 1 && instanceId != kInvalidIndex &&
+            !mixedCamera && !scene.hasBlend) {
             // The ray line stays fixed through null events. Find its nearest
             // opaque triangle once, then batch only the surfels in front of it.
             WorldHit mesh{};
@@ -74,7 +79,8 @@ namespace Pale::forward_path {
             const auto& instance = scene.instances[instanceId];
             // On a terminal ray with no possible emission there is no radiance or
             // emission derivative. A designated black emitter still has a light record.
-            if (onlyEmission && !mesh.hit && instance.lightCount == 0) return false;
+            if (onlyEmission && !mesh.hit && instance.lightCount == 0 && scene.pbrEnvironmentIntensity == 0.f)
+                return false;
             const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
@@ -135,7 +141,8 @@ namespace Pale::forward_path {
                         world.instanceIndex = m.instance;
                         world.primitiveIndex = m.primitive;
                         world.t = m.t;
-                        world.alphaGeom = m.alpha;
+                        world.alphaGeom = 1.f;
+                        world.barycentric = {m.u, m.v};
                         world.hitPositionW = {m.px, m.py, m.pz};
                         world.geometricNormalW = {m.nx, m.ny, m.nz};
                         visitMesh(world);
@@ -166,8 +173,16 @@ namespace Pale::forward_path {
                 const auto& instance = scene.instances[world.instanceIndex];
                 if (instance.geometryType == GeometryType::Mesh) {
                     buildIntersectionNormal(scene, world);
-                    visitMesh(world);
-                    return true;
+                    // Fixed opaque replay visitors terminate here. Forward
+                    // visitors can transmit through a BLEND surface instead.
+                    if constexpr (std::is_void_v<decltype(visitMesh(world))>) {
+                        visitMesh(world);
+                        return true;
+                    } else {
+                        if (visitMesh(world)) return true;
+                        advanceRayPast(ray, world.t, RayEpsilon);
+                        continue;
+                    }
                 }
                 const auto layer = collectPointCloudLocalLayer<countQueries>(
                     ray, world, instance, scene, eps, members, cosine, mode, true,
@@ -247,6 +262,11 @@ namespace Pale::forward_path {
                     meshTarget->twoSided = record.twoSided;
                     meshTarget->meshTriangleIndex = hit.primitiveIndex;
                 }
+                // Endpoint coverage is already in the sampled radiance.
+                // Other BLEND surfaces attenuate the connection like slabs.
+                if (result.connected || hit.alphaGeom >= 1.f || hit.t >= distance) return true;
+                result.multiply(1.f - hit.alphaGeom);
+                return false;
             },
             materialHit, materialInstance, {}, 0, false, record.lightType != LightType::Mesh);
         return result;
@@ -269,7 +289,7 @@ namespace Pale::forward_path {
                 if (header.count == PrimaryHitRecord::meshTag) {
                     const auto& mesh = record->payload.mesh;
                     hit = {float3{mesh.px, mesh.py, mesh.pz}, float3{mesh.nx, mesh.ny, mesh.nz},
-                           mesh.primitive, mesh.instance, 1.f, true};
+                           mesh.primitive, mesh.instance, 1.f, true, float2{mesh.u, mesh.v}};
                     rng = sample;
                     return true;
                 }
@@ -293,7 +313,11 @@ namespace Pale::forward_path {
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 return selectMember(scene, layer, instance, rng, hit);
             },
-            [&](const WorldHit& world) { hit = meshHit(world); }, nullptr, kInvalidIndex, primary, pixel, onlyEmission);
+            [&](const WorldHit& world) {
+                if (world.alphaGeom < 1.f && rng.nextFloat() >= world.alphaGeom) return false;
+                hit = meshHit(world);
+                return true;
+            }, nullptr, kInvalidIndex, primary, pixel, onlyEmission);
     }
 
     inline float selectPdf(const GPUSceneBuffers& scene, uint32_t index) {
@@ -372,6 +396,11 @@ namespace Pale::forward_path {
         if (weight == 0.f)
             return {};
         const auto& instance = scene.instances[hit.instance];
+        if (hit.mesh) {
+            const auto material = meshPbrIndex(scene, instance.materialIndex);
+            if (material != kInvalidIndex)
+                return weight * meshEmission(scene, material, hit.primitive, hit.barycentric);
+        }
         const auto radiance =
             hit.mesh ? meshEmitterRadiance(scene, instance)
                      : projectEmission(settings.emitterResponse, scene.points[hit.primitive].emission);

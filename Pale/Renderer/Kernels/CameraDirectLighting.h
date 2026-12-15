@@ -1,5 +1,5 @@
 #pragma once
-#include "PathTransport.h"
+#include "PbrLighting.h"
 
 namespace Pale {
     inline float cameraLightPropagation(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
@@ -30,13 +30,41 @@ namespace Pale {
         return connection.weight();
     }
 
+    inline float3 cameraPbrLighting(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+                                    uint32_t pixel, float3 position, float3 normal, float3 diffuseAlbedo,
+                                    float eps, const Point* surfel, float3 outgoing) {
+        if ((!scene.pbrLightCount && !(scene.pbrEnvironmentIntensity > 0.f)) ||
+            !settings.emitterSamples || !settings.includesScatteringOrder(1u)) return {};
+        auto radiance = estimatePbrLights(scene, settings, position, normal, eps, [&](float3 wi) {
+            if (dot(normal, wi) <= 0.f) return float3{};
+            return surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind, *surfel, normal,
+                                                wi, outgoing, nullptr)
+                          : diffuseAlbedo * M_1_PIf;
+        });
+        if (scene.pbrEnvironmentIntensity > 0.f) {
+            Point point{};
+            if (surfel) point = *surfel;
+            else {
+                point.alpha_r = 1.f;
+                point.albedo = diffuseAlbedo;
+                outgoing = normal;
+            }
+            const auto kind = surfel ? settings.surfelBrdfKind : SurfelBrdfKind::Lambertian;
+            const forward_path::Material material(point, kind, normal, outgoing, point.ior);
+            radiance += estimatePbrEnvironment(scene, settings, position, eps, material, pixel);
+        }
+        return radiance;
+    }
+
     inline float3 estimateDirectAreaLights(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                            uint32_t pixel, const float3& position, const float3& normal,
                                            const float3& diffuseAlbedo, float eps = RayEpsilon,
                                            uint32_t* occluderHits = nullptr, size_t pointCount = 0,
                                            float* occluderScore = nullptr, float receiverWeight = 1.0f,
                                            const Point* surfel = nullptr,
-                                           const float3& outgoing = float3{0.0f}) {
+                                           const float3& outgoing = float3{0.0f},
+                                           const forward_path::Material* mesh = nullptr,
+                                           float3 meshShadowNormal = {}) {
         float3 radiance{0.0f};
         const CameraLightSamples samples(settings);
         for (uint32_t l = 0; l < scene.lightCount; ++l) {
@@ -50,19 +78,23 @@ namespace Pale {
                     continue;
                 const auto wi = delta / sycl::sqrt(d2);
                 const float cosX = dot(normal, wi), cosY = sample.cosine(-wi);
-                if (cosX <= 0 || cosY <= 0)
+                if (cosX <= 0 || cosY <= 0 || (mesh && dot(meshShadowNormal, wi) <= 0.f))
                     continue;
                 const float tau =
-                    cameraLightPropagation(scene, settings, position, normal, l, sample, eps, occluderHits,
+                    cameraLightPropagation(scene, settings, position, mesh ? meshShadowNormal : normal,
+                                           l, sample, eps, occluderHits,
                                            pointCount, occluderScore, receiverWeight / samples.count);
                 const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * samples.count));
                 const auto brdf =
+                    mesh ? forward_path::meshOpaqueReflection(*mesh, wi) :
                     surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind, *surfel, normal,
                                                 wi, outgoing, nullptr)
                            : diffuseAlbedo * M_1_PIf;
                 radiance += incident * brdf;
             }
         }
+        if (!mesh)
+            radiance += cameraPbrLighting(scene, settings, pixel, position, normal, diffuseAlbedo, eps, surfel, outgoing);
         return radiance;
     }
 

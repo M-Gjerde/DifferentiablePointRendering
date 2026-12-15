@@ -1,0 +1,11 @@
+name: Default
+scene: scene.xml
+pointcloud: points.ply
+scene_camera: false
+frame_from_scene_camera: true
+orbit_target: [0, 0, 0.30]
+show_grid: true
+surfel_bsdf: ggx
+integrator: path_tracing
+quality_preset: draft
+denoise_start_sample: 1

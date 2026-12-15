@@ -1,0 +1,93 @@
+#pragma once
+
+#include "WorkspaceUi.h"
+#include <array>
+#include <optional>
+#include <string>
+
+namespace viewer {
+    enum class ViewImageMode {
+        Rendered, MedianDepth, MedianDepthNormal, AdjointDerivative,
+        VisibleNormal, MeanDepth, MeanDepthNormal, SurfaceOverlap,
+        TransportScore, PositionPrimitiveScore,
+        TargetLoss, DepthDistortion, IntraSlabDepth, IntraSlabRayDepth, TerminalTransmittance,
+        SurfelDensity, PrimitiveAge, DensificationOrigin,
+    };
+
+    struct ViewImageOption {
+        ViewImageMode mode;
+        const char* name;
+        const char* compact = nullptr;
+        const char* section = nullptr;
+    };
+
+    // Both selectors, number keys and +/- use this order.
+    inline constexpr auto kViewImageModes = std::to_array<ViewImageOption>({
+        {ViewImageMode::Rendered, "Primal Render"},
+        {ViewImageMode::MedianDepth, "Median depth"},
+        {ViewImageMode::MedianDepthNormal, "Median depth normal"},
+        {ViewImageMode::AdjointDerivative, "Adjoint transport (signed)"},
+
+        {ViewImageMode::VisibleNormal, "Surface normals", nullptr, "Geometry"},
+        {ViewImageMode::MeanDepth, "Mean depth"},
+        {ViewImageMode::MeanDepthNormal, "Mean depth normal"},
+        {ViewImageMode::SurfaceOverlap, "Surface overlap (world space)", "Surface overlap"},
+
+        {ViewImageMode::TransportScore, "Transport contribution score", nullptr, "Surfel scores"},
+        {ViewImageMode::PositionPrimitiveScore, "Position primitive score (saved)", "Position primitive score"},
+
+        {ViewImageMode::TargetLoss, "Target RGB loss (projected into 3D)", "Target RGB loss", "Losses"},
+        {ViewImageMode::DepthDistortion, "Depth distortion"},
+        {ViewImageMode::IntraSlabDepth, "Intra-slab depth (plane distance)", "Intra-slab plane distance"},
+        {ViewImageMode::IntraSlabRayDepth, "Intra-slab depth (mean ray depth)", "Intra-slab ray depth"},
+        {ViewImageMode::TerminalTransmittance, "Terminal transmittance loss"},
+
+        {ViewImageMode::SurfelDensity, "Surfel density (projected centers)", "Surfel density", "Surfel properties"},
+        {ViewImageMode::PrimitiveAge, "Primitive age"},
+        {ViewImageMode::DensificationOrigin, "Densification split origin"},
+    });
+
+    [[nodiscard]] constexpr std::size_t viewImageModeIndex(ViewImageMode mode) {
+        for (std::size_t i = 0; i < kViewImageModes.size(); ++i)
+            if (kViewImageModes[i].mode == mode) return i;
+        return 0;
+    }
+
+    inline std::optional<ViewImageMode> drawViewSelector(const char* id, ViewImageMode mode) {
+        const auto index = viewImageModeIndex(mode);
+        const auto& current = kViewImageModes[index];
+        const auto preview = std::to_string(index + 1) + "  " + (current.compact ? current.compact : current.name);
+        std::optional<ViewImageMode> choice;
+        if (ImGui::BeginCombo(id, preview.c_str(), ImGuiComboFlags_HeightLargest)) {
+            const float nameX = ImGui::GetCursorPosX() + ImGui::CalcTextSize("00").x + ImGui::GetStyle().ItemSpacing.x;
+            for (std::size_t i = 0; i < kViewImageModes.size(); ++i) {
+                const auto& option = kViewImageModes[i];
+                if (option.section) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ui::muted);
+                    ImGui::SeparatorText(option.section);
+                    ImGui::PopStyleColor();
+                }
+                const bool selected = i == index;
+                ImGui::PushStyleColor(ImGuiCol_Text, selected ? ui::accent : ui::muted);
+                if (ImGui::Selectable(std::to_string(i + 1).c_str(), selected)) choice = option.mode;
+                ImGui::PopStyleColor();
+                if (selected) ImGui::SetItemDefaultFocus();
+                ImGui::SameLine(nameX);
+                ImGui::TextUnformatted(option.name);
+            }
+            ImGui::EndCombo();
+        } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+            ImGui::SetTooltip("%s\n1–9 and 0 select the first ten views. Use + or - to cycle.", current.name);
+        }
+        return choice;
+    }
+
+    inline bool drawPreviewControls(bool& autoRender) {
+        ImGui::Checkbox("Auto preview", &autoRender);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+            ImGui::SetTooltip("Refresh the preview when the camera or settings change");
+        ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
+        const float side = ImGui::GetFrameHeight();
+        return ui::iconButton("Refresh preview", ui::Icon::Refresh, false, ImVec2(side, side));
+    }
+}

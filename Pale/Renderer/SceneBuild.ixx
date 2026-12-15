@@ -63,6 +63,16 @@ export namespace Pale {
 
             std::vector<Transform> transforms; // index by transformIndex
             std::vector<GPUMaterial> materials; // index by materialIndex
+            // These arrays stay empty in legacy scenes. Extended attributes,
+            // when present, use the same global vertex indices as triangles.
+            std::vector<pbr::Vertex> pbrVertices;
+            std::vector<pbr::Material> pbrMaterials;
+            std::vector<pbr::Texture> pbrTextures;
+            std::vector<uint32_t> pbrTexels;
+            std::vector<pbr::Light> pbrLights;
+            std::vector<float3> pbrEnvironment;
+            uint32_t pbrEnvironmentWidth{}, pbrEnvironmentHeight{};
+            float pbrEnvironmentIntensity = 0.f;
             std::vector<InstanceRecord> instances;
 
             std::vector<GPULightRecord> lights;

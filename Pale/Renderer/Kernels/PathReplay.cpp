@@ -395,8 +395,8 @@ namespace Pale::replay {
     // termination, or the prescribed forward depth without scattering again.
     // A material-chart suffix estimates radiance only. Keep its GPU call stack
     // free of the shadow adjoint and its traversal workspaces.
-    template <bool allowAdjoint = true, bool pathWithoutRims = false, bool deferShadow = false,
-              bool directOnly = false, bool withRims = allowAdjoint && !pathWithoutRims>
+    template <bool allowAdjoint = true, bool skipPrimaryGather = false, bool deferShadow = false,
+              bool directOnly = false, bool withRims = allowAdjoint && !skipPrimaryGather>
     [[gnu::noinline]] inline bool advanceReplay(const GradientSink& sink, const PathTracerSettings& settings,
                                                 const PlanarLightGuide& lights, uint32_t sample, uint32_t depth,
                                                 bool previousDelta, ForwardPathRay& path, Step& s, bool differentiate,
@@ -407,7 +407,7 @@ namespace Pale::replay {
         s.terminal = depth == settings.pathBounces;
         rng::Xorshift128 rng(traversalSeed(settings.seed, sink.pixel, depth, sample));
         const bool primaryGather = directOnly ||
-            (!pathWithoutRims && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing);
+            (!skipPrimaryGather && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing);
         if (!selectHit(sink, settings, rng, s, primaryGather, footprint))
             return false;
         s.normalSign = dot(s.hit.normal, -s.ray.direction) >= 0.f ? 1.f : -1.f;
@@ -422,7 +422,7 @@ namespace Pale::replay {
         }
         const bool localGradient = allowAdjoint && differentiate && depth < settings.maxAdjointBounces;
         const auto barOutput = prefix * s.segment.value();
-        if (!pathWithoutRims && s.gatherVisible && settings.includesScatteringOrder(1u)) {
+        if (!skipPrimaryGather && s.gatherVisible && settings.includesScatteringOrder(1u)) {
             s.directLighting = gatheredLighting<withRims>(sink, settings, s, sample, localGradient, barOutput);
             s.source += s.directLighting;
             if (localGradient) {
@@ -624,7 +624,9 @@ namespace Pale::replay {
                 SampledFootprint footprint{draw.hit, draw.instance};
                 Step first;
                 const uint32_t suffixSample = rng.nextUint();
-                if (!advanceReplay<false>(sink, settings, lights, suffixSample, depth + 1u, false, path,
+                // Both suffix calls begin after the camera vertex. Excluding
+                // the primary light gather here avoids two inlined BVH walks.
+                if (!advanceReplay<false, true>(sink, settings, lights, suffixSample, depth + 1u, false, path,
                                           first, false, {}, &footprint) || footprint.derivativeOverPdf == 0.f)
                     continue;
                 const float dWeight = first.segment.excluding(footprint.weightOverPdf) * footprint.derivativeOverPdf;
@@ -642,7 +644,7 @@ namespace Pale::replay {
                 bool delta = first.scatter.delta;
                 for (uint32_t d = depth + 2; d <= settings.pathBounces && first.hasScatter; ++d) {
                     Step next;
-                    if (!advanceReplay<false>(sink, settings, lights, suffixSample, d, delta, path, next, false))
+                    if (!advanceReplay<false, true>(sink, settings, lights, suffixSample, d, delta, path, next, false))
                         break;
                     for (int c = 0; c < 3; ++c) {
                         throughput[c] *= next.segment.value();
@@ -799,7 +801,7 @@ namespace Pale::replay {
     // At short depths four complete steps fit in less private storage than
     // the long-path reconnections. Evaluate local light derivatives on the
     // first visit, while the prefix and medium stack are available.
-    template <bool pathWithoutRims, bool withRims>
+    template <bool skipPrimaryGather, bool withRims>
     inline void differentiateShortPath(const GradientSink& sink, const PathTracerSettings& settings,
                                        const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
                                        uint32_t sample) {
@@ -812,7 +814,7 @@ namespace Pale::replay {
         for (uint32_t d = 0; d <= settings.pathBounces; ++d) {
             auto& s = steps[d];
             const bool delta = d && steps[d - 1].scatter.delta;
-            if (!advanceReplay<true, pathWithoutRims, false, false, withRims>(
+            if (!advanceReplay<true, skipPrimaryGather, false, false, withRims>(
                     sink, settings, lights, sample, d, delta, path, s, true, prefix))
                 break;
             ++count;
@@ -847,7 +849,7 @@ namespace Pale::replay {
         reconnect(sink, steps, limit);
     }
 
-    template <bool pathWithoutRims, bool withRims>
+    template <bool skipPrimaryGather, bool withRims>
     inline void differentiatePath(const GradientSink& sink, const PathTracerSettings& settings,
                                   const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint,
                                   uint32_t sample) {
@@ -873,7 +875,7 @@ namespace Pale::replay {
             const bool differentiating = pass == Pass::Differentiate;
             if (differentiating)
                 s.barRayDirection = nextDirectionBar;
-            const bool hit = advanceReplay<true, pathWithoutRims, false, false, withRims>(
+            const bool hit = advanceReplay<true, skipPrimaryGather, false, false, withRims>(
                 sink, settings, lights, sample, d, previousDelta, path, s, differentiating, prefix);
             if (!differentiating) {
                 if (hit) {
@@ -1211,7 +1213,12 @@ namespace Pale {
         // Separate pure paths without rim draws from the larger hybrid/rim
         // kernel. When eligibility lives on device, complementary guards
         // select exactly one kernel without a readback or host wait.
-        const bool specialize = cached && settings.integratorKind == IntegratorKind::pathTracing &&
+        // The signed derivative view only needs one render at a time. Launch
+        // one rim-capable path kernel and retain its per-scene eligibility test,
+        // avoiding compilation of a second kernel that immediately returns.
+        const bool debugPath = settings.renderDebugGradientImages && rims &&
+                               settings.integratorKind == IntegratorKind::pathTracing;
+        const bool specialize = !debugPath && cached && settings.integratorKind == IntegratorKind::pathTracing &&
                                 (!rims || eligible);
         // Select the replay algorithm on the host. The generic JIT inlines the
         // reachable call graph before it can discard runtime-disabled branches.
@@ -1267,7 +1274,7 @@ namespace Pale {
             cameraDraws = static_cast<replay::CameraAdjointDraw*>(
                 pkg.replayWorkspace->acquire(pkg.queue, slots * sizeof(replay::CameraAdjointDraw)));
         auto launch = [&]<bool shortPath, bool pathWithoutRims, bool directOnly = false,
-                          bool withRims = !pathWithoutRims>() {
+                          bool withRims = !pathWithoutRims, bool skipPrimaryGather = pathWithoutRims>() {
             const uint32_t dispatchPixels = pathWithoutRims ? activePixels : pixels;
             const size_t total = size_t(dispatchPixels) * settings.adjointSamplesPerPixel;
             if (!total) return;
@@ -1327,9 +1334,9 @@ namespace Pale {
                     if constexpr (directOnly)
                         replay::differentiateDirect<withRims>(sink, settings, ray, adjoint, sample);
                     else if constexpr (shortPath)
-                        replay::differentiateShortPath<pathWithoutRims, withRims>(sink, settings, lights, ray, adjoint, sample);
+                        replay::differentiateShortPath<skipPrimaryGather, withRims>(sink, settings, lights, ray, adjoint, sample);
                     else
-                        replay::differentiatePath<pathWithoutRims, withRims>(sink, settings, lights, ray, adjoint, sample);
+                        replay::differentiatePath<skipPrimaryGather, withRims>(sink, settings, lights, ray, adjoint, sample);
                 });
                 if (first == 0) dispatch.submitted(event);
             }
@@ -1339,6 +1346,11 @@ namespace Pale {
         if (settings.integratorKind == IntegratorKind::direct) {
             if (rims) launch.template operator()<false, false, true>();
             else launch.template operator()<false, false, true, false>();
+        } else if (debugPath) {
+            // Trace every pixel as in the rim pass. Only hybrid and direct
+            // integrators need the additional primary illumination estimator.
+            if (cached) launch.template operator()<true, false, false, true, true>();
+            else launch.template operator()<false, false, false, true, true>();
         } else if (cached) {
             if (rims) launch.template operator()<true, false>();
             else if (!specialize) launch.template operator()<true, false, false, false>();

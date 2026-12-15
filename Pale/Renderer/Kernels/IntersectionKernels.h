@@ -275,12 +275,13 @@ namespace Pale {
     }
 
     // -----------------------------------------------------------------------------
-    // Triangle BLAS (unchanged except near-to-far child push)
+    // Triangle BLAS. Test PBR coverage before tightening the closest distance
+    // so a cutout cannot discard another triangle farther along the same ray.
     // -----------------------------------------------------------------------------
     template <bool countQueries = true>
     SYCL_EXTERNAL static bool intersectBLASMesh(const Ray& rayObject, uint32_t geometryIndex, LocalHit& localHitOut,
                                                 const GPUSceneBuffers& scene, const Transform& transform,
-                                                float tMin = 0.0f) {
+                                                float tMin = 0.0f, uint32_t pbrIndex = kInvalidIndex) {
         const BLASRange &blasRange = scene.blasRanges[geometryIndex];
         const BVHNode *bvhNodes = scene.blasNodes + blasRange.firstNode;
         const Triangle *triangles = scene.triangles;
@@ -351,10 +352,26 @@ namespace Pale {
                 if (profileEnabled) ++profileTriangleTests;
                 if (intersectTriangle(rayObject, A, B, C, t, u, v, tMin) && t < bestTHit) {
                     if (profileEnabled) ++profileTriangleHits;
+                    float alpha = 1.f;
+                    if (pbrIndex != kInvalidIndex) {
+                        // glTF defines a reversed world-space winding for a
+                        // mirrored node. In object space winding is invariant.
+                        const auto& material = scene.pbrMaterials[pbrIndex];
+                        const bool volume = material.thickness > 0.f && material.transmission > 0.f;
+                        if (!material.doubleSided && !volume &&
+                            dot(cross(B - A, C - A), rayObject.direction) >= 0.f)
+                            continue;
+                        if (material.alphaMode != pbr::Alpha::Opaque) {
+                            alpha = meshOpacity(scene, pbrIndex, triangleIndex, float2{u, v});
+                            if (!(alpha > 0.f)) continue;
+                        }
+                    }
                     bestTHit = t;
                     hitAnyTriangle = true;
                     localHitOut.t = t;
                     localHitOut.primitiveIndex = triangleIndex;
+                    localHitOut.barycentric = {u, v};
+                    localHitOut.alpha = alpha;
 
                     localHitOut.worldHit = toWorldPoint(rayObject.origin + t * rayObject.direction, transform);
                 }
@@ -1528,7 +1545,7 @@ namespace Pale {
             bool acceptedHitInInstance = false;
             if (instance.geometryType == GeometryType::Mesh) {
                 acceptedHitInInstance = intersectBLASMesh<countQueries>(rayObject, instance.blasRangeIndex, localHit,
-                                                                        scene, transform, rayObject.minimumT);
+                    scene, transform, rayObject.minimumT, meshPbrIndex(scene, instance.materialIndex));
             } else {
                 if (rayWorld.minimumT == 0.0f) {
                     acceptedHitInInstance = intersectBLASPointCloudFirstHit<countQueries>(
@@ -1563,6 +1580,7 @@ namespace Pale {
                     worldHitOut->instanceIndex = instanceIndex;
                     worldHitOut->primitiveIndex = localHit.primitiveIndex;
                     worldHitOut->alphaGeom = localHit.alpha;
+                    worldHitOut->barycentric = localHit.barycentric;
                 }
             }
         }
@@ -1605,7 +1623,8 @@ namespace Pale {
         const auto& transform = scene.transforms[inst.transformIndex];
         auto objectRay = toObjectSpace(ray, transform);
         LocalHit hit{};
-        if (!intersectBLASMesh<countQueries>(objectRay, inst.blasRangeIndex, hit, scene, transform, objectRay.minimumT))
+        if (!intersectBLASMesh<countQueries>(objectRay, inst.blasRangeIndex, hit, scene, transform,
+                                             objectRay.minimumT, meshPbrIndex(scene, inst.materialIndex)))
             return false;
         const float t = dot(hit.worldHit - ray.origin, ray.direction);
         if (!(t >= ray.minimumT && t > 0.f && t < std::numeric_limits<float>::infinity())) return false;
@@ -1615,6 +1634,7 @@ namespace Pale {
         world->primitiveIndex = hit.primitiveIndex;
         world->instanceIndex = candidate;
         world->alphaGeom = hit.alpha;
+        world->barycentric = hit.barycentric;
         return true;
     }
 

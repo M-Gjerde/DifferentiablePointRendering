@@ -13,7 +13,7 @@ namespace viewer {
     [[nodiscard]] inline ViewportCanvas viewportCanvas() {
         auto size = ImGui::GetContentRegionAvail();
         size.x = std::max(1.f, size.x);
-        size.y = std::max(1.f, size.y - ImGui::GetTextLineHeightWithSpacing() - 2.f);
+        size.y = std::max(1.f, size.y - ImGui::GetFrameHeightWithSpacing() - 2.f);
         return {ImGui::GetCursorScreenPos(), size};
     }
 

@@ -33,6 +33,8 @@ export namespace Pale {
         // Borrowed by a paired backward submission only. Any subsequent render or
         // scene, camera or traversal-settings change invalidates the contents.
         PrimaryHitCache renderForward(std::vector<SensorGPU> &sensors, bool waitForCompletion = true);
+        void renderDenoiseGuides(const GPUSceneBuffers& scene, PathTracerSettings settings,
+                                 CameraGPU camera, DenoiseGuides* output);
 
         void renderBackward(std::vector<SensorGPU> &sensor, PointGradients &gradients,
                             DebugImages *debugImages, bool waitForCompletion = true,
@@ -50,6 +52,7 @@ export namespace Pale {
     private:
         sycl::queue m_queue;
         GPUSceneBuffers m_sceneGPU{};
+        CameraGatherArguments* m_cameraArguments = nullptr;
         uint32_t* m_hasShadowRims = nullptr;
         ReplayLaunchArguments* m_replayArguments = nullptr;
         ForwardPathWorkspace m_forwardPaths{};

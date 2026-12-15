@@ -9,6 +9,7 @@ module;
 #include <stdexcept>
 #include "Kernels/SyclBridge.h"
 #include "Kernels/ForwardPathTracing.h"
+#include "Kernels/PrimalKernels.h"
 #include "Kernels/KernelHelpers.h"
 #include "AdjointKernelProgress.h"
 #include "Core/ScopedTimer.h"
@@ -20,7 +21,10 @@ import Pale.Render.BVH;
 
 namespace Pale {
     PathTracer::PathTracer(sycl::queue q, const PathTracerSettings &settings)
-        : m_queue(q), m_settings(settings) {}
+        : m_queue(q), m_settings(settings) {
+        m_cameraArguments = sycl::malloc_device<CameraGatherArguments>(1, m_queue);
+        if (!m_cameraArguments) throw std::bad_alloc();
+    }
 
     static PlanarLightGuide makeReflectedLightGuide(const SceneBuild::BuildProducts& bp) {
         PlanarLightGuide guide;
@@ -94,9 +98,15 @@ namespace Pale {
     PathTracer::~PathTracer() {
         m_queue.wait();
         freeForwardPaths(m_queue, m_forwardPaths);
+        sycl::free(m_cameraArguments, m_queue);
         m_replayWorkspace.release(m_queue);
         if (m_hasShadowRims) sycl::free(m_hasShadowRims, m_queue);
         if (m_replayArguments) sycl::free(m_replayArguments, m_queue);
+    }
+
+    void PathTracer::renderDenoiseGuides(const GPUSceneBuffers& scene, PathTracerSettings settings,
+                                         CameraGPU camera, DenoiseGuides* output) {
+        submitCameraDenoiseGuides(m_queue, scene, settings, camera, output, m_cameraArguments);
     }
 
     PrimaryHitCache PathTracer::renderForward(std::vector<SensorGPU> &sensor, bool waitForCompletion) {
@@ -109,6 +119,7 @@ namespace Pale {
             .queue = m_queue,
             .settings = m_settings,
             .scene = m_sceneGPU,
+            .cameraArguments = m_cameraArguments,
             .gradients = {},
             .primalActivityStats = m_primalActivityStats
                 ? *m_primalActivityStats

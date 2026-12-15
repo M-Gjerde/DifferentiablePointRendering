@@ -13,7 +13,9 @@ namespace Pale {
         struct Mesh {
             uint32_t instance, count;
             uint32_t primitive;
-            float t, alpha, px, py, pz, nx, ny, nz;
+            // Only opaque hits terminate a cached prefix. For BLEND surfaces
+            // the consumer resumes traversal, including stochastic coverage.
+            float t, u, v, px, py, pz, nx, ny, nz;
         };
         struct Member {
             uint32_t primitive, facing;

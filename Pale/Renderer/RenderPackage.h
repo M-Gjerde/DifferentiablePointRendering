@@ -129,12 +129,23 @@ namespace Pale {
         uint32_t activePixelCount = 0;
     };
 
+    // Uploaded once per camera. The gather and path kernels share these
+    // arguments, including the optional pointers for meshes and guides.
+    struct CameraGatherArguments {
+        GPUSceneBuffers scene;
+        PathTracerSettings settings;
+        SensorGPU sensor;
+        PrimalActivityStats activity;
+        PrimaryHitCache cache;
+    };
+
     struct ReplayWorkspace;
 
     struct RenderPackage {
         sycl::queue queue;
         PathTracerSettings settings{};
         GPUSceneBuffers scene{};
+        CameraGatherArguments* cameraArguments = nullptr;
         uint32_t* hasShadowRims = nullptr;
         ReplayWorkspace* replayWorkspace = nullptr;
         PrimaryHitCache primaryHits{};
