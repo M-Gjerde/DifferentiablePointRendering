@@ -537,7 +537,7 @@ namespace viewer {
         std::optional<std::filesystem::path> initializedPointCloudRequest;
         bool loadingInitializer=false;
         int iterations = 30000, snapshotInterval = 100;
-        float liveInterval = 1.0f;
+        float liveInterval = 10.0f;
         bool useWorkingSnapshot = false;
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;

@@ -3333,7 +3333,7 @@ int main(int argc, char** argv) {
         };
         Texture2D texture;
         Texture2D datasetReferenceTexture;
-        bool showDatasetReference = false;
+        bool showDatasetReference = true;
         std::optional<DatasetReferenceRequest> pendingDatasetReference, resolvedDatasetReference;
         std::future<std::vector<uint8_t>> datasetReferenceWork;
         std::string datasetReferenceError;
@@ -6035,7 +6035,6 @@ int main(int argc, char** argv) {
                         if (cameraSource == CameraSource::SceneXml && std::find(toRemove.begin(), toRemove.end(), previousCamera) != toRemove.end()) {
                             orbit = makeOrbitCameraFromSceneCamera(buildProducts.cameraGPUs[selectedSceneCameraIndex], bounds, orbit);
                             cameraSource = CameraSource::Viewport;
-                            showDatasetReference = false;
                         }
                     }
                 }
@@ -6485,6 +6484,10 @@ int main(int argc, char** argv) {
                 if (orbitVideoDirectory.filename() == "points") orbitVideoDirectory = orbitVideoDirectory.parent_path();
             }
         };
+        const auto datasetReferenceRequest = [&](const Pale::CameraGPU& camera) {
+            return DatasetReferenceRequest{displayedOverlayScene, displayedExportRunConfig,
+                                           camera.name, camera.width, camera.height};
+        };
         const auto drawDatasetComparison = [&](const viewer::ViewportCanvas& canvas,
                                                CameraSource source, const Pale::CameraGPU& camera,
                                                bool navigationCaptured) {
@@ -6496,8 +6499,7 @@ int main(int argc, char** argv) {
             }
             if (!showDatasetReference || canvas.size.x < 2.0f) return canvas;
 
-            const DatasetReferenceRequest request{displayedOverlayScene, displayedExportRunConfig,
-                                                  camera.name, camera.width, camera.height};
+            const auto request = datasetReferenceRequest(camera);
             if (datasetReferenceWork.valid() &&
                 datasetReferenceWork.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 const bool matches = pendingDatasetReference == request;
@@ -6524,6 +6526,7 @@ int main(int argc, char** argv) {
                 }
             }
 
+            if (resolvedDatasetReference != request || !datasetReferenceError.empty()) return canvas;
             const auto [render, reference] = viewer::viewportComparisonCanvases(canvas, ImGui::GetStyle().ItemSpacing.x);
             const ImVec2 referenceMax(reference.min.x + reference.size.x, reference.min.y + reference.size.y);
             if (!navigationCaptured && !io.WantTextInput && !ImGui::GetTopMostPopupModal() &&
@@ -6538,15 +6541,9 @@ int main(int argc, char** argv) {
             const auto labelColor = ImGui::GetColorU32(viewer::ui::text);
             draw->AddRectFilled(reference.min, referenceMax, ImGui::GetColorU32(viewer::ui::canvas));
             draw->PushClipRect(reference.min, referenceMax, true);
-            const bool resolved = resolvedDatasetReference == request;
-            if (resolved && datasetReferenceError.empty()) {
-                const auto placement = cameraImageView.placement(reference.min, reference.size, request.width, request.height);
-                draw->AddImage(toImTextureId(datasetReferenceTexture.id), placement.min,
-                    ImVec2(placement.min.x + placement.size.x, placement.min.y + placement.size.y));
-            } else {
-                draw->AddText(nullptr, 0.0f, ImVec2(reference.min.x + 12.0f, reference.min.y + 38.0f), labelColor,
-                    resolved ? datasetReferenceError.c_str() : "Loading dataset image…", nullptr, std::max(1.0f, reference.size.x - 24.0f));
-            }
+            const auto placement = cameraImageView.placement(reference.min, reference.size, request.width, request.height);
+            draw->AddImage(toImTextureId(datasetReferenceTexture.id), placement.min,
+                ImVec2(placement.min.x + placement.size.x, placement.min.y + placement.size.y));
             const ImVec2 labelMin(reference.min.x + 8.0f, reference.min.y + 7.0f);
             const auto labelSize = ImGui::CalcTextSize("Ground truth");
             draw->AddRectFilled(labelMin, ImVec2(labelMin.x + labelSize.x + 8.0f, labelMin.y + labelSize.y + 4.0f),
@@ -7606,7 +7603,11 @@ int main(int argc, char** argv) {
 
                 if(cameraSource==CameraSource::SceneXml&&ImGui::Button("Fit camera image"))cameraImageView.reset();
                 ImGui::Checkbox("Ground truth comparison", &showDatasetReference);
-                ImGui::SetItemTooltip("Show the matching dataset image alongside the scene camera preview.");
+                if (showDatasetReference && displayedCameraSource == CameraSource::SceneXml &&
+                    !datasetReferenceError.empty() && resolvedDatasetReference == datasetReferenceRequest(displayedCamera))
+                    ImGui::SetItemTooltip("%s", datasetReferenceError.c_str());
+                else
+                    ImGui::SetItemTooltip("Show the matching dataset image alongside the scene camera preview when available.");
                 if (ImGui::Button("Reset view")) {
                     resetOrbitView();
                 }
@@ -8305,7 +8306,6 @@ int main(int argc, char** argv) {
                     cameraSource = useSceneCamera && !buildProducts.cameraGPUs.empty()
                         ? CameraSource::SceneXml : CameraSource::Viewport;
                     cameraImageView = {};
-                    showDatasetReference = false;
                     setViewImageMode(inspectNormals ? ViewImageMode::VisibleNormal : ViewImageMode::Rendered);
                     showViewportGrid = defaults["show_grid"].as<bool>(true);
                     exposure = defaults["exposure"].as<float>(1.f);

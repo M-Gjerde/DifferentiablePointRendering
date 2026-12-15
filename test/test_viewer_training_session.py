@@ -13,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from viewer_session import ViewerSession, TUNABLE_FIELDS, atomic_json, validate_patch, materialize_workspace
-from config import OptimizationConfig, resolve_learning_rates
+from config import OptimizationConfig, parse_args, resolve_learning_rates
 from config_checkpoint import configure_checkpoint
 
 
@@ -34,6 +34,13 @@ class ViewerSessionTests(unittest.TestCase):
 
     def command(self, sequence, command, **extra):
         atomic_json(self.session.directory / "command.json", dict(sequence=sequence, command=command, **extra))
+
+    def test_live_interval_defaults_to_ten_seconds_and_accepts_overrides(self):
+        self.assertEqual(parse_args(argv=[]).viewer_live_interval, 10.0)
+        self.assertEqual(parse_args(argv=["--viewer-live-interval", "2.5"]).viewer_live_interval, 2.5)
+        session = ViewerSession(self.root / "default-session")
+        session.finish()
+        self.assertEqual(session.interval, 10.0)
 
     def test_activity_is_visible_before_native_work_and_clears_on_first_completed_iteration(self):
         path = self.session.directory / "status.json"

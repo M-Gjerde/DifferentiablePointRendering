@@ -153,6 +153,10 @@ Run the surfel finite-difference suite after rebuilding the native module. It ch
 
 ### Renderer configuration
 
+Each training camera's XML `sensor` ID must match its target image filename
+without the extension. Camera IDs can use up to 127 UTF-8 bytes. The renderer
+rejects longer IDs when loading the scene.
+
 Training and the viewer support `direct`, `hybrid` and `path_tracing`. All use
 path replay for RGB gradients. Direct lighting evaluates only the primary
 gather. Hybrid adds traced continuations. Path tracing samples scattering at

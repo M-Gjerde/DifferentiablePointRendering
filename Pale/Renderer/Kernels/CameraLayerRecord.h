@@ -28,7 +28,8 @@ namespace Pale {
         } payload;
         static constexpr uint32_t meshTag = kInvalidIndex;
         static constexpr uint32_t resumeTraversal = kInvalidIndex - 1u;
-        static constexpr uint32_t recordsPerRay = 32u;
+        // Includes the resume marker when a complete slab no longer fits.
+        static constexpr uint32_t recordsPerRay = 16u;
     };
     static_assert(sizeof(PrimaryHitRecord) == 48);
     static_assert(std::is_trivially_copyable_v<PrimaryHitRecord>);

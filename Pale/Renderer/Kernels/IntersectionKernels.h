@@ -237,41 +237,49 @@ namespace Pale {
         bool empty() const { return sp == 0; }
     };
 
-    SYCL_EXTERNAL inline void insertPointQbvhHitSorted(
-        uint32_t *hitChildIndices,
-        uint32_t *hitChildCounts,
-        float *hitTEntries,
-        uint32_t &hitCount,
-        uint32_t childIndex,
-        uint32_t childCount,
-        float tEntry) {
-        uint32_t insertIndex = hitCount;
-        while (insertIndex > 0u && tEntry < hitTEntries[insertIndex - 1u]) {
-            hitChildIndices[insertIndex] = hitChildIndices[insertIndex - 1u];
-            hitChildCounts[insertIndex] = hitChildCounts[insertIndex - 1u];
-            hitTEntries[insertIndex] = hitTEntries[insertIndex - 1u];
-            --insertIndex;
-        }
-
-        hitChildIndices[insertIndex] = childIndex;
-        hitChildCounts[insertIndex] = childCount;
-        hitTEntries[insertIndex] = tEntry;
-        ++hitCount;
-    }
-
+    // Keep all four child results in registers. Adjacent strict comparisons
+    // preserve slot order on equal entry distances, as in stable insertion sort.
     template<int MaxN>
-    SYCL_EXTERNAL inline void pushPointQbvhHitsNearFirst(
-        PointQBVHTraversalStack<MaxN> &traversalStack,
-        const uint32_t *hitChildIndices,
-        const uint32_t *hitChildCounts,
-        const float *hitTEntries,
-        uint32_t hitCount) {
-        for (int hitIndex = static_cast<int>(hitCount) - 1; hitIndex >= 0; --hitIndex) {
-            traversalStack.push(
-                hitChildIndices[hitIndex],
-                hitChildCounts[hitIndex],
-                hitTEntries[hitIndex]);
-        }
+    SYCL_EXTERNAL inline void visitPointQbvhNode(
+        PointQBVHTraversalStack<MaxN> &stack, const PackedPointQBVHNode &node,
+        const Ray &ray, const float3 &inverseDirection, float limit,
+        bool profile, uint64_t &tests, uint64_t &hits) {
+        const auto child = [&](uint32_t slot) {
+            float entry = std::numeric_limits<float>::infinity();
+            const bool valid = pointQbvhChildValid(node, slot);
+            const bool hit = valid && slabIntersectAABB(
+                ray, float3{node.minX[slot], node.minY[slot], node.minZ[slot]},
+                float3{node.maxX[slot], node.maxY[slot], node.maxZ[slot]},
+                inverseDirection, limit, entry);
+            if (profile) {
+                tests += valid;
+                hits += hit;
+            }
+            return PointQBVHTraversalEntry{hit ? node.childIndex[slot] : UINT32_MAX,
+                                           node.childCount[slot], entry};
+        };
+        auto a = child(0), b = child(1), c = child(2), d = child(3);
+        const auto order = [](PointQBVHTraversalEntry &left, PointQBVHTraversalEntry &right) {
+            if (right.tEntry < left.tEntry) {
+                const auto temp = left;
+                left = right;
+                right = temp;
+            }
+        };
+        order(a, b);
+        order(c, d);
+        order(b, c);
+        order(a, b);
+        order(c, d);
+        order(b, c);
+        const auto push = [&](const PointQBVHTraversalEntry &item) {
+            if (item.childIndex != UINT32_MAX)
+                stack.push(item.childIndex, item.childCount, item.tEntry);
+        };
+        push(d);
+        push(c);
+        push(b);
+        push(a);
     }
 
     // -----------------------------------------------------------------------------
@@ -465,53 +473,8 @@ namespace Pale {
                     continue;
                 }
 
-                const PackedPointQBVHNode &node = qbvhNodes[stackEntry.childIndex];
-                uint32_t hitChildIndices[4]{0u, 0u, 0u, 0u};
-                uint32_t hitChildCounts[4]{0u, 0u, 0u, 0u};
-                float hitTEntries[4]{
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity()
-                };
-                uint32_t hitCount = 0u;
-
-                for (uint32_t slot = 0u; slot < 4u; ++slot) {
-                    if (!pointQbvhChildValid(node, slot)) {
-                        continue;
-                    }
-                    if (profileEnabled) ++profileNodeTests;
-
-                    float childTEntry = std::numeric_limits<float>::infinity();
-                    const bool hitChild = slabIntersectAABB(
-                        rayObject,
-                        float3{node.minX[slot], node.minY[slot], node.minZ[slot]},
-                        float3{node.maxX[slot], node.maxY[slot], node.maxZ[slot]},
-                        inverseDirection,
-                        bestTHit,
-                        childTEntry);
-
-                    if (!hitChild) {
-                        continue;
-                    }
-
-                    if (profileEnabled) ++profileNodeHits;
-                    insertPointQbvhHitSorted(
-                        hitChildIndices,
-                        hitChildCounts,
-                        hitTEntries,
-                        hitCount,
-                        node.childIndex[slot],
-                        node.childCount[slot],
-                        childTEntry);
-                }
-
-                pushPointQbvhHitsNearFirst(
-                    traversalStack,
-                    hitChildIndices,
-                    hitChildCounts,
-                    hitTEntries,
-                    hitCount);
+                visitPointQbvhNode(traversalStack, qbvhNodes[stackEntry.childIndex], rayObject,
+                                   inverseDirection, bestTHit, profileEnabled, profileNodeTests, profileNodeHits);
             }
 
             if (!hitAny) {
@@ -843,56 +806,8 @@ namespace Pale {
                     continue;
                 }
 
-                const PackedPointQBVHNode &node = qbvhNodes[stackEntry.childIndex];
-                uint32_t hitChildIndices[4]{0u, 0u, 0u, 0u};
-                uint32_t hitChildCounts[4]{0u, 0u, 0u, 0u};
-                float hitTEntries[4]{
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity(),
-                    std::numeric_limits<float>::infinity()
-                };
-                uint32_t hitCount = 0u;
-
-                for (uint32_t slot = 0u; slot < 4u; ++slot) {
-                    if (!pointQbvhChildValid(node, slot)) {
-                        continue;
-                    }
-                    if (profileEnabled) ++profileNodeTests;
-
-                    float childTEntry = std::numeric_limits<float>::infinity();
-                    float3 childAabbMin{node.minX[slot], node.minY[slot], node.minZ[slot]};
-                    float3 childAabbMax{node.maxX[slot], node.maxY[slot], node.maxZ[slot]};
-
-                    const bool hitChild = slabIntersectAABB(
-                        rayObject,
-                        childAabbMin,
-                        childAabbMax,
-                        inverseDirectionObject,
-                        objectTMaxLimit,
-                        childTEntry);
-
-                    if (!hitChild) {
-                        continue;
-                    }
-
-                    if (profileEnabled) ++profileNodeHits;
-                    insertPointQbvhHitSorted(
-                        hitChildIndices,
-                        hitChildCounts,
-                        hitTEntries,
-                        hitCount,
-                        node.childIndex[slot],
-                        node.childCount[slot],
-                        childTEntry);
-                }
-
-                pushPointQbvhHitsNearFirst(
-                    traversalStack,
-                    hitChildIndices,
-                    hitChildCounts,
-                    hitTEntries,
-                    hitCount);
+                visitPointQbvhNode(traversalStack, qbvhNodes[stackEntry.childIndex], rayObject,
+                                   inverseDirectionObject, objectTMaxLimit, profileEnabled, profileNodeTests, profileNodeHits);
             }
 
             if constexpr (countQueries)

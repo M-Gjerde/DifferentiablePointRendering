@@ -540,7 +540,11 @@ public:
         deviceSelector = std::make_unique<Pale::DeviceSelector>();
         Pale::AssetAccessFromManager assetAccessor(*assetManager);
 
-        buildProducts = Pale::SceneBuild::build(scene, assetAccessor, Pale::SceneBuild::BuildOptions());
+        // Secondary and shadow rays test every surfel in each intersected leaf.
+        // Keep the same leaf budget across initial construction and topology updates.
+        if (m_settings.integratorKind == Pale::IntegratorKind::pathTracing)
+            buildOptions.bvhMaxLeafPoints = 2;
+        buildProducts = Pale::SceneBuild::build(scene, assetAccessor, buildOptions);
         sceneGpu = Pale::SceneUpload::allocateAndUpload(buildProducts, deviceSelector->getQueue());
         sensorsForward = Pale::makeSensorsForScene(deviceSelector->getQueue(), buildProducts, true, false, false);
         // Optional forward-only diagnostic; training losses and adjoints remain unchanged.
@@ -3500,10 +3504,10 @@ public:
         const std::size_t previousDeviceOptimizerPointCount = deviceTrainingState.pointCount;
         Pale::AssetAccessFromManager assetAccessor(*assetManager);
         if (reloadGeometryFromAssets) {
-            buildProducts = Pale::SceneBuild::build(scene, assetAccessor, Pale::SceneBuild::BuildOptions());
+            buildProducts = Pale::SceneBuild::build(scene, assetAccessor, buildOptions);
         } else {
             // A BVH-only rebuild must preserve the exact optimized tangent frame.
-            Pale::SceneBuild::rebuildBVHs(scene, assetAccessor, buildProducts, Pale::SceneBuild::BuildOptions());
+            Pale::SceneBuild::rebuildBVHs(scene, assetAccessor, buildProducts, buildOptions);
         }
         Pale::SceneUpload::uploadOrReallocate(buildProducts, sceneGpu, deviceSelector->getQueue());
         sceneGpu.profileCounters = gpuCounterProfilingEnabled ? deviceProfilingCounters : nullptr;
@@ -6093,6 +6097,7 @@ private:
 
     Pale::AssetHandle pointCloudAssetHandle{};
 
+    Pale::SceneBuild::BuildOptions buildOptions{};
     Pale::SceneBuild::BuildProducts buildProducts{};
     Pale::GPUSceneBuffers sceneGpu{};
     Pale::RenderProfilingCounters* deviceProfilingCounters{nullptr};

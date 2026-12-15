@@ -885,7 +885,12 @@ namespace Pale {
 
             gpuCam.useForAdjointPass = cameraComponent.useForAdjointPass ? 1u : 0u;
 
-            copyName(gpuCam.name, tagComponent.getTag());
+            const auto &cameraName = tagComponent.getTag();
+            if (cameraName.size() >= sizeof(gpuCam.name)) {
+                throw std::invalid_argument("Camera ID exceeds " + std::to_string(sizeof(gpuCam.name) - 1)
+                                            + " bytes: " + cameraName);
+            }
+            copyName(gpuCam.name, cameraName);
             outBuildProducts.cameraGPUs.push_back(gpuCam);
         }
     }

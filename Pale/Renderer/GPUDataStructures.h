@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdio>
 #include <numbers>
+#include <string>
 #include <type_traits>
 
 #include "entt/entity/entity.hpp"
@@ -205,6 +207,9 @@ namespace Pale {
 
     CHECK_16(MeshRange);
 
+    // Camera and sensor IDs are also the exact target image stems, including in Python.
+    inline constexpr std::size_t kCameraNameCapacity = 128; // Includes the null terminator.
+
     struct alignas(16) CameraGPU {
         float4x4 view{};
         float4x4 proj{};
@@ -230,7 +235,7 @@ namespace Pale {
         uint32_t hasPinholeIntrinsics = 0; // 0/1
         uint32_t useForAdjointPass = 1; // 0/1
 
-        char name[16]{};
+        char name[kCameraNameCapacity]{};
         uint32_t orthographic = 0;
         float primaryNearClip = 0.0f; // Camera-space near plane for primary rays, when enabled.
     };
@@ -312,7 +317,8 @@ namespace Pale {
         char name[16];
     };
 
-    inline void copyName(char (&dst)[16], const std::string &src) {
+    template<std::size_t N>
+    inline void copyName(char (&dst)[N], const std::string &src) {
         std::snprintf(dst, sizeof(dst), "%s", src.c_str()); // always null-terminated
     }
 

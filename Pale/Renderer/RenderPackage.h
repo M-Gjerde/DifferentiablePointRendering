@@ -28,7 +28,7 @@ namespace Pale {
         bool useSrgbEncoding = true;
         float* ldrFramebuffer = nullptr; // Low Dynamic Range framebuffer
         sycl::uchar4* outputFramebuffer = nullptr; // uint8 converted framebuffer
-        char name[16];
+        char name[kCameraNameCapacity]{};
 
         // Depth distortion buffer
         float* depthDistortionBuffer = nullptr;

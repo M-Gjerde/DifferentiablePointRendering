@@ -11,7 +11,9 @@
         StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight;
         float u, v, profile, minimumT, eta, normalSign, offset, roulette, emissionWeight, pdf;
         fp::WeightProduct segment;
-        uint32_t primitive, instance, transform, cameraSlabs, cameraMember, flags;
+        // Only camera rays use a cached member index. Reuse its word for
+        // the secondary segment's exact sampling probability or replay marker.
+        uint32_t primitive, instance, transform, cameraSlabs, cameraMemberOrProbability, flags;
 
         enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32 };
         explicit RecordedBounce(const Step& s)
@@ -21,7 +23,8 @@
               minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), offset(s.offset), roulette(s.roulette),
               emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
               instance(s.hit.instance), transform(s.hit.transform), cameraSlabs(s.cameraSlabs),
-              cameraMember(s.cameraMember),
+              cameraMemberOrProbability(s.ray.cameraRay ? s.cameraMember
+                                                        : std::bit_cast<uint32_t>(s.singleMemberProbability)),
               flags((s.hit.mesh ? mesh : 0u) | (s.ray.cameraRay ? camera : 0u) | (s.hasScatter ? scattered : 0u) |
                     (s.terminal ? terminal : 0u) | (s.scatter.delta ? delta : 0u) |
                     (s.scatter.refracted ? refracted : 0u)) {}
@@ -43,7 +46,10 @@
             restoreVertex(s);
             s.segment = segment;
             s.cameraSlabs = cameraSlabs;
-            s.cameraMember = cameraMember;
+            if (s.ray.cameraRay)
+                s.cameraMember = cameraMemberOrProbability;
+            else
+                s.singleMemberProbability = std::bit_cast<float>(cameraMemberOrProbability);
             s.source = source.value();
             s.continuation = continuation.value();
             s.roulette = roulette;
