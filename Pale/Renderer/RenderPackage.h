@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/GPUDataStructures.h"
+#include "Renderer/ViewportPick.h"
 
 namespace Pale {
 
@@ -19,6 +20,7 @@ namespace Pale {
         float *relativeDensificationWeightBuffer = nullptr;
         bool relativeDensification = false;
         bool densificationFullPosition = true;
+        bool densificationFixedRadiance = false; // Score camera compositing at fixed outgoing radiance.
         bool densificationImageSpace = false;
         uint32_t width{}, height{};
         uint32_t cameraSlotIndex; // original scene.xml camera index
@@ -57,6 +59,8 @@ namespace Pale {
         DenoiseGuides* denoiseGuides = nullptr;
         // Optional forward-only depth at 35% opacity on rays reaching 65%.
         float* frontDepthBuffer = nullptr;
+        // Optional viewport selection map. See ViewportPick.h for light IDs.
+        uint32_t* meshInstanceIndexBuffer = nullptr;
     };
 
     // GPU Struct

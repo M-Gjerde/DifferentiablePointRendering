@@ -3,7 +3,7 @@
     // A pure-path tape needs only the forward vertex and scattering fields.
     // Direct-light pullbacks are evaluated in their own emitter bucket.
     struct RecordedBounce {
-        StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight;
+        StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight, slabSum;
         float u, v, profile, minimumT, eta, normalSign, offset, roulette, emissionWeight, pdf;
         fp::WeightProduct segment;
         // The secondary segment reuses the camera words for the selected
@@ -17,7 +17,7 @@
         explicit RecordedBounce(const Step& s)
             : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
               source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
-              scatterWeight(s.scatter.weight), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
+              scatterWeight(s.scatter.weight), slabSum(s.slabSum), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
               minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), offset(s.offset), roulette(s.roulette),
               emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
               instance(s.hit.instance), transform(s.hit.transform),
@@ -32,6 +32,7 @@
         void restoreVertex(Step& s) const {
             s.hit.position = position.value();
             s.hit.normal = normal.value();
+            s.slabSum = slabSum.value();
             s.hit.profile = profile;
             s.hit.uv = {u, v};
             s.hit.primitive = primitive;
@@ -70,8 +71,8 @@
             s.scatter.refracted = (flags & refracted) != 0;
         }
     };
-    // All 42 words contain initialized scalar fields; there are no vector or flag padding bytes.
-    static_assert(sizeof(RecordedBounce) == 42 * sizeof(uint32_t));
+    // All words contain initialized scalar fields; there are no vector or flag padding bytes.
+    static_assert(sizeof(RecordedBounce) == 45 * sizeof(uint32_t));
     struct PathTape {
         uint32_t *sorted, *sortedCounts;
         VertexSlot* vertices;
@@ -153,10 +154,10 @@
         const auto m = materialAt(sink.scene, settings, s);
         const auto guide = guideAt(settings, lights, s, m, d);
         ShadingAdjoint bar;
-        auto light = directConnection<shadowBatch>(sink, settings, s.hit, m, s.hit.position, m.n, s.offset, task.index, task.light,
+        auto light = directConnection<shadowBatch>(sink, settings, s.hit, m, s.hit.position, s.geometric(), s.offset, task.index, task.light,
                                       task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
-        tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal + bar.shadowNormal,
-                               bar.outgoing};
+        tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal,
+                               bar.outgoing, bar.shadowNormal};
     }
     inline void reverseShort(const GradientSink& sink, const PathTracerSettings& settings, float3 adjoint,
                              uint32_t sample, PathTape tape, size_t lane) {
@@ -187,7 +188,8 @@
                 s.source = direct.source;
                 if (d < settings.maxAdjointBounces) {
                     s.bar.position += direct.position;
-                    s.bar.normal += s.normalSign * direct.normal;
+                    s.addShading(direct.normal);
+                    s.bar.normal += s.normalSign * direct.shadowNormal;
                     s.barRayDirection -= direct.outgoing;
                 }
             }
@@ -197,7 +199,7 @@
             prefix *= s.segment.value() * s.continuation;
             vertices[d] = static_cast<const Reconnection&>(s);
         }
-        reconnect(sink, vertices, limit);
+        reconnect(sink, settings, vertices, limit);
     }
 
     // All material and propagation pullbacks depend only on this vertex, its
@@ -242,7 +244,8 @@
             s.source = direct.source;
             if (depth < settings.maxAdjointBounces) {
                 s.bar.position += direct.position;
-                s.bar.normal += s.normalSign * direct.normal;
+                s.addShading(direct.normal);
+                s.bar.normal += s.normalSign * direct.shadowNormal;
             }
         }
         const float3 incident{float(tail[0]), float(tail[1]), float(tail[2])};
@@ -250,7 +253,7 @@
         differentiateStep<camera>(sink, settings, sample, depth, s, camera ? nullptr : &parent, prefix, incident,
                                   nextDirection);
         tape.vertices[index] = VertexSlot{.pull = {s.bar.position, s.bar.normal, s.barRayDirection,
-                                                   nextDirection, parent.bar.position, s.barLogArea}};
+                                                   nextDirection, parent.bar.position, s.barShading, s.barLogArea}};
     }
 
     inline void reconnectRecordedVertices(const GradientSink& sink, const PathTracerSettings& settings, PathTape tape,
@@ -267,6 +270,7 @@
             s.fixedDirection = fixedIncidentDirection(sink, settings, s.hit, d ? &vertices[d - 1] : nullptr);
             s.bar.position = pull.position.value();
             s.bar.normal = pull.normal.value();
+            s.barShading = pull.barShading.value();
             s.delta = (v.flags & RecordedBounce::delta) != 0;
             s.refracted = (v.flags & RecordedBounce::refracted) != 0;
             s.barLogArea = pull.logArea;
@@ -279,5 +283,5 @@
             vertices[d] = static_cast<const Reconnection&>(s);
             nextDirection = pull.nextDirection.value();
         }
-        reconnect(sink, vertices, limit);
+        reconnect(sink, settings, vertices, limit);
     }

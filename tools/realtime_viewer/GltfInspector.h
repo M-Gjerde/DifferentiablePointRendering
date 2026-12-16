@@ -6,13 +6,41 @@
 #include <limits>
 
 namespace viewer {
+    inline bool drawMeshTransform(auto& transform) {
+        const auto axes = [](const char* label, auto& values, float step, float minimum) {
+            ImGui::PushID(label);
+            ImGui::TextDisabled("%s", label);
+            constexpr const char* formats[] = {"X  %.3f", "Y  %.3f", "Z  %.3f"};
+            const float width = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.f) / 3.f;
+            bool changed = false;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (axis) ImGui::SameLine();
+                ImGui::PushID(axis);
+                ImGui::SetNextItemWidth(width);
+                changed |= ImGui::DragFloat("##value", &values[axis], step, minimum,
+                    std::numeric_limits<float>::max(), formats[axis], ImGuiSliderFlags_AlwaysClamp);
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+            return changed;
+        };
+        bool changed = axes("Location", transform.translation, .01f, std::numeric_limits<float>::lowest());
+        auto rotation = transform.rotationEuler;
+        if (axes("Rotation (degrees)", rotation, .25f, std::numeric_limits<float>::lowest())) {
+            transform.setRotationEuler(rotation);
+            changed = true;
+        }
+        changed |= axes("Scale", transform.scale, .01f, .001f);
+        ImGui::TextDisabled("Drag or Ctrl-click to type");
+        return changed;
+    }
+
     // Keep edits on the shared, CPU-side material so every instance sees them
     // and resetting never requires reloading the scene or decoding its images.
     inline bool drawGltfMaterial(Pale::pbr::MaterialAsset& asset, const Pale::pbr::Material& original) {
         using Pale::pbr::Alpha;
         auto& m = asset.data;
         ImGui::PushID(&asset);
-        ImGui::SeparatorText("Material");
         ImGui::TextWrapped("%s", asset.name.empty() ? "Default glTF material" : asset.name.c_str());
         bool changed = false;
         const auto slider = [&](const char* label, float& value) {

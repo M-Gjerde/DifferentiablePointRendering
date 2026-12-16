@@ -21,8 +21,11 @@ namespace viewer {
         std::filesystem::path path;
         Pale::pbr::Scene model;
         std::unordered_map<const Pale::pbr::MaterialAsset*, Pale::pbr::Material> originals;
+        std::unordered_map<std::string, Pale::TransformComponent> meshTransforms;
         std::unordered_set<const Pale::pbr::Primitive*> emitters;
         bool mesh = false, paired = false;
+        bool defaultCube = false, temporaryStudio = false;
+        Pale::pbr::Display channel = Pale::pbr::Display::Rendered;
         glm::vec3 center{};
         float radius = 1.f;
         size_t triangles{};
@@ -35,15 +38,87 @@ namespace viewer {
             result.path = file;
             result.model = Pale::pbr::loadScene(file);
             for (const auto& message : result.model.warnings) Pale::Log::PA_WARN("glTF: {}", message);
-            const auto [low, high] = gltfBounds(result.model);
-            result.center = .5f * (low + high);
-            result.radius = std::max(.001f, glm::length(high - low) * .5f);
-            for (const auto& instance : result.model.instances) {
-                const auto& mat = instance.primitive->material;
-                result.originals.emplace(mat.get(), mat->data);
-                if (!instance.betaEmitter) result.triangles += instance.primitive->indices.size() / 3;
-            }
+            result.describeModel();
             return result;
+        }
+
+        void describeModel() {
+            const auto [low, high] = gltfBounds(model);
+            center = .5f * (low + high);
+            radius = std::max(.001f, glm::length(high - low) * .5f);
+            originals.clear();
+            triangles = 0;
+            for (const auto& instance : model.instances) {
+                const auto& mat = instance.primitive->material;
+                originals.emplace(mat.get(), mat->data);
+                if (!instance.betaEmitter) triangles += instance.primitive->indices.size() / 3;
+            }
+        }
+
+        static constexpr float cubeHalfExtent = .75f;
+
+        static Pale::pbr::Instance cube() {
+            auto shape = std::make_shared<Pale::pbr::Primitive>();
+            shape->material = std::make_shared<Pale::pbr::MaterialAsset>();
+            shape->material->name = "Cube material";
+            shape->material->data.metallic = 0.f;
+            shape->material->data.roughness = .5f;
+            // Separate vertices per face keep edges sharp and give each face a full UV square.
+            const glm::mat3 axes(1.f);
+            for (int axis = 0; axis < 3; ++axis) for (float sign : {-1.f, 1.f}) {
+                const auto n = sign * axes[axis];
+                const auto u = axes[(axis + 1) % 3], v = glm::cross(n, u);
+                const auto base = static_cast<uint32_t>(shape->positions.size());
+                for (const glm::vec2 uv : {glm::vec2{0,0}, {1,0}, {1,1}, {0,1}}) {
+                    shape->positions.push_back(cubeHalfExtent * (n + (2.f * uv.x - 1.f) * u + (2.f * uv.y - 1.f) * v));
+                    shape->normals.push_back(n);
+                    auto& vertex = shape->vertices.emplace_back();
+                    vertex.uv[0] = uv.x;
+                    vertex.uv[1] = uv.y;
+                }
+                for (uint32_t corner : {0u, 1u, 2u, 0u, 2u, 3u}) shape->indices.push_back(base + corner);
+            }
+            return {"Cube", glm::mat4(1.f), shape};
+        }
+
+        static bool hasSceneMesh(const std::shared_ptr<Pale::Scene>& scene) {
+            for (auto [id, mesh] : scene->getAllEntitiesWith<Pale::MeshComponent>().each())
+                if (!mesh.primitive && !Pale::Entity(id, scene.get()).hasComponent<Pale::AreaLightComponent>())
+                    return true;
+            return false;
+        }
+
+        // A missing export must leave path empty so a later reconstruction can
+        // replace this preview. Keep the in-memory material across toggles.
+        void showLocalMesh(const std::shared_ptr<Pale::Scene>& scene, Pale::IAssetAccess& assets) {
+            if (mesh) return;
+            paired = !scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty();
+            const bool needCube = !hasSceneMesh(scene);
+            if (needCube != defaultCube) {
+                defaultCube = needCube;
+                model = {};
+                originals.clear();
+                meshTransforms.clear();
+                if (needCube) {
+                    model.instances.push_back(cube());
+                    describeModel();
+                    channel = Pale::pbr::Display::Solid;
+                }
+            }
+            temporaryStudio = scene->getAllEntitiesWith<Pale::PbrLightComponent>().empty() &&
+                              scene->getAllEntitiesWith<Pale::PbrEnvironmentComponent>().empty() &&
+                              scene->getAllEntitiesWith<Pale::AreaLightComponent>().empty() &&
+                              !hasSurfelLights(scene, assets);
+            select(scene, true);
+        }
+
+        void showSurfels(const std::shared_ptr<Pale::Scene>& scene, auto createEmptyCloud) {
+            // A paired cloud is still in the scene while its receivers are hidden.
+            if (scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty()) {
+                const auto handle = createEmptyCloud();
+                scene->createEntity("RealtimePointCloud").addComponent<Pale::PointCloudComponent>().pointCloudID = handle;
+            }
+            select(scene, false);
         }
 
         // Only PALE exports may implicitly pull in a neighboring reconstruction.
@@ -55,13 +130,25 @@ namespace viewer {
         // in one scene for the entire comparison. Only receiver geometry changes.
         void select(const std::shared_ptr<Pale::Scene>& scene, bool useMesh) {
             if (useMesh == mesh) return;
-            if (!useMesh && !paired) throw std::runtime_error("No paired surfel cloud");
-            if (useMesh) addGltfGeometry(scene, model, [&](const auto& instance) {
-                return !emitters.contains(instance.primitive.get());
+            if (useMesh) {
+                addGltfGeometry(scene, model, [&](const auto& instance) {
+                    return !emitters.contains(instance.primitive.get());
+                });
+                for (auto [id, m, pose, tag] : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TransformComponent, Pale::TagComponent>().each()) {
+                    if (m.primitive && !emitters.contains(m.primitive.get()))
+                        if (auto it = meshTransforms.find(tag.tag); it != meshTransforms.end()) pose = it->second;
+                }
+            } else eraseGltfEntities<Pale::MeshComponent>(scene, [&](Pale::Entity entity, const auto& m) {
+                if (!m.primitive || emitters.contains(m.primitive.get())) return false;
+                meshTransforms[entity.getComponent<Pale::TagComponent>().tag] = entity.getComponent<Pale::TransformComponent>();
+                return true;
             });
-            else eraseGltfEntities<Pale::MeshComponent>(scene, [&](auto, const auto& m) {
-                return m.primitive && !emitters.contains(m.primitive.get());
-            });
+            if (temporaryStudio) {
+                if (useMesh) {
+                    for (const auto& light : Pale::pbr::studioLights())
+                        scene->createEntity("Preview light").addComponent<Pale::PbrLightComponent>().light = light;
+                } else eraseGltfEntities<Pale::PbrLightComponent>(scene, [](auto, const auto&) { return true; });
+            }
             for (auto [id, cloud] : scene->getAllEntitiesWith<Pale::PointCloudComponent>().each())
                 cloud.emittersOnly = useMesh;
             mesh = useMesh;
@@ -140,7 +227,11 @@ namespace viewer {
         }
 
         void detach(const std::shared_ptr<Pale::Scene>& scene) {
-            if (path.empty() && lightSource.empty()) return;
+            if (path.empty() && lightSource.empty()) {
+                select(scene, false);
+                *this = {};
+                return;
+            }
             eraseGltfEntities<Pale::MeshComponent>(scene, [](auto, const auto& m) { return bool(m.primitive); });
             eraseGltfEntities<Pale::PbrLightComponent>(scene, [](auto, const auto&) { return true; });
             eraseGltfEntities<Pale::PbrEnvironmentComponent>(scene, [](auto, const auto&) { return true; });

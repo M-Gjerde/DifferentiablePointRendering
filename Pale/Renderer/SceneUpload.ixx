@@ -368,6 +368,28 @@ export namespace Pale {
         }
 
 
+    private:
+        static void enqueueTransforms(const SceneBuild::BuildProducts& buildProducts,
+                                      GPUSceneBuffers& gpuSceneBuffers, sycl::queue& queue) {
+            if (gpuSceneBuffers.tlasNodeCount > 0 &&
+                gpuSceneBuffers.tlasNodes != nullptr &&
+                !buildProducts.topLevelNodes.empty()) {
+                queue.memcpy(
+                    gpuSceneBuffers.tlasNodes,
+                    buildProducts.topLevelNodes.data(),
+                    gpuSceneBuffers.tlasNodeCount * sizeof(TLASNode));
+            }
+
+            if (gpuSceneBuffers.transforms != nullptr &&
+                !buildProducts.transforms.empty()) {
+                queue.memcpy(
+                    gpuSceneBuffers.transforms,
+                    buildProducts.transforms.data(),
+                    buildProducts.transforms.size() * sizeof(Transform));
+            }
+        }
+
+    public:
         // ---------------------------------------------------------------------
         // 2) Upload: memcpy CPU BuildProducts into already-allocated GPU buffers
         // ---------------------------------------------------------------------
@@ -483,22 +505,7 @@ export namespace Pale {
                     buildProducts.bottomLevelRanges.size() * sizeof(BLASRange));
             }
 
-            if (gpuSceneBuffers.tlasNodeCount > 0 &&
-                gpuSceneBuffers.tlasNodes != nullptr &&
-                !buildProducts.topLevelNodes.empty()) {
-                queue.memcpy(
-                    gpuSceneBuffers.tlasNodes,
-                    buildProducts.topLevelNodes.data(),
-                    gpuSceneBuffers.tlasNodeCount * sizeof(TLASNode));
-            }
-
-            if (gpuSceneBuffers.transforms != nullptr &&
-                !buildProducts.transforms.empty()) {
-                queue.memcpy(
-                    gpuSceneBuffers.transforms,
-                    buildProducts.transforms.data(),
-                    buildProducts.transforms.size() * sizeof(Transform));
-            }
+            enqueueTransforms(buildProducts, gpuSceneBuffers, queue);
 
             if (gpuSceneBuffers.materials != nullptr &&
                 !buildProducts.materials.empty()) {
@@ -577,7 +584,7 @@ export namespace Pale {
         // ---------------------------------------------------------------------
         static void uploadOrReallocate(const SceneBuild::BuildProducts &buildProducts,
                                        GPUSceneBuffers &gpuSceneBuffers,
-                                       sycl::queue queue) {
+                                       sycl::queue queue, bool transformsOnly = false) {
             const bool sameSizes =
                 samePbrSizes(buildProducts, gpuSceneBuffers) &&
                 gpuSceneBuffers.vertexCount == buildProducts.vertices.size() &&
@@ -595,6 +602,12 @@ export namespace Pale {
                 gpuSceneBuffers.lightCount == buildProducts.lights.size() &&
                 gpuSceneBuffers.emissiveTriangleCount == buildProducts.emissiveTriangles.size();
 
+            // The caller guarantees the same instances and allocation for a transform edit.
+            if (transformsOnly && sameSizes) {
+                enqueueTransforms(buildProducts, gpuSceneBuffers, queue);
+                queue.wait_and_throw();
+                return;
+            }
             Pale::Log::PA_INFO("Renderer Registered new points: {}", sameSizes);
             if (!sameSizes) {
                 // Reallocate in-place

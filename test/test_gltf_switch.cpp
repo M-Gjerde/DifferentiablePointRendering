@@ -15,6 +15,7 @@
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "Renderer/Kernels/PrimalKernels.h"
 #include "tools/realtime_viewer/OptimizationSnapshots.h"
+#include "tools/realtime_viewer/MeshSelection.h"
 
 import Pale.Assets;
 import Pale.Assets.Core;
@@ -68,7 +69,8 @@ namespace {
         }
     }
 
-    std::vector<float4> render(sycl::queue queue, GPUSceneBuffers gpu, CameraGPU camera) {
+    std::vector<float4> render(sycl::queue queue, GPUSceneBuffers gpu, CameraGPU camera,
+                               pbr::Display mode = pbr::Display::Rendered, viewer::MeshSelectionMap* selection = nullptr) {
         Build film;
         film.cameraGPUs.push_back(camera);
         RenderPackage package{queue};
@@ -79,8 +81,23 @@ namespace {
         package.numSensors = 1;
         package.cameraArguments = sycl::malloc_device<CameraGatherArguments>(1, queue);
         CHECK(package.cameraArguments);
-        launchCameraGatherKernel(package, 0);
         std::vector<float4> pixels(size_t(camera.width) * camera.height);
+        auto& sensor = package.sensors[0];
+        const bool diagnostic = mode != pbr::Display::Rendered;
+        if (diagnostic) {
+            package.settings.meshDisplay = mode;
+            package.settings.computeSurfaceDiagnostics = true;
+            package.settings.emitterSamples = 0;
+        }
+        if (selection) {
+            sensor.meshInstanceIndexBuffer = sycl::malloc_device<uint32_t>(pixels.size(), queue);
+            CHECK(sensor.meshInstanceIndexBuffer);
+        }
+        launchCameraGatherKernel(package, 0, diagnostic);
+        if (selection) {
+            selection->instances.resize(pixels.size());
+            queue.memcpy(selection->instances.data(), sensor.meshInstanceIndexBuffer, pixels.size() * sizeof(uint32_t)).wait_and_throw();
+        }
         queue.memcpy(pixels.data(), package.sensors[0].framebuffer, pixels.size() * sizeof(float4)).wait_and_throw();
         sycl::free(package.cameraArguments, queue);
         freeSensorsForScene(queue, package.sensors);
@@ -119,6 +136,43 @@ namespace {
             std::vector<uint32_t> texels(gpu.pbrTexelCount);
             queue.memcpy(texels.data(), gpu.pbrTexels, sizeof(uint32_t) * texels.size()).wait_and_throw();
             CHECK(texels == mesh.pbrTexels);
+            if (!i) {
+                const auto& camera = mesh.cameraGPUs.front();
+                viewer::MeshSelectionMap map{camera.width, camera.height, {}, mesh.meshInstanceNames};
+                const auto solid = render(queue, gpu, camera, pbr::Display::Solid, &map);
+                std::vector<size_t> visible(map.names.size());
+                size_t misses = 0;
+                for (size_t j = 0; j < solid.size(); ++j) {
+                    if (map.instances[j] == UINT32_MAX) { ++misses; continue; }
+                    if (map.instances[j] & viewportSurfelBit) {
+                        CHECK((map.instances[j] & ~viewportSurfelBit) < mesh.points.size());
+                        CHECK(solid[j].x() > solid[j].y() && solid[j].y() > solid[j].z());
+                        continue;
+                    }
+                    CHECK(map.instances[j] < map.names.size());
+                    ++visible[map.instances[j]];
+                    CHECK(solid[j].x() > 0 && solid[j].x() == solid[j].y() && solid[j].w() > 0);
+                }
+                CHECK(misses > 0 && misses < solid.size());
+                if (!checkFrames) {
+                    CHECK(visible.size() == 2 && visible[0] && visible[1]);
+                    CHECK(map.names[0] != map.names[1]);
+                    const auto left = map.pick(.125f, .55f), right = map.pick(.725f, .55f);
+                    CHECK(left < 2 && right < 2 && left != right);
+                    CHECK(map.pick(.5f, .5f) == UINT32_MAX);
+                    CHECK(map.pickLight(.5f, .5f) == -1);
+                    map.emitterIndices = {1}; // The non-emissive first point was filtered out.
+                    CHECK(map.pickLight(.5f, .5f) == 1 && map.pickLight(.125f, .55f) == -1);
+                    auto other = map;
+                    for (auto mode : {pbr::Display::Rendered, pbr::Display::Normal, pbr::Display::GeometricNormal}) {
+                        const auto image = render(queue, gpu, camera, mode, &other);
+                        CHECK(map.instances == other.instances);
+                        if (mode == pbr::Display::Rendered) continue;
+                        const auto& n = image[55 * camera.width + 12];
+                        CHECK(n.x() == .5f && n.y() == .5f && n.z() == 1.f);
+                    }
+                }
+            }
             if (checkFrames && !i) compareHorseFrames(surfelFrame, render(queue, gpu, mesh.cameraGPUs.front()));
             SceneUpload::uploadOrReallocate(surfels, gpu, queue);
             CHECK(!gpu.pbrMaterials && !gpu.pbrTextures && !gpu.pbrVertices && !gpu.pbrTexels);
@@ -175,10 +229,89 @@ namespace {
         AssetPtr<PointAsset> getPointCloud(AssetHandle) override { return cloud; }
     };
 
+    void defaultMesh(bool device) {
+        TestAssets assets;
+        assets.cloud->points.emplace_back();
+        auto scene = std::make_shared<Scene>();
+        scene->createEntity("Empty cloud").addComponent<PointCloudComponent>();
+        pbr::Scene rig;
+        auto& camera = rig.cameras.emplace_back();
+        camera.width = camera.height = 100;
+        camera.fx = camera.fy = 120.f;
+        camera.cx = camera.cy = 49.5f;
+        camera.transform[3] = {0.f, 0.f, 5.f, 1.f};
+        camera.znear = .01f;
+        camera.zfar = 10.f;
+        viewer::addGltfCameras(scene, rig);
+
+        viewer::GltfView view;
+        view.showLocalMesh(scene, assets);
+        CHECK(view.mesh && view.defaultCube && view.path.empty() && view.paired);
+        CHECK(view.triangles == 12 && view.channel == pbr::Display::Solid);
+        const auto cube = view.model.instances.at(0).primitive;
+        CHECK(cube->positions.size() == 24 && cube->vertices.size() == 24);
+        for (size_t i = 0; i < cube->indices.size(); i += 3) {
+            const auto a = cube->indices[i], b = cube->indices[i+1], c = cube->indices[i+2];
+            const auto normal = glm::normalize(glm::cross(cube->positions[b] - cube->positions[a],
+                                                          cube->positions[c] - cube->positions[a]));
+            CHECK(normal == cube->normals[a] && glm::dot(normal, cube->positions[a]) == .75f);
+        }
+        auto mesh = SceneBuild::build(scene, assets, {});
+        CHECK(mesh.triangles.size() == 12 && mesh.meshInstanceNames.at(0) == "Cube" && !mesh.pbrLights.empty());
+        if (device) {
+            sycl::queue queue{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
+            auto gpu = SceneUpload::allocateAndUpload(mesh, queue);
+            viewer::MeshSelectionMap map{100, 100, {}, mesh.meshInstanceNames};
+            const auto solid = render(queue, gpu, mesh.cameraGPUs.at(0), pbr::Display::Solid, &map);
+            CHECK(map.pick(.45f, .5f) == 0 && map.pick(.05f, .05f) == UINT32_MAX);
+            CHECK(solid[5045].x() > 0.f && solid[5045].w() == 1.f);
+            // The fast path must move both the ray hits and the pick IDs without
+            // rebuilding or re-uploading the bottom-level geometry.
+            for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each()) {
+                transform.translation = {1.25f, 0.f, 0.f};
+                transform.setRotationEuler({0.f, 0.f, 30.f});
+                transform.scale = {.5f, .75f, .5f};
+            }
+            const auto rebuilt = SceneBuild::build(scene, assets, {});
+            const auto* triangles = mesh.triangles.data();
+            CHECK(!SceneBuild::updateMeshTransform(mesh, {}, "Missing", rebuilt.transforms.at(0)));
+            CHECK(SceneBuild::updateMeshTransform(mesh, {}, "Cube", rebuilt.transforms.at(0)));
+            CHECK(triangles == mesh.triangles.data() && mesh.diffuseSurfaceArea == rebuilt.diffuseSurfaceArea);
+            CHECK(mesh.topLevelNodes.front().aabbMin == rebuilt.topLevelNodes.front().aabbMin);
+            CHECK(mesh.topLevelNodes.front().aabbMax == rebuilt.topLevelNodes.front().aabbMax);
+            SceneUpload::uploadOrReallocate(mesh, gpu, queue, true);
+            render(queue, gpu, mesh.cameraGPUs.at(0), pbr::Display::Solid, &map);
+            CHECK(map.pick(.45f, .5f) == UINT32_MAX && map.pick(.8f, .5f) == 0);
+            SceneUpload::freeBuffers(gpu, queue);
+        }
+        cube->material->data.roughness = .25f;
+        TransformComponent pose;
+        pose.translation = {1.f, 2.f, -1.f};
+        pose.setRotationEuler({0.f, 0.f, 45.f});
+        pose.scale = {.5f, 1.5f, 2.f};
+        for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
+            transform = pose;
+        view.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Replaced an existing empty cloud"); });
+        const auto empty = SceneBuild::build(scene, assets, {});
+        CHECK(empty.triangles.empty() && empty.pbrLights.empty() && empty.points.empty());
+        checkCamera(mesh.cameraGPUs.at(0), empty.cameraGPUs.at(0));
+        view.showLocalMesh(scene, assets);
+        CHECK(view.model.instances.at(0).primitive == cube);
+        CHECK(view.originals.at(cube->material.get()).roughness == .5f && cube->material->data.roughness == .25f);
+        CHECK(SceneBuild::build(scene, assets, {}).triangles.size() == 12);
+        for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
+            CHECK(transform.getTransform() == pose.getTransform());
+        view.detach(scene);
+        CHECK(!view.mesh && scene->getAllEntitiesWith<MeshComponent>().empty());
+        scene->createEntity("Existing PLY").addComponent<MeshComponent>();
+        view.showLocalMesh(scene, assets);
+        CHECK(view.mesh && !view.defaultCube && view.model.instances.empty());
+    }
+
     void synthetic(bool device) {
         TestAssets assets;
         auto &cloud = assets.cloud->points.emplace_back();
-        cloud.positions = {{0.f, 0.f, 0.f}, {1.f, 2.f, 3.f}};
+        cloud.positions = {{0.f, 0.f, 0.f}, {1.5f, .5f, 1.f}};
         cloud.scales.resize(2, glm::vec2(.1f));
         cloud.quat.resize(2, glm::quat(1.f, 0.f, 0.f, 0.f));
         cloud.albedos.resize(2, glm::vec3(.5f));
@@ -189,6 +322,12 @@ namespace {
 
         auto scene = std::make_shared<Scene>();
         scene->createEntity("Receiver and lamp").addComponent<PointCloudComponent>();
+        viewer::GltfView preview;
+        preview.showLocalMesh(scene, assets);
+        const auto local = SceneBuild::build(scene, assets, {});
+        CHECK(local.triangles.size() == 12 && local.points.size() == 1 && local.pbrLights.empty());
+        preview.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Replaced a hidden cloud"); });
+        CHECK(SceneBuild::build(scene, assets, {}).points.size() == 2);
         viewer::GltfView view;
         auto triangle = std::make_shared<pbr::Primitive>();
         triangle->positions = {{0,0,0}, {1,0,0}, {0,1,0}};
@@ -207,10 +346,43 @@ namespace {
         auto copy = glm::mat4(1.f);
         copy[3].x = 2.f;
         view.model.instances.push_back({"Shared", copy, triangle});
+        auto standalone = std::make_shared<Scene>();
+        TestAssets scratch;
+        scratch.cloud->points.emplace_back();
+        viewer::GltfView single;
+        single.model = view.model;
+        single.attach(standalone, scratch, false);
+        CHECK(!single.paired && single.mesh);
+        int created = 0;
+        const auto createCloud = [&] { ++created; return AssetHandle{}; };
+        int moved = 0;
+        for (auto [id, m, pose] : standalone->getAllEntitiesWith<MeshComponent, TransformComponent>().each()) {
+            CHECK(m.primitiveTransform[3] == glm::vec4(0.f, 0.f, 0.f, 1.f));
+            if (pose.translation.x != 2.f) continue;
+            pose.setRotationEuler({0.f, 90.f, 0.f});
+            pose.scale = glm::vec3(.5f);
+            CHECK(glm::vec3((pose.getTransform() * m.primitiveTransform)[3]) == glm::vec3(2.f, 0.f, 0.f));
+            ++moved;
+        }
+        CHECK(moved == 1);
+        single.showSurfels(standalone, createCloud);
+        CHECK(!single.mesh && standalone->getAllEntitiesWith<MeshComponent>().empty());
+        CHECK(created == 1 && SceneBuild::build(standalone, scratch, {}).points.empty());
+        scratch.cloud->points.front() = cloud;
+        scratch.cloud->points.front().positions[0][0] = -2.25f;
+        single.select(standalone, true);
+        CHECK(single.mesh && SceneBuild::build(standalone, scratch, {}).triangles.size() == 1);
+        for (auto [id, m, pose] : standalone->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
+            CHECK(pose.scale == glm::vec3(pose.translation.x == 2.f ? .5f : 1.f));
+        single.showSurfels(standalone, createCloud);
+        const auto edited = SceneBuild::build(standalone, scratch, {});
+        CHECK(created == 1 && edited.points.size() == 2);
+        CHECK(edited.points[0].position[0] == -2.25f || edited.points[1].position[0] == -2.25f);
         auto &camera = view.model.cameras.emplace_back();
         camera.width = camera.height = 100;
         camera.fx = camera.fy = 120.f;
         camera.cx = camera.cy = 49.5f;
+        camera.transform[3] = {1.5f, .5f, 4.f, 1.f};
         camera.znear = .01f;
         camera.zfar = 10.f;
         view.attach(scene, assets, true);
@@ -276,6 +448,7 @@ int main(int argc, char **argv) {
         if (std::string_view(argv[i]) == "--device") device = true;
         else file = argv[i];
     }
+    defaultMesh(device);
     synthetic(device);
     if (!file.empty()) horse(file, device);
 }

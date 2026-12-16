@@ -518,6 +518,7 @@ def make_device_training_step_options(
         "alpha_loss_opacity_only": bool(config.alpha_loss_opacity_only),
         "alpha_loss_absolute": bool(config.alpha_loss_absolute),
         "densification_full_position": bool(config.densification_full_position),
+        "densification_fixed_radiance": bool(config.densification_fixed_radiance),
         "densification_image_space": bool(config.densification_image_space),
         "densification_full_gradient_norm": bool(config.densification_full_gradient_norm),
         "include_depth_distortion": include_depth_distortion,
@@ -587,6 +588,7 @@ def compute_iteration_gradients(
         denoise_adjoint_source: bool = False,
         normal_consistency_mode: str = "pgsr",
         rgb_huber_delta: float = 0.0,
+        densification_fixed_radiance: bool = False,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -603,6 +605,7 @@ def compute_iteration_gradients(
             "densification_relative_error": densification_relative_error,
             "densification_radiance_floor": densification_radiance_floor,
             "densification_full_position": densification_full_position,
+            "densification_fixed_radiance": densification_fixed_radiance,
             "densification_image_space": densification_image_space,
             "alpha_loss_weight": alpha_loss_weight,
             "alpha_loss_opacity_only": alpha_loss_opacity_only,
@@ -783,6 +786,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         or getattr(pale, "IMAGE_SPACE_DENSIFICATION_COORDINATES", None) != "ndc"
     ):
         raise RuntimeError("Normalized image-space densification requires rebuilding the pale module")
+    if config.densification_fixed_radiance and not getattr(pale, "SUPPORTS_FIXED_RADIANCE_DENSIFICATION", False):
+        raise RuntimeError(f"Fixed-radiance densification requires rebuilding the pale module at {pale.__file__}")
     if not np.isfinite(config.min_surfel_opacity) or not 0.0 <= config.min_surfel_opacity <= 1.0:
         raise ValueError(f"min_surfel_opacity must be finite and in [0, 1], got {config.min_surfel_opacity}")
     if config.topology_freeze_last_iterations < 0:
@@ -824,6 +829,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             f"Rebuild {pale.__file__} with PALE_TRAINING_OIDN=ON for OIDN reconstruction and snapshots, "
             "or use --no-denoise-forward --no-denoise-adjoint-source --no-save-snapshot-rgb-denoised."
         )
+    if renderer_settings.ggx_slab_shading_normal and not getattr(pale, "SUPPORTS_GGX_SLAB_SHADING_NORMAL", False):
+        raise RuntimeError(f"Rebuild {pale.__file__} to enable opacity-blended GGX normal gradients.")
     if (rgb_asinh_scale or renderer_settings.stable_ggx or renderer_settings.minimum_roughness != 0.01) and not getattr(pale, "SUPPORTS_HDR_TRAINING", False):
         raise RuntimeError(
             f"The pale module loaded from {pale.__file__} lacks the configured HDR and GGX training support. "
@@ -2138,6 +2145,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     alpha_loss_opacity_only=bool(config.alpha_loss_opacity_only),
                     alpha_loss_absolute=bool(config.alpha_loss_absolute),
                     densification_full_position=bool(config.densification_full_position),
+                    densification_fixed_radiance=bool(config.densification_fixed_radiance),
                     densification_image_space=bool(config.densification_image_space),
                 )
 

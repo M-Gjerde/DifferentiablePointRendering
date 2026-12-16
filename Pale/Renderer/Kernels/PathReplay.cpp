@@ -22,9 +22,17 @@ namespace Pale::replay {
         Ray ray;
         GeometryAdjoint bar;
         float3 barRayDirection{};
+        float3 slabSum{}, barShading{};
         float eta = 1.f, normalSign = 1.f, offset = 0.f, barLogArea = 0.f;
         bool delta = false, refracted = false;
         bool fixedDirection = false;
+
+        float3 geometric() const { return normalSign * hit.normal; }
+        float3 shading() const { return slabSum == float3{} ? geometric() : normalize(slabSum); }
+        void addShading(float3 seed) {
+            if (slabSum != float3{}) barShading += seed;
+            else bar.normal += normalSign * seed;
+        }
     };
 
     struct StoredVector {
@@ -33,7 +41,7 @@ namespace Pale::replay {
         float3 value() const { return {x, y, z}; }
     };
     struct VertexPull {
-        StoredVector position, normal, rayScatter, nextDirection, parentStart;
+        StoredVector position, normal, rayScatter, nextDirection, parentStart, barShading;
         float logArea;
     };
 
@@ -50,7 +58,7 @@ namespace Pale::replay {
         SegmentHit hits[capacity];
         VertexPull pull;
     };
-    static_assert(sizeof(VertexSlot) == 72 && std::is_trivially_copyable_v<VertexSlot>);
+    static_assert(sizeof(VertexSlot) == 76 && std::is_trivially_copyable_v<VertexSlot>);
 
     struct Step : Reconnection {
         fp::WeightProduct segment;
@@ -95,7 +103,7 @@ namespace Pale::replay {
                                const Step& s) {
         return Material(surfacePoint(scene, s.hit),
                         s.hit.mesh ? SurfelBrdfKind::Lambertian : settings.surfelBrdfKind,
-                        s.normalSign * s.hit.normal, -s.ray.direction, s.eta);
+                        s.shading(), -s.ray.direction, s.eta);
     }
     inline fp::DiffuseGuide guideAt(const PathTracerSettings& settings, const PlanarLightGuide& lights,
                                     const Step& s, const Material& m, uint32_t depth) {
@@ -116,12 +124,12 @@ namespace Pale::replay {
             const uint32_t index = fp::chooseLight(sink.scene, rng.nextFloat());
             const auto light = sampleAreaLightByIndex(sink.scene, settings, index, rng);
             const float inv = 1.f / (settings.pathLightSamples * fp::selectPdf(sink.scene, index));
-            sum += directConnection(sink, settings, s.hit, m, s.hit.position, m.n, s.offset,
+            sum += directConnection(sink, settings, s.hit, m, s.hit.position, s.geometric(), s.offset,
                                     index, light, inv, guide, true, differentiate, barValue, bar);
             if (withRims && differentiate && sink.sampleRims) {
                 rng::Xorshift128 shadowRng(rng::hashCombine64(
                     (uint64_t(rng.stateX) << 32) | rng.stateY, (uint64_t(rng.stateZ) << 32) | rng.stateW));
-                shadowRimAdjoint(sink, settings, m, s.hit.position, m.n, s.offset, index, inv, guide,
+                shadowRimAdjoint(sink, settings, m, s.hit.position, s.geometric(), s.offset, index, inv, guide,
                                  true, barValue, shadowRng, bar.position, bar.shadowNormal);
             }
         }
@@ -166,6 +174,9 @@ namespace Pale::replay {
                 if (u < probability) {
                     segment.multiply(member.weight / probability);
                     s.hit = surfelVertex(sink.scene, unpackCameraMember(member), header.instance);
+                    if (settings.ggxSlabShadingNormal && header.count > 1)
+                        s.slabSum = fp::slabNormalSum(sink.scene, readCameraSlab(record), header.instance,
+                                                     s.hit.primitive, -s.ray.direction);
                     s.segment = segment;
                     s.cameraSlabs = visits + 1;
                     s.cameraMember = j;
@@ -232,6 +243,8 @@ namespace Pale::replay {
                 if (c.member == kInvalidIndex)
                     return false;
                 s.hit = surfelVertex(sink.scene, layer.hits[c.member], instance);
+                if (settings.ggxSlabShadingNormal && !s.terminal)
+                    s.slabSum = fp::slabNormalSum(sink.scene, layer, instance, s.hit.primitive, -s.ray.direction);
                 // A zero null-event weight still has an opacity derivative. The
                 // light behind it is the suffix multiplying that derivative.
                 s.gatherVisible = primaryGather;
@@ -489,7 +502,9 @@ namespace Pale::replay {
         if (!light.valid || !(light.pdfArea > 0.f))
             return false;
         const float side = dot(m.n, light.positionW - s.hit.position) < 0.f ? -1.f : 1.f;
-        const auto start = s.hit.position + (side * s.offset) * m.n;
+        if (s.slabSum != float3{} && side * dot(s.geometric(), light.positionW - s.hit.position) <= 0.f)
+            return false;
+        const auto start = s.hit.position + (side * s.offset) * s.geometric();
         const auto delta = light.positionW - start;
         const float r2 = dot(delta, delta);
         if (r2 <= 0.f)
@@ -507,7 +522,7 @@ namespace Pale::replay {
         float inversePdf;
     };
     struct ShadowResult {
-        float3 source, position, normal, outgoing;
+        float3 source, position, normal, outgoing, shadowNormal;
     };
     // One deterministic replay step. A hit can end at an emitter, roulette
     // termination, or the prescribed forward depth without scattering again.
@@ -596,13 +611,15 @@ namespace Pale::replay {
                 }
                 if (localGradient && retain) {
                     s.bar.position += direct.position;
-                    s.bar.normal += s.normalSign * (direct.normal + direct.shadowNormal);
+                    s.addShading(direct.normal);
+                    s.bar.normal += s.normalSign * direct.shadowNormal;
                     s.barRayDirection -= direct.outgoing;
                 }
             }
         }
         s.scatter = sampleContinuation(m, rng, guide);
-        if (dot(s.scatter.wi, s.scatter.wi) < .5f)
+        if (dot(s.scatter.wi, s.scatter.wi) < .5f ||
+            (s.slabSum != float3{} && dot(s.scatter.wi, s.geometric()) * dot(s.scatter.wi, m.n) <= 0.f))
             return true;
         s.hasScatter = true;
         s.continuation = s.roulette * s.scatter.weight;
@@ -625,7 +642,7 @@ namespace Pale::replay {
         }
         path.includeHitEmission = !gathered;
         path.previousPdf = s.scatter.marginalPdf;
-        path.ray = {s.hit.position + (dot(m.n, s.scatter.wi) > 0.f ? s.offset : -s.offset) * m.n,
+        path.ray = {s.hit.position + (dot(s.geometric(), s.scatter.wi) > 0.f ? s.offset : -s.offset) * s.geometric(),
                     normalize(s.scatter.wi)};
         path.previousVertex = path.ray.origin;
         return true;
@@ -706,13 +723,13 @@ namespace Pale::replay {
         const int lastSide = m.thin > 0.f || roughGlass ? -1 : 1;
         rng::Xorshift128 rng(rng::makeSeed(settings.seed, sink.pixel, depth, rng::kStreamContinuationRim, sample));
         for (int side = 1; side >= lastSide; side -= 2) {
-            const auto start = parent.hit.position + (float(side) * parent.offset) * m.n;
+            const auto start = parent.hit.position + (float(side) * parent.offset) * parent.geometric();
             for (uint32_t j = 0; j < settings.adjointShadowFootprintSamples; ++j) {
                 const auto draw = sampleSlidingFootprint(sink.scene, start, rng);
                 if (draw.weight == 0.)
                     continue;
                 const float cosine = dot(m.n, draw.ray.direction);
-                if (side * cosine <= 0.f)
+                if (side * cosine <= 0.f || side * dot(parent.geometric(), draw.ray.direction) <= 0.f)
                     continue;
                 const bool twoLabels = side < 0 && roughGlass && m.thin > 0.f;
                 const bool refracted = side < 0 && roughGlass && (!twoLabels || rng.nextFloat() < .5f);
@@ -819,7 +836,7 @@ namespace Pale::replay {
                 }
                 nextDirectionBar = g.incoming;
             }
-            s.bar.normal += s.normalSign * g.normal;
+            s.addShading(g.normal);
             s.barRayDirection -= g.outgoing;
         }
         float3 start{}, end{};
@@ -849,18 +866,47 @@ namespace Pale::replay {
         s.refracted = s.scatter.refracted;
     }
 
+    // Delta rays return an additional normal seed from their child. Wait until
+    // reconnection to differentiate the blend, then replay just the chosen slab.
+    // This also handles long paths and truncated camera/secondary caches.
+    [[gnu::noinline]] inline void reconnectSlab(const GradientSink& sink, const PathTracerSettings& settings,
+                                               Reconnection& s, Reconnection* parent, float3 barSum) {
+        float3 start{}, end{};
+        const bool fixedUV = parent && !parent->delta && !s.fixedDirection;
+        const float distance = length(s.hit.position - s.ray.origin);
+        fp::walkLayers<false>(sink.scene, settings, s.ray,
+            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+                if (instance != s.hit.instance) return false;
+                for (uint32_t j = 0; j < layer.hitCount; ++j) {
+                    if (layer.hits[j].primitiveIndex != s.hit.primitive) continue;
+                    slabSumAdjoint(sink, layer, instance, fixedUV ? j : kInvalidIndex, barSum,
+                                   s.ray, distance, start, end);
+                    return true;
+                }
+                return false;
+            }, [](const WorldHit&) {}, nullptr, kInvalidIndex,
+            s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel);
+        if (s.fixedDirection) start += end;
+        else s.bar.position += end;
+        if (parent) addRayOriginAdjoint(*parent, s.ray.direction, start);
+    }
+
     template <class V>
-    inline void reconnect(const GradientSink& sink, V* vertices, uint32_t limit) {
+    inline void reconnect(const GradientSink& sink, const PathTracerSettings& settings, V* vertices, uint32_t limit) {
         // Reconnect adjacent vertices at fixed material coordinates. The angular
         // density at the detached direction is converted to the material chart by
         // |n_y . (-w)| |U_y x V_y| / r^2 exactly once for each continuous edge.
         for (uint32_t i = limit; i > 0; --i) {
             auto& s = vertices[i - 1];
+            const auto barSum = slabSumSeed(s.slabSum, s.barShading);
             if (i == 1 && sink.deferredCamera) {
                 // Finish this selected vertex after applying its camera footprint pullback.
                 sink.deferredCamera->bar = s.bar;
+                sink.deferredCamera->barSlabSum = barSum;
                 return;
             }
+            if (barSum != float3{})
+                reconnectSlab(sink, settings, s, i > 1 ? &vertices[i - 2] : nullptr, barSum);
             const auto wi = s.ray.direction;
             const float r = length(s.hit.position - s.ray.origin);
             if (s.fixedDirection) {
@@ -885,10 +931,10 @@ namespace Pale::replay {
                 if (i > 1) {
                     auto& prev = vertices[i - 2];
                     addRayOriginAdjoint(prev, wi, free);
-                    const auto g = deltaDirectionAdjoint(prev.normalSign * prev.hit.normal,
+                    const auto g = deltaDirectionAdjoint(prev.shading(),
                                                          -prev.ray.direction, prev.eta, prev.refracted,
                                                          projectTangent(s.barRayDirection + r * free, wi));
-                    prev.bar.normal += prev.normalSign * g.normal;
+                    prev.addShading(g.normal);
                     prev.barRayDirection -= g.outgoing;
                 }
             }
@@ -913,7 +959,7 @@ namespace Pale::replay {
             return;
         float3 nextDirectionBar{};
         differentiateStep(sink, settings, sample, 0, step, nullptr, adjoint, {}, nextDirectionBar);
-        reconnect(sink, &step, 1);
+        reconnect(sink, settings, &step, 1);
     }
 
     // At short depths four complete steps fit in less private storage than
@@ -964,7 +1010,7 @@ namespace Pale::replay {
                               prefix, incident[d], nextDirectionBar);
             prefix *= s.segment.value() * s.continuation;
         }
-        reconnect(sink, steps, limit);
+        reconnect(sink, settings, steps, limit);
     }
 
     template <bool skipPrimaryGather, bool withRims>
@@ -1043,7 +1089,7 @@ namespace Pale::replay {
                 break;
         }
 
-        reconnect(sink, vertices, limit);
+        reconnect(sink, settings, vertices, limit);
     }
 } // namespace Pale::replay
 

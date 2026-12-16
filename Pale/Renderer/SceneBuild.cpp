@@ -220,10 +220,24 @@ namespace Pale {
         return buildProducts;
     }
 
+    bool SceneBuild::updateMeshTransform(BuildProducts& products, const BuildOptions& options,
+                                         const std::string& name, const Transform& transform) {
+        const auto& names = products.meshInstanceNames;
+        const auto found = std::find(names.begin(), names.end(), name);
+        if (name.empty() || found == names.end()) return false;
+        const auto& instance = products.instances[found - names.begin()];
+        if (products.materials[instance.materialIndex].isEmissive()) return false;
+        products.transforms[instance.transformIndex] = transform;
+        buildTopLevelBVH(products, options);
+        products.diffuseSurfaceArea = computeDiffuseSurfaceAreaWorld(products);
+        return true;
+    }
+
     void SceneBuild::rebuildBVHs(const std::shared_ptr<Scene> &scene, IAssetAccess &assetAccess,
                                  BuildProducts &buildProducts,
                                  const BuildOptions &buildOptions) {
         buildProducts.instances.clear();
+        buildProducts.meshInstanceNames.clear();
         buildProducts.transforms.clear();
         buildProducts.materials.clear();
 
@@ -564,6 +578,7 @@ namespace Pale {
 
 
             outBuildProducts.instances.push_back(record);
+            outBuildProducts.meshInstanceNames.push_back(area ? std::string{} : tagComponent.tag);
 
             // Print entity name and index
             uint32_t instanceIndex = static_cast<uint32_t>(outBuildProducts.instances.size() - 1);

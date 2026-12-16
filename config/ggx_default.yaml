@@ -24,9 +24,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00018
+learning_rate_position: 0.00014
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.0075
+learning_rate_rotation: 0.006
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001

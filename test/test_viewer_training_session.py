@@ -110,7 +110,7 @@ class ViewerSessionTests(unittest.TestCase):
         self.assertIn(b"binary_little_endian", header)
         self.assertIn(b"property float rot_w", header)
         self.assertIn(b"property float su", header)
-        data = np.frombuffer(payload, dtype="<f4").reshape(3, 17)
+        data = np.frombuffer(payload, dtype="<f4").reshape(3, header.count(b"property float "))
         self.assertTrue(np.all(data[:, :3] == 1))
         self.session._last_preview = 0
         self.session.publish(8, arrays(5))
@@ -134,9 +134,10 @@ class ViewerSessionTests(unittest.TestCase):
         manifest=json.loads((self.session.directory/"live.json").read_text())
         header,data=Path(manifest["pointcloud"]).read_bytes().split(b"end_header\n",1)
         self.assertIn(b"property float primitive_age",header)
-        rows=np.frombuffer(data,dtype="<f4").reshape(2,18)
-        np.testing.assert_array_equal(rows[:,16],[1,2])
-        np.testing.assert_array_equal(rows[:,17],[17,8])
+        fields = [line.split()[-1] for line in header.splitlines() if line.startswith(b"property float ")]
+        rows = np.frombuffer(data, dtype="<f4").reshape(2, len(fields))
+        np.testing.assert_array_equal(rows[:, fields.index(b"densification_origin")], [1, 2])
+        np.testing.assert_array_equal(rows[:, fields.index(b"primitive_age")], [17, 8])
 
     def test_checkpoint_restores_only_changes_that_generated_saved_iteration(self):
         run = self.config.output_dir

@@ -164,7 +164,7 @@ namespace Pale::forward_path {
             if (!light.valid) continue;
             const float side=dot(m.n,light.positionW-hit.position)>0.f ? 1.f : -1.f;
             auto offsetNormal = m.n;
-            if (m.mesh) {
+            if (m.mesh || settings.ggxSlabShadingNormal) {
                 offsetNormal = dot(hit.normal, m.wo) >= 0.f ? hit.normal : -hit.normal;
                 if (dot(offsetNormal, light.positionW - hit.position) * side <= 0.f) continue;
             }
@@ -199,7 +199,8 @@ namespace Pale::forward_path {
     template <bool countQueries = true, bool deferShadows = false>
     inline bool bounce(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
                        const CameraGPU& camera, const Hit& hit, uint32_t depth, ForwardPathRay& path,
-                       float3& radiance, rng::Xorshift128& rng, ShadowQueue shadows = {}) {
+                       float3& radiance, rng::Xorshift128& rng, ShadowQueue shadows = {},
+                       const float3* slabNormal = nullptr) {
         const auto& instance=scene.instances[hit.instance];
         const auto pbr = hit.mesh ? meshPbrIndex(scene, instance.materialIndex) : kInvalidIndex;
         const bool unlit = pbr != kInvalidIndex && scene.pbrMaterials[pbr].unlit;
@@ -225,7 +226,8 @@ namespace Pale::forward_path {
         const auto wo=-path.ray.direction;
         const bool front=dot(hit.normal,wo)>=0.f;
         const auto geometric=front ? hit.normal : -hit.normal;
-        auto normal = geometric;
+        // Keep the sampled disk's position, normal for offsets, and material.
+        auto normal = slabNormal && !hit.mesh ? *slabNormal : geometric;
         auto kind = settings.surfelBrdfKind;
         Point point;
         if (pbr != kInvalidIndex) {
@@ -267,7 +269,7 @@ namespace Pale::forward_path {
         // still shade this same hit, even when the hit is itself emissive.
         path.includeHitEmission = !gatheredDirect;
         const auto scatter=sample(material,rng,guide);
-        if (material.mesh && dot(scatter.wi, geometric) * dot(scatter.wi, normal) <= 0.f) return false;
+        if ((material.mesh || slabNormal) && dot(scatter.wi, geometric) * dot(scatter.wi, normal) <= 0.f) return false;
         path.environmentOcclusion = material.mesh ? surface.occlusion : 1.f;
         path.throughput*=scatter.weight;
         if (!(peak(path.throughput)>0.f) || !sycl::isfinite(path.throughput.x()) ||
@@ -618,10 +620,13 @@ namespace Pale {
                                             rng::makeSeed(settings.seed, pixel, d, rng::kStreamTraversal, sample));
                                         auto color = samples[ray.sampleSlot];
                                         forward_path::Hit hit;
+                                        float3 slabNormal{};
+                                        auto* shading = settings.ggxSlabShadingNormal && d < settings.pathBounces
+                                            ? &slabNormal : nullptr;
                                         if (forward_path::intersect<countQueries, secondaryBatch>(scene, settings, ray.ray, rng, hit,
-                                                d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces))
+                                                d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces, shading))
                                             survives = forward_path::bounce<countQueries, deferShadows>(
-                                                scene, settings, guide, camera, hit, d, ray, color, rng, shadows);
+                                                scene, settings, guide, camera, hit, d, ray, color, rng, shadows, shading);
                                         else
                                             color += forward_path::environmentMiss(scene, settings, ray, d);
                                         samples[ray.sampleSlot] = color;

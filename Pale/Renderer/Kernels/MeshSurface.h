@@ -120,6 +120,15 @@ namespace Pale {
         return mesh_surface::emission(scene, mat, attr.coordinates());
     }
 
+    inline float3 meshVertexNormal(const GPUSceneBuffers& scene, const InstanceRecord& instance,
+                                   const Triangle& tri, float2 bary, float3 geometricNormalW) {
+        const auto n = scene.vertices[tri.v0].norm * (1.f - bary.x() - bary.y()) +
+                       scene.vertices[tri.v1].norm * bary.x() + scene.vertices[tri.v2].norm * bary.y();
+        const auto& transform = scene.transforms[instance.transformIndex];
+        const auto world = mesh_surface::unit(transpose(linearPart(transform.worldToObject)) * n, geometricNormalW);
+        return dot(world, geometricNormalW) < 0.f ? -world : world;
+    }
+
     inline MeshSurface evaluateMeshSurface(const GPUSceneBuffers& scene, const InstanceRecord& instance,
                                           uint32_t triangleIndex, float2 barycentric,
                                           float3 geometricNormalW, float footprint = 0.f) {
@@ -136,9 +145,7 @@ namespace Pale {
         const float ratio = footprint > 0.f ?
             footprint*footprint / sycl::fmax(length(cross(e1,e2)), 1.e-20f) : 0.f;
         const auto coord = attr.coordinates(ratio);
-        const auto vertexNormal = a.norm*attr.w + b.norm*attr.u + c.norm*attr.v;
-        auto n = unit(transpose(linearPart(transform.worldToObject)) * vertexNormal, geometricNormalW);
-        if (dot(n,geometricNormalW) < 0.f) n = -n;
+        const auto n = meshVertexNormal(scene, instance, tri, barycentric, geometricNormalW);
 
         MeshSurface s;
         s.uv = coord.uv[0];
@@ -236,9 +243,23 @@ namespace Pale {
         return s;
     }
 
-    inline float3 meshDiagnostic(const MeshSurface& s, float3 geometricNormal, float2 bary, pbr::Display mode) {
+    // Neutral studio lights rotate with the viewport. Only mesh geometry
+    // contributes, so the shape stays readable even in an unlit reconstruction.
+    inline float3 solidMeshShading(float3 n) {
+        const float key = sycl::fmax(0.f, dot(n, float3{-.48f, .68f, .55f}));
+        const float fill = sycl::fmax(0.f, dot(n, float3{.82f, .06f, .57f}));
+        const float rim = sycl::fmax(0.f, dot(n, float3{.36f, .83f, -.42f}));
+        const float gloss = sycl::fmax(0.f, dot(n, float3{-.27f, .39f, .88f}));
+        const float value = .075f + .045f * n.y() + .43f * key + .15f * fill +
+                            .32f * rim * rim + .19f * sycl::pown(gloss, 32);
+        return float3{value, value, value * 1.025f};
+    }
+
+    inline float3 meshDiagnostic(const MeshSurface& s, float3 geometricNormal, float2 bary, pbr::Display mode,
+                                 const CameraGPU& camera = {}) {
         using enum pbr::Display;
         switch (mode) {
+            case Solid: return solidMeshShading(linearPart(camera.view) * s.normal);
             case BaseColor: return s.baseColor;
             case Roughness: return float3{s.roughness};
             case Metallic: return float3{s.metallic};

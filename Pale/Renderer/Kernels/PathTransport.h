@@ -38,6 +38,37 @@ namespace Pale::forward_path {
                 1.f, true, world.barycentric};
     }
 
+    // Two-sided disks may have opposite winding. Face each normal toward the
+    // incoming ray's origin before averaging. Prefix transmittance cancels.
+    inline float3 slabMemberNormal(const GPUSceneBuffers& scene, const Transform& transform,
+                                   uint32_t primitive, float3 wo) {
+        const auto& point = scene.points[primitive];
+        if (point.isEmissive()) return {};
+        const auto n = normalize(surfelChartNormal(point, &transform));
+        return dot(n, wo) >= 0.f ? n : -n;
+    }
+
+    // Keep the length for the normalization pullback. Zero selects the ordinary
+    // geometric normal (and its ordinary derivative) in both passes.
+    inline float3 slabNormalSum(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
+                                uint32_t instance, uint32_t primitive, float3 wo) {
+        if (layer.hitCount < 2 || scene.points[primitive].isEmissive()) return {};
+        const auto& transform = scene.transforms[scene.instances[instance].transformIndex];
+        float3 sum{0.f};
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            if (layer.weight[i] > 0.f)
+                sum += layer.weight[i] * slabMemberNormal(scene, transform, layer.hits[i].primitiveIndex, wo);
+        }
+        return dot(sum, sum) > 1.e-16f ? sum : float3{};
+    }
+
+    inline float3 slabShadingNormal(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
+                                    const Hit& hit, float3 wo) {
+        const auto sum = slabNormalSum(scene, layer, hit.instance, hit.primitive, wo);
+        if (sum != float3{}) return normalize(sum);
+        return dot(hit.normal, wo) >= 0.f ? hit.normal : -hit.normal;
+    }
+
     inline bool selectMember(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
                              uint32_t instanceId, rng::Xorshift128& rng, Hit& hit) {
         float u = rng.nextFloat();
@@ -320,7 +351,7 @@ namespace Pale::forward_path {
     template <bool countQueries = true, bool secondaryBatch = false>
     inline bool intersect(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                           rng::Xorshift128& rng, Hit& hit, PrimaryHitCache primary = {}, uint32_t pixel = 0,
-                          bool onlyEmission = false) {
+                          bool onlyEmission = false, float3* slabNormal = nullptr) {
         if (!secondaryBatch && primary.instances && ray.cameraRay && !onlyEmission) {
             uint32_t index = primary.instances[pixel];
             if (index == kInvalidIndex) return false;
@@ -346,6 +377,7 @@ namespace Pale::forward_path {
                         ++j;
                     }
                     hit = surfelHit(scene, unpackCameraMember(record[j + 1].payload.member), header.instance);
+                    if (slabNormal) *slabNormal = slabShadingNormal(scene, readCameraSlab(record), hit, -ray.direction);
                     rng = sample;
                     return true;
                 }
@@ -356,7 +388,9 @@ namespace Pale::forward_path {
         return walkLayers<countQueries, false, secondaryBatch>(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
-                return selectMember(scene, layer, instance, rng, hit);
+                if (!selectMember(scene, layer, instance, rng, hit)) return false;
+                if (slabNormal) *slabNormal = slabShadingNormal(scene, layer, hit, -ray.direction);
+                return true;
             },
             [&](const WorldHit& world) {
                 if (world.alphaGeom < 1.f && rng.nextFloat() >= world.alphaGeom) return false;

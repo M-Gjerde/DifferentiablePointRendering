@@ -4,6 +4,7 @@ module;
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <string>
 #include <sycl/sycl.hpp>
 
 #include "Renderer/GPUDataStructures.h"
@@ -74,6 +75,9 @@ export namespace Pale {
             uint32_t pbrEnvironmentWidth{}, pbrEnvironmentHeight{};
             float pbrEnvironmentIntensity = 0.f;
             std::vector<InstanceRecord> instances;
+            // Mesh instances precede point clouds. Preserve full tags for viewport
+            // selection because the device record only holds 15 characters.
+            std::vector<std::string> meshInstanceNames;
 
             std::vector<GPULightRecord> lights;
             std::vector<GPUEmissiveTriangle> emissiveTriangles;
@@ -189,6 +193,11 @@ export namespace Pale {
         static BuildProducts build(const std::shared_ptr<Scene>& scene,
                                    IAssetAccess& assetAccess,
                                    const BuildOptions& buildOptions);
+
+        // Rigid instance edits leave mesh vertices, materials and bottom-level BVHs intact.
+        // Returns false if light sampling data or the scene itself must be rebuilt.
+        static bool updateMeshTransform(BuildProducts& products, const BuildOptions& options,
+                                        const std::string& name, const Transform& transform);
 
         // New: only (re)build BLAS/TLAS on existing BuildProducts
         static void rebuildBVHs(const std::shared_ptr<Scene> &scene, IAssetAccess &assetAccess, BuildProducts &buildProducts,

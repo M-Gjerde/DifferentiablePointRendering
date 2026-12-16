@@ -66,6 +66,8 @@ namespace Pale::replay {
         const auto& record = sink.scene.lights[lightIndex];
         const bool pointLight = record.lightType == LightType::Surfel;
         const float side = useMis && dot(m.n, light.positionW - position) < 0.f ? -1.f : 1.f;
+        if (useMis && settings.ggxSlabShadingNormal && side * dot(shadowNormal, light.positionW - position) <= 0.f)
+            return {};
         const auto start = position + (side * eps) * shadowNormal;
         const auto delta = light.positionW - (useMis ? start : position);
         const float r2 = dot(delta, delta);

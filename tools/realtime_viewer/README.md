@@ -73,9 +73,39 @@ cmake -S tools/realtime_viewer -B build-realtime \
 
 ## Open a scene
 
-Drop a reconstruction folder into the viewport to open **Beta surfels**.
-Select **Extracted mesh** in the viewport dropdown to load the matching mesh
-on demand. Switching back keeps the camera and lighting.
+The viewport dropdown always offers **Surfel primitives** (teal) and **Mesh
+view** (amber). Drop a reconstruction folder to start with its surfels.
+Switch to Mesh View to load the matching export on demand. A paired
+reconstruction shares its camera and lighting across both modes.
+
+Without an export, Mesh View shows the scene's existing meshes. If there are
+none, it frames a temporary 1.5-unit cube in Solid shading. Switching back restores
+the surfel camera and removes the cube and any preview lights. A standalone
+glTF without a companion point cloud opens an empty, editable workspace
+when you switch to Surfel Primitives.
+
+In **Mesh View**, choose **Solid** in the shading dropdown for a neutral studio
+light that follows the camera. **Rendered** uses the scene lights and materials.
+Solid and both normal views skip progressive lighting samples. The viewer
+remembers the last mesh shading choice when you switch to surfels and back.
+
+Click a mesh in the viewport or Scene Tree to outline its visible silhouette
+in yellow. In **Selection**, drag the X, Y and Z fields for location, rotation
+in degrees and scale, or Ctrl-click a field to type a value. With a mesh
+selected outside walk mode, **G**, **R** and **S** choose the move, rotate
+and scale handles. Drag a handle to transform the mesh. Rotation and scale
+are relative to the imported shape and pivot around its node origin.
+
+Meshes with an editable material have a **Material** tab. **Show rendered
+material** switches from Solid or a diagnostic view to shaded materials.
+Instances that share a material share its edits. Mesh transforms and material
+overrides stay in memory across view switches and leave the source file unchanged.
+Right-click a mesh to frame it, inspect its material, clear the selection or
+switch shading. Click empty space to deselect. Right-drag pans the view.
+
+In Mesh View, click a beta-surfel light's visible surface or its gold marker to
+edit emission and surfel properties. The **Emitters** list also selects lights
+that are outside the camera view. Both modes use the same lights.
 
 To open the mesh directly, drop a `.glb`, `.gltf` or `mesh/` folder into the
 viewport, or use **File → Open mesh file…**.
@@ -111,6 +141,15 @@ or click **Start reconstruction** in Training setup. The viewer
 passes the preset with `--config`, the selected dataset with `-s`, and a fresh
 run directory under **Output root** with `-o`.
 Choose **Manual (config.py defaults)** to edit individual launch settings.
+
+**Fixed radiance densification** is beside **GGX training normals** in Training setup
+or under **Lighting & gradients** for manual runs. **On** holds outgoing radiance
+fixed when scoring splits and clones. Changes to camera coverage, slab weights
+and transmission still count. The optimizer keeps the full GGX shading gradient.
+**Off** includes the blended normal's response to footprint changes in the score.
+**Inherit** uses the YAML or saved run, defaulting to **Off** for older runs.
+The YAML key is `densification_fixed_radiance` and the CLI flag is
+`--densification-fixed-radiance`. This mode requires `densification_full_position: false`.
 
 The dataset dropdown discovers complete datasets directly beneath
 `~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic`. A complete entry has `images/`,
@@ -443,6 +482,8 @@ run the TSDF script on the currently inspected PLY. Textured glTF (`.glb`)
 is optional and off by default. Enabling it
 reveals texture size, UV partitions/threads, lights/cameras and scene-unit
 settings. Export freezes its inputs and leaves the viewport on its point cloud.
+**Open output folder** opens the export's `mesh/` directory in the system file
+manager once that directory exists.
 Choose **View extracted mesh** after a textured export to inspect the result.
 The optimizer's existing final PLY and textured GLB export remains controlled by
 `config.py`; completion does not open a mesh in the viewport. See
@@ -503,6 +544,8 @@ The Properties rail opens six tabs.
 
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
 - **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting**. Hybrid composites every visible camera layer up to the traversal limit. It weights each surfel’s direct light, emission and bounced light by its coverage and the transmission through earlier layers. Reflected objects and diffuse color bleeding can still look noisy at one sample per pixel.
+- To compare highlights in **Primal Render**, select **Path tracing** and set **Surfel BSDF** to **GGX**. Toggle **Opacity-blended GGX normals** under **Engine → Render quality**. Off uses each surfel’s normal. On uses the normalized, opacity-weighted average of the shading normals in each slab. Each change restarts sampling at the current camera pose. Orbit exports follow the toggle.
+- For optimization, select **Reconstruction → Training setup → GGX training normals → Opacity blend**. With a YAML preset the control is next to the configuration picker. Manual runs have it under **Lighting & gradients**. This passes `--ggx-slab-shading-normal` and requires GGX path tracing. **Inherit** uses the preset or saved run. Runs predating this switch use per-surfel normals. Reopening a reconstruction restores its training mode in the viewer.
 - Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and [surfel traversal limits](#surfel-traversal-limits). In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** contains **Training setup** for datasets, launch settings, hyperparameters and densification, and **Export mesh** for TSDF and optional textured glTF export.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
@@ -545,7 +588,7 @@ Controls:
 - **Add surfel** in the inspector creates a Z-up surfel with opacity `1` at the current viewport focus and selects it for editing.
 - Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
 - Drop a training run to load `points_final.ply` or its latest numbered checkpoint and open **Run monitor → Metrics**. Drop the `points` folder to go straight to the latest numbered checkpoint. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder such as `output/pbdr_blade` selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
-- `R`: load the selected run's latest scene (live while its owned optimizer is active; newest saved PLY otherwise). With no selected run, open the newest loadable reconstruction beneath the configured output root or anchored folder, including its plots.
+- `R` chooses rotation when a mesh is selected outside walk mode. Otherwise it loads the selected run's latest scene (live while its owned optimizer is active, newest saved PLY otherwise). With no selected run, it opens the newest loadable reconstruction beneath the configured output root or anchored folder, including its plots.
 - `N` / `M`: jump to the saved checkpoint nearest the previous/next 1,000-iteration boundary
 - `F`: jump to the earliest saved checkpoint in the selected reconstruction or active optimization folder. If a preview is rendering, the jump runs as soon as the viewer can switch scenes. During training, the view stays on that checkpoint until you resume following with `R`.
 - `L`: load the last `iter_*_points.ply` in the active optimization `points` folder

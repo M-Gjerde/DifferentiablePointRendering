@@ -34,6 +34,51 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_fixed_radiance_training_override_and_restore(self):
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        args = ["--config", str(preset), "--ggx-slab-shading-normal"]
+        baseline = parse(*args)
+        self.assertFalse(baseline.densification_fixed_radiance)
+        cfg = parse(*args, "--densification-fixed-radiance")
+        self.assertEqual(asdict(cfg), dict(asdict(baseline), densification_fixed_radiance=True))
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            saved = ["--config", str(Path(tmp) / RUN_CONFIG_FILENAME)]
+            self.assertTrue(parse(*saved).densification_fixed_radiance)
+            self.assertFalse(parse(*saved, "--no-densification-fixed-radiance").densification_fixed_radiance)
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertTrue(parse(*resume).densification_fixed_radiance)
+            old = load_run_config(Path(tmp))
+            del old["optimization_config"]["densification_fixed_radiance"]
+            (Path(tmp) / RUN_CONFIG_FILENAME).write_text(yaml.safe_dump(old))
+            self.assertFalse(parse(*resume).densification_fixed_radiance)
+            self.assertTrue(parse(*resume, "--densification-fixed-radiance").densification_fixed_radiance)
+        cfg.densification_image_space = False
+        cfg.validate()
+        cfg.densification_full_position = True
+        with self.assertRaisesRegex(ValueError, "densification-fixed-radiance"):
+            cfg.validate()
+
+    def test_slab_normal_training_override_and_restore(self):
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        original = parse("--config", str(preset))
+        cfg = parse("--config", str(preset), "--ggx-slab-shading-normal")
+        baseline = original.renderer_settings.as_dict(original)
+        self.assertFalse(baseline["ggx_slab_shading_normal"])
+        self.assertEqual(cfg.renderer_settings.as_dict(cfg), dict(baseline, ggx_slab_shading_normal=True))
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            run = load_run_config(Path(tmp))
+            self.assertTrue(saved_renderer_settings(run)["ggx_slab_shading_normal"])
+            self.assertTrue(parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).renderer_settings.ggx_slab_shading_normal)
+            self.assertFalse(parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME),
+                                   "--no-ggx-slab-shading-normal").renderer_settings.ggx_slab_shading_normal)
+        for key, value in (("integrator", "hybrid"), ("surfel_bsdf", "lambertian")):
+            bad = RendererSettingsConfig(ggx_slab_shading_normal=True, **{key: value})
+            with self.assertRaisesRegex(ValueError, "ggx-slab-shading-normal"):
+                bad.as_dict(cfg)
+
     def test_traversal_limits_and_saved_config(self):
         presets = Path(__file__).resolve().parents[1] / "config"
         for args in ([], ["--config", str(presets / "ggx_default.yaml")],

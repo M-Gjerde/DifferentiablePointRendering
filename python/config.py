@@ -23,6 +23,7 @@ class RendererSettingsConfig:
     surfel_bsdf: str = "ggx"
     minimum_roughness: float = 0.16  # Perceptual GGX roughness for trainable materials.
     stable_ggx: bool = True
+    ggx_slab_shading_normal: bool = False  # Opacity-weighted shading, retaining each hit's geometry and material.
     # Independently select OIDN(render) or raw linear RGB for each comparison to the
     # original target. Alpha, raw error metrics and snapshot selection are unaffected.
     denoise_forward: bool = True  # Prediction used to report the forward RGB loss.
@@ -122,6 +123,8 @@ class RendererSettingsConfig:
             raise ValueError("local_layer_normal_cosine_threshold must be in [-1, 1]")
         if self.surfel_bsdf not in ("lambertian", "ggx"):
             raise ValueError("surfel_bsdf must be 'lambertian' or 'ggx'")
+        if self.ggx_slab_shading_normal and (self.integrator != "path_tracing" or self.surfel_bsdf != "ggx"):
+            raise ValueError("--ggx-slab-shading-normal requires --integrator path_tracing and --surfel-bsdf ggx")
         if self.surfel_bsdf != "ggx" and (
             config.learning_rate_roughness > 0.0 or config.learning_rate_metalness > 0.0
         ):
@@ -271,6 +274,7 @@ class OptimizationConfig:
     densification_relative_error: bool = True
     densification_radiance_floor: float = 0.1  # linear RGB radiance units
     densification_full_position: bool = False  # False uses the local footprint derivative for cloning.
+    densification_fixed_radiance: bool = False  # Hold outgoing radiance fixed only when scoring footprints.
     densification_downweight_normal_gradients: bool = False  # Multiply the score by tangent norm / 3D norm.
     densification_max_new_fraction: float = 1.0
     densification_verbose: bool = False
@@ -397,6 +401,8 @@ class OptimizationConfig:
 
         if self.densification_image_space and self.densification_full_position:
             raise ValueError("--densification-image-space requires --no-densification-full-position")
+        if self.densification_fixed_radiance and self.densification_full_position:
+            raise ValueError("--densification-fixed-radiance requires --no-densification-full-position")
         if self.densification_image_space and self.densification_full_gradient_norm:
             raise ValueError("--densification-full-gradient-norm requires --no-densification-image-space")
         if not math.isfinite(self.densification_clone_scale_fraction) or self.densification_clone_scale_fraction <= 0:

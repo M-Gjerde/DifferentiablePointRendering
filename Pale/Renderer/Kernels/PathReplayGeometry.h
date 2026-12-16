@@ -56,6 +56,12 @@ namespace Pale::replay {
             }
             atomicAddUint32(gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot], 1u);
         }
+        void cameraFootprintSignal(const Vertex& v, float3 translation) const {
+            if (sensor.relativeDensification && sensor.densificationFullPosition) return;
+            const auto image = sensor.densificationImageSpace
+                ? footprintTranslationGradientNdc(translation, v.position, sensor.camera) : float2{};
+            cloneSignal(v.primitive, translation, image);
+        }
         void geometry(uint32_t id, float3 position, float3 rotation, float2 scale,
                       uint32_t transform = kInvalidIndex) const {
             atomicAddFloat3(gradients.gradPosition[id], position);
@@ -176,14 +182,8 @@ namespace Pale::replay {
         const auto rotation = computeLocalRotationGradientFromTangentGradients(
             p.tanU, p.tanV, (u * p.scale.x()) * centerForce, (w * p.scale.y()) * centerForce);
         sink.geometry(v.primitive, centerForce, rotation, {-ru * u, -rv * w}, v.transform);
-        if (cameraFootprint &&
-            !(sink.sensor.relativeDensification && sink.sensor.densificationFullPosition)) {
-            // The plane and footprint translation terms together give -free in world space.
-            const auto image = sink.sensor.densificationImageSpace
-                                   ? footprintTranslationGradientNdc(-free, v.position, sink.sensor.camera)
-                                   : float2{};
-            sink.cloneSignal(v.primitive, -free, image);
-        }
+        // The plane and footprint translation terms together give -free in world space.
+        if (cameraFootprint) sink.cameraFootprintSignal(v, -free);
         if (distance > 0.f) {
             const float fraction = dot(v.position - origin, direction) / distance;
             barOrigin += (1.f - fraction) * free;
@@ -240,6 +240,52 @@ namespace Pale::replay {
             footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance), barWeight * derivative,
                              fixedEndpoint && i == member, ray.origin, ray.direction, distance, start, end,
                              cameraFootprint, separateShadowRim);
+        }
+    }
+
+    inline float3 slabSumSeed(float3 sum, float3 barNormal) {
+        if (sum == float3{} || barNormal == float3{}) return {};
+        return projectTangent(barNormal, normalize(sum)) / length(sum);
+    }
+
+    // dS/d alpha_i for S = sum_j w_j m_j. Keep zero-weight members in the
+    // Jacobian. An emitter has m_j = 0 but can still change its neighbors' weights.
+    inline float3 slabSumColumn(const PointCloudLocalLayer& layer, const float3* oriented,
+                                const float* column) {
+        float3 change{};
+        for (uint32_t j = 0; j < layer.hitCount; ++j)
+            change += column[j] * oriented[j];
+        return change;
+    }
+
+    inline void slabMemberAdjoints(const GradientSink& sink, const PointCloudLocalLayer& layer,
+                                    uint32_t instance, float3 wo, float3 barSum, float3* oriented) {
+        for (uint32_t j = 0; j < layer.hitCount; ++j) {
+            const auto v = surfelVertex(sink.scene, layer.hits[j], instance);
+            const float sign = dot(v.normal, wo) >= 0.f ? 1.f : -1.f;
+            oriented[j] = sink.scene.points[v.primitive].isEmissive() ? float3{} : sign * v.normal;
+            if (oriented[j] != float3{} && layer.weight[j] > 0.f)
+                writeVertex(sink, v, {.normal = (sign * layer.weight[j]) * barSum}, false);
+        }
+    }
+
+    // Shading adds a second sensitivity to the slab weights, independent of
+    // the sampled member's probability. Only the selected endpoint may be fixed.
+    [[gnu::noinline]] inline void slabSumAdjoint(const GradientSink& sink, const PointCloudLocalLayer& layer,
+            uint32_t instance, uint32_t fixedMember, float3 barSum, Ray ray, float distance,
+            float3& start, float3& end) {
+        float3 oriented[kMaxLocalSurfelHits];
+        slabMemberAdjoints(sink, layer, instance, -ray.direction, barSum, oriented);
+        const auto norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
+        for (uint32_t i = 0; i < layer.hitCount; ++i) {
+            float column[kMaxLocalSurfelHits];
+            computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
+            const float barAlpha = dot(barSum, slabSumColumn(layer, oriented, column));
+            // This replay separates shading from the ordinary layer weights.
+            // Always differentiate shading for training, even when scoring only compositing.
+            footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance), barAlpha,
+                             i == fixedMember, ray.origin, ray.direction, distance, start, end,
+                             ray.cameraRay && !sink.sensor.densificationFixedRadiance);
         }
     }
 

@@ -287,6 +287,7 @@ class PythonRenderer
         bool alphaLossAbsolute = false;
         bool relativeDensification = false;
         bool densificationFullPosition = true;
+        bool densificationFixedRadiance = false;
         bool densificationImageSpace = false;
         bool densificationFullGradientNorm = false;
         bool accumulateDensification = false;
@@ -448,6 +449,7 @@ public:
                 read("share_local_layer_direct_lighting",
                       m_settings.rendererDebugShareLocalLayerDirectLighting);
             m_settings.stableGgx = read("stable_ggx", false);
+            m_settings.ggxSlabShadingNormal = read("ggx_slab_shading_normal", false);
             if (options.contains("surfel_bsdf")) {
                 const auto bsdf = read("surfel_bsdf", std::string{});
                 if (bsdf == "ggx") m_settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
@@ -4447,7 +4449,11 @@ private:
         options.densificationFullGradientNorm = get_b(optionsDictionary, "densification_full_gradient_norm", false);
         if (options.densificationImageSpace && options.densificationFullGradientNorm)
             throw std::invalid_argument("Full 3D densification scoring requires world space (densification_image_space=false)");
-        options.densificationFullPosition = get_b(optionsDictionary, "densification_full_position", !options.densificationImageSpace);
+        options.densificationFixedRadiance = get_b(optionsDictionary, "densification_fixed_radiance", false);
+        options.densificationFullPosition = get_b(optionsDictionary, "densification_full_position",
+                                                   !options.densificationImageSpace && !options.densificationFixedRadiance);
+        if (options.densificationFixedRadiance && options.densificationFullPosition)
+            throw std::invalid_argument("Fixed-radiance densification requires footprint-only gradients (densification_full_position=false)");
         if (options.densificationImageSpace && options.densificationFullPosition)
             throw std::invalid_argument("Image-space densification requires footprint-only gradients (densification_full_position=false)");
         options.densificationRadianceFloor = get_f(
@@ -5980,6 +5986,7 @@ private:
 
         sensor.relativeDensification = options.relativeDensification;
         sensor.densificationFullPosition = options.densificationFullPosition;
+        sensor.densificationFixedRadiance = options.densificationFixedRadiance;
         sensor.densificationImageSpace = options.densificationImageSpace;
         const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
 
@@ -6168,6 +6175,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
+    m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;
@@ -6175,6 +6183,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
+    m.attr("SUPPORTS_GGX_SLAB_SHADING_NORMAL") = true;
 #ifdef PALE_TRAINING_OIDN
     m.attr("SUPPORTS_OIDN_TRAINING") = true;
     m.def("denoise_training_rgb", &denoiseTrainingRgb, py::arg("image"), py::arg("target") = py::none(),

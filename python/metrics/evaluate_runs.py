@@ -40,6 +40,7 @@ RUN_CONFIG_PARAMETERS = [
     "densify_after",
     "prune_after",
     "densification_image_space",
+    "densification_fixed_radiance",
     "densification_grad_abs_min",
     "densification_grad_abs_min_final",
     "densification_grad_abs_min_decay_start_iteration",

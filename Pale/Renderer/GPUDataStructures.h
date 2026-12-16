@@ -546,6 +546,7 @@ namespace Pale {
         uint32_t emitterSamples = 8;
         SurfelBrdfKind surfelBrdfKind = SurfelBrdfKind::Ggx;
         bool stableGgx = false;
+        bool ggxSlabShadingNormal = false; // Use the opacity-weighted normal for GGX path scattering.
         bool renderDebugGradientImages = false;
         uint32_t lastSurfelIndexForDebugImages = 0; // inclusive end; a smaller end selects one surfel
         uint32_t surfelIndexForDebugImages = 1; // or kDebugGradientAllSurfels

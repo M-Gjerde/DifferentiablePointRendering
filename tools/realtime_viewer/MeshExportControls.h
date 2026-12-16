@@ -114,6 +114,20 @@ namespace viewer {
                 else message="Extraction finished without a post-processed mesh. See its log below.";
             }
         }
+        void drawOutputFolder() {
+            if (process.runDirectory.empty()) return;
+            const auto folder = process.runDirectory / "mesh";
+            std::error_code error;
+            ImGui::BeginDisabled(!std::filesystem::is_directory(folder, error));
+            if (ImGui::Button("Open output folder", ImVec2(-1, 0)) && !ui::openFolderInShell(folder))
+                message = "Could not open " + folder.string();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", folder.c_str());
+            for (const auto* file : {"fuse_post.ply", "reconstruction.glb"})
+                if (std::filesystem::is_regular_file(folder / file, error)) ImGui::BulletText("%s", file);
+        }
+
         bool draw(bool canExport, const std::string& sourceLabel = {}) {
             const auto integer = [](const char* label, int& value) {
                 ui::property(label, [&] { return ImGui::InputInt("##value", &value); });
@@ -160,17 +174,9 @@ namespace viewer {
                 ImGui::SameLine();if(ImGui::SmallButton("Cancel export")) {cancelled=true;process.shutdown();}
             }
             if(!message.empty())ImGui::TextWrapped("%s",message.c_str());
-            if(!process.runDirectory.empty()) {
-                ImGui::TextWrapped("%s",(process.runDirectory/"mesh").string().c_str());
-                if(ImGui::SmallButton("Copy output folder"))ImGui::SetClipboardText((process.runDirectory/"mesh").string().c_str());
-                if(!log.empty()) {ImGui::SameLine();if(ImGui::SmallButton("Copy export log"))ImGui::SetClipboardText(log.c_str());}
-                for(const auto* file:{"fuse_post.ply","reconstruction.glb"})if(std::filesystem::is_regular_file(process.runDirectory/"mesh"/file)) {
-                    ImGui::TextUnformatted(file);ImGui::SameLine();ImGui::PushID(file);
-                    if(ImGui::SmallButton("Copy path"))ImGui::SetClipboardText((process.runDirectory/"mesh"/file).string().c_str());
-                    ImGui::PopID();
-                }
-            }
+            drawOutputFolder();
             if(!log.empty()&&ImGui::CollapsingHeader("Export log",ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ImGui::SmallButton("Copy export log")) ImGui::SetClipboardText(log.c_str());
                 const auto id=ImGui::GetID("##MeshExportLog");auto* input=ImGui::GetInputTextState(id);
                 if(!(ImGui::GetActiveID()==id&&input&&input->HasSelection()))selectableLog=log;
                 ImGui::InputTextMultiline("##MeshExportLog",selectableLog.data(),selectableLog.size()+1,

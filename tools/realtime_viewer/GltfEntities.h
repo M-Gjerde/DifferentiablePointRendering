@@ -37,11 +37,14 @@ namespace viewer {
             if (!include(instance)) continue;
             auto entity = scene->createEntity(gltfEntityName(names, instance.name.empty() ? "Mesh" : instance.name));
             auto& mesh = entity.addComponent<Pale::MeshComponent>();
-            // SceneBuild shares the BLAS by mesh ID. Retain the full node matrix
-            // independently of the editor's TRS transform, including reflections.
+            // Share the BLAS, but give each instance its own editable transform.
+            // Keep the imported linear part intact (including shear and reflections)
+            // and rotate/scale around the node's origin, not the world origin.
             mesh.meshID = ids.try_emplace(instance.primitive.get(), mesh.meshID).first->second;
             mesh.primitive = instance.primitive;
             mesh.primitiveTransform = instance.transform;
+            entity.getComponent<Pale::TransformComponent>().translation = glm::vec3(instance.transform[3]);
+            mesh.primitiveTransform[3] = {0.f, 0.f, 0.f, 1.f};
         }
     }
 

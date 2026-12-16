@@ -99,6 +99,14 @@ namespace {
         expect(s.emission.x(), 3.f*.2158605f);
         expect(meshEmission(scene,0,0,bary).x(), s.emission.x());
         expect(meshDiagnostic(s, {0,0,1}, bary, pbr::Display::UV).y(), .25f);
+        CameraGPU camera{};
+        camera.view = identity4x4();
+        const auto lit = meshDiagnostic(s, {0,0,1}, bary, pbr::Display::Solid, camera);
+        expect(lit.x(), solidMeshShading({0,0,1}).x());
+        expect(lit.x(), lit.y());
+        expect(meshVertexNormal(scene, instance, triangle, bary, {0,0,-1}).z(), -1.f);
+        if (!(solidMeshShading({0,1,0}).x() > lit.x() && lit.x() > solidMeshShading({0,-1,0}).x()))
+            throw std::runtime_error("Expected directional studio lighting");
         mat.alphaMode = pbr::Alpha::Mask;
         expect(meshOpacity(scene,0,0,bary), 0.f);
         mat.alphaCutoff = .25f;

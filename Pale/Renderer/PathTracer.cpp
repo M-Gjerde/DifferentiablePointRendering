@@ -128,6 +128,9 @@ namespace Pale {
     }
 
     PrimaryHitCache PathTracer::renderForward(std::vector<SensorGPU> &sensor, bool waitForCompletion) {
+        if (m_settings.ggxSlabShadingNormal &&
+            (m_settings.integratorKind != IntegratorKind::pathTracing || m_settings.surfelBrdfKind != SurfelBrdfKind::Ggx))
+            throw std::invalid_argument("ggx_slab_shading_normal requires path_tracing with ggx");
         ScopedTimer forwardTimer("Rendering time", spdlog::level::debug);
         if (m_primalActivityStats) {
             clearPrimalActivityStats(m_queue, *m_primalActivityStats);

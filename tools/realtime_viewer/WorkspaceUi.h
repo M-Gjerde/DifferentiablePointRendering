@@ -31,9 +31,9 @@ namespace viewer::ui {
         draw->PathStroke(ImGui::GetColorU32(accent), 0, 2.f);
     }
     enum class Icon { Select, Tune, View, Camera, Folder, Light, Cube, Material, Tools, Grid, Move, Rotate, Scale, Refresh, Play, Save, Maximize };
-    enum class Inspector { Reconstruction, Selection, View, Camera, Files, Engine };
+    enum class Inspector { Reconstruction, Selection, View, Camera, Files, Engine, Material, Count };
     inline constexpr const char* inspectorName(Inspector page) {
-        constexpr std::array names{"Reconstruction", "Selection", "View", "Camera", "Files", "Engine"};
+        constexpr std::array names{"Reconstruction", "Selection", "View", "Camera", "Files", "Engine", "Material"};
         return names[static_cast<std::size_t>(page)];
     }
 
@@ -134,7 +134,12 @@ namespace viewer::ui {
             case Icon::Folder: line(.1,.25,.4,.25); line(.4,.25,.5,.4); line(.5,.4,.9,.4);line(.9,.4,.9,.8);line(.9,.8,.1,.8);line(.1,.8,.1,.25);break;
             case Icon::Light: d->AddCircle(pt(.5,.5),size*.18f,color,12,1.2f); for(int i=0;i<8;++i){float a=i*3.141593f/4;line(.5f+.29f*std::cos(a),.5f+.29f*std::sin(a),.5f+.43f*std::cos(a),.5f+.43f*std::sin(a));} break;
             case Icon::Cube: line(.5,.08,.9,.3);line(.9,.3,.9,.72);line(.9,.72,.5,.94);line(.5,.94,.1,.72);line(.1,.72,.1,.3);line(.1,.3,.5,.08);line(.1,.3,.5,.52);line(.5,.52,.9,.3);line(.5,.52,.5,.94);break;
-            case Icon::Material: d->AddCircle(pt(.5,.5),size*.36f,color,18,1.2f);line(.25,.75,.75,.25);break;
+            case Icon::Material:
+                d->AddCircle(pt(.5,.5),size*.39f,color,24,1.2f);
+                d->PathArcTo(pt(.5,.5),size*.33f,-.79f,2.35f,12);
+                d->PathFillConvex(color);
+                d->AddCircleFilled(pt(.36,.36),size*.08f,color,10);
+                break;
             case Icon::Grid: box(.12,.12,.88,.88);for(float v:{.37f,.63f}){line(v,.12,v,.88);line(.12,v,.88,v);}break;
             case Icon::Move: line(.5,.08,.5,.92);line(.08,.5,.92,.5);line(.5,.08,.35,.25);line(.5,.08,.65,.25);line(.92,.5,.75,.35);line(.92,.5,.75,.65);break;
             case Icon::Rotate: case Icon::Refresh: d->PathArcTo(pt(.5,.5),size*.33f,-1.5f,3.9f,18);d->PathStroke(color,0,1.2f);line(.5,.16,.75,.1);line(.5,.16,.64,.36);break;
@@ -161,14 +166,17 @@ namespace viewer::ui {
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort|ImGuiHoveredFlags_AllowWhenDisabled)||ImGui::IsItemFocused()) ImGui::SetTooltip("%s",label);
         ImGui::PopStyleColor(); ImGui::PopID(); return clicked;
     }
-    inline void inspectorRail(Inspector& selected) {
-        for (const auto& [page, symbol, label] : std::array<std::tuple<Inspector,Icon,const char*>,6>{{
+    inline void inspectorRail(Inspector& selected, bool hasMaterial = false) {
+        if (!hasMaterial && selected == Inspector::Material) selected = Inspector::Selection;
+        for (const auto& [page, symbol, label] : std::array<std::tuple<Inspector,Icon,const char*>,7>{{
             {Inspector::Selection,Icon::Select,"Selection properties"},
+            {Inspector::Material,Icon::Material,"Mesh material"},
             {Inspector::Engine,Icon::Tools,"Engine · render quality, traversal and debugging"},
             {Inspector::Reconstruction,Icon::Tune,"Reconstruction setup & mesh export"},
             {Inspector::View,Icon::View,"Viewport appearance & diagnostics"},
             {Inspector::Camera,Icon::Camera,"Viewport & calibrated cameras"},
             {Inspector::Files,Icon::Folder,"Scene files & saved snapshots"}}}) {
+            if (page == Inspector::Material && !hasMaterial) continue;
             if(iconButton(label,symbol,selected==page)) selected=page;
         }
     }

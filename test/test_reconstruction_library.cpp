@@ -4,6 +4,24 @@
 #include <iostream>
 
 namespace {
+    void testSlabTrainingSettings() {
+        using Lighting = viewer::ReconstructionLighting;
+        Lighting lighting;
+        const auto arguments = [&](bool manual) {
+            std::vector<std::string> args;
+            if (manual) lighting.appendArguments(args, {});
+            else lighting.appendSlabSettings(args);
+            return args;
+        };
+        assert(arguments(false).empty() && arguments(true).empty());
+        lighting.fixedRadiance = Lighting::On;
+        assert(arguments(false) == std::vector<std::string>{"--densification-fixed-radiance"});
+        lighting.slabNormals = Lighting::On;
+        lighting.fixedRadiance = Lighting::Off;
+        const std::vector<std::string> expected{"--ggx-slab-shading-normal", "--no-densification-fixed-radiance"};
+        assert(arguments(true) == expected && arguments(false) == expected);
+    }
+
     void testTrainingTraversal() {
         viewer::TrainingTraversal controls;
         const auto arguments = [&](bool continuing = false) {
@@ -140,8 +158,10 @@ namespace {
         assert(controls.continuationCheckpoint().iteration == 7000);
         controls.basisSelected = false;
         assert(std::string_view(controls.startLabel()) == "Continue with saved settings");
+        controls.lighting.fixedRadiance = viewer::ReconstructionLighting::On;
         std::vector<std::string> resume;
         controls.addContinuationArguments(resume, root);
+        assert(std::find(resume.begin(), resume.end(), "--densification-fixed-radiance") == resume.end());
         assert(std::find(resume.begin(), resume.end(), "--config") == resume.end());
         assert(std::find(resume.begin(), resume.end(), "30000") != resume.end());
         assert(controls.continuationCheckpoint().iteration == 7100);
@@ -161,6 +181,7 @@ namespace {
             return *(next + 1);
         };
         assert(argument("--config") == preset && argument("-s") == dataset);
+        assert(std::count(args.begin(), args.end(), "--densification-fixed-radiance") == 1);
         assert(argument("--checkpoint") == run && argument("--scene") == run / "scene.xml");
         assert(argument("--ply") == checkpoint && argument("--resume-iteration-offset") == "7100");
         assert(argument("-o") == controls.runDirectory() && controls.runDirectory() != run);
@@ -174,6 +195,7 @@ namespace {
 }
 
 int main(int argc,char** argv) {
+    testSlabTrainingSettings();
     testTrainingTraversal();
     testDelayedRefinement();
     if(argc==2) {

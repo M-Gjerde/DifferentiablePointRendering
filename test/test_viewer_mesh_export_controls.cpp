@@ -3,6 +3,47 @@
 #include <iostream>
 #include <thread>
 
+static void checkOutputFolder(viewer::MeshExportControls& controls) {
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {500, 300};
+    unsigned char* pixels;
+    int width, height;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    static std::filesystem::path opened;
+    ImGui::GetPlatformIO().Platform_OpenInShellFn = [](ImGuiContext*, const char* path) {
+        opened = path;
+        return true;
+    };
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize(io.DisplaySize);
+        ImGui::Begin("Export", nullptr, ImGuiWindowFlags_NoTitleBar);
+        controls.drawOutputFolder();
+        ImGui::End();
+        ImGui::Render();
+    };
+    const auto click = [&] {
+        io.AddMousePosEvent(140, 16);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
+        frame();
+    };
+    const auto run = controls.process.runDirectory;
+    controls.process.runDirectory = run / "pending";
+    frame();
+    click();
+    assert(opened.empty());
+    controls.process.runDirectory = run;
+    click();
+    assert(opened == run / "mesh");
+    ImGui::DestroyContext();
+}
+
 int main(int argc,char** argv) {
     const auto repository=argc>1?std::filesystem::path(argv[1]):std::filesystem::current_path();
     const auto root=viewer::reserveDirectory(std::filesystem::temp_directory_path(),"pale_export_controls_");
@@ -89,6 +130,7 @@ print('Fixture extractor completed',flush=True)
     assert(controls.process.runDirectory!=firstRun);
     assert(std::filesystem::is_regular_file(controls.process.runDirectory/"mesh/reconstruction.glb"));
     assert(std::filesystem::is_regular_file(firstRun/"mesh/fuse_post.ply"));
+    checkOutputFolder(controls);
     std::filesystem::remove_all(root);
     std::cout<<"Mesh export defaults, explicit atlas options and immutable input snapshot checks passed\n";
 }

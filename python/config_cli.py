@@ -274,6 +274,8 @@ def _add_renderer_arguments(parser, config) -> None:
                            help="Lower bound for trainable perceptual GGX roughness.")
     _add_boolean_argument(rendering, "--stable-ggx",
                           help="Evaluate the GGX lobe and its directional derivatives using cross products.")
+    _add_boolean_argument(rendering, "--ggx-slab-shading-normal",
+                          help="Use the opacity-weighted slab normal for GGX path tracing and its gradients.")
     rendering.add_argument("--surfel-bsdf", choices=["lambertian", "ggx"],
                            help=f"Surfel BSDF for any integrator (default {config.renderer_settings.surfel_bsdf}).")
     rendering.add_argument("--integrator", choices=["direct", "path_tracing", "hybrid"],
@@ -331,6 +333,10 @@ def _add_densification_arguments(parser) -> None:
     _add_boolean_argument(
         densification_signal, "--densification-full-position",
         help="Include all position derivatives in relative statistics; disable to retain the local footprint signal.",
+    )
+    _add_boolean_argument(
+        densification_signal, "--densification-fixed-radiance",
+        help="Score camera footprints with outgoing radiance held fixed. Keep all shading gradients for optimization.",
     )
     densification_signal.add_argument(
         "--densification-radiance-floor", type=float,

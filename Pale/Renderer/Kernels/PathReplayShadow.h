@@ -219,6 +219,7 @@ namespace Pale::replay {
                 const float lampCos = dot(target.normalW, -ray.direction);
                 const float t = dot(target.positionW - start, ray.direction);
                 if (side * ci <= 0.f || ce <= 0.f || lampCos == 0.f || !(t > RayEpsilon) ||
+                    (useMis && settings.ggxSlabShadingNormal && side * dot(shadowNormal, target.positionW - position) <= 0.f) ||
                     (useMis && (dot(m.n, target.positionW - position) < 0.f) != (side < 0)))
                     continue;
                 const auto bsdf = forward_path::evaluate(m, wi, guide);

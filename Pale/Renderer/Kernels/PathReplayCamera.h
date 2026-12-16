@@ -38,6 +38,7 @@ namespace Pale::replay {
     // The camera vertex is finalized by its pixel's grouped layer pullback.
     struct CameraAdjointDraw {
         GeometryAdjoint bar;
+        float3 barSlabSum;
         forward_path::WeightProduct segment;
         float barWeight, distance;
         uint32_t slabs, member;
@@ -46,8 +47,8 @@ namespace Pale::replay {
     constexpr uint32_t cameraGroupSamples = 8;
 
     inline void groupedCameraFootprints(const GradientSink& sink, const Vertex& v, Ray ray,
-                                        const float* barAlpha, const CameraAdjointDraw* draws,
-                                        float3* ends) {
+                                        const float* compositing, uint32_t shaded, float3 slabChange,
+                                        const CameraAdjointDraw* draws, float3* ends) {
         const auto& p = sink.scene.points[v.primitive];
         const float u = v.uv.x(), w = v.uv.y(), base = 1.f - (u * u + w * w);
         if (base <= 0.f) return;
@@ -58,26 +59,33 @@ namespace Pale::replay {
         const auto toCenterForce = transpose(linearPart(tf.objectToWorld));
         const float cosine = dot(v.normal, ray.direction);
         const float depth = dot(v.position - ray.origin, ray.direction);
-        for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
-            const float a = barAlpha[j];
-            if (a == 0.f) continue;
-            sink.opacity(v.primitive, a * v.profile, a * alpha * exponent * logBase);
-            if ((u == 0.f && w == 0.f) || cosine == 0.f) continue;
+        struct Footprint { float ru, rv; float3 free; };
+        const auto footprint = [&](float a) {
             const float factor = -2.f * a * alpha * exponent / base;
             const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
             const auto force = toWorldForce * (ru * p.tanU + rv * p.tanV);
-            const auto free = cross(ray.direction, cross(force, v.normal)) / cosine;
-            const auto center = -(toCenterForce * free);
-            const auto rotation = computeLocalRotationGradientFromTangentGradients(
-                p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
-            // Preserve each sample's native record and world/image-space clone contribution.
-            sink.geometry(v.primitive, center, rotation, {-ru * u, -rv * w}, v.transform);
-            if (!(sink.sensor.relativeDensification && sink.sensor.densificationFullPosition)) {
-                const auto image = sink.sensor.densificationImageSpace
-                    ? footprintTranslationGradientNdc(-free, v.position, sink.sensor.camera) : float2{};
-                sink.cloneSignal(v.primitive, -free, image);
+            return Footprint{ru, rv, cross(ray.direction, cross(force, v.normal)) / cosine};
+        };
+        for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+            float a = compositing[j];
+            if (shaded & (1u << j))
+                a += dot(slabChange, draws[j].barSlabSum);
+            // Compositing and shading can cancel. Keep both seeds independently
+            // so that a zero training gradient can still produce a split signal.
+            const float score = sink.sensor.densificationFixedRadiance ? compositing[j] : a;
+            if (a == 0.f && score == 0.f) continue;
+            if (a != 0.f) sink.opacity(v.primitive, a * v.profile, a * alpha * exponent * logBase);
+            if ((u == 0.f && w == 0.f) || cosine == 0.f) continue;
+            const auto [ru, rv, free] = footprint(a);
+            if (a != 0.f) {
+                const auto center = -(toCenterForce * free);
+                const auto rotation = computeLocalRotationGradientFromTangentGradients(
+                    p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
+                sink.geometry(v.primitive, center, rotation, {-ru * u, -rv * w}, v.transform);
+                ends[j] += (depth / draws[j].distance) * free;
             }
-            ends[j] += (depth / draws[j].distance) * free;
+            if (score != 0.f)
+                sink.cameraFootprintSignal(v, score == a ? -free : -footprint(score).free);
         }
     }
 
@@ -105,6 +113,8 @@ namespace Pale::replay {
                 uint32_t chosen[cameraGroupSamples]{};
                 float factors[cameraGroupSamples]{};
                 bool hitWeight = false;
+                bool shading = false;
+                float3 barSum{};
                 uint32_t finished = 0;
                 for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                     if (!(live & (1u << j)))
@@ -123,30 +133,37 @@ namespace Pale::replay {
                     if (c.member != kInvalidIndex) {
                         finished |= 1u << j;
                         hitWeight |= factors[j] != 0.f;
+                        if (draws[j].barSlabSum != float3{}) {
+                            shading = true;
+                            barSum += draws[j].barSlabSum;
+                        }
                     }
                 }
                 SlabWeightNormalization norm;
-                if (hitWeight && layer.hitCount > 1u)
+                float3 oriented[kMaxLocalSurfelHits];
+                if (shading)
+                    slabMemberAdjoints(sink, layer, instance, -ray.direction, barSum, oriented);
+                if ((hitWeight || shading) && layer.hitCount > 1u)
                     norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
                 for (uint32_t i = 0; i < layer.hitCount; ++i) {
                     const float nullGradient = layerWeightDerivative(layer, kInvalidIndex, i, norm);
                     float column[kMaxLocalSurfelHits];
-                    if (hitWeight && layer.hitCount > 1u)
+                    if ((hitWeight || shading) && layer.hitCount > 1u)
                         computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
-                    float alpha[cameraGroupSamples]{};
-                    bool any = false;
+                    const auto change = shading ? slabSumColumn(layer, oriented, column) : float3{};
+                    float compositing[cameraGroupSamples]{};
+                    bool any = shading;
                     for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
-                        if (factors[j] == 0.f)
-                            continue;
+                        if (factors[j] == 0.f) continue;
                         const float slope = chosen[j] == kInvalidIndex
                                                 ? nullGradient
                                                 : (layer.hitCount == 1u ? 1.f : column[chosen[j]]);
-                        alpha[j] = factors[j] * slope;
-                        any |= alpha[j] != 0.f;
+                        compositing[j] = factors[j] * slope;
+                        any |= compositing[j] != 0.f;
                     }
                     if (any)
-                        groupedCameraFootprints(sink, surfelVertex(sink.scene, layer.hits[i], instance), ray, alpha,
-                                                draws, ends);
+                        groupedCameraFootprints(sink, surfelVertex(sink.scene, layer.hits[i], instance), ray,
+                                                compositing, shading ? finished : 0u, change, draws, ends);
                 }
                 for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                     if (!(finished & (1u << j)))

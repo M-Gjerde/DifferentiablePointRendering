@@ -275,6 +275,7 @@ namespace viewer {
                 std::pair{"Max new fraction", "densification_max_new_fraction"},
                 std::pair{"Position threshold", "densification_grad_abs_min"},
                 std::pair{"Final threshold", "densification_grad_abs_min_final"},
+                std::pair{"Fixed radiance", "densification_fixed_radiance"},
                 std::pair{"Clone small surfels", "densification_use_cloning"},
                 std::pair{"Delayed refinement", "densification_delayed_refinement"},
                 std::pair{"Min surfel area", "min_surfel_area"},
@@ -292,6 +293,7 @@ namespace viewer {
                                     name == "densification_clone_scale_fraction"))
                         ImGui::TextUnformatted("Scheduled");
                     else if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
+                    else if (name == "densification_fixed_radiance") ImGui::TextUnformatted("false");
                     else ImGui::TextUnformatted("Unavailable");
                 }
                 ImGui::EndTable();
@@ -447,6 +449,8 @@ namespace viewer {
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
+        int slabNormals = DefaultSwitch;
+        int fixedRadiance = DefaultSwitch;
         int trainingOrder = 0;
         int forwardBounces = 0, adjointBounces = -1; // Inherit Python. Adjoint 0 selects full PRB.
         int forwardSamples = 0, adjointSamples = 0; // Each zero independently inherits Python.
@@ -457,6 +461,29 @@ namespace viewer {
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
 
         bool multiBounce() const { return integrator == Hybrid || integrator == PathTracing; }
+
+        void drawSlabSettings() {
+            ui::property("GGX training normals", [&] {
+                const bool changed = ImGui::Combo("##ggxtraining", &slabNormals, "Inherit\0Per surfel\0Opacity blend\0");
+                ImGui::SetItemTooltip("Opacity blend uses the full opacity-weighted slab normal for GGX path tracing and gradients.\n"
+                                      "Inherit uses the configuration or checkpoint. Older runs use per-surfel normals.");
+                return changed;
+            });
+            ui::property("Fixed radiance densification", [&] {
+                const bool changed = ImGui::Combo("##fixedradiance", &fixedRadiance, "Inherit\0Off\0On\0");
+                ImGui::SetItemTooltip("On scores splits and clones using camera footprint and transmission changes only.\n"
+                                      "The optimizer keeps all shading gradients, including changes to the blended normal.\n"
+                                      "Inherit uses the configuration or checkpoint. Older runs default to Off.");
+                return changed;
+            });
+        }
+
+        void appendSlabSettings(std::vector<std::string>& args) const {
+            if (slabNormals != DefaultSwitch)
+                args.push_back(slabNormals == On ? "--ggx-slab-shading-normal" : "--no-ggx-slab-shading-normal");
+            if (fixedRadiance != DefaultSwitch)
+                args.push_back(fixedRadiance == On ? "--densification-fixed-radiance" : "--no-densification-fixed-radiance");
+        }
 
         void appendArguments(std::vector<std::string>& args, const std::string& snapshotBsdf) const {
             constexpr std::array names{"", "direct", "hybrid", "path_tracing"};
@@ -475,6 +502,7 @@ namespace viewer {
             if (bsdf == Lambertian) material = "lambertian";
             if (bsdf == Ggx) material = "ggx";
             if (!material.empty()) args.insert(args.end(), {"--surfel-bsdf", material});
+            appendSlabSettings(args);
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
             if (objective != DefaultObjective) {
@@ -530,6 +558,7 @@ namespace viewer {
             } else trainingOrder = 0;
             choices("Surfel BSDF", bsdf, fromSnapshot ? "Snapshot\0Lambertian\0GGX\0" : "Python default\0Lambertian\0GGX\0",
                     "Lambertian uses diffuse reflection and freezes roughness and metalness.");
+            drawSlabSettings();
             const auto samples = [](const char* label, int& count, const char* help) {
                 ui::property(label, [&] {
                     const bool changed = ImGui::DragInt("##count", &count, .2f, 0, 65536,
@@ -1339,6 +1368,7 @@ namespace viewer {
                     throw std::runtime_error("Cannot find the basis dataset's images in " + input.string());
                 // A preset may name a completely different dataset. Pin all three inputs.
                 args.insert(args.end(), {"--config", path.string(), "-s", input.string()});
+                lighting.appendSlabSettings(args);
             } else {
                 if (reconstructionFile(runDirectory() / reconstructionCompletionMarker)) {
                     openedReconstruction->manuallyCompleted = true;
@@ -1366,6 +1396,7 @@ namespace viewer {
                 addManualRunArguments(args, cwd);
             } else {
                 args.insert(args.end(), {"--config", selectedConfigPath().string()});
+                lighting.appendSlabSettings(args);
             }
             std::string snapshotBsdf;
             if (!workspace.empty()) {
@@ -1556,6 +1587,7 @@ namespace viewer {
             drawBasisActions(false, folder);
             const bool basis = usingBasis();
             const bool manual = !basis && selectedConfig.empty();
+            if (basis || (!manual && !continuesSavedRun())) lighting.drawSlabSettings();
             if (basis) {
                 const auto& saved = *openedReconstruction;
                 ImGui::SeparatorText("Basis run");

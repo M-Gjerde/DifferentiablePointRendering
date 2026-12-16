@@ -194,6 +194,7 @@ export namespace Pale {
             free(sensor.depthDistortionAdjointBuffer);
             free(sensor.medianDepthBuffer);
             free(sensor.frontDepthBuffer);
+            free(sensor.meshInstanceIndexBuffer);
             free(sensor.intraSlabDepthBuffer);
             free(sensor.intraSlabDepthAdjointBuffer);
             free(sensor.intraSlabDepthActiveSlabCountBuffer);

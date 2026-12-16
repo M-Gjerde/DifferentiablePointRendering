@@ -87,6 +87,7 @@ namespace Pale {
 
         struct CameraGatherPixel {
             Ray originalRay;
+            uint32_t meshInstance = kInvalidIndex;
             CameraRadianceAccumulation rendering;
             CameraSurfaceDiagnostics surface;
             CameraGatherProfile profile;
@@ -431,6 +432,24 @@ namespace Pale {
             }
 
             auto &rendering = pixel.rendering;
+            const bool solid = inputs.settings.meshDisplay == pbr::Display::Solid;
+            if ((solid || (inputs.sensor.meshInstanceIndexBuffer && pixel.meshInstance == kInvalidIndex)) &&
+                rendering.transmittance > 0.f && localLayer.opacity > 0.f) {
+                // Only emitters survive the mesh-view point filter. Choose the
+                // dominant member of an overlapping layer before tracing past it.
+                float best = 0.f;
+                uint32_t bestId = kInvalidIndex;
+                for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
+                    const auto id = localLayer.hits[i].primitiveIndex;
+                    if (localLayer.weight[i] > best && inputs.scene.points[id].isEmissive()) {
+                        bestId = viewportSurfelBit | id;
+                        best = localLayer.weight[i];
+                    }
+                }
+                if (pixel.meshInstance == kInvalidIndex) pixel.meshInstance = bestId;
+                if (best > 0.f && solid)
+                    rendering.radiance += rendering.transmittance * localLayer.opacity * float3{1.f, .78f, .34f};
+            }
             recordCameraSlabActivity(
                 inputs.primalActivityStats, localLayer, inputs.scene.pointCount, rendering.transmittance);
 
@@ -595,6 +614,8 @@ namespace Pale {
             // Use the exact same coverage test as the BVH and stochastic
             // continuation, even if a coarser mip was used for the color.
             const float weight = rendering.transmittance * hit.alphaGeom;
+            if (inputs.sensor.meshInstanceIndexBuffer && weight > 0.f && pixel.meshInstance == kInvalidIndex)
+                pixel.meshInstance = hit.instanceIndex;
             rendering.weight += weight;
             rendering.transmittance *= 1.f - hit.alphaGeom;
             if constexpr (ProfileCounters) {
@@ -612,7 +633,13 @@ namespace Pale {
             const auto& binding = scene.materials[instance.materialIndex];
             const bool textured = meshPbrIndex(scene, instance.materialIndex) != kInvalidIndex;
             MeshSurface surface;
-            if (textured) {
+            const auto mode = settings.meshDisplay;
+            const bool vertexOnly = mode == pbr::Display::Solid || mode == pbr::Display::GeometricNormal ||
+                                    (!textured && mode == pbr::Display::Normal);
+            if (vertexOnly) {
+                surface.normal = meshVertexNormal(scene, instance, scene.triangles[hit.primitiveIndex],
+                                                  hit.barycentric, geometric);
+            } else if (textured) {
                 const float footprint = forward_path::meshPixelFootprint(camera, hit.hitPositionW);
                 surface = evaluateMeshSurface(scene, instance, hit.primitiveIndex,
                                               hit.barycentric, hit.geometricNormalW, footprint);
@@ -622,7 +649,7 @@ namespace Pale {
                 surface.baseColor = float3{sycl::clamp(binding.baseColor.v, 0.f, 1.f)};
             }
 
-            if (textured && pixel.surface.keepTracing) {
+            if ((textured || vertexOnly) && pixel.surface.keepTracing) {
                 auto& s = pixel.surface;
                 const float depth = dot(hit.hitPositionW - camera.pos, camera.forward);
                 const float coverage = s.transmittance * hit.alphaGeom;
@@ -640,6 +667,11 @@ namespace Pale {
                 ++s.hitCount;
                 s.keepTracing = s.transmittance > kAlphaEpsilon;
             }
+            // Studio shading and normal views need only the center-ray gather.
+            if (vertexOnly || (textured && mode != pbr::Display::Rendered)) {
+                rendering.radiance += weight * meshDiagnostic(surface, geometric, hit.barycentric, mode, camera);
+                return;
+            }
             if constexpr (CoverageOnly) {
                 if (!inputs.sensor.denoiseGuides) return;
                 const bool emissive = textured ? forward_path::peak(surface.emission) > 0.f
@@ -647,10 +679,6 @@ namespace Pale {
                 const auto albedo = (textured ? emissive : binding.isEmissive()) ? float3{1.f} : surface.baseColor;
                 pixel.guides.albedo += float4{albedo, emissive ? 1.f : 0.f} * weight;
                 pixel.guides.normal += float4{surface.normal, 0.f} * weight;
-                return;
-            }
-            if (textured && settings.meshDisplay != pbr::Display::Rendered) {
-                rendering.radiance += weight * meshDiagnostic(surface, geometric, hit.barycentric, settings.meshDisplay);
                 return;
             }
             if (!textured && binding.isEmissive()) {
@@ -831,6 +859,8 @@ namespace Pale {
                 sycl::clamp(rendering.weight, 0.0f, 1.0f)
             };
             sensor.framebuffer[pixelIndex] = value;
+            if (sensor.meshInstanceIndexBuffer)
+                sensor.meshInstanceIndexBuffer[pixelIndex] = pixel.meshInstance;
 
             // Every forward output is overwritten by its producing kernel. Reset
             // only the adjoint inputs here, avoiding 15 separate blocking clears.
