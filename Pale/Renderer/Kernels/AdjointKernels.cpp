@@ -303,18 +303,20 @@ namespace Pale {
         float beta = 0.0f;
     };
 
+    // Per-pixel storage can span every traversal layer. As with the local
+    // hit batch, initialize only the prefix actually written by the ray.
     struct SurfaceRegularizerHitRecord {
-        uint32_t primitiveIndex = kInvalidIndex;
-        float3 hitPositionW{0.0f};
-        float2 uv{0.0f, 0.0f};
-        float alphaGeom = 0.0f;
-        float alphaEffective = 0.0f;
-        float transmittanceBefore = 1.0f;
-        float compositeWeight = 0.0f;
-        float depth = 0.0f;
-        float ndcDepth = 0.0f;
-        float3 orientedNormal{0.0f};
+        uint32_t primitiveIndex;
+        float px, py, pz, u, v, alphaGeom;
+        float alphaEffective, transmittanceBefore, compositeWeight, depth, ndcDepth;
+        float nx, ny, nz;
+        void setFootprint(float3 position, float2 uv, float profile) {
+            px = position.x(); py = position.y(); pz = position.z();
+            u = uv.x(); v = uv.y();
+            alphaGeom = profile;
+        }
     };
+    static_assert(std::is_trivially_default_constructible_v<SurfaceRegularizerHitRecord>);
 
     SYCL_EXTERNAL inline SurfaceRegularizerConstituentGradient differentiateSurfaceRegularizerConstituent(
         const Point &surfel, const SurfaceRegularizerHitRecord &hit, const float3 &rayDir, const float3 &depthDirection,
@@ -327,9 +329,9 @@ namespace Pale {
         const float scaleU = surfel.scale.x();
         const float scaleV = surfel.scale.y();
         const float opacity = surfel.opacity;
-        const float3 hitPosition = hit.hitPositionW;
+        const float3 hitPosition{hit.px, hit.py, hit.pz};
         if (sycl::fabs(scaleU) <= kDenomEps || sycl::fabs(scaleV) <= kDenomEps) { return gradient; }
-        const float2 uv = hit.uv;
+        const float2 uv{hit.u, hit.v};
         const float u = uv.x();
         const float v = uv.y();
         // alphaEffective = opacity * alphaGeom
@@ -409,7 +411,7 @@ namespace Pale {
                     if (!(normalLength > 0.0f)) continue;
                     const auto n = normalRaw / normalLength;
                     const float c = dot(n, ray.direction);
-                    const float z = dot(member.hitPositionW - camera.pos, camera.forward);
+                    const float z = dot(member.position() - camera.pos, camera.forward);
                     const float delta = (z - ownerDepth) - fit.offset;
                     const float barWeight = barDepth * delta / fit.weight;
                     const float alpha = layer.alphaEff[i];
@@ -420,9 +422,8 @@ namespace Pale {
                     const auto barLocalN = toLocal * ((barN - n * dot(barN, n)) / normalLength);
                     const float sign = dot(normalLocal, -localRay.direction) < 0.0f ? -1.0f : 1.0f;
                     SurfaceRegularizerHitRecord hit{};
-                    hit.hitPositionW = transformPoint(transform.worldToObject, member.hitPositionW);
-                    hit.uv = phiInverse(hit.hitPositionW, surfel);
-                    hit.alphaGeom = member.alphaGeom;
+                    const auto position = transformPoint(transform.worldToObject, member.position());
+                    hit.setFootprint(position, phiInverse(position, surfel), member.alphaGeom);
                     const auto g = differentiateSurfaceRegularizerConstituent(surfel, hit, localRay.direction,
                         localDepthDirection, camera, barAlpha, barZ, sign * barLocalN);
                     const auto rotation = computeLocalRotationGradientFromTangentGradients(
@@ -461,6 +462,7 @@ namespace Pale {
         const auto gradients = pkg.gradients;
         const bool writeDebugImages = settings.renderDebugGradientImages && pkg.debugImages != nullptr;
         const DebugImages debug = writeDebugImages ? pkg.debugImages[cameraIndex] : DebugImages{};
+        const auto primary = pkg.primaryHits;
         const AdjointKernelDispatch dispatch("Camera coverage");
         auto event = pkg.queue.parallel_for<class CameraCoverageBackwardKernelTag>(
             sycl::range<1>(sensor.width * sensor.height), [=](sycl::id<1> id) {
@@ -474,20 +476,32 @@ namespace Pale {
                     uint32_t instanceIndex;
                     float alpha, prefix;
                 };
-                Record records[kMaxCameraOccluderRecords];
-                uint32_t count = 0u;
-                float prefix = 1.0f;
-                const auto result = traceCameraCoverage(ray, scene, settings,
-                    [&](const PointCloudLocalLayer &layer, uint32_t instanceIndex) {
-                        for (uint32_t i = 0u; i < layer.hitCount; ++i) {
-                            records[count++] = Record{layer.hits[i], instanceIndex, layer.alphaEff[i], prefix};
-                            prefix *= 1.0f - layer.alphaEff[i];
-                        }
-                    });
-                if (result.opaqueMesh) return; // Coverage is one. Replay handles transmitted RGB.
+                // Cache the last window of hits, not the product of both traversal
+                // limits per GPU lane. Longer rays replay earlier windows in reverse
+                // order, preserving the prefix products even for opaque members.
+                constexpr uint32_t window = 96u;
+                Record records[window];
+                uint32_t remaining = kMaxCameraOccluderRecords;
+                uint32_t firstCached = remaining;
                 float barNextTransmission = -barCoverage;
-                for (uint32_t i = count; i > 0u; --i) {
-                    const auto &record = records[i - 1u];
+                while (remaining > 0u) {
+                    if (remaining == firstCached) {
+                        uint32_t count = 0u;
+                        float prefix = 1.0f;
+                        const auto result = traceCameraCoverage(ray, scene, settings,
+                            [&](const PointCloudLocalLayer &layer, uint32_t instanceIndex) {
+                                for (uint32_t i = 0u; i < layer.hitCount && count < remaining; ++i) {
+                                    records[count % window] = Record{layer.hits[i], instanceIndex, layer.alphaEff[i], prefix};
+                                    ++count;
+                                    prefix *= 1.0f - layer.alphaEff[i];
+                                }
+                            }, primary, pixel);
+                        if (result.opaqueMesh || !count) return;
+                        remaining = count;
+                        firstCached = count > window ? count - window : 0u;
+                    }
+                    --remaining;
+                    const auto &record = records[remaining % window];
                     const float barAlpha = -record.prefix * barNextTransmission;
                     barNextTransmission *= 1.0f - record.alpha;
                     const auto primitive = record.hit.primitiveIndex;
@@ -504,12 +518,11 @@ namespace Pale {
                         gradient.opacity = barAlpha * record.hit.alphaGeom;
                     } else {
                         const auto &transform = scene.transforms[scene.instances[record.instanceIndex].transformIndex];
-                        const float4 localPosition = transform.worldToObject * float4{record.hit.hitPositionW, 1.0f};
+                        const float4 localPosition = transform.worldToObject * float4{record.hit.position(), 1.0f};
                         const Ray localRay = toObjectSpace(ray, transform);
                         SurfaceRegularizerHitRecord hit{};
-                        hit.hitPositionW = float3{localPosition.x(), localPosition.y(), localPosition.z()};
-                        hit.uv = phiInverse(hit.hitPositionW, surfel);
-                        hit.alphaGeom = record.hit.alphaGeom;
+                        const float3 position{localPosition.x(), localPosition.y(), localPosition.z()};
+                        hit.setFootprint(position, phiInverse(position, surfel), record.hit.alphaGeom);
                         gradient = differentiateSurfaceRegularizerConstituent(
                             surfel, hit, localRay.direction, float3{0.0f}, sensor.camera,
                             barAlpha, 0.0f, float3{0.0f});
@@ -626,7 +639,7 @@ namespace Pale {
                         return true;
                     }
                     const Point &surfel = scene.points[primitiveIndex];
-                    const float2 uv = surfaceHit.uv;
+                    const float2 uv = surfaceHit.uv();
                     const float alphaGeom = surfaceHit.alphaGeom;
                     if (alphaGeom <= kAlphaEpsilon) {
                         return true;
@@ -635,7 +648,7 @@ namespace Pale {
                     if (alphaEffective <= kAlphaEpsilon && !useIntraSlabDepth) {
                         return true;
                     }
-                    const float depth = dot(surfaceHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
+                    const float depth = dot(surfaceHit.position() - sensor.camera.pos, sensor.camera.forward);
                     if (depth <= 0.0f) {
                         return true;
                     }
@@ -643,9 +656,7 @@ namespace Pale {
                     const float compositeWeight = transmittance * alphaEffective;
                     SurfaceRegularizerHitRecord &record = hits[hitCount];
                     record.primitiveIndex = primitiveIndex;
-                    record.hitPositionW = surfaceHit.hitPositionW;
-                    record.uv = uv;
-                    record.alphaGeom = alphaGeom;
+                    record.setFootprint(surfaceHit.position(), uv, alphaGeom);
                     record.alphaEffective = alphaEffective;
                     record.transmittanceBefore = transmittance;
                     record.compositeWeight = compositeWeight;
@@ -653,7 +664,9 @@ namespace Pale {
                     record.ndcDepth = ndcDepth;
                     float3 orientedNormal = normalize(cross(surfel.tanU, surfel.tanV));
                     if (dot(orientedNormal, -rayDirection) < 0.0f) { orientedNormal = -orientedNormal; }
-                    record.orientedNormal = orientedNormal;
+                    record.nx = orientedNormal.x();
+                    record.ny = orientedNormal.y();
+                    record.nz = orientedNormal.z();
                     // ---------------------------------------------------------
                     // Select the first hit reaching the accumulated-opacity threshold.
                     //
@@ -741,8 +754,8 @@ namespace Pale {
                         surfaceHit.tWorld = worldHit.t;
                         surfaceHit.primitiveIndex = worldHit.primitiveIndex;
                         surfaceHit.alphaGeom = worldHit.alphaGeom;
-                        surfaceHit.hitPositionW = worldHit.hitPositionW;
-                        surfaceHit.uv = phiInverse(worldHit.hitPositionW, scene.points[worldHit.primitiveIndex]);
+                        surfaceHit.setPosition(worldHit.hitPositionW);
+                        surfaceHit.setUV(phiInverse(worldHit.hitPositionW, scene.points[worldHit.primitiveIndex]));
 
                         const bool keepTracingRegularizer = recordRegularizerHit(surfaceHit);
                         advanceRayPast(regularizerRay, worldHit.t);
@@ -835,7 +848,7 @@ namespace Pale {
                     float3 barOrientedNormal{0.0f};
                     if (useNormalConsistency) {
                         if (useVisibleNormal) {
-                            barWeightNormal = dot(visibleNormalAdjoint, hit.orientedNormal);
+                            barWeightNormal = dot(visibleNormalAdjoint, float3{hit.nx, hit.ny, hit.nz});
                             barOrientedNormal = hit.compositeWeight * visibleNormalAdjoint;
                         }
                         if (useSelectedDepth && normalFromDepthUseMeanDepth && accumulatedWeight > kAlphaEpsilon) {

@@ -492,11 +492,11 @@ public:
                 read("local_layer_normal_cosine_threshold",
                       m_settings.rendererDebugLocalLayerNormalCosineThreshold);
             m_settings.rendererDebugMaxSplatEventsPerRay =
-                read("max_splat_events_per_ray",
-                      m_settings.rendererDebugMaxSplatEventsPerRay);
+                pathOption("max_splat_events_per_ray", m_settings.rendererDebugMaxSplatEventsPerRay,
+                           1, Pale::kMaxSplatEventsPerRay);
             m_settings.rendererDebugMaxLocalSurfelHits =
-                read("max_local_surfel_hits",
-                      m_settings.rendererDebugMaxLocalSurfelHits);
+                pathOption("max_local_surfel_hits", m_settings.rendererDebugMaxLocalSurfelHits,
+                           1, Pale::kMaxLocalSurfelHits);
             m_settings.rendererDebugPointHitBatchSize =
                 read("point_hit_batch_size",
                       m_settings.rendererDebugPointHitBatchSize);
@@ -674,13 +674,17 @@ public:
     {
         for (auto item : options) {
             const auto key = py::cast<std::string>(item.first);
-            if (key != "adjoint_spp" && key != "max_splat_events_per_ray")
+            if (key != "adjoint_spp" && key != "max_splat_events_per_ray" && key != "max_local_surfel_hits")
                 throw std::invalid_argument("Unsupported traversal/sampling option: " + key);
         }
         const int spp = get_i(options, "adjoint_spp", m_settings.adjointSamplesPerPixel);
         const int events = get_i(options, "max_splat_events_per_ray", m_settings.rendererDebugMaxSplatEventsPerRay);
-        if (spp < 1 || events < 1 || events > static_cast<int>(Pale::kMaxSplatEventsPerRay))
-            throw std::invalid_argument("Require positive SPP and event limit within compiled capacity");
+        const int hits = get_i(options, "max_local_surfel_hits", m_settings.rendererDebugMaxLocalSurfelHits);
+        if (spp < 1) throw std::invalid_argument("Require positive adjoint_spp");
+        if (events < 1 || events > static_cast<int>(Pale::kMaxSplatEventsPerRay))
+            throw std::invalid_argument("Invalid max_splat_events_per_ray");
+        if (hits < 1 || hits > static_cast<int>(Pale::kMaxLocalSurfelHits))
+            throw std::invalid_argument("Invalid max_local_surfel_hits");
         {
             py::gil_scoped_release release;
             deviceSelector->getQueue().wait_and_throw();
@@ -688,6 +692,7 @@ public:
         auto& settings = pathTracer->getSettings();
         settings.adjointSamplesPerPixel = m_settings.adjointSamplesPerPixel = spp;
         settings.rendererDebugMaxSplatEventsPerRay = m_settings.rendererDebugMaxSplatEventsPerRay = events;
+        settings.rendererDebugMaxLocalSurfelHits = m_settings.rendererDebugMaxLocalSurfelHits = hits;
     }
 
     void set_forward_path_sampling(uint32_t bounces, uint32_t samples, uint32_t sampleOffset)
@@ -804,6 +809,7 @@ public:
         counters["forwardGatherPointHitCandidates"] = values.forwardGatherPointHitCandidates;
         counters["forwardGatherLocalLayers"] = values.forwardGatherLocalLayers;
         counters["forwardGatherLocalLayerHits"] = values.forwardGatherLocalLayerHits;
+        counters["forwardGatherFullLocalLayers"] = values.forwardGatherFullLocalLayers;
         counters["forwardGatherObjectProfileHits"] = values.forwardGatherObjectProfileHits;
         counters["forwardGatherRegularizerHits"] = values.forwardGatherRegularizerHits;
         counters["forwardGatherDirectLightCalls"] = values.forwardGatherDirectLightCalls;
@@ -1275,7 +1281,7 @@ public:
                     syclQueue,
                     selectedBatch.sensors[cameraIndex],
                     *selectedBatch.targets[cameraIndex],
-                    rgbLossOptions);
+                    rgbLossOptions, true, primaryHits);
             }
             syclQueue.wait_and_throw();
 
@@ -1339,7 +1345,7 @@ public:
                     syclQueue,
                     selectedBatch.sensors[cameraIndex],
                     *selectedBatch.targets[cameraIndex],
-                    rgbLossOptions);
+                    rgbLossOptions, true, primaryHits);
             }
             syclQueue.wait_and_throw();
 
@@ -1532,7 +1538,7 @@ public:
                 Pale::ScopedTimer timer("Training: loss and cotangents");
                 if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
                 for (std::size_t i = 0; i < batch.sensors.size(); ++i)
-                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions);
+                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions, true, primaryHits);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             pathTracer->renderBackward(batch.sensors, gradients, batch.debugImages.data(), false,
@@ -5939,7 +5945,8 @@ private:
                                     Pale::SensorGPU& sensor,
                                     TrainingTargetDevice& target,
                                     const RgbLossOptions& options,
-                                    bool writeAdjoints = true)
+                                    bool writeAdjoints = true,
+                                    Pale::PrimaryHitCache primaryHits = {})
     {
         if (!sensor.framebuffer || !target.rgba || !target.loss)
         {
@@ -5996,7 +6003,7 @@ private:
                 densificationWeights = sensor.relativeDensificationWeightBuffer,
                 targetRgba = target.rgba, rgbWeights = target.rgbWeights,
                 lossOut = target.loss,
-                camera = sensor.camera, coverageSettings, coverageScene,
+                camera = sensor.camera, coverageSettings, coverageScene, primaryHits,
                 alphaLossWeight = options.alphaLossWeight,
                 alphaLossAbsolute = options.alphaLossAbsolute,
                 invElementCount, relativeDensification = options.relativeDensification,
@@ -6057,7 +6064,7 @@ private:
                     const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(camera,
                         float(pixelIndex % camera.width), float(pixelIndex / camera.width), 0.0f, 0.0f);
                     const auto coverage = Pale::traceCameraCoverage(ray, coverageScene, coverageSettings,
-                        [](const Pale::PointCloudLocalLayer &, std::uint32_t) {});
+                        [](const Pale::PointCloudLocalLayer &, std::uint32_t) {}, primaryHits, pixelIndex);
                     if (coverage.interacted && coverage.complete) {
                         const float diffAlpha = raw.w() - reference.w();
                         // RGB is a mean over 3N elements; alpha is a mean over N rays.
@@ -6143,6 +6150,8 @@ private:
 // ---- pybind11 module ----
 PYBIND11_MODULE(pale, m)
 {
+    m.attr("MAX_SPLAT_EVENTS_PER_RAY") = Pale::kMaxSplatEventsPerRay;
+    m.attr("MAX_LOCAL_SURFEL_HITS") = Pale::kMaxLocalSurfelHits;
     py::register_local_exception_translator([](std::exception_ptr failure) {
         if (!failure) return;
         constexpr auto gpuHint = "If using a GPU, it is likely out of memory (VRAM).";
@@ -6193,8 +6202,8 @@ PYBIND11_MODULE(pale, m)
         .def("supports_optional_log_scale", [](const PythonRenderer&) -> bool { return true; })
         .def("set_traversal_sampling_options", &PythonRenderer::set_traversal_sampling_options,
              py::arg("options"),
-             "Synchronize and set the event limit or adjoint SPP without rebuilding the scene. "
-             "The event limit also applies to forward rendering. Unsupported keys and out-of-capacity limits are rejected.")
+             "Synchronize and set max_splat_events_per_ray, max_local_surfel_hits or adjoint_spp. "
+             "Both traversal limits apply to forward and backward rendering.")
         .def("set_profiling_enabled", &PythonRenderer::set_profiling_enabled,
              py::arg("timers") = true, py::arg("counters") = false,
              "Enable the viewer's process-wide wall timers and this renderer's software GPU counters. "

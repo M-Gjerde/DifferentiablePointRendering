@@ -4,6 +4,7 @@
 #include "PrimalKernels.h"
 #include "CameraDirectLighting.h"
 #include "CameraLayerRecord.h"
+#include "CameraPixelList.h"
 #include "FrontDepth.h"
 #include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
@@ -73,6 +74,7 @@ namespace Pale {
             uint64_t pointHitCandidates = 0u;
             uint64_t localLayers = 0u;
             uint64_t localLayerHits = 0u;
+            uint64_t fullLocalLayers = 0u;
             uint64_t objectProfileHits = 0u;
             uint64_t regularizerHits = 0u;
             uint64_t directLightCalls = 0u;
@@ -113,7 +115,7 @@ namespace Pale {
             if (alphaGeom <= kAlphaEpsilon) {
                 return true;
             }
-            const float depth = dot(regularizerHit.hitPositionW - camera.pos, camera.forward);
+            const float depth = dot(regularizerHit.position() - camera.pos, camera.forward);
             if (depth <= 0.0f) {
                 return true;
             }
@@ -130,7 +132,7 @@ namespace Pale {
                 // Retain the last valid candidate for the optional transparent-ray
                 // fallback and the existing hit-budget fallback.
                 surface.medianDepth = depth;
-                surface.medianWorldPosition = regularizerHit.hitPositionW;
+                surface.medianWorldPosition = regularizerHit.position();
                 surface.medianPrimitiveIndex = regularizerHit.primitiveIndex;
                 surface.medianFound = surface.weight >= settings.medianDepthThreshold;
             }
@@ -202,7 +204,7 @@ namespace Pale {
             const auto &sensor = inputs.sensor;
             const auto &originalRay = pixel.originalRay;
             const float localLayerDepthEpsilon = inputs.localLayerDepthEpsilon;
-            const float3 anchorPositionW = localLayer.hits[0].hitPositionW;
+            const float3 anchorPositionW = localLayer.hits[0].position();
             auto &surface = pixel.surface;
 
             const float inverseMemberCount = 1.0f / static_cast<float>(localLayer.hitCount);
@@ -212,13 +214,13 @@ namespace Pale {
                 float meanDepthOffset = 0.0f;
                 for (uint32_t i = 0u; i < localLayer.hitCount; ++i) {
                     meanDepthOffset += dot(
-                        localLayer.hits[i].hitPositionW - anchorPositionW, originalRay.direction);
+                        localLayer.hits[i].position() - anchorPositionW, originalRay.direction);
                 }
                 meanDepthOffset *= inverseMemberCount;
                 float rayDepthLoss = 0.0f;
                 for (uint32_t i = 0u; i < localLayer.hitCount; ++i) {
                     const float depthOffset = dot(
-                        localLayer.hits[i].hitPositionW - anchorPositionW, originalRay.direction);
+                        localLayer.hits[i].position() - anchorPositionW, originalRay.direction);
                     const float residual = (depthOffset - meanDepthOffset) / localLayerDepthEpsilon;
                     rayDepthLoss += residual * residual;
                 }
@@ -289,7 +291,7 @@ namespace Pale {
                     }
                     directRadiance = estimateDirectSurfelAreaLights(
                         scene, settings, inputs.pixelIndex,
-                        localHit.hitPositionW,
+                        localHit.position(),
                         normalW,
                         surfel, -layerRay.direction,
                         localLayer.directLightEpsilon[localHitIndex],
@@ -302,7 +304,7 @@ namespace Pale {
                     // Area connections are shared by the slab below. Punctual
                     // and environment connections still use each member's BSDF.
                     directRadiance = cameraPbrLighting(scene, settings, inputs.pixelIndex,
-                        localHit.hitPositionW, normalW, surfel.albedo, localLayer.directLightEpsilon[localHitIndex],
+                        localHit.position(), normalW, surfel.albedo, localLayer.directLightEpsilon[localHitIndex],
                         &surfel, -layerRay.direction);
                 }
                 rendering.radiance += compositeWeight * (emittedRadiance + directRadiance);
@@ -421,6 +423,7 @@ namespace Pale {
             if constexpr (ProfileCounters) {
                 pixel.profile.localLayers += 1u;
                 pixel.profile.localLayerHits += localLayer.hitCount;
+                pixel.profile.fullLocalLayers += localLayer.hitCount == inputs.maxLocalSurfelHits;
                 pixel.profile.objectProfileHits += localLayer.hitCount;
             }
             if (localLayer.hitCount == 0u) {
@@ -467,7 +470,7 @@ namespace Pale {
             }
             if constexpr (SharedLighting && !CoverageOnly) {
                 const float3 sharedSlabPositionW =
-                        slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].hitPositionW;
+                        slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].position();
                 accumulateSharedSlabDirectLighting<ProfileCounters>(
                     inputs, localLayer, layerRay, sharedSlabPositionW, chartTransform, pixel);
             }
@@ -715,11 +718,21 @@ namespace Pale {
                     break;
                 }
                 if (traversalIndex == 0 && cache.instances) {
-                    // A fixed prefix avoids atomic reservations and gives even
-                    // the last pixel in a dense view a cached starting point.
-                    write = inputs.pixelIndex * PrimaryHitRecord::recordsPerRay;
-                    end = write + PrimaryHitRecord::recordsPerRay;
-                    cache.instances[inputs.pixelIndex] = write;
+                    // Spend the same bounded cache on rays with a hit. Misses
+                    // need only the marker. Uncached rays resume normal traversal.
+                    const uint32_t pixels = inputs.sensor.width * inputs.sensor.height;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        cursor(*CameraPixelList(cache, pixels).count);
+                    constexpr auto stride = PrimaryHitRecord::recordsPerActiveRay;
+                    const auto begin = cursor.fetch_add(stride);
+                    if (begin + stride <= pixels * PrimaryHitRecord::recordsPerPixel) {
+                        write = begin;
+                        end = begin + stride;
+                        cache.instances[inputs.pixelIndex] = begin;
+                    } else {
+                        cache.instances[inputs.pixelIndex] = PrimaryHitRecord::resumeTraversal;
+                    }
                 }
                 buildIntersectionNormal(scene, worldHit);
                 const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
@@ -883,6 +896,7 @@ namespace Pale {
             addRenderProfileCounter(&counters->forwardGatherPointHitCandidates, profile.pointHitCandidates);
             addRenderProfileCounter(&counters->forwardGatherLocalLayers, profile.localLayers);
             addRenderProfileCounter(&counters->forwardGatherLocalLayerHits, profile.localLayerHits);
+            addRenderProfileCounter(&counters->forwardGatherFullLocalLayers, profile.fullLocalLayers);
             addRenderProfileCounter(&counters->forwardGatherObjectProfileHits, profile.objectProfileHits);
             addRenderProfileCounter(&counters->forwardGatherRegularizerHits, profile.regularizerHits);
             addRenderProfileCounter(&counters->forwardGatherDirectLightCalls, profile.directLightCalls);
@@ -1131,7 +1145,7 @@ namespace Pale {
             if (localLayer.hitCount == 0u) { break; }
 
             const LocalSurfelLayerHit &anchorHit = localLayer.hits[0];
-            const float anchorSurfaceDepth = dot(anchorHit.hitPositionW - sensor.camera.pos, sensor.camera.forward);
+            const float anchorSurfaceDepth = dot(anchorHit.position() - sensor.camera.pos, sensor.camera.forward);
             const float surfaceDepthDifference = sycl::fabs(anchorSurfaceDepth - centerDepth);
 
             if (surfaceDepthDifference < closestSurfaceDepthDifference) {

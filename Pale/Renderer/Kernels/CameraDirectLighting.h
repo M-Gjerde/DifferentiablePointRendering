@@ -2,7 +2,8 @@
 #include "PbrLighting.h"
 
 namespace Pale {
-    inline float cameraLightPropagation(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
+    // Keep the large shadow traversal out of each camera-gather call site.
+    [[gnu::noinline]] inline float cameraLightPropagation(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                         float3 position, float3 shadowNormal, uint32_t lightIndex,
                                         const AreaLightSample& light, float eps, uint32_t* occluderHits,
                                         size_t pointCount, float* occluderScore, float receiverWeight) {

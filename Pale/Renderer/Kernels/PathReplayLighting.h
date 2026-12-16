@@ -10,7 +10,7 @@ namespace Pale::replay {
     // visits them. A longer segment is replayed with the ordinary callback.
     struct ShadowPullbackCache {
         static constexpr unsigned capacity = 8;
-        static constexpr unsigned overflowCapacity = 16;
+        static constexpr unsigned overflowCapacity = 64;
         ShadowOperand members[capacity];
         unsigned count = 0;
         ShadowOperand* overflow;
@@ -28,15 +28,15 @@ namespace Pale::replay {
                 norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
             for (unsigned i = 0; i < layer.hitCount; ++i) {
                 const auto& hit = layer.hits[i];
-                const auto p = hit.hitPositionW;
+                const auto p = hit.position();
                 at(count++) = {instance,
                                hit.primitiveIndex,
                                uint32_t(i == selected),
                                p.x(),
                                p.y(),
                                p.z(),
-                               hit.uv.x(),
-                               hit.uv.y(),
+                               hit.uv().x(),
+                               hit.uv().y(),
                                hit.alphaGeom,
                                weight,
                                layerWeightDerivative(layer, selected, i, norm)};
@@ -55,7 +55,7 @@ namespace Pale::replay {
     // Path MIS uses the normal-offset origin for its corresponding BSDF strategy.
     // Both traverse the same slab propagation to the selected endpoint member.
     template <bool shadowBatch = false>
-    inline float3 directConnection(const GradientSink& sink, const PathTracerSettings& settings,
+    [[gnu::noinline]] inline float3 directConnection(const GradientSink& sink, const PathTracerSettings& settings,
                                    const Vertex& receiver, const Material& m, float3 position,
                                    float3 shadowNormal, float eps, uint32_t lightIndex,
                                    const AreaLightSample& light, float inverseCountPdf,

@@ -714,6 +714,7 @@ namespace {
         appendCounterTextRow(stream, "Point-hit candidates", counters.forwardGatherPointHitCandidates, pixelCount);
         appendCounterTextRow(stream, "Local layers", counters.forwardGatherLocalLayers, pixelCount);
         appendCounterTextRow(stream, "Local layer hits", counters.forwardGatherLocalLayerHits, pixelCount);
+        appendCounterTextRow(stream, "Layers at hit limit", counters.forwardGatherFullLocalLayers, pixelCount);
         appendCounterTextRow(stream, "Object-profile local hits", counters.forwardGatherObjectProfileHits, pixelCount);
         appendCounterTextRow(stream, "Regularizer hits", counters.forwardGatherRegularizerHits, pixelCount);
         appendCounterTextRow(stream, "Direct-light calls", counters.forwardGatherDirectLightCalls, pixelCount);
@@ -940,6 +941,7 @@ namespace {
                     drawCounterRow("Point-hit candidates", counters.forwardGatherPointHitCandidates, pixelCount);
                     drawCounterRow("Local layers", counters.forwardGatherLocalLayers, pixelCount);
                     drawCounterRow("Local layer hits", counters.forwardGatherLocalLayerHits, pixelCount);
+                    drawCounterRow("Layers at hit limit", counters.forwardGatherFullLocalLayers, pixelCount);
                     drawCounterRow("Object-profile local hits", counters.forwardGatherObjectProfileHits, pixelCount);
                     drawCounterRow("Regularizer hits", counters.forwardGatherRegularizerHits, pixelCount);
                     drawCounterRow("Direct-light calls", counters.forwardGatherDirectLightCalls, pixelCount);
@@ -3932,6 +3934,8 @@ int main(int argc, char** argv) {
                 state["max_splat_events_per_ray"] = viewer::jsonNumber(settings.rendererDebugMaxSplatEventsPerRay);
                 state["max_local_surfel_hits"] = viewer::jsonNumber(settings.rendererDebugMaxLocalSurfelHits);
                 state["point_hit_batch_size"] = viewer::jsonNumber(settings.rendererDebugPointHitBatchSize);
+                state["point_hit_batch_lookahead"] = settings.rendererDebugPointHitBatchLookahead;
+                state["point_hit_batch_lookahead"].SetTag("?");
                 for (const auto& channel : settings.emitterResponse) {
                     YAML::Node row(YAML::NodeType::Sequence);
                     for (float value : channel) row.push_back(viewer::jsonNumber(value));
@@ -6196,6 +6200,8 @@ int main(int argc, char** argv) {
                         requestedReconstructionTab = viewer::ui::ReconstructionTab::TrainingSetup;
                     if (training.drawRunMenuItem(busy && training.useWorkingSnapshot))
                         launch = viewer::TrainingLaunch::Primary;
+                    if (training.drawBasisActions(true, optimizationFolderAnchor))
+                        requestedReconstructionTab = viewer::ui::ReconstructionTab::TrainingSetup;
                     ImGui::Separator();
                     if (ImGui::MenuItem("Export mesh"))
                         requestedReconstructionTab = viewer::ui::ReconstructionTab::ExportMesh;
@@ -6207,7 +6213,7 @@ int main(int argc, char** argv) {
                         const bool available=!training.process.active()&&!training.openingSaved();
                         if(ImGui::MenuItem("Start new reconstruction",nullptr,false,available&&(!busy||!training.useWorkingSnapshot)))
                             launch=viewer::TrainingLaunch::New;
-                        if(ImGui::MenuItem("Mark as completed",nullptr,false,available))training.markSavedRunCompleted();
+                        if(!training.usingBasis() && ImGui::MenuItem("Mark as completed",nullptr,false,available))training.markSavedRunCompleted();
                     }
                     ImGui::EndMenu();
                 }
@@ -7027,15 +7033,62 @@ int main(int argc, char** argv) {
                     edits.tracer = edits.settings = true;
                 }
                 if ((!pathTracing || hybrid) && ImGui::IsItemHovered()) ImGui::SetTooltip("More samples resolve soft shadows across each area emitter.");
-                int depth = static_cast<int>(Pale::rendererDebugMaxSplatEventsPerRay(settings));
-                if (viewer::ui::property("Surfel layers per ray", [&] { return ImGui::SliderInt("##depth", &depth, 1, static_cast<int>(Pale::kMaxSplatEventsPerRay), "%d", ImGuiSliderFlags_AlwaysClamp); })) {
-                    settings.rendererDebugMaxSplatEventsPerRay = static_cast<uint32_t>(depth);
+            }
+            if (viewer::ui::section("Surfel traversal", ImGuiTreeNodeFlags_DefaultOpen)) {
+                const ScopedSectionIndent sectionIndent;
+                constexpr uint32_t inspectionLayers = 40;
+                constexpr uint32_t inspectionHits = 32;
+                if (ImGui::Button("Inspection limits")) {
+                    settings.rendererDebugMaxSplatEventsPerRay = inspectionLayers;
+                    settings.rendererDebugMaxLocalSurfelHits = inspectionHits;
+                    settings.rendererDebugPointHitBatchLookahead = true;
                     edits.tracer = edits.settings = true;
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum number of composited surfel events along a ray.");
-            }
-            if (viewer::ui::section("Surfel traversal")) {
-                const ScopedSectionIndent sectionIndent;
+                ImGui::SetItemTooltip("Use %u layers and %u local hits with batch look-ahead for this view.\n"
+                                      "The saved training settings stay unchanged.", inspectionLayers, inspectionHits);
+                const auto limit = [](const char* label, int& value, int maximum, const char* help) {
+                    return viewer::ui::property(label, [&] {
+                        const bool changed = ImGui::SliderInt("##limit", &value, 1, maximum, "%d", ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("%s", help);
+                        return changed;
+                    });
+                };
+                int layers = static_cast<int>(Pale::rendererDebugMaxSplatEventsPerRay(settings));
+                if (limit("Surfel layers per ray", layers, Pale::kMaxSplatEventsPerRay,
+                          "Higher limits let rays traverse more transparent layers at extra cost.\n"
+                          "Magenta in Terminal transmittance loss marks incomplete camera rays.")) {
+                    settings.rendererDebugMaxSplatEventsPerRay = static_cast<uint32_t>(layers);
+                    edits.tracer = edits.settings = true;
+                }
+                int members = static_cast<int>(Pale::rendererDebugMaxLocalSurfelHits(settings));
+                if (limit("Max local surfel hits", members, Pale::kMaxLocalSurfelHits,
+                          "Maximum surfels blended in one layer, including the first hit.\n"
+                          "Check Layers at hit limit in Profiling. A full layer might still fit exactly.")) {
+                    settings.rendererDebugMaxLocalSurfelHits = static_cast<uint32_t>(members);
+                    edits.settings = true;
+                }
+                edits.interaction |= limit("Moving surfel layers", controls.movingSurfelLayers, Pale::kMaxSplatEventsPerRay,
+                    "Fast previews use the smaller of this limit and Surfel layers per ray.\n"
+                    "Choose which edits use fast previews under Interaction preview.");
+                const auto& preview = controls.interactionPreview;
+                if (preview.camera || preview.emitter || preview.surfel)
+                    ImGui::TextDisabled("Fast preview uses up to %d layers per ray", std::min(layers, controls.movingSurfelLayers));
+                else
+                    ImGui::TextDisabled("Fast preview is off");
+
+                int batch = static_cast<int>(Pale::rendererDebugPointHitBatchSize(settings));
+                if (limit("Point hit batch size", batch, Pale::kMaxPointHitBatch,
+                          "Hits gathered per query. A ray can use multiple batches.\n"
+                          "Set to 1 to traverse one layer at a time.")) {
+                    settings.rendererDebugPointHitBatchSize = static_cast<uint32_t>(batch);
+                    edits.settings = true;
+                }
+                edits.settings |= ImGui::Checkbox("Point hit batch look-ahead", &settings.rendererDebugPointHitBatchLookahead);
+                ImGui::SetItemTooltip("Gather extra hits so a local layer can span a batch boundary.\n"
+                                      "Keep this on when increasing Max local surfel hits.");
+                if (batch > 1 && members > 1 && !settings.rendererDebugPointHitBatchLookahead)
+                    ImGui::TextWrapped("Without look-ahead, a batch boundary can cut a layer short.");
+
                 int slabDepthMode = static_cast<int>(settings.rendererDebugLocalLayerDepthMode);
                 const char* slabDepthModes[] = {
                     "Along surface normal", "Symmetric along ray"
@@ -7080,42 +7133,6 @@ int main(int argc, char** argv) {
                     edits.settings = true;
                 }
 
-                int maxLocalSurfelHits =
-                    static_cast<int>(settings.rendererDebugMaxLocalSurfelHits);
-                if (ImGui::SliderInt(
-                        "Max local surfel hits",
-                        &maxLocalSurfelHits,
-                        1,
-                        static_cast<int>(Pale::kMaxLocalSurfelHits))) {
-                    settings.rendererDebugMaxLocalSurfelHits =
-                        static_cast<uint32_t>(std::clamp(
-                            maxLocalSurfelHits,
-                            1,
-                            static_cast<int>(Pale::kMaxLocalSurfelHits)));
-                    edits.settings = true;
-                }
-
-                int pointHitBatchSize =
-                    static_cast<int>(settings.rendererDebugPointHitBatchSize);
-                if (ImGui::SliderInt(
-                        "Point hit batch size",
-                        &pointHitBatchSize,
-                        1,
-                        static_cast<int>(Pale::kMaxPointHitBatch))) {
-                    settings.rendererDebugPointHitBatchSize =
-                        static_cast<uint32_t>(std::clamp(
-                            pointHitBatchSize,
-                            1,
-                            static_cast<int>(Pale::kMaxPointHitBatch)));
-                    edits.settings = true;
-                }
-
-                if (ImGui::Checkbox(
-                        "Point hit batch look-ahead",
-                        &settings.rendererDebugPointHitBatchLookahead)) {
-                    edits.settings = true;
-                }
-
                 if (ImGui::Checkbox(
                         "Share layer direct light",
                         &settings.rendererDebugShareLocalLayerDirectLighting)) {
@@ -7148,9 +7165,7 @@ int main(int argc, char** argv) {
                 if (Pale::usesForwardPaths(settings.integratorKind))
                     edits.interaction |= viewer::ui::property("Moving bounce limit", [&] { return ImGui::SliderInt(
                         "##limit", &controls.movingPathBounces, 1, 12, "%d", ImGuiSliderFlags_AlwaysClamp); });
-                edits.interaction |= viewer::ui::property("Moving surfel layers", [&] { return ImGui::SliderInt(
-                    "##layers", &controls.movingSurfelLayers, 1, Pale::kMaxSplatEventsPerRay, "%d", ImGuiSliderFlags_AlwaysClamp); });
-                ImGui::TextWrapped("Lower preview quality while editing for faster feedback. Full quality returns when interaction stops.");
+                ImGui::TextWrapped("Set Moving surfel layers under Surfel traversal. Full quality returns when interaction stops.");
             }
             if (viewer::ui::section("Renderer debug")) {
                 const ScopedSectionIndent sectionIndent;
@@ -7876,7 +7891,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else {
-                    try { launch = training.drawSetup(hasWorkspace, busy); }
+                    try { launch = training.drawSetup(hasWorkspace, busy, optimizationFolderAnchor); }
                     catch (const std::exception& error) { training.message = error.what(); }
                 }
             });
@@ -8370,6 +8385,7 @@ int main(int argc, char** argv) {
                     const bool preserveScene=sameRun&&modelReadOnly();
                     finishWalkNavigation(false);
                     training.openPreparedReconstruction();invalidateSceneMaterials();
+                    if (training.usingBasis()) requestedReconstructionTab = viewer::ui::ReconstructionTab::TrainingSetup;
                     if(!preserveScene)loadedTrainingSceneRun.clear();
                     if(!sameRun) {previewSettingsRun.clear();framedTrainingRun.clear();}
                     pendingTrainingPreview.reset();loadedLivePacket.reset();lastTrainingViewPoll={};

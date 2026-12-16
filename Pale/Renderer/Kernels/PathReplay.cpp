@@ -1,3 +1,4 @@
+#include "RayOrder.h"
 #include <cstddef>
 #include <array>
 #include <bit>
@@ -200,8 +201,8 @@ namespace Pale::replay {
                         for (uint32_t j = 0; j < layer.hitCount; ++j) {
                             if (j == c.member) continue;
                             const auto& h = layer.hits[j];
-                            const auto x = h.hitPositionW;
-                            s.slot->hits[write++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv.x(), h.uv.y(),
+                            const auto x = h.position();
+                            s.slot->hits[write++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv().x(), h.uv().y(),
                                                     h.alphaGeom, c.probability, ratio};
                         }
                         if (c.member != kInvalidIndex) {
@@ -240,7 +241,7 @@ namespace Pale::replay {
                     if (settings.rendererDebugShareLocalLayerDirectLighting) {
                         const auto consensus = computePointCloudLocalLayerConsensus(
                             layer, s.ray, sink.scene, &sink.scene.transforms[s.hit.transform]);
-                        s.gatherPosition = consensus.valid ? consensus.pointW : layer.hits[0].hitPositionW;
+                        s.gatherPosition = consensus.valid ? consensus.pointW : layer.hits[0].position();
                         s.gatherShadowNormal = layer.referenceNormalW;
                     }
                 }
@@ -1114,7 +1115,7 @@ namespace Pale {
     }
 
     // Spill memory is reused by successive shadow launches on the in-order renderer queue.
-    constexpr size_t maxShadowBatch = 98304;
+    constexpr size_t maxShadowBatch = 196608;
     struct ReplayArena {
         std::byte* storage;
         size_t bytes = 0;
@@ -1133,7 +1134,8 @@ namespace Pale {
                                     uint32_t activePixels, size_t first, size_t count,
                                     uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
                                     replay::CameraAdjointDraw* draws, bool shadowBatch) {
-        queue.fill(tape.bucketCounts, 0u, lightCount);
+        const auto bins = cellsPerLamp * lightCount;
+        queue.fill(tape.bucketCounts, 0u, bins + 1u);
         const auto makeSink = [=](uint32_t pixel, replay::CameraAdjointDraw* draw) {
             const auto& settings = args->settings;
             return replay::GradientSink{
@@ -1178,6 +1180,15 @@ namespace Pale {
             dispatch.submitted(event);
         };
         transport.template operator()<true>();
+        prefixRayBins(queue, tape.bucketCounts, bins + 1u);
+        queue.parallel_for(sycl::range<1>(count * bounces), [=](sycl::id<1> id) {
+            const uint32_t lane = id[0] % count, d = id[0] / count;
+            if (d >= tape.counts[lane]) return;
+            const size_t task = size_t(d) * tape.stride + lane;
+            if (tape.tasks[task].index == kInvalidIndex) return;
+            const auto key = tape.keys[task];
+            tape.order[tape.bucketCounts[key] + tape.ranks[task]] = task;
+        });
         const size_t shadowStride = std::min(maxShadowBatch, tape.stride * bounces);
         for (size_t firstShadow = 0; firstShadow < count * bounces; firstShadow += shadowStride) {
             const size_t work = std::min(count * bounces - firstShadow, shadowStride);
@@ -1185,16 +1196,8 @@ namespace Pale {
             auto launch = [&]<bool fast>() {
                 return queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
                     size_t offset = firstShadow + id[0];
-                    uint32_t lamp = 0;
-                    for (; lamp < lightCount; ++lamp) {
-                        auto n = tape.bucketCounts[lamp];
-                        if (offset < n)
-                            break;
-                        offset -= n;
-                    }
-                    if (lamp == lightCount)
-                        return;
-                    size_t task = tape.order[size_t(lamp) * tape.stride * bounces + offset];
+                    if (offset >= tape.bucketCounts[bins]) return;
+                    size_t task = tape.order[offset];
                     const uint32_t depth = uint32_t(task / tape.stride);
                     const size_t lane = task % tape.stride;
                     const auto pixel = replayPixel(args, (first + lane) % activePixels);
@@ -1372,13 +1375,13 @@ namespace Pale {
         const bool bucketLights = settings.pathLightSamples == 1 && scene.lightCount > 0 && scene.lightCount <= 16;
         // Bound per-pixel draw storage just as for the primary hit cache.
         // Fall back to the original path kernel if the workspace is unavailable.
-        const bool groupCamera = shortReplay && settings.adjointSamplesPerPixel == replay::cameraGroupSamples &&
+        const bool groupCamera = shortReplay && settings.adjointSamplesPerPixel <= replay::cameraGroupSamples &&
                                  (activeIds || (bucketLights && pixels <= 262144));
         const size_t slots = size_t(activePixels) * settings.adjointSamplesPerPixel;
         replay::PathTape tape{};
         if (shortReplay && bucketLights && (activeIds || groupCamera)) {
             // On dense views, a large tile amortizes launches and fills each emitter queue.
-            tape.stride = std::min(size_t{524288}, slots);
+            tape.stride = std::min(size_t{655360}, slots);
             auto describe = [&](ReplayArena& arena) {
                 const size_t n = tape.stride * (1u + settings.pathBounces);
                 cameraDraws = groupCamera ? arena.take<replay::CameraAdjointDraw>(slots) : nullptr;
@@ -1391,8 +1394,10 @@ namespace Pale {
                 tape.counts = arena.take<uint32_t>(tape.stride);
                 tape.tasks = arena.take<replay::ShadowDraw>(n);
                 tape.results = arena.take<replay::ShadowResult>(n);
-                tape.order = arena.take<uint32_t>(tape.stride * settings.pathBounces * scene.lightCount);
-                tape.bucketCounts = arena.take<uint32_t>(scene.lightCount);
+                tape.keys = arena.take<uint32_t>(tape.stride * settings.pathBounces);
+                tape.ranks = arena.take<uint32_t>(tape.stride * settings.pathBounces);
+                tape.order = arena.take<uint32_t>(tape.stride * settings.pathBounces);
+                tape.bucketCounts = arena.take<uint32_t>(scene.lightCount * cellsPerLamp + 1u);
                 tape.spill =
                     arena.take<replay::ShadowOperand>(std::min(maxShadowBatch, tape.stride * settings.pathBounces) *
                                                       replay::ShadowPullbackCache::overflowCapacity);

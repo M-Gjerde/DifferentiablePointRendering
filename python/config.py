@@ -8,7 +8,7 @@ from pathlib import Path
 
 from config_cli import (
     ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, MESH_DEPTH_KEYS, NORMAL_CONSISTENCY_MODES,
-    build_parser, parse_overrides,
+    MAX_LOCAL_SURFEL_HITS, MAX_SPLAT_EVENTS_PER_RAY, build_parser, parse_overrides,
 )
 
 
@@ -67,8 +67,8 @@ class RendererSettingsConfig:
 
     # Ray traversal in both passes. A layer groups nearby surfel hits along one ray.
     # Passing through a transparent layer spends a layer visit without a scattering bounce.
-    max_splat_events_per_ray: int = 12  # Layer visits per ray segment (1–12). A low cap can hide deeper hits.
-    max_local_surfel_hits: int = 8       # Members blended in one layer (1–8). 1 keeps just one surfel.
+    max_splat_events_per_ray: int = 16  # Layer visits per ray segment. A low cap can hide deeper hits.
+    max_local_surfel_hits: int = 20     # Members blended in one layer. 1 keeps just one surfel.
     point_hit_batch_size: int = 8       # Core hits per BVH query (1–8). 1 uses scalar traversal.
     # Fetch up to max_local_surfel_hits - 1 additional hits to finish the last layer.
     # Disabling lookahead may split that layer at a batch boundary.
@@ -104,7 +104,8 @@ class RendererSettingsConfig:
             "path_bounces": (1, 12), "path_roulette_start": (1, 13),
             "path_light_samples": (0, 256), "emitter_samples": (0, int_max),
             "adjoint_shadow_footprint_samples": (0, 256),
-            "max_splat_events_per_ray": (1, 12), "max_local_surfel_hits": (1, 8), "point_hit_batch_size": (1, 8),
+            "max_splat_events_per_ray": (1, MAX_SPLAT_EVENTS_PER_RAY),
+            "max_local_surfel_hits": (1, MAX_LOCAL_SURFEL_HITS), "point_hit_batch_size": (1, 8),
         }
         if self.adjoint_bounces is not None:
             ranges["adjoint_bounces"] = (1, int_max)
@@ -292,6 +293,9 @@ class OptimizationConfig:
 
     # Mesh extraction and evaluation
     mesh_extraction_interval: int = 0  # Final export is controlled separately by save_final_mesh.
+    mesh_min_free_vram_gib: float = 5.0
+    mesh_vram_wait_seconds: float = 600.0
+    mesh_oom_retries: int = 2
     mesh_tsdf_settings: Path | None = None
     mesh_extraction_depth_key: str = "median_depth"
     mesh_export_learned_normals: bool = False
@@ -346,6 +350,12 @@ class OptimizationConfig:
             raise ValueError(f"normal_consistency_mode must be one of {NORMAL_CONSISTENCY_MODES}")
         if self.mesh_extraction_depth_key not in MESH_DEPTH_KEYS:
             raise ValueError(f"mesh_extraction_depth_key must be one of {MESH_DEPTH_KEYS}")
+        for name in ("mesh_min_free_vram_gib", "mesh_vram_wait_seconds"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if type(self.mesh_oom_retries) is not int or self.mesh_oom_retries < 0:
+            raise ValueError("mesh_oom_retries must be a nonnegative integer")
         if self.densification_split_method not in DENSIFICATION_SPLIT_METHODS:
             raise ValueError(f"densification_split_method must be one of {DENSIFICATION_SPLIT_METHODS}")
         if type(self.rebuild_bvh_interval) is not int or self.rebuild_bvh_interval < 0:

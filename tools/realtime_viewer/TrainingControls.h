@@ -9,6 +9,7 @@
 #include "TrainingLog.h"
 #include "TrainingMetrics.h"
 #include "ReconstructionBrowser.h"
+#include "../../Pale/Renderer/SurfelLimits.h"
 #include <imgui.h>
 #include <yaml-cpp/yaml.h>
 #include <charconv>
@@ -123,6 +124,7 @@ namespace viewer {
             double splitFactor = 1.6;
             double maxNewFraction = 1.0;
             double gradientThreshold = 0.0004;
+            double minSurfelScaleFraction = 0.0; // Zero inherits the training configuration.
             double cloneScaleFraction = 0.0035;
             double cloneSecondViewRatio = 0.30;
             int cloneSecondViewStart = 4000;
@@ -163,6 +165,8 @@ namespace viewer {
                 return "Max new fraction must be between 0 and 1";
             if (!std::isfinite(settings.gradientThreshold) || settings.gradientThreshold < 0.0)
                 return "Position threshold must be finite and non-negative";
+            if (!std::isfinite(settings.minSurfelScaleFraction) || settings.minSurfelScaleFraction < 0.0)
+                return "Min scale fraction must be finite and non-negative";
             if (!std::isfinite(settings.cloneScaleFraction) || settings.cloneScaleFraction <= 0.0)
                 return "Clone scale fraction must be finite and positive";
             if (!std::isfinite(settings.cloneSecondViewRatio) || settings.cloneSecondViewRatio < 0.0 ||
@@ -196,6 +200,8 @@ namespace viewer {
                 "--densification-clone-second-view-start-iteration", std::to_string(settings.cloneSecondViewStart),
                 settings.useCloning ? "--densification-use-cloning" : "--no-densification-use-cloning"
             });
+            if (settings.minSurfelScaleFraction > 0.0)
+                args.insert(args.end(), {"--min-surfel-scale-fraction", trainingNumber(settings.minSurfelScaleFraction)});
         }
 
         [[nodiscard]] static YAML::Node saveProfile(const Settings& settings) {
@@ -205,6 +211,7 @@ namespace viewer {
             saved["split_factor"] = jsonNumber(settings.splitFactor);
             saved["max_new_fraction"] = jsonNumber(settings.maxNewFraction);
             saved["gradient_threshold"] = jsonNumber(settings.gradientThreshold);
+            saved["min_surfel_scale_fraction"] = jsonNumber(settings.minSurfelScaleFraction);
             saved["clone_scale_fraction"] = jsonNumber(settings.cloneScaleFraction);
             saved["clone_second_view_ratio"] = jsonNumber(settings.cloneSecondViewRatio);
             saved["clone_second_view_start"] = jsonNumber(settings.cloneSecondViewStart);
@@ -231,6 +238,7 @@ namespace viewer {
             settings.splitFactor = saved["split_factor"].as<double>(settings.splitFactor);
             settings.maxNewFraction = saved["max_new_fraction"].as<double>(settings.maxNewFraction);
             settings.gradientThreshold = saved["gradient_threshold"].as<double>(settings.gradientThreshold);
+            settings.minSurfelScaleFraction = saved["min_surfel_scale_fraction"].as<double>(settings.minSurfelScaleFraction);
             settings.cloneScaleFraction = saved["clone_scale_fraction"].as<double>(settings.cloneScaleFraction);
             settings.cloneSecondViewRatio = saved["clone_second_view_ratio"].as<double>(settings.cloneSecondViewRatio);
             settings.cloneSecondViewStart = saved["clone_second_view_start"].as<int>(settings.cloneSecondViewStart);
@@ -268,6 +276,7 @@ namespace viewer {
                 std::pair{"Position threshold", "densification_grad_abs_min"},
                 std::pair{"Final threshold", "densification_grad_abs_min_final"},
                 std::pair{"Clone small surfels", "densification_use_cloning"},
+                std::pair{"Min scale fraction", "min_surfel_scale_fraction"},
                 std::pair{"Clone scale fraction", "densification_clone_scale_fraction"},
                 std::pair{"Clone second-view ratio", "densification_clone_second_view_ratio"},
                 std::pair{"Clone second-view start", "densification_clone_second_view_start_iteration"},
@@ -276,7 +285,9 @@ namespace viewer {
                 for (const auto& [label, key] : fields) {
                     trainingParameterRow(label);
                     const auto value = reconstructionSetting(config, key);
-                    ImGui::TextUnformatted(value.IsScalar() ? value.Scalar().c_str() : "Unavailable");
+                    if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
+                    else if (std::string_view(key) == "min_surfel_scale_fraction") ImGui::TextUnformatted("Absolute limits");
+                    else ImGui::TextUnformatted("Unavailable");
                 }
                 ImGui::EndTable();
             }
@@ -319,6 +330,11 @@ namespace viewer {
                 ImGui::InputDouble("##threshold", &settings.gradientThreshold, 0, 0, "%.7g");
                 trainingParameterRow("Clone small surfels");
                 ImGui::Checkbox("##cloning", &settings.useCloning);
+                trainingParameterRow("Min scale fraction");
+                ImGui::InputDouble("##min_surfel_scale_fraction", &settings.minSurfelScaleFraction, 0, 0, "%.7g");
+                ImGui::SetItemTooltip("Minimum split radius as a fraction of training-camera extent.\n"
+                                      "Prune at or below the corresponding circular area.\n"
+                                      "Zero inherits the training configuration.");
                 ImGui::BeginDisabled(!settings.useCloning);
                 trainingParameterRow("Clone scale fraction");
                 ImGui::InputDouble("##clone_fraction", &settings.cloneScaleFraction, 0, 0, "%.7g");
@@ -361,6 +377,64 @@ namespace viewer {
     }
 
     // Training settings are independent of the Engine panel's viewport controls.
+    struct TrainingTraversal {
+        int layers = 0, hits = 0; // Zero inherits the selected configuration or checkpoint.
+        bool applyOnContinue = false;
+
+        void appendArguments(std::vector<std::string>& args, bool continuing) const {
+            if (continuing && !applyOnContinue) return;
+            if (layers < 0 || layers > static_cast<int>(Pale::kMaxSplatEventsPerRay) ||
+                hits < 0 || hits > static_cast<int>(Pale::kMaxLocalSurfelHits))
+                throw std::runtime_error("Training traversal limits exceed the renderer's supported range.");
+            if (layers) args.insert(args.end(), {"--max-splat-events-per-ray", std::to_string(layers)});
+            if (hits) args.insert(args.end(), {"--max-local-surfel-hits", std::to_string(hits)});
+        }
+
+        [[nodiscard]] YAML::Node preferences() const {
+            YAML::Node saved;
+            saved["max_splat_events_per_ray"] = jsonNumber(layers);
+            saved["max_local_surfel_hits"] = jsonNumber(hits);
+            return saved;
+        }
+
+        void restore(const YAML::Node& saved) {
+            const auto limit = [&](const char* name, int maximum) {
+                const int value = saved && saved.IsMap() ? saved[name].as<int>(0) : 0;
+                return value > 0 && value <= maximum ? value : 0;
+            };
+            layers = limit("max_splat_events_per_ray", Pale::kMaxSplatEventsPerRay);
+            hits = limit("max_local_surfel_hits", Pale::kMaxLocalSurfelHits);
+            applyOnContinue = false;
+        }
+
+        bool draw(const YAML::Node& config, const char* recordedTitle, bool continuing) {
+            if (!ui::section("Surfel traversal")) return false;
+            const auto savedLayers = reconstructionRendererSetting(config, "max_splat_events_per_ray");
+            const auto savedHits = reconstructionRendererSetting(config, "max_local_surfel_hits");
+            if (savedLayers.IsScalar() && savedHits.IsScalar())
+                ImGui::TextWrapped("%s   %s layers per ray, %s hits per layer", recordedTitle,
+                                   savedLayers.Scalar().c_str(), savedHits.Scalar().c_str());
+            if (continuing)
+                ImGui::Checkbox("Apply traversal overrides on Continue", &applyOnContinue);
+            ImGui::TextWrapped(continuing && applyOnContinue ?
+                "Zero inherits the saved run on Continue." :
+                "New runs only. Zero inherits the selected config.");
+            const auto slider = [](const char* label, int& value, int maximum, const char* help) {
+                return ui::property(label, [&] {
+                    const bool changed = ImGui::SliderInt("##limit", &value, 0, maximum,
+                        value ? "%d" : "Inherit", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("%s\nMaximum %d. Higher limits can slow training.", help, maximum);
+                    return changed;
+                });
+            };
+            bool changed = slider("Surfel layers per ray", layers, Pale::kMaxSplatEventsPerRay,
+                                  "Limit on layer visits per ray segment.");
+            changed |= slider("Max local surfel hits", hits, Pale::kMaxLocalSurfelHits,
+                              "Limit on surfels blended within one layer.");
+            return changed;
+        }
+    };
+
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
@@ -542,6 +616,7 @@ namespace viewer {
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
         DensificationControls densification;
+        TrainingTraversal traversal;
         ReconstructionLighting lighting;
         bool overrideSavedLighting = false;
         bool rollingMetrics=false,logMetrics=false;
@@ -603,7 +678,8 @@ namespace viewer {
             }
         } folderHistory;
         ReconstructionBrowser reconstructionBrowser;
-        bool choosingControl=false;
+        ReconstructionPurpose browserPurpose = ReconstructionPurpose::Inspect;
+        bool loadingBasis = false, basisSelected = false;
         std::map<std::string,std::string> controlRuns;
         std::filesystem::path controlDirectory;
         TrainingMetrics controlMetrics;
@@ -646,7 +722,7 @@ namespace viewer {
             }
         }
         void drawControlPicker() {
-            if(ImGui::SmallButton("Select control run"))openReconstructionBrowser(true);
+            if(ImGui::SmallButton("Select control run"))openReconstructionBrowser(ReconstructionPurpose::Control);
             if(!controlDirectory.empty()) {
                 ImGui::SameLine();
                 if(ImGui::SmallButton("Clear##control")) {
@@ -776,6 +852,7 @@ namespace viewer {
                      {"working_directory", &workingDirectory}, {"dataset_root", &datasetRoot}}})
                     if (saved[key]) set(*buffer, saved[key].as<std::string>());
                 densification.restore(saved["densification"]);
+                traversal.restore(saved["traversal"]);
                 const auto filename = saved["training_config"].as<std::string>("");
                 if (!filename.empty() && filename == std::filesystem::path(filename).filename() &&
                     isConfigFilename(filename)) selectedConfig = filename;
@@ -805,12 +882,18 @@ namespace viewer {
         }
         void drawConfigPicker() {
             ImGui::TextUnformatted("Optimization config");
+            if (usingBasis() && !selectedConfig.empty()) {
+                ImGui::SameLine();
+                const auto path = configDirectory / selectedConfig;
+                if (ImGui::SmallButton("Copy path")) ImGui::SetClipboardText(path.c_str());
+                ImGui::SetItemTooltip("%s", path.c_str());
+            }
             const float buttonSize = ImGui::GetFrameHeight();
             ImGui::SetNextItemWidth(-buttonSize - ImGui::GetStyle().ItemSpacing.x);
-            constexpr auto manual = "Manual (config.py defaults)";
+            const char* manual = usingBasis() ? "Select a YAML config" : "Manual (config.py defaults)";
             if (ImGui::BeginCombo("##OptimizationConfig", selectedConfig.empty() ? manual : selectedConfig.c_str())) {
                 if (ImGui::IsWindowAppearing()) refreshConfigs();
-                if (ImGui::Selectable(manual, selectedConfig.empty())) selectedConfig.clear();
+                if (!usingBasis() && ImGui::Selectable(manual, selectedConfig.empty())) selectedConfig.clear();
                 for (const auto& file : configFiles) {
                     const bool selected = file == selectedConfig;
                     if (ImGui::Selectable(file.c_str(), selected)) selectedConfig = file;
@@ -822,6 +905,12 @@ namespace viewer {
             ImGui::SameLine();
             if (ui::iconButton("Refresh config list", ui::Icon::Refresh, false, ImVec2(buttonSize, buttonSize)))
                 refreshConfigs();
+            if (!selectedConfig.empty()) {
+                if (usingBasis())
+                    ImGui::TextWrapped("Save edits to config/%s before launching. The saved run stays unchanged.", selectedConfig.c_str());
+                else if (unfinishedSavedRun())
+                    ImGui::TextWrapped("Choose \"Use current run as basis\" to apply this YAML to the open run.");
+            }
         }
         void selectDataset(const DatasetEntry& item) {
             const bool changed=std::filesystem::path(dataset.data())!=item.directory;
@@ -885,17 +974,33 @@ namespace viewer {
             return openedReconstruction ? "Read-only saved reconstruction" : "Read-only training view";
         }
         [[nodiscard]] bool openingSaved() const {return reconstructionLoad.valid()||preparedReconstruction.has_value();}
+        [[nodiscard]] bool usingBasis() const {
+            return basisSelected && hasCurrentRun() && openedReconstruction.has_value();
+        }
+        [[nodiscard]] bool unfinishedSavedRun() const {
+            return hasCurrentRun() && openedReconstruction && !openedReconstruction->completed();
+        }
         [[nodiscard]] bool continuesSavedRun(TrainingLaunch mode=TrainingLaunch::Primary) const {
-            return mode==TrainingLaunch::Primary&&hasCurrentRun()&&openedReconstruction&&!openedReconstruction->completed();
+            return mode == TrainingLaunch::Primary && (usingBasis() || unfinishedSavedRun());
         }
         [[nodiscard]] bool usesWorkingSnapshot(TrainingLaunch mode) const {
             return useWorkingSnapshot&&!continuesSavedRun(mode);
         }
+        [[nodiscard]] const PointCloudSnapshot& continuationCheckpoint() const {
+            const auto& saved = openedReconstruction->checkpoints;
+            if (usingBasis() && view == TrainingView::History) {
+                for (const auto& step : saved)
+                    if (step.path == historyPath) return step;
+            }
+            return saved.back();
+        }
         [[nodiscard]] const char* continuationUnavailable() const {
             const auto& saved=*openedReconstruction;
-            if(!saved.checkpointIterationKnown)return "The saved point cloud has no recorded iteration.";
-            if(!saved.config.IsMap()||!reconstructionSetting(saved.config,"dataset_path").IsScalar())
+            if(saved.checkpoints.empty()||!saved.checkpointIterationKnown)return "The saved point cloud has no recorded iteration.";
+            const auto source = reconstructionSetting(saved.config, "dataset_path");
+            if(!source.IsScalar() || source.Scalar().empty())
                 return "Continuing requires a saved run config with the original dataset path.";
+            if (usingBasis() && selectedConfig.empty()) return "Select a YAML file under Optimization config in Training setup.";
             return nullptr;
         }
         [[nodiscard]] std::string progressState() const {
@@ -907,7 +1012,7 @@ namespace viewer {
             return completed?"Completed":phase=="failed"?"Failed":"Unfinished";
         }
         void markSavedRunCompleted() {
-            if(!continuesSavedRun()||openingSaved()||process.active())return;
+            if(!unfinishedSavedRun()||usingBasis()||openingSaved()||process.active())return;
             const auto path=runDirectory()/reconstructionCompletionMarker;
             std::ofstream marker(path,std::ios::app);
             if(!marker) {message="Could not mark reconstruction as completed: "+path.string();return;}
@@ -937,36 +1042,38 @@ namespace viewer {
         [[nodiscard]] const std::filesystem::path& runIdentity() const {
             return openedReconstruction?openedReconstruction->entry.directory:process.directory;
         }
-        void openReconstructionBrowser(bool control=false) {
+        void openReconstructionBrowser(ReconstructionPurpose purpose = ReconstructionPurpose::Inspect) {
             try {
                 const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
-                choosingControl=control;
-                const auto selected=control?controlDirectory:(hasRun()?runDirectory():std::filesystem::path{});
+                browserPurpose=purpose;
+                const auto selected=purpose==ReconstructionPurpose::Control?controlDirectory:(hasRun()?runDirectory():std::filesystem::path{});
                 reconstructionBrowser.open(expandedPath(output.data(),cwd),selected);
             }catch(const std::exception& error) {message=error.what();}
         }
-        void requestOpenReconstruction(const std::filesystem::path& folder) {
-            overrideSavedLighting = false;
+        void requestOpenReconstruction(const std::filesystem::path& folder, bool asBasis = false) {
             if(process.active())throw std::runtime_error("Stop the current reconstruction before opening a saved run");
             if(openingSaved())throw std::runtime_error("A saved reconstruction is already loading");
             reconstructionLoad=std::async(std::launch::async,[folder] {return loadSavedReconstruction(folder);});
+            loadingBasis = asBasis;
             message="Loading saved reconstruction...";
         }
         void requestLatestReconstruction(const std::filesystem::path& folder={}) {
             // Repeated R presses coalesce; they never queue scene loads.
             if(openingSaved())return;
-            if(openedReconstruction) {requestOpenReconstruction(runDirectory());return;}
+            if(openedReconstruction) {requestOpenReconstruction(runDirectory(), usingBasis());return;}
             if(process.launched()) {checkpointNavigation=0;return;}
             const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
             const auto root=folder.empty()?expandedPath(output.data(),cwd):folder;
             reconstructionLoad=std::async(std::launch::async,[root] {return loadLatestSavedReconstruction(root);});
+            loadingBasis = false;
             message="Finding the latest reconstruction...";
         }
         void drawReconstructionBrowser() {
-            if(const auto folder=reconstructionBrowser.draw(choosingControl||(!process.active()&&!openingSaved()),choosingControl)) {
+            const bool choosingControl = browserPurpose == ReconstructionPurpose::Control;
+            if(const auto folder=reconstructionBrowser.draw(choosingControl||(!process.active()&&!openingSaved()),browserPurpose)) {
                 try {
                     if(choosingControl)rememberControl(*folder);
-                    else requestOpenReconstruction(*folder);
+                    else requestOpenReconstruction(*folder, browserPurpose == ReconstructionPurpose::Basis);
                 }catch(const std::exception& error) {
                     if(choosingControl)controlError=error.what();
                     else message=error.what();
@@ -978,6 +1085,9 @@ namespace viewer {
             if(!preparedReconstruction||process.active())return;
             const bool sameRun=openedReconstruction&&runDirectory()==preparedReconstruction->entry.directory;
             openedReconstruction=std::move(preparedReconstruction);preparedReconstruction.reset();
+            basisSelected = loadingBasis;
+            overrideSavedLighting = false;
+            traversal.applyOnContinue = false;
             auto& saved=*openedReconstruction;
             metrics=std::move(saved.metrics);geometryMetrics=std::move(saved.geometryMetrics);
             status=YAML::Node(YAML::NodeType::Map);live=YAML::Node();
@@ -1200,6 +1310,44 @@ namespace viewer {
                 args.insert(args.end(), {"--gt", truth.string()});
             }
         }
+        std::filesystem::path selectedConfigPath() const {
+            const auto path = configDirectory / selectedConfig;
+            if (!reconstructionFile(path)) throw std::runtime_error("Config file unavailable: " + path.string());
+            return path;
+        }
+        void addContinuationArguments(std::vector<std::string>& args, const std::filesystem::path& cwd) {
+            if (const char* reason = continuationUnavailable()) throw std::runtime_error(reason);
+            const auto& saved = *openedReconstruction;
+            const auto& checkpoint = continuationCheckpoint();
+            if (usingBasis()) {
+                const auto path = selectedConfigPath();
+                // Check the target at click time, before replacing the inspected run. Python
+                // reads the preset itself and merges its settings over the checkpoint.
+                const auto preset = YAML::LoadFile(path.string());
+                if (!preset.IsMap()) throw std::runtime_error("Expected a YAML mapping in " + path.string());
+                const auto target = reconstructionSetting(preset, "iterations");
+                if (target.IsDefined() && !target.IsNull() && target.as<int64_t>(0) <= static_cast<int64_t>(checkpoint.iteration))
+                    throw std::runtime_error("Set iterations in " + selectedConfig + " above the checkpoint iteration " +
+                                             std::to_string(checkpoint.iteration) + ".");
+                const auto input = expandedPath(reconstructionSetting(saved.config, "dataset_path").Scalar(), cwd);
+                if (!std::filesystem::is_directory(input / "images"))
+                    throw std::runtime_error("Cannot find the basis dataset's images in " + input.string());
+                // A preset may name a completely different dataset. Pin all three inputs.
+                args.insert(args.end(), {"--config", path.string(), "-s", input.string()});
+            } else {
+                if (reconstructionFile(runDirectory() / reconstructionCompletionMarker)) {
+                    openedReconstruction->manuallyCompleted = true;
+                    throw std::runtime_error("This reconstruction has been marked as completed");
+                }
+                args.insert(args.end(), {"--iterations", std::to_string(reconstructionCompletionIteration)});
+                if (overrideSavedLighting) lighting.appendArguments(args, {});
+            }
+            if (!reconstructionFile(checkpoint.path) || !std::filesystem::file_size(checkpoint.path))
+                throw std::runtime_error("Missing or empty checkpoint: " + checkpoint.path.string());
+            if (!reconstructionFile(saved.scene)) throw std::runtime_error("Missing scene: " + saved.scene.string());
+            args.insert(args.end(), {"--checkpoint", runDirectory().string(), "--scene", saved.scene.string(),
+                "--ply", checkpoint.path.string(), "--resume-iteration-offset", std::to_string(checkpoint.iteration)});
+        }
         void addNewRunArguments(std::vector<std::string>& args,const std::filesystem::path& cwd,
                                 const std::filesystem::path& workspace) const {
             if (!dataset[0]) throw std::runtime_error("Select a dataset before starting reconstruction");
@@ -1212,10 +1360,7 @@ namespace viewer {
             if (selectedConfig.empty()) {
                 addManualRunArguments(args, cwd);
             } else {
-                const auto path = configDirectory / selectedConfig;
-                if (!std::filesystem::is_regular_file(path))
-                    throw std::runtime_error("Config file unavailable: " + path.string());
-                args.insert(args.end(), {"--config", path.string()});
+                args.insert(args.end(), {"--config", selectedConfigPath().string()});
             }
             std::string snapshotBsdf;
             if (!workspace.empty()) {
@@ -1240,14 +1385,15 @@ namespace viewer {
             }
             if (selectedConfig.empty()) lighting.appendArguments(args, snapshotBsdf);
         }
-        void saveDensificationPreferences() {
+        void saveTrainingPreferences() {
             try {
                 auto saved = readJson(preferences);
                 if (!saved.IsMap()) saved = YAML::Node(YAML::NodeType::Map);
                 saved["densification"] = densification.preferences();
+                saved["traversal"] = traversal.preferences();
                 writeJsonAtomic(preferences, saved);
             } catch (const std::exception& error) {
-                message = "Could not save densification profiles. " + std::string(error.what());
+                message = "Could not save training preferences. " + std::string(error.what());
             }
         }
         void launch(const std::filesystem::path& workspace = {},TrainingLaunch mode=TrainingLaunch::Primary) {
@@ -1257,22 +1403,13 @@ namespace viewer {
             const auto cwd = expandedPath(workingDirectory.data(), std::filesystem::current_path());
             auto args=trainingCommand(cwd);
             const bool continuing=continuesSavedRun(mode);
-            if(continuing) {
-                const auto& saved=*openedReconstruction;
-                if(reconstructionFile(runDirectory()/reconstructionCompletionMarker)) {
-                    openedReconstruction->manuallyCompleted=true;
-                    throw std::runtime_error("This reconstruction has been marked as completed");
-                }
-                if(const char* reason=continuationUnavailable())throw std::runtime_error(reason);
-                const auto& checkpoint=saved.checkpoints.back();
-                args.insert(args.end(),{"--checkpoint",runDirectory().string(),"--scene",saved.scene.string(),
-                    "--ply",checkpoint.path.string(),"--resume-iteration-offset",std::to_string(checkpoint.iteration),
-                    "--iterations",std::to_string(reconstructionCompletionIteration)});
-                if (overrideSavedLighting) lighting.appendArguments(args, {});
-            } else addNewRunArguments(args,cwd,workspace);
+            if (continuing) addContinuationArguments(args, cwd);
+            else addNewRunArguments(args,cwd,workspace);
+            if (!continuing || !usingBasis()) traversal.appendArguments(args, continuing);
             process.launch(expandedPath(output.data(), cwd), cwd, args);
             failureNotice.clear();revealFailure=false;
             openedReconstruction.reset();
+            basisSelected = false;
             status = YAML::Node(); live = YAML::Node(); runConfig = YAML::Node();
             appliedParameters.reset();
             metrics.reset();geometryMetrics.reset();statusLossMetrics.reset();stopRequested=false;
@@ -1294,6 +1431,7 @@ namespace viewer {
             try {
                 densification.rememberCurrentProfile();
                 saved["densification"] = densification.preferences();
+                saved["traversal"] = traversal.preferences();
                 writeJsonAtomic(preferences, saved);
             } catch (...) {} // A launched job must not be reported as a failed launch.
             message = continuing?"Continuing from the saved checkpoint; waiting for the first live scene":
@@ -1372,12 +1510,59 @@ namespace viewer {
             ImGui::SameLine();
             if(ui::iconButton("Refresh dataset library",ui::Icon::Refresh,false,ImVec2(datasetButtonWidth,ImGui::GetFrameHeight())))refreshDatasets();
         }
+        void useCurrentRunAsBasis(const OptimizationFolderAnchor& folder) {
+            if (process.active() || openingSaved() || initializingDataset()) return;
+            if (hasCurrentRun() && openedReconstruction) {
+                basisSelected = true;
+                useWorkingSnapshot = false;
+            } else if (hasCurrentRun()) {
+                // After Stop, the last published preview may be newer than the last saved PLY.
+                requestOpenReconstruction(runDirectory(), true);
+            } else if (view == TrainingView::SceneFiles && folder.active()) {
+                requestOpenReconstruction(folder.runDirectory(), true);
+            }
+        }
+        bool drawBasisActions(bool menu, const OptimizationFolderAnchor& folder) {
+            if (process.active()) return false;
+            const auto action = [menu](const char* label, float width = -1.f) {
+                return menu ? ImGui::MenuItem(label) : ImGui::Button(label, ImVec2(width, 0));
+            };
+            ImGui::BeginDisabled(openingSaved() || initializingDataset());
+            const bool pair = !menu && usingBasis();
+            const float width = pair ? (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f : -1.f;
+            if (action("Select basis run...", width)) openReconstructionBrowser(ReconstructionPurpose::Basis);
+            bool selected = false;
+            if (usingBasis()) {
+                if (pair) ImGui::SameLine();
+                if (action("Clear basis")) basisSelected = false;
+            } else if (hasCurrentRun() || (view == TrainingView::SceneFiles && folder.active())) {
+                if (action("Use current run as basis")) {
+                    useCurrentRunAsBasis(folder);
+                    selected = true;
+                }
+            }
+            ImGui::EndDisabled();
+            return selected;
+        }
         // Returns true when the user requests a launch; ownership changes live in main.cpp.
-        bool drawSetup(bool hasWorkspace, bool previewBusy=false) {
+        bool drawSetup(bool hasWorkspace, bool previewBusy=false, const OptimizationFolderAnchor& folder = {}) {
             bool start = false;
             drawConfigPicker();
-            const bool manual = selectedConfig.empty();
-            if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
+            drawBasisActions(false, folder);
+            const bool basis = usingBasis();
+            const bool manual = !basis && selectedConfig.empty();
+            if (basis) {
+                const auto& saved = *openedReconstruction;
+                ImGui::SeparatorText("Basis run");
+                ImGui::TextWrapped("%s", saved.entry.label.c_str());
+                ImGui::TextDisabled("%s", runDirectory().filename().string().c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", runDirectory().string().c_str());
+                if (const char* reason = continuationUnavailable()) ImGui::TextWrapped("%s", reason);
+                else {
+                    ImGui::TextWrapped("Checkpoint at iteration %llu. Set a higher total in the YAML's iterations field.",
+                                       static_cast<unsigned long long>(continuationCheckpoint().iteration));
+                }
+            } else if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
                 drawDatasetPicker();
                 const bool canLoadInitializer=dataset[0]&&!initializingDataset();
                 ImGui::BeginDisabled(!canLoadInitializer);
@@ -1392,7 +1577,7 @@ namespace viewer {
                     else ImGui::TextDisabled("Ground truth optional · not included");
                 }
             }
-            if ((manual || hasWorkspace) && ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!basis && (manual || hasWorkspace) && ui::section("Run settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (manual) {
                     ImGui::Checkbox("Override run settings from config.py",&overrideRunSettings);
                     if(overrideRunSettings) {ImGui::SetNextItemWidth(-1);ImGui::InputInt("##iterations",&iterations);ImGui::TextDisabled("Target iterations");}
@@ -1402,7 +1587,7 @@ namespace viewer {
                     ImGui::Checkbox(hasCurrentRun() ? "Initialize from edited snapshot" : "Initialize from current scene", &useWorkingSnapshot);
             }
             if (!hasWorkspace) useWorkingSnapshot = false;
-            if ((manual || continuesSavedRun()) && ui::section("Lighting & gradients")) {
+            if (!basis && (manual || continuesSavedRun()) && ui::section("Lighting & gradients")) {
                 const auto& config = recordedConfig();
                 if (hasCurrentRun() && config.IsMap()) {
                     const auto method = reconstructionRendererSetting(config, "integrator").as<std::string>("direct");
@@ -1441,20 +1626,25 @@ namespace viewer {
                 }
                 ImGui::DragFloat("Live interval (s)", &liveInterval, .1f, .1f, 60.f, "%.1f");
                 ui::pathInput("Output root",output);
-                ui::pathInput("Dataset library",datasetRoot);
-                if(ImGui::Button("Rescan library"))refreshDatasets();
-                ImGui::SameLine();if(ImGui::Button("Open library folder"))openDatasetLibrary();
+                if (!basis) {
+                    ui::pathInput("Dataset library",datasetRoot);
+                    if(ImGui::Button("Rescan library"))refreshDatasets();
+                    ImGui::SameLine();if(ImGui::Button("Open library folder"))openDatasetLibrary();
+                }
                 if (manual) ui::pathInput("GT override",groundTruth);
             }
             if (manual || process.active()) drawHyperparameters();
             const char* recordedTitle = openedReconstruction ? "Saved run values" :
                 process.active() ? "Current run values" : "Last run values";
-            if (manual && densification.draw(recordedConfig(), recordedTitle)) saveDensificationPreferences();
-            if(continuesSavedRun())
+            if (!basis && traversal.draw(recordedConfig(), recordedTitle, continuesSavedRun())) saveTrainingPreferences();
+            if (manual && densification.draw(recordedConfig(), recordedTitle)) saveTrainingPreferences();
+            if (!basis && !manual) DensificationControls::drawRecordedSettings(recordedConfig(), "Recorded densification settings");
+            if(!basis && continuesSavedRun())
                 ImGui::TextWrapped("Continue %s to 30,000 iterations %s.",openedReconstruction->entry.label.c_str(),
-                                   overrideSavedLighting ? "with lighting and gradient overrides" : "using saved settings");
+                                   overrideSavedLighting || traversal.applyOnContinue ?
+                                       "with the selected overrides" : "using saved settings");
             start=drawRunButtons(ImVec2(-1,32),previewBusy&&useWorkingSnapshot);
-            if(continuesSavedRun()) {
+            if(!basis && continuesSavedRun()) {
                 if(openingSaved())ImGui::BeginDisabled();
                 if(ImGui::Button("Mark as completed",ImVec2(-1,0)))markSavedRunCompleted();
                 if(openingSaved())ImGui::EndDisabled();
@@ -1676,24 +1866,35 @@ namespace viewer {
             if (continuesSavedRun()) return continuationUnavailable();
             return previewBlocked ? "Wait for the current preview before starting from an edited snapshot." : nullptr;
         }
+        [[nodiscard]] const char* startLabel() const {
+            if (usingBasis()) return "Continue optimizing";
+            return continuesSavedRun() ? "Continue with saved settings" : "Start reconstruction";
+        }
+        void drawStartTooltip(const char* unavailable) const {
+            if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
+            if (unavailable) ImGui::SetTooltip("%s", unavailable);
+            else if (continuesSavedRun()) {
+                ImGui::SetTooltip("Continue %s from iteration %llu with %s.\nSave to a new run folder. Adam moments and RNG state restart.",
+                    openedReconstruction->entry.label.c_str(), static_cast<unsigned long long>(continuationCheckpoint().iteration),
+                    usingBasis() ? selectedConfig.c_str() : "the saved settings");
+            }
+        }
         bool drawRunMenuItem(bool previewBlocked) {
             if (process.active()) {
                 if (ImGui::MenuItem("Stop reconstruction", nullptr, false, !stopRequested)) send("stop");
                 return false;
             }
             const char* unavailable = startUnavailable(previewBlocked);
-            const char* label = continuesSavedRun() ? "Continue reconstruction" : "Start reconstruction";
-            const bool pressed = ImGui::MenuItem(label, nullptr, false, !unavailable);
-            if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", unavailable);
+            const bool pressed = ImGui::MenuItem(startLabel(), nullptr, false, !unavailable);
+            drawStartTooltip(unavailable);
             return pressed;
         }
         bool drawStartButton(ImVec2 size, bool previewBlocked=false) {
-            const bool running=process.active(),continuing=continuesSavedRun();
+            const bool running=process.active();
             const char* unavailable=startUnavailable(previewBlocked);
             const bool disabled=unavailable!=nullptr;
             const auto phase=running?state():std::string{};
-            const char* caption=!running?(continuing?"Continue reconstruction":"Start reconstruction"):
+            const char* caption=!running?startLabel():
                 phase=="stopping"?"Stopping...":
                 phase=="finalizing"||phase=="completed"||phase=="stopped"?"Finalizing...":
                 phase=="paused"?"Paused":"Reconstructing...";
@@ -1710,11 +1911,7 @@ namespace viewer {
                 const ImVec2 center(min.x+std::max(9.f,(max.x-min.x-text)*.5f-12.f),(min.y+max.y)*.5f);
                 ui::drawSpinner(center, 5.f);
             }
-            if(disabled&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s",unavailable);
-            else if(continuing&&ImGui::IsItemHovered())
-                ImGui::SetTooltip("Resume the saved checkpoint at iteration %llu using its recorded settings. Save the continuation in a new output folder.",
-                    static_cast<unsigned long long>(openedReconstruction->checkpoints.back().iteration));
+            drawStartTooltip(unavailable);
             return pressed&&!disabled;
         }
         void drawCheckpoints() {

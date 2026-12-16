@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from config import OptimizationConfig
 
 ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
+MAX_SPLAT_EVENTS_PER_RAY = 64
+MAX_LOCAL_SURFEL_HITS = 32
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
 NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs")
 MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
@@ -55,8 +57,10 @@ def _add_sampling_arguments(parser) -> None:
     sampling.add_argument("--emitter-samples", type=int, help="Gather draws per emitter. 0 disables the gather.")
     sampling.add_argument("--adjoint-shadow-footprint-samples", type=int,
                           help="Optional geometry-gradient draws near sharp surfel rims (0–256). 0 uses ordinary replay.")
-    sampling.add_argument("--max-splat-events-per-ray", type=int, help="Layer visits per ray segment (1–12).")
-    sampling.add_argument("--max-local-surfel-hits", type=int, help="Surfel hits blended per layer (1–8).")
+    sampling.add_argument("--max-splat-events-per-ray", type=int,
+                          help=f"Layer visits per ray segment (1–{MAX_SPLAT_EVENTS_PER_RAY}).")
+    sampling.add_argument("--max-local-surfel-hits", type=int,
+                          help=f"Surfel hits blended per layer (1–{MAX_LOCAL_SURFEL_HITS}).")
     sampling.add_argument("--point-hit-batch-size", type=int, help="Core BVH hits per query. 1 uses scalar traversal (1–8).")
     _add_boolean_argument(sampling, "--point-hit-batch-lookahead", help="Fetch extra hits to finish the last layer in a batch.")
     sampling.add_argument("--local-layer-depth-mode", choices=["symmetric_ray_depth", "normal_distance"],
@@ -469,6 +473,12 @@ def _add_mesh_arguments(parser) -> None:
         type=int,
         help="Save a mesh checkpoint every N iterations. Use 0 to disable intermediate mesh checkpoints.",
     )
+    mesh.add_argument("--mesh-min-free-vram-gib", type=float,
+                      help="Wait for this much free GPU memory before each export (default 5 GiB, 0 disables the check).")
+    mesh.add_argument("--mesh-vram-wait-seconds", type=float,
+                      help="Maximum time to wait for free GPU memory per mesh job (default 600 seconds).")
+    mesh.add_argument("--mesh-oom-retries", type=int,
+                      help="Additional attempts after GPU allocation failure (default 2).")
     mesh.add_argument("--mesh-extraction-depth-key", choices=MESH_DEPTH_KEYS,
                       help="front_depth selects 35%% opacity on rays reaching 65%% during export only.")
     _add_boolean_argument(mesh, "--mesh-export-learned-normals",

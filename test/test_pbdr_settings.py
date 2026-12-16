@@ -34,6 +34,24 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_traversal_limits_and_saved_config(self):
+        presets = Path(__file__).resolve().parents[1] / "config"
+        for args in ([], ["--config", str(presets / "ggx_default.yaml")],
+                     ["--config", str(presets / "lambertian_default.yaml")]):
+            defaults = parse(*args).renderer_settings
+            self.assertEqual((defaults.max_splat_events_per_ray, defaults.max_local_surfel_hits), (16, 20))
+        flags = ("--max-splat-events-per-ray", "--max-local-surfel-hits")
+        cfg = parse(flags[0], "64", flags[1], "32", "--point-hit-batch-lookahead")
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            settings = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).renderer_settings
+            self.assertEqual((settings.max_splat_events_per_ray, settings.max_local_surfel_hits), (64, 32))
+            self.assertTrue(settings.point_hit_batch_lookahead)
+        for flag, limit in zip(flags, (64, 32)):
+            for value in (0, limit + 1):
+                with self.subTest(flag=flag, value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    parse(flag, str(value))
+
     def test_ggx_surface_defaults_and_export_overrides(self):
         presets = Path(__file__).resolve().parents[1] / "config"
         args = ["--config", str(presets / "ggx_default.yaml")]
@@ -61,17 +79,33 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(restored.mesh_extraction_depth_key, depth)
                 self.assertEqual(restored.mesh_export_learned_normals, learned)
 
-    def test_final_only_mesh_scoring_defaults(self):
+    def test_mesh_scoring_defaults(self):
         preset_dir = Path(__file__).resolve().parents[1] / "config"
         for preset in (None, "ggx_default.yaml", "lambertian_default.yaml"):
             with self.subTest(preset=preset):
                 args = ["--config", str(preset_dir / preset)] if preset else []
                 cfg = parse(*args)
-                self.assertEqual(cfg.mesh_extraction_interval, 0)
+                self.assertEqual(cfg.mesh_extraction_interval, 1000 if preset == "ggx_default.yaml" else 0)
+                self.assertEqual((cfg.mesh_min_free_vram_gib, cfg.mesh_vram_wait_seconds, cfg.mesh_oom_retries),
+                                 (5.0, 600.0, 2))
                 self.assertTrue(cfg.save_final_mesh)
                 self.assertTrue(cfg.auto_dataset_ground_truth)
                 self.assertEqual((cfg.geometry_samples, cfg.geometry_seed), (5_000_000, 0))
                 self.assertEqual(parse(*args, "--mesh-extraction-interval", "5000").mesh_extraction_interval, 5000)
+
+    def test_mesh_memory_controls(self):
+        cfg = parse("--mesh-min-free-vram-gib", "7.5", "--mesh-vram-wait-seconds", "30",
+                    "--mesh-oom-retries", "0")
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            restored = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME))
+            self.assertEqual((restored.mesh_min_free_vram_gib, restored.mesh_vram_wait_seconds,
+                              restored.mesh_oom_retries), (7.5, 30, 0))
+        for flag, value in (("--mesh-min-free-vram-gib", "nan"), ("--mesh-min-free-vram-gib", "-1"),
+                            ("--mesh-vram-wait-seconds", "inf"), ("--mesh-vram-wait-seconds", "-1"),
+                            ("--mesh-oom-retries", "-1")):
+            with self.subTest(flag=flag, value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse(flag, value)
 
     def test_rgb_highlight_weights_follow_camera_bounds_and_config(self):
         from losses import compute_rgb_highlight_weights
@@ -181,6 +215,28 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(cfg.renderer_settings.path_samples, 8)
         self.assertIsNone(cfg.renderer_settings.adjoint_bounces)
         self.assertFalse(cfg.save_final_mesh)
+
+    def test_viewer_continues_checkpoint_with_edited_preset(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run, dataset, output = root / "saved run", root / "dragon/visible", root / "next run"
+            save_run_config(run, parse("-s", str(dataset), "--lr-pos", "0.001", "--forward-spp", "4"), "saved")
+            scene, ply = run / "scene.xml", run / "points/iter_07100_points.ply"
+            scene.write_text("<scene/>")
+            ply.parent.mkdir()
+            ply.write_text("ply\n")
+            (run / "metrics.csv").write_text("iteration\n7106\n")
+            preset = root / "ggx_default.yaml"
+            preset.write_text("dataset_path: horse\niterations: 7200\nlearning_rate_position: 0.0002\n"
+                              "renderer_settings: {adjoint_spp: 2}\n")
+            cfg = parse("--config", str(preset), "-s", str(dataset), "--checkpoint", str(run),
+                        "--scene", str(scene), "--ply", str(ply), "--resume-iteration-offset", "7100",
+                        "-o", str(output), "--viewer-session", str(root / "session"))
+            self.assertEqual((cfg.dataset_path, cfg.scene_xml, cfg.pointcloud_ply), (dataset, str(scene), str(ply)))
+            self.assertEqual((cfg.checkpoint, cfg.output_dir), (run, output))
+            self.assertEqual((cfg.resume_iteration_offset, cfg.iterations), (7100, 100))
+            self.assertEqual(cfg.learning_rate_position, 0.0002)
+            self.assertEqual((cfg.renderer_settings.adjoint_spp, cfg.renderer_settings.path_samples), (2, 4))
 
     def test_saved_run_yaml_can_be_reused_as_a_preset(self):
         with TemporaryDirectory() as tmp:

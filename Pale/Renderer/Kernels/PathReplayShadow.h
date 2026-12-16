@@ -108,13 +108,13 @@ namespace Pale::replay {
         const float radius = sycl::sqrt(-sycl::expm1(logTail)), angle = 2.f * M_PIf * rng.nextFloat();
         auto& hit = draw.hit;
         hit.primitiveIndex = id;
-        hit.uv = {radius * sycl::cos(angle), radius * sycl::sin(angle)};
+        hit.setUV({radius * sycl::cos(angle), radius * sycl::sin(angle)});
         const float rimMass = sycl::pow(shadowRimWidth, k);
         hit.alphaGeom = rimMass * (1.f - radial);
         const auto U = transformDisplacement(tf.objectToWorld, p.scale.x() * p.tanU);
         const auto V = transformDisplacement(tf.objectToWorld, p.scale.y() * p.tanV);
-        hit.hitPositionW = transformPoint(tf.objectToWorld, p.position) + hit.uv.x() * U + hit.uv.y() * V;
-        const auto edge = hit.hitPositionW - start;
+        hit.setPosition(transformPoint(tf.objectToWorld, p.position) + hit.uv().x() * U + hit.uv().y() * V);
+        const auto edge = hit.position() - start;
         hit.tWorld = length(edge);
         if (!(hit.tWorld > RayEpsilon))
             return draw;

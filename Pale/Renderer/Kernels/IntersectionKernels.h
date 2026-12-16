@@ -700,10 +700,15 @@ namespace Pale {
         return true;
     }
 
+    // Keep BVH traversal and the large hit buffers out of each inlined
+    // continuation, particularly in the combined shadow and replay kernels.
+    // When slots is supplied, hits[slots[i]] is the i-th nearest hit.
+    // Otherwise the hit records themselves are returned in depth order.
     template <bool countQueries = true>
-    SYCL_EXTERNAL static uint32_t collectBLASPointCloudLocalLayer(
+    [[gnu::noinline]] SYCL_EXTERNAL static uint32_t collectBLASPointCloudLocalLayer(
         const Ray& rayWorld, const Ray& rayObject, uint32_t blasRangeIndex, const Transform& transform, float tMinWorld,
-        float tMaxWorld, LocalSurfelLayerHit* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene) {
+        float tMaxWorld, LocalSurfelLayerHit* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene,
+        uint32_t core = 0, float lookaheadDepth = 0.f, uint32_t* slots = nullptr) {
         tMinWorld = sycl::fmax(tMinWorld, rayWorld.minimumT);
         if (maxLocalHitCount == 0u) {
             return 0u;
@@ -736,6 +741,17 @@ namespace Pale {
         if (tryGetPointQbvhRange(scene, blasRangeIndex, qbvhRange)) {
             const PackedPointQBVHNode *qbvhNodes = scene.pointQbvhNodes + qbvhRange.firstNode;
 
+            // Insertion moves only depth and an index. A densely occluded ray
+            // can otherwise copy every field of the trailing hits on each insert.
+            struct Key { float depth; uint32_t slot; };
+            // The unrolled prefix keeps the common small sort in registers.
+            // Longer lists spill only their tail, up to the requested capacity.
+            constexpr uint32_t headSize = 16u;
+            static_assert(kMaxPointHitBatch <= headSize && headSize <= kMaxPointHitBatchWithLookahead);
+            Key head[headSize];
+#pragma unroll
+            for (auto& k : head) k = {infinity, 0u};
+            Key order[kMaxPointHitBatchWithLookahead];
             auto processQbvhLeaf = [&](uint32_t firstTraversalIndex, uint32_t traversalCount) {
                 for (uint32_t primitiveOffset = 0u; primitiveOffset < traversalCount; ++primitiveOffset) {
                     const uint32_t traversalIndex = firstTraversalIndex + primitiveOffset;
@@ -771,26 +787,46 @@ namespace Pale {
                         continue;
                     }
 
-                    LocalSurfelLayerHit candidateHit{};
-                    candidateHit.tWorld = tHitWorld;
-                    candidateHit.primitiveIndex = primitiveIndex;
-                    candidateHit.alphaGeom = alphaGeom;
-                    candidateHit.hitPositionW = hitPositionW;
-                    candidateHit.uv = uv;
-                    candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                     if (profileEnabled) ++profileAcceptedHits;
-                    insertLocalSurfelLayerHit(
-                        localHits,
-                        localHitCount,
-                        maxLocalHitCount,
-                        candidateHit);
+                    const bool full = localHitCount == maxLocalHitCount;
+                    if (full && tHitWorld >= order[localHitCount - 1].depth) continue;
+                    const uint32_t slot = full ? order[localHitCount - 1].slot : localHitCount++;
+                    Key insert{tHitWorld, slot};
+                    if (maxLocalHitCount > headSize) {
+                        // Compare against the original key at every step. Once a key
+                        // moves, equal-depth neighbors must move together.
+#pragma unroll
+                        for (auto& current : head) {
+                            if (tHitWorld < current.depth) {
+                                const Key old = current;
+                                current = insert;
+                                insert = old;
+                            }
+                        }
+                    }
+                    const uint32_t prefix = maxLocalHitCount > headSize ? headSize : 0u;
+                    if (localHitCount > prefix) {
+                        auto j = localHitCount - 1;
+                        // A displaced head entry precedes any equal spill entries.
+                        while (j > prefix && (insert.depth < order[j - 1].depth ||
+                               (insert.slot != slot && insert.depth == order[j - 1].depth))) {
+                            order[j] = order[j - 1];
+                            --j;
+                        }
+                        order[j] = insert;
+                    }
+                    const bool facing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
+                    localHits[slot] = {tHitWorld, primitiveIndex, alphaGeom, hitPositionW, uv, facing};
 
-                    if (localHitCount == maxLocalHitCount) {
-                        const float farthestBufferedTWorld =
-                            sycl::fmin(tMaxWorld, localHits[maxLocalHitCount - 1u].tWorld);
-                        objectTMaxLimit = sycl::fmin(
-                            objectTMaxLimit,
-                            farthestBufferedTWorld * objectTPerWorldT);
+                    if (localHitCount == maxLocalHitCount)
+                        objectTMaxLimit = sycl::fmin(objectTMaxLimit, order[localHitCount - 1].depth * objectTPerWorldT);
+                    // Only core hits can seed a layer. The eighth key is
+                    // a conservative bound for every supported core size.
+                    // A fixed index keeps the prefix in registers.
+                    if (core && localHitCount >= core) {
+                        const float bound = maxLocalHitCount > headSize
+                            ? head[kMaxPointHitBatch - 1].depth : order[core - 1].depth;
+                        objectTMaxLimit = sycl::fmin(objectTMaxLimit, (bound + lookaheadDepth) * objectTPerWorldT);
                     }
                 }
             };
@@ -812,6 +848,29 @@ namespace Pale {
                 next = traversalStack.pop();
             }
 
+            if (maxLocalHitCount > headSize) {
+#pragma unroll
+                for (uint32_t j = 0; j < headSize; ++j) order[j] = head[j];
+            }
+            // A transport walk can read this permutation directly. Other callers
+            // need the ordered records, so apply it once in place for them.
+            if (slots) {
+                for (uint32_t i = 0; i < localHitCount; ++i) slots[i] = order[i].slot;
+            } else {
+                for (uint32_t i = 0; i < localHitCount; ++i) {
+                    if (order[i].slot == i) continue;
+                    const auto saved = localHits[i];
+                    auto j = i;
+                    while (order[j].slot != i) {
+                        const auto src = order[j].slot;
+                        localHits[j] = localHits[src];
+                        order[j].slot = j;
+                        j = src;
+                    }
+                    localHits[j] = saved;
+                    order[j].slot = j;
+                }
+            }
             if constexpr (countQueries)
                 flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
                                      profileProfileTests, profileAcceptedHits);
@@ -861,8 +920,8 @@ namespace Pale {
                     candidateHit.tWorld = tHitWorld;
                     candidateHit.primitiveIndex = primitiveIndex;
                     candidateHit.alphaGeom = alphaGeom;
-                    candidateHit.hitPositionW = hitPositionW;
-                    candidateHit.uv = uv;
+                    candidateHit.setPosition(hitPositionW);
+                    candidateHit.setUV(uv);
                     candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                     if (profileEnabled) ++profileAcceptedHits;
                     insertLocalSurfelLayerHit(
@@ -934,6 +993,8 @@ namespace Pale {
             if constexpr (countQueries)
                 flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
                                      profileProfileTests, profileAcceptedHits);
+            if (slots)
+                for (uint32_t i = 0; i < localHitCount; ++i) slots[i] = i;
             return localHitCount;
         }
 
@@ -1020,8 +1081,8 @@ namespace Pale {
                 candidateHit.tWorld = tHitWorld;
                 candidateHit.primitiveIndex = primitiveIndex;
                 candidateHit.alphaGeom = alphaGeom;
-                candidateHit.hitPositionW = hitPositionW;
-                candidateHit.uv = uv;
+                candidateHit.setPosition(hitPositionW);
+                candidateHit.setUV(uv);
                 candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                 if (profileEnabled) ++profileAcceptedHits;
                 insertLocalSurfelLayerHit(
@@ -1043,6 +1104,8 @@ namespace Pale {
         if constexpr (countQueries)
             flushPointBvhProfile(scene, profileNodeTests, profileNodeHits, profilePrimitiveTests, profilePlaneTests,
                                  profileProfileTests, profileAcceptedHits);
+        if (slots)
+            for (uint32_t i = 0; i < localHitCount; ++i) slots[i] = i;
         return localHitCount;
     }
 
@@ -1063,27 +1126,68 @@ namespace Pale {
                                                              tMinWorld, tMaxWorld, hits, maxHitCount, scene);
     }
 
-    // Four-point Gauss-Legendre quadrature on [0, 1] integrates the slab
-    // weight polynomials exactly through degree seven. Interior nodes keep
-    // every factor positive even when an effective opacity is exactly one.
-    static constexpr uint32_t kSlabQuadratureCount = 4u;
-    static constexpr float kSlabQuadratureNodes[kSlabQuadratureCount] = {
-        0.06943184420297371f, 0.33000947820757187f,
-        0.66999052179242813f, 0.93056815579702629f
+    // Each weight integrates a degree count-1 polynomial on [0,1]. Keep the
+    // original four-point Gauss-Legendre rule for up to eight members.
+    // Eight and sixteen points integrate through degrees 15 and 31.
+    // Interior nodes keep factors positive even at full opacity.
+    struct SlabQuadraturePoint {
+        float z, weight;
     };
-    static constexpr float kSlabQuadratureWeights[kSlabQuadratureCount] = {
-        0.17392742256872693f, 0.32607257743127307f,
-        0.32607257743127307f, 0.17392742256872693f
+    static constexpr SlabQuadraturePoint kSlabQuadrature4[] = {
+        {0.06943184420297371f, 0.17392742256872693f},
+        {0.33000947820757187f, 0.32607257743127307f},
+        {0.66999052179242813f, 0.32607257743127307f},
+        {0.93056815579702629f, 0.17392742256872693f},
     };
-    static_assert(kMaxLocalSurfelHits <= 2u * kSlabQuadratureCount,
+    static constexpr SlabQuadraturePoint kSlabQuadrature8[] = {
+        {0.01985507175123191f, 0.05061426814518853f},
+        {0.10166676129318664f, 0.11119051722668721f},
+        {0.23723379504183550f, 0.15685332293894344f},
+        {0.40828267875217511f, 0.18134189168918083f},
+        {0.59171732124782483f, 0.18134189168918083f},
+        {0.76276620495816450f, 0.15685332293894344f},
+        {0.89833323870681336f, 0.11119051722668721f},
+        {0.98014492824876809f, 0.05061426814518853f},
+    };
+    static constexpr SlabQuadraturePoint kSlabQuadrature16[] = {
+        {0.00529953250417503f, 0.01357622970587709f},
+        {0.02771248846338370f, 0.03112676196932373f},
+        {0.06718439880608412f, 0.04757925584124630f},
+        {0.12229779582249850f, 0.06231448562776704f},
+        {0.19106187779867811f, 0.07479799440828835f},
+        {0.27099161117138632f, 0.08457825969750132f},
+        {0.35919822461037054f, 0.09130170752246182f},
+        {0.45249374508118129f, 0.09472530522753432f},
+        {0.54750625491881877f, 0.09472530522753432f},
+        {0.64080177538962946f, 0.09130170752246182f},
+        {0.72900838882861363f, 0.08457825969750132f},
+        {0.80893812220132189f, 0.07479799440828835f},
+        {0.87770220417750155f, 0.06231448562776704f},
+        {0.93281560119391593f, 0.04757925584124630f},
+        {0.97228751153661630f, 0.03112676196932373f},
+        {0.99470046749582497f, 0.01357622970587709f},
+    };
+    static constexpr uint32_t kMaxSlabQuadratureCount = 16u;
+    static_assert(kMaxLocalSurfelHits <= 2u * kMaxSlabQuadratureCount,
                   "Increase slab quadrature order when increasing slab capacity");
+
+    inline constexpr uint32_t slabQuadratureCount(uint32_t count) {
+        return count <= 8u ? 4u : count <= 16u ? 8u : kMaxSlabQuadratureCount;
+    }
+
+    inline constexpr SlabQuadraturePoint slabQuadraturePoint(uint32_t count, uint32_t node) {
+        const auto order = slabQuadratureCount(count);
+        if (order == 4u) return kSlabQuadrature4[node];
+        if (order == 8u) return kSlabQuadrature8[node];
+        return kSlabQuadrature16[node];
+    }
 
     SYCL_EXTERNAL inline float evaluateSlabQuadratureProduct(
         const float *alpha, uint32_t count, uint32_t node, float *inverseFactors) {
-        const float z = kSlabQuadratureNodes[node];
-        float product = kSlabQuadratureWeights[node];
+        const auto point = slabQuadraturePoint(count, node);
+        float product = point.weight;
         for (uint32_t i = 0u; i < count; ++i) {
-            const float factor = 1.0f - z * alpha[i];
+            const float factor = 1.0f - point.z * alpha[i];
             inverseFactors[i] = 1.0f / factor;
             product *= factor;
         }
@@ -1109,7 +1213,7 @@ namespace Pale {
             return;
         }
         for (uint32_t i = 0u; i < count; ++i) weights[i] = 0.0f;
-        for (uint32_t node = 0u; node < kSlabQuadratureCount; ++node) {
+        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
             float inverseFactors[kMaxLocalSurfelHits];
             const float product = evaluateSlabQuadratureProduct(alpha, count, node, inverseFactors);
             for (uint32_t i = 0u; i < count; ++i) {
@@ -1193,7 +1297,7 @@ namespace Pale {
         const LocalSurfelLayerHit &hit,
         const GPUSceneBuffers &scene,
         float localLayerDepthEpsilon, const Transform* transform = nullptr) {
-        PointCloudLocalLayer layer{};
+        PointCloudLocalLayer layer;
         layer.hitCount = 0u;
         layer.furthestT = hit.tWorld;
         layer.transmission = 1.0f;
@@ -1228,14 +1332,14 @@ namespace Pale {
         return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depthMode);
     }
 
-    SYCL_EXTERNAL static PointCloudLocalLayer
+    [[gnu::noinline]] SYCL_EXTERNAL static PointCloudLocalLayer
     buildPointCloudLocalLayerFromHits(const Ray& rayWorld, const LocalSurfelLayerHit& firstHit,
                                       const LocalSurfelLayerHit* candidateHits, uint32_t candidateCount,
                                       const GPUSceneBuffers& scene, float localLayerDepthEpsilon,
                                       uint32_t maxLocalSurfelHits, float localLayerNormalCosineThreshold,
                                       LocalLayerDepthMode depthMode, const Transform* transform = nullptr,
                                       bool sortedAtAnchor = false, bool computeWeights = true) {
-        PointCloudLocalLayer layer{};
+        PointCloudLocalLayer layer;
         layer.hitCount = 0u;
         layer.furthestT = firstHit.tWorld;
         layer.transmission = 1.0f;
@@ -1284,7 +1388,7 @@ namespace Pale {
                 dot(layer.referenceNormalW, candidateNormalW),
                 dot(layer.referenceNormalW, rayWorld.direction), dot(candidateNormalW, rayWorld.direction));
 
-            const float3 anchorToCandidate = candidate.hitPositionW - firstHit.hitPositionW;
+            const float3 anchorToCandidate = candidate.position() - firstHit.position();
 
             const float normalDistance = sycl::fabs(dot(anchorToCandidate, layer.referenceNormalW));
             if (!localLayerSurfaceMatches(normalAgreement, normalDistance,
@@ -1311,7 +1415,7 @@ namespace Pale {
             layer.alphaEff[localHitIndex] = 0.0f;
             layer.weight[localHitIndex] = 0.0f;
 
-            const float3 distanceFromLayerAnchorW = localHit.hitPositionW - firstHit.hitPositionW;
+            const float3 distanceFromLayerAnchorW = localHit.position() - firstHit.position();
 
             const float directLightingEpsilon = sycl::fmax(
                 RayEpsilon,
@@ -1339,7 +1443,7 @@ namespace Pale {
     }
 
     template <bool countQueries = true>
-    SYCL_EXTERNAL static PointCloudLocalLayer
+    [[gnu::noinline]] SYCL_EXTERNAL static PointCloudLocalLayer
     collectPointCloudLocalLayer(const Ray& rayWorld, const WorldHit& firstHit, const InstanceRecord& instance,
                                 const GPUSceneBuffers& scene, float localLayerDepthEpsilon, uint32_t maxLocalSurfelHits,
                                 float localLayerNormalCosineThreshold, LocalLayerDepthMode depthMode,
@@ -1374,8 +1478,8 @@ namespace Pale {
         firstLocalHit.tWorld = firstHit.t;
         firstLocalHit.primitiveIndex = firstHit.primitiveIndex;
         firstLocalHit.alphaGeom = firstHit.alphaGeom;
-        firstLocalHit.hitPositionW = firstHit.hitPositionW;
-        firstLocalHit.uv = phiInverse(transformPoint(transform.worldToObject, firstHit.hitPositionW), referenceSurfel);
+        firstLocalHit.setPosition(firstHit.hitPositionW);
+        firstLocalHit.setUV(phiInverse(transformPoint(transform.worldToObject, firstHit.hitPositionW), referenceSurfel));
         firstLocalHit.emitterFrontFacing = emitterFacesRay(referenceSurfel, transform, rayWorld);
         if (known && firstHit.primitiveIndex == known->primitiveIndex)
             firstLocalHit = *known;
@@ -1476,7 +1580,7 @@ namespace Pale {
                                                 rayWorld.minimumT, bestWorldTHit, &hit, 1u, scene) != 0u;
                     if (acceptedHitInInstance) {
                         localHit.t = hit.tWorld;
-                        localHit.worldHit = hit.hitPositionW;
+                        localHit.worldHit = hit.position();
                         localHit.primitiveIndex = hit.primitiveIndex;
                         localHit.alpha = hit.alphaGeom;
                     }

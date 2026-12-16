@@ -102,11 +102,11 @@ namespace Pale::replay {
     inline Vertex surfelVertex(const GPUSceneBuffers& scene, const LocalSurfelLayerHit& hit,
                                uint32_t instance) {
         Vertex v;
-        v.position = hit.hitPositionW;
+        v.position = hit.position();
         v.primitive = hit.primitiveIndex;
         v.instance = instance;
         v.transform = scene.instances[instance].transformIndex;
-        v.uv = hit.uv;
+        v.uv = hit.uv();
         v.profile = hit.alphaGeom;
         const auto& pt = scene.points[v.primitive];
         v.normal = normalize(surfelChartNormal(pt, &scene.transforms[v.transform]));
@@ -229,7 +229,7 @@ namespace Pale::replay {
         return column[member];
     }
 
-    inline void layerAdjoint(const GradientSink& sink, const PointCloudLocalLayer& layer, uint32_t instance,
+    [[gnu::noinline]] inline void layerAdjoint(const GradientSink& sink, const PointCloudLocalLayer& layer, uint32_t instance,
                              uint32_t member, float barWeight, bool fixedEndpoint, Ray ray, float distance,
                              float3& start, float3& end, bool cameraFootprint = false, bool separateShadowRim = false) {
         SlabWeightNormalization norm;

@@ -147,6 +147,39 @@ Training retains buffers after their first use. A BVH rebuild invalidates gradie
 sets, which are recreated when next needed. Destroying a renderer releases its
 owned scene, sensor, and scratch allocations.
 
+## GPU memory during training
+
+The training mesh worker checks free VRAM before starting each periodic,
+explicit or final export. Optimization continues while the worker waits or
+retries. The training process saves `points_final.ply` before waiting for
+outstanding exports at shutdown. Running `extract_mesh.py` directly bypasses
+this worker.
+
+| Training option | YAML key | Default |
+|---|---|---|
+| `--mesh-min-free-vram-gib` | `mesh_min_free_vram_gib` | 5 GiB |
+| `--mesh-vram-wait-seconds` | `mesh_vram_wait_seconds` | 600 seconds per export |
+| `--mesh-oom-retries` | `mesh_oom_retries` | 2 additional attempts |
+
+The worker checks every two seconds. On Linux with AMD GPUs, it reads the
+memory counters of the GPU holding the largest allocation for the training
+process. It falls back to PyTorch's GPU memory query. When neither source is
+available, it logs that fact and still monitors the extractor. A threshold of
+zero skips the memory check. A zero wait limit skips a job immediately if
+the reported free memory is too low.
+
+If the extractor reports a GPU allocation failure, the worker stops and
+reaps that child, waits 5 seconds before the first retry and 10 before the
+second, and checks memory again. Each attempt uses the same saved surfels
+and settings. Other errors end the job immediately. Each export's
+`extraction.log` records all its attempts and waits.
+
+A newer checkpoint can replace a periodic export waiting for memory or a
+retry. Explicit textured exports and the final export stay queued. A timeout
+or failed export leaves the last successful `fuse_post.ply` in place. The
+saved input under `mesh_inputs/` or `points/` remains available for a later
+standalone extraction.
+
 ## Identical numeric settings for comparisons
 
 The same automatic policy can choose different values when two models predict

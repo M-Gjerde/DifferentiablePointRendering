@@ -130,6 +130,75 @@ class MedianDepthTest(unittest.TestCase):
                               median_depth_retain_last_hit=False)
             self.assertAlmostEqual(float(out["median_depth"][2, 2]), 1., places=5)
 
+    def write_layers(self, layers, members, opacity, *, light=False):
+        # The central ray intersects every disc through its center. Members
+        # fit in one slab, with a large gap to the next slab.
+        path = self.root / "points.ply"
+        header = path.read_text().split("end_header")[0]
+        # A lamp behind the camera exercises the same light-bucket replay as
+        # GGX training. It has no influence on the center ray's coverage.
+        lamp = "0.65 0.35 1.3 0 0 0 0 0 0 1 .9 .8 0 0 0 35\n" if light else ""
+        header = header.replace("element vertex 2\n", f"element vertex {layers * members + int(light)}\n")
+        path.write_text(header + "end_header\n" + "".join(
+            f"0 0 {-1 - layer * .2 - member * .0004} 1 0 0 0 1 1 .5 .5 .5 {opacity} 0 0 0\n"
+            for layer in range(layers) for member in range(members)) + lamp)
+
+    def test_raise_layer_limit_without_reloading(self):
+        self.write_layers(64, 1, .02)
+        self.render(8, max_splat_events_per_ray=12)
+        before = self.renderer.render_forward(front_depth=True)["camera"]
+        self.assertEqual(float(before["front_depth"][2, 2]), 0.)
+        self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": 64})
+        after = self.renderer.render_forward(front_depth=True)["camera"]
+        self.assertAlmostEqual(float(after["visible_normal"][2, 2, 3]), 1 - .98**64, places=5)
+        self.assertAlmostEqual(float(after["front_depth"][2, 2]), 1 + .2 * 21, places=4)
+
+    def test_large_slabs_cross_batches_and_coverage_replay_windows(self):
+        self.write_layers(4, 32, .01, light=True)
+        self.render(8, max_splat_events_per_ray=64, max_local_surfel_hits=8,
+                    point_hit_batch_lookahead=True, adjoint_shadow_footprint_samples=0,
+                    path_light_samples=1, adjoint_spp=8)
+        self.renderer.set_traversal_sampling_options({"max_local_surfel_hits": 32})
+        raw = self.renderer.render_forward()["camera"]["raw"]
+        self.assertAlmostEqual(float(raw[2, 2, 3]), 1 - .99**128, places=5)
+        adjoint = np.zeros_like(raw)
+        adjoint[2, 2, 3] = 1.
+        gradients, _ = self.renderer.render_backward({"camera": adjoint})
+        np.testing.assert_allclose(gradients["opacity"][:128], .99**127, rtol=2e-5)
+        np.testing.assert_array_equal(gradients["opacity"][128:], 0.)
+
+    def test_partial_camera_cache_preserves_dense_alpha_and_adjoint(self):
+        # A slab of 20 members fits in the active-ray cache. Four such slabs
+        # require a traversal restart. Batch size one enables the primary cache
+        # in a pure cloud, including the fallback when the image fills its pool.
+        self.write_layers(4, 20, .01, light=True)
+        settings = dict(max_splat_events_per_ray=16, max_local_surfel_hits=20,
+                        point_hit_batch_lookahead=True, adjoint_shadow_footprint_samples=0,
+                        path_light_samples=1, path_samples=8, adjoint_spp=6)
+        for batch_size in (1, 8):
+            with self.subTest(batch_size=batch_size):
+                image = self.render(batch_size, **settings)["raw"].copy()
+                self.assertAlmostEqual(float(image[2, 2, 3]), 1 - .99**80, places=5)
+                target = image.copy()
+                target[2, 2, 3] = 0.
+                self.renderer.upload_training_targets({"camera": target})
+                options = dict(denoise_forward=False, denoise_adjoint_source=False,
+                               alpha_loss_weight=16., alpha_loss_absolute=True)
+                gradients, _ = self.renderer.render_rgb_loss_backward(["camera"], options)
+                np.testing.assert_allclose(gradients["opacity"][:80], .99**79, rtol=2e-5)
+                np.testing.assert_array_equal(gradients["opacity"][80:], 0.)
+
+    def test_limits_are_checked_in_constructor_and_live_updates(self):
+        for key, maximum in (("max_splat_events_per_ray", 64), ("max_local_surfel_hits", 32)):
+            for value in (0, maximum + 1):
+                with self.assertRaisesRegex(ValueError, key):
+                    self.render(8, **{key: value})
+        self.render(8)
+        with self.assertRaisesRegex(ValueError, "max_local_surfel_hits"):
+            self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": 1, "max_local_surfel_hits": 33})
+        # Invalid updates cannot partially change the layer limit.
+        self.assertAlmostEqual(float(self.renderer.render_forward()["camera"]["median_depth"][2, 2]), 1.2, places=5)
+
     def test_threshold_must_be_inside_unit_interval(self):
         for threshold in (0., 1., -.1, 1.1, float("nan"), float("inf")):
             with self.subTest(threshold=threshold):

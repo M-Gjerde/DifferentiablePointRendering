@@ -4,7 +4,6 @@ import csv
 import json
 import math
 import shutil
-import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -12,6 +11,7 @@ from contextlib import nullcontext
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import numpy as np
@@ -28,6 +28,7 @@ import training_helpers as helpers
 from config import OptimizationConfig
 from geometry_metrics import GeometryMetricsTrail
 from iteration_profile import profiled_step
+from mesh_subprocess import run_mesh_subprocess
 from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter
 from densification_diagnostics import DensificationDiagnostics
 from terminal_output import print_status, supports_color
@@ -40,6 +41,7 @@ def extract_mesh_from_point_cloud(
         mesh_output_subdir: Path,
         log_prefix: str,
         export_gltf: bool = False,
+        cancel_wait: Event | None = None,
 ) -> Path | None:
     extract_mesh_script = Path(__file__).resolve().with_name("extract_mesh.py")
     mesh_output_dir = config.output_dir / mesh_output_subdir
@@ -48,6 +50,7 @@ def extract_mesh_from_point_cloud(
 
     command = [
         sys.executable,
+        "-u",
         str(extract_mesh_script),
         "--run-dir",
         str(config.output_dir),
@@ -79,45 +82,20 @@ def extract_mesh_from_point_cloud(
         command.append("--export-lights" if config.mesh_export_lights else "--no-export-lights")
         command.append("--export-cameras" if config.mesh_export_cameras else "--no-export-cameras")
 
-    extraction_description = "Mesh extraction and textured GLB export" if export_gltf else "Mesh extraction"
-    #print_status(
-    #    f"{log_prefix} {extraction_description} started. This can take a few minutes. "
-    #    f"Progress log: {extraction_log_path}",
-    #    flush=True,
-    #)
-    extraction_start_time = time.perf_counter()
-    with extraction_log_path.open("w", encoding="utf-8") as extraction_log:
-        result = subprocess.run(
-            command,
-            cwd=extract_mesh_script.parent,
-            check=False,
-            stdout=extraction_log,
-            stderr=subprocess.STDOUT,
-        )
-
-    if result.returncode != 0:
-        print_status(
-            f"{log_prefix} Mesh extraction failed "
-            f"with exit code {result.returncode}; see {extraction_log_path}"
-        )
+    if not run_mesh_subprocess(config, command, extract_mesh_script.parent, extraction_log_path,
+                               log_prefix, cancel_wait or Event()):
         return None
 
     mesh_path = mesh_output_dir / "fuse_post.ply"
     if not mesh_path.is_file():
         print_status(f"{log_prefix} Mesh extraction completed but did not create {mesh_path}")
         return None
-    #print_status(
-    #    f"{log_prefix} {extraction_description} completed in "
-    #    f"{time.perf_counter() - extraction_start_time:.1f} s. "
-    #    f"Output: {mesh_output_dir / 'reconstruction.glb' if export_gltf else mesh_path}",
-    #    flush=True,
-    #)
     return mesh_path
 
 
 def extract_mesh_checkpoint(
         config: OptimizationConfig, iteration: int, points_path: Path,
-        *, export_gltf: bool = False,
+        *, export_gltf: bool = False, cancel_wait: Event | None = None,
 ) -> Path | None:
     mesh_path = extract_mesh_from_point_cloud(
         config=config,
@@ -125,6 +103,7 @@ def extract_mesh_checkpoint(
         mesh_output_subdir=Path("mesh_checkpoints") / f"iter_{iteration:05d}",
         log_prefix=f"[Iter {iteration:04d}]",
         export_gltf=export_gltf,
+        cancel_wait=cancel_wait,
     )
     if mesh_path is None:
         return None
@@ -136,13 +115,16 @@ def extract_mesh_checkpoint(
     return mesh_path
 
 
-def extract_final_mesh(config: OptimizationConfig, points_path: Path) -> Path | None:
+def extract_final_mesh(
+        config: OptimizationConfig, points_path: Path, *, cancel_wait: Event | None = None,
+) -> Path | None:
     return extract_mesh_from_point_cloud(
         config=config,
         points_path=points_path,
         mesh_output_subdir=Path("mesh"),
         log_prefix="[Final]",
         export_gltf=True,
+        cancel_wait=cancel_wait,
     )
 
 
@@ -178,7 +160,8 @@ class MeshCheckpointWorker:
             thread_name_prefix="mesh-checkpoint",
         )
         self._futures: list[Future[Any]] = []
-        self._latest_future: Future[None] | None = None
+        self._latest_periodic: tuple[Future[None], Event] | None = None
+        self._cancel_exports = Event()
         self._closed = False
 
     def submit(
@@ -191,23 +174,29 @@ class MeshCheckpointWorker:
         if self._closed:
             raise RuntimeError("Cannot submit work after the mesh checkpoint worker has closed.")
 
-        if self._latest_future is not None:
-            self._latest_future.cancel()
+        if self._latest_periodic is not None:
+            previous, cancel_wait = self._latest_periodic
+            # Future.cancel() alone cannot wake a job already waiting for VRAM.
+            cancel_wait.set()
+            previous.cancel()
+        cancel_wait = self._cancel_exports if export_gltf else Event()
         future = self._executor.submit(
             self._extract_and_evaluate,
             iteration,
             Path(points_path),
             export_gltf,
+            cancel_wait,
         )
         self._futures.append(future)
         # Honor explicit textured exports even if another checkpoint is queued.
-        self._latest_future = None if export_gltf else future
+        self._latest_periodic = None if export_gltf else (future, cancel_wait)
 
     def submit_final(self, points_path: Path) -> Future[Path | None]:
         """Queue the final export without blocking or replacing pending checkpoints."""
         if self._closed:
             raise RuntimeError("Cannot submit work after the mesh checkpoint worker has closed.")
-        future = self._executor.submit(extract_final_mesh, self._config, Path(points_path))
+        future = self._executor.submit(extract_final_mesh, self._config, Path(points_path),
+                                       cancel_wait=self._cancel_exports)
         self._futures.append(future)
         return future
 
@@ -216,13 +205,17 @@ class MeshCheckpointWorker:
             iteration: int,
             points_path: Path,
             export_gltf: bool,
+            cancel_wait: Event,
     ) -> None:
         mesh_path = extract_mesh_checkpoint(
             self._config,
             iteration,
             points_path,
             export_gltf=export_gltf,
+            cancel_wait=cancel_wait,
         )
+        if mesh_path is None:
+            return
         log_geometry_checkpoint(
             self._geometry_metrics,
             self._config,
@@ -256,6 +249,9 @@ class MeshCheckpointWorker:
 
     def cancel_pending(self) -> None:
         self._closed = True
+        self._cancel_exports.set()
+        if self._latest_periodic is not None:
+            self._latest_periodic[1].set()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -2787,6 +2783,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 f"Total elapsed time: {elapsed:.1f} s. "
                 "Stopping optimization loop and saving current result..."
             )
+        except BaseException:
+            mesh_checkpoint_worker.cancel_pending()
+            raise
         finally:
             progress_bar.close()
 
@@ -2949,6 +2948,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                               "total_rgb_loss_value": final_rgb_loss},
                              int(positions.shape[0]), 0.0, force=True)
 
+    if config.save_final_mesh and final_mesh_future is None:
+        # A Ctrl+C save has no pre-topology job. Keep its GPU waits on the worker too.
+        final_mesh_future = mesh_checkpoint_worker.submit_final(ply_path)
     if final_mesh_future is not None and not final_mesh_future.done():
         print_status(
             "[Final] Waiting for mesh extraction and textured GLB export to finish. "
@@ -2960,12 +2962,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
     print_status(f"Final parameters written to PLY: {ply_path}")
     final_mesh_path = None
-    if config.save_final_mesh:
-        if final_mesh_future is None:
-            final_mesh_path = extract_final_mesh(config, ply_path)
-        elif final_mesh_future.exception() is None:
-            final_mesh_path = final_mesh_future.result()
-        # The worker reports any background extraction failure during wait().
+    # The worker reports any background extraction failure during wait().
+    if final_mesh_future is not None and final_mesh_future.exception() is None:
+        final_mesh_path = final_mesh_future.result()
 
     completed_global_iteration = resume_iteration_offset + int(iteration)
     log_geometry_checkpoint(

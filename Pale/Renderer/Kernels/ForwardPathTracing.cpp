@@ -1,3 +1,4 @@
+#include "RayOrder.h"
 #include "ForwardPathTracing.h"
 #include "CameraPixelList.h"
 #include "Core/ScopedTimer.h"
@@ -9,28 +10,6 @@
 #include <stdexcept>
 
 namespace Pale::forward_path {
-    // Replace counts with exclusive bucket starts. One group scans contiguous
-    // tiles on the in-order renderer queue, without a host count or readback.
-    static void prefixRayBins(sycl::queue& queue, uint32_t* bins, uint32_t binCount) {
-        constexpr uint32_t threads = 128, width = 8;
-        queue.parallel_for(sycl::nd_range<1>{{threads}, {threads}}, [=](sycl::nd_item<1> it) {
-            uint32_t carry = 0;
-            for (uint32_t base = 0; base < binCount; base += threads * width) {
-                const uint32_t first = base + it.get_local_linear_id() * width;
-                uint32_t local[width], total = 0;
-                for (uint32_t j = 0; j < width; ++j) {
-                    local[j] = total;
-                    if (first + j < binCount) total += bins[first + j];
-                }
-                const auto group = it.get_group();
-                const uint32_t start = carry + sycl::exclusive_scan_over_group(group, total, sycl::plus<uint32_t>{});
-                for (uint32_t j = 0; j < width; ++j)
-                    if (first + j < binCount) bins[first + j] = start + local[j];
-                carry = sycl::group_broadcast(group, start + total, threads - 1);
-            }
-        });
-    }
-
     // The first two words remain the ping-pong ray counters. Reuse the
     // remaining workspace at each depth, after the preceding trace finishes.
     struct SecondaryOrder {
@@ -43,11 +22,14 @@ namespace Pale::forward_path {
 
         // Quantization only affects scheduling. The path, including its
         // origin, direction, sample slot and medium stack, stays untouched.
-        static uint32_t key(const Ray& ray, const TLASNode& root) {
+        static uint32_t key(const Ray& ray, const GPUSceneBuffers& scene) {
             auto cell = [](float x) {
                 return uint32_t(sycl::fmin(7.f, sycl::fmax(0.f, 8.f * x)));
             };
-            const auto o = (ray.origin - root.aabbMin) / (root.aabbMax - root.aabbMin);
+            const auto& root = scene.tlasNodes[0];
+            const auto o = scene.soleCloudInstance != kInvalidIndex && scene.blasNodes
+                ? cloudCoordinates(scene, ray.origin)
+                : (ray.origin - root.aabbMin) / (root.aabbMax - root.aabbMin);
             const uint32_t position = (cell(o.x()) << 6) | (cell(o.y()) << 3) | cell(o.z());
             // Octahedral projection. Morton order keeps adjacent direction
             // cells together when one cell contains less than a subgroup.
@@ -62,7 +44,7 @@ namespace Pale::forward_path {
             return (position << 6) | spread(cell(.5f * u + .5f)) | (spread(cell(.5f * v + .5f)) << 1);
         }
 
-        static const uint32_t* sort(sycl::queue& queue, const TLASNode* root, const ForwardPathRay* rays,
+        static const uint32_t* sort(sycl::queue& queue, const CameraGatherArguments* args, const ForwardPathRay* rays,
                                     const uint32_t* active, uint32_t* scratch, uint32_t count) {
             auto* offsets = scratch;
             auto* keys = offsets + bins;
@@ -72,7 +54,7 @@ namespace Pale::forward_path {
             queue.parallel_for<class RankForwardSecondaryRays>(sycl::range<1>(count), [=](sycl::id<1> id) {
                 const uint32_t i = id[0];
                 if (i >= *active) return;
-                const uint32_t k = key(rays[i].ray, *root);
+                const uint32_t k = key(rays[i].ray, args->scene);
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                                  sycl::access::address_space::global_space> counter(offsets[k]);
                 keys[i] = k;
@@ -116,43 +98,47 @@ namespace Pale::forward_path {
         ShadowDraw* draws = nullptr;
         uint32_t* slots = nullptr;
         uint32_t* counts = nullptr;
-        uint32_t stride = 0;
+        uint32_t* keys = nullptr;
+        uint32_t* ranks = nullptr;
+        uint32_t bins = 0;
 
-        void append(uint32_t lamp, uint32_t slot, const ShadowDraw& draw) const {
+        void append(const GPUSceneBuffers& scene, uint32_t lamp, uint32_t slot, const ShadowDraw& draw) const {
             draws[slot] = draw;
+            const auto key = lamp * cellsPerLamp + shadowCell(scene, draw.origin.value());
+            keys[slot] = key;
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                             sycl::access::address_space::global_space> counter(counts[lamp]);
-            slots[size_t(lamp) * stride + counter.fetch_add(1u)] = slot;
+                             sycl::access::address_space::global_space> counter(counts[key]);
+            ranks[slot] = counter.fetch_add(1u);
         }
     };
 
     static ShadowQueue prepareShadowQueue(RenderPackage& pkg, uint32_t capacity) {
         // Forward and replay are disjoint on the renderer's in-order queue.
         // The primary cache needed by both passes has separate storage.
-        const size_t lamps = pkg.scene.lightCount;
-        const size_t slotCount = lamps * capacity;
-        const size_t bytes = sizeof(ShadowDraw) * capacity + sizeof(uint32_t) * (slotCount + lamps);
+        const uint32_t bins = pkg.scene.lightCount * cellsPerLamp;
+        const size_t bytes = sizeof(ShadowDraw) * capacity + sizeof(uint32_t) * (3u * capacity + bins + 1u);
         auto* draws = static_cast<ShadowDraw*>(pkg.replayWorkspace->acquire(pkg.queue, bytes));
         if (!draws) return {}; // Use inline lighting if scratch is unavailable.
         auto* slots = reinterpret_cast<uint32_t*>(draws + capacity);
-        return {draws, slots, slots + slotCount, capacity};
+        return {draws, slots, slots + 3u * capacity, slots + capacity, slots + 2u * capacity, bins};
     }
 
     template <bool shadowBatch>
     static void resolveShadowQueue(sycl::queue& queue, const CameraGatherArguments* arguments,
                                    ShadowQueue shadows, float3* samples, uint32_t count) {
+        prefixRayBins(queue, shadows.counts, shadows.bins + 1u);
         queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const auto key = shadows.keys[id[0]];
+            if (key != kInvalidIndex)
+                shadows.slots[shadows.counts[key] + shadows.ranks[id[0]]] = id[0];
+        });
+        queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            if (id[0] >= shadows.counts[shadows.bins]) return;
             auto scene = arguments->scene;
             scene.pbrMaterials = nullptr;
             scene.hasBlend = false;
-            uint32_t rank = id[0], lamp = 0;
-            for (; lamp < scene.lightCount; ++lamp) {
-                const auto n = shadows.counts[lamp];
-                if (rank < n) break;
-                rank -= n;
-            }
-            if (lamp == scene.lightCount) return;
-            const auto slot = shadows.slots[size_t(lamp) * shadows.stride + rank];
+            const auto slot = shadows.slots[id[0]];
+            const auto lamp = shadows.keys[slot] / cellsPerLamp;
             const auto& draw = shadows.draws[slot];
             AreaLightSample light{};
             light.positionW = draw.lightPosition.value();
@@ -196,7 +182,7 @@ namespace Pale::forward_path {
             const float lightPdf=p*light.pdfArea*distance2/emitterCos;
             const float weight = mis(settings.pathLightSamples * lightPdf, bsdf.pdf);
             if constexpr (deferShadows) {
-                shadows.append(index, path.sampleSlot,
+                shadows.append(scene, index, path.sampleSlot,
                                {start, wi, light.positionW, bsdf.f * radianceOverPdf, path.throughput,
                                 sycl::fabs(ci), emitterCos, p * distance2, weight, light.meshTriangleIndex});
             } else {
@@ -335,17 +321,14 @@ namespace Pale::forward_path {
     inline float3 hybridSample(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                const PlanarLightGuide& lights, const CameraGPU& camera, Ray ray,
                                uint32_t pixel, uint32_t sampleIndex) {
-        struct CameraBranch {
-            Hit hit;
-            float weight;
-            uint32_t index;
-        };
-        CameraBranch branches[kMaxSplatEventsPerRay * kMaxLocalSurfelHits + 1];
+        // Trace continuations in camera order without reserving a hit for
+        // every possible layer/member pair in each GPU work-item.
+        float3 radiance{};
         float transmission = 1.f;
         uint32_t branch = 0;
-        uint32_t count = 0;
         const auto add = [&](const Hit& hit, float weight, uint32_t index) {
-            branches[count++] = {hit, weight, index};
+            const uint64_t pathId = (uint64_t(index) << 32) | pixel;
+            radiance += weight * hybridMember(scene, settings, lights, camera, ray, hit, pathId, sampleIndex);
         };
         walkLayers(scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
@@ -365,14 +348,6 @@ namespace Pale::forward_path {
                 transmission *= 1.f - world.alphaGeom;
                 return transmission <= 0.f;
             });
-        // Keep continuation transport at one call site. The device compiler
-        // otherwise inlines it into both traversal loops and both hit visitors.
-        float3 radiance{};
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto& member = branches[i];
-            const uint64_t pathId = (uint64_t(member.index) << 32) | pixel;
-            radiance += member.weight * hybridMember(scene, settings, lights, camera, ray, member.hit, pathId, sampleIndex);
-        }
         return radiance;
     }
 }
@@ -405,7 +380,7 @@ namespace Pale {
             if (w.primaryHits.instances) sycl::free(w.primaryHits.instances, pkg.queue);
             w.primaryHits = {};
             w.primaryCapacity = 0;
-            const size_t recordCount = pixels * PrimaryHitRecord::recordsPerRay;
+            const size_t recordCount = pixels * PrimaryHitRecord::recordsPerPixel;
             PrimaryHitRecord* records = nullptr;
             uint32_t* instances = nullptr;
             try {
@@ -542,8 +517,13 @@ namespace Pale {
             auto primary = preparePrimaryHits(pkg, w, sensor);
             // The camera upload also supplies the following path kernels on
             // this in-order queue. Compaction fills the list after gathering.
-            if (primary.instances)
-                primary.activePixelIds = CameraPixelList(primary, pixels).pixels;
+            if (primary.instances) {
+                const CameraPixelList list(primary, pixels);
+                primary.activePixelIds = list.pixels;
+                // The gather uses the scan count as a temporary arena cursor.
+                // The subsequent on-device prefix scan writes the active count.
+                queue.fill(list.count, 0u, 1);
+            }
             auto coverage=pkg;
             coverage.primaryHits = primary;
             if (!hybrid || !settings.includesScatteringOrder(1u)) coverage.settings.emitterSamples=0;
@@ -609,7 +589,7 @@ namespace Pale {
                             if (sortSecondary && d && d < settings.pathBounces &&
                                 count >= forward_path::SecondaryOrder::threshold)
                                 order = forward_path::SecondaryOrder::sort(
-                                    queue, scene.tlasNodes, in, counts + d%2, counts + 2, count);
+                                    queue, arguments, in, counts + d%2, counts + 2, count);
                             // Exclude the texture and environment branches from the
                             // common training kernel only when the scene cannot use them.
                             auto trace = [&]<bool countQueries, bool noPbr = false, bool deferShadows = false,
@@ -667,7 +647,8 @@ namespace Pale {
                             if (shadows.draws && d < settings.pathBounces && settings.includesScatteringOrder(d + 1u)) {
                                 // Resolve even paths that died at this scatter, before
                                 // the next bounce can add to their original sample.
-                                queue.fill(shadows.counts, 0u, scene.lightCount);
+                                queue.fill(shadows.counts, 0u, shadows.bins + 1u);
+                                queue.fill(shadows.keys, kInvalidIndex, count);
                                 const bool batched = scene.soleCloudInstance != kInvalidIndex &&
                                                      rendererDebugPointHitBatchSize(settings) > 1;
                                 if (batched && d)

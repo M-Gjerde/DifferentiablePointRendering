@@ -66,7 +66,7 @@ min_surfel_opacity: 0.2
 topology_freeze_last_iterations: 0
 prune_interval: 100
 prune_after: 400
-inactive_transport_min_score: 10
+inactive_transport_min_score: 3
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
@@ -81,9 +81,9 @@ densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
 densification_grad_abs_min: 0.00030
-densification_grad_abs_min_final: 0.00030
+densification_grad_abs_min_final: 0.0001
 densification_grad_abs_min_decay_start_iteration: 0
-densification_grad_abs_min_decay_end_iteration: 0
+densification_grad_abs_min_decay_end_iteration: 5000
 densification_split_method: ev_split
 densification_split_scale_factor: 1.6
 densification_scale_min: 0.01
@@ -134,8 +134,8 @@ renderer_settings:
   path_light_samples: 1
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
-  max_splat_events_per_ray: 12
-  max_local_surfel_hits: 8
+  max_splat_events_per_ray: 16
+  max_local_surfel_hits: 20
   point_hit_batch_size: 8
   point_hit_batch_lookahead: true
   local_layer_depth_mode: symmetric_ray_depth

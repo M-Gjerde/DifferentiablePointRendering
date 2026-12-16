@@ -29,7 +29,7 @@ namespace Pale::forward_path {
     inline Hit surfelHit(const GPUSceneBuffers& scene, const LocalSurfelLayerHit& member, uint32_t instance) {
         const auto& point = scene.points[member.primitiveIndex];
         const auto& transform = scene.transforms[scene.instances[instance].transformIndex];
-        return {member.hitPositionW, normalize(surfelChartNormal(point, &transform)),
+        return {member.position(), normalize(surfelChartNormal(point, &transform)),
                 member.primitiveIndex, instance, member.alphaGeom, false};
     }
 
@@ -91,15 +91,26 @@ namespace Pale::forward_path {
             const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
+            const bool symmetricLookahead = !known && mode == LocalLayerDepthMode::SymmetricRayDepth && capacity > batch;
+            const bool bounded = symmetricLookahead && computeWeights;
+            const bool reuse = symmetricLookahead && !computeWeights;
+            const bool contiguous = !known && mode == LocalLayerDepthMode::SymmetricRayDepth && cosine <= -1.f &&
+                                    !ray.cameraRay;
             uint32_t visits = 0;
             while (visits < layers) {
+                uint32_t slots[kMaxPointHitBatchWithLookahead];
                 LocalSurfelLayerHit hits[kMaxPointHitBatchWithLookahead];
                 if constexpr (countQueries)
                     if (!scene.triangleCount)
                         flushTlasProfile(scene, 1u, 0u, 0u, 0u);
                 auto count = collectBLASPointCloudLocalLayer<countQueries>(ray, toObjectSpace(ray, transform),
                                                                            instance.blasRangeIndex, transform,
-                                                                           RayEpsilon, end, hits, capacity, scene);
+                                                                           RayEpsilon, end, hits, capacity, scene,
+                                                                           bounded ? batch : 0u, eps + RayEpsilon,
+                                                                           contiguous ? slots : nullptr);
+                const auto at = [&](uint32_t n) -> const LocalSurfelLayerHit& {
+                    return hits[contiguous ? slots[n] : n];
+                };
                 // Replacing a rounded geometric hit with a known sampled endpoint can
                 // move its depth past a neighbor. Keep the original visit order in that case.
                 const bool hasKnownEndpoint = known && knownInstance == instanceId && known->tWorld < end;
@@ -109,19 +120,45 @@ namespace Pale::forward_path {
                     break;
                 uint32_t i = 0;
                 float last = 0.f;
-                while (i < sycl::min(count, batch) && visits < layers) {
-                    const auto layer = buildPointCloudLocalLayerFromHits(
-                        ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode, &transform,
-                        !hasKnownEndpoint, computeWeights);
+                while (i < count && visits < layers) {
+                    // For a mesh shadow the lookahead can supply more complete slabs.
+                    // A full buffer can hide ties at the farthest returned depth.
+                    if (i >= batch && (!reuse || (count == capacity &&
+                        at(i).tWorld + eps >= at(count - 1).tWorld)))
+                        break;
+                    PointCloudLocalLayer layer;
+                    if (contiguous) {
+                        // For an unrestricted symmetric slab the members are exactly
+                        // a contiguous prefix. Secondary and shadow rays need no
+                        // reference normal, depth fit or per-member light offsets.
+                        const float endT = at(i).tWorld + eps;
+                        const auto stop = sycl::min(count, i + members);
+                        for (auto k = i; k < stop && at(k).tWorld <= endT; ++k) {
+                            const auto& hit = at(k);
+                            const auto a = sycl::clamp(scene.points[hit.primitiveIndex].opacity * hit.alphaGeom, 0.f, 1.f);
+                            layer.hits[k - i] = hit;
+                            layer.alphaEff[k - i] = a;
+                            layer.opacity += layer.transmission * a;
+                            layer.transmission *= 1.f - a;
+                            layer.furthestT = hit.tWorld;
+                            ++layer.hitCount;
+                        }
+                        if (computeWeights)
+                            computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
+                    } else {
+                        layer = buildPointCloudLocalLayerFromHits(
+                            ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode, &transform,
+                            !hasKnownEndpoint, computeWeights);
+                    }
                     if (visitLayer(layer, instanceId))
                         return true;
                     ++visits;
-                    last = sycl::fmax(hits[i].tWorld, layer.furthestT);
+                    last = sycl::fmax(at(i).tWorld, layer.furthestT);
                     do {
                         ++i;
-                    } while (i < count && hits[i].tWorld <= last + RayEpsilon);
+                    } while (i < count && at(i).tWorld <= last + RayEpsilon);
                 }
-                if (i == count && count < capacity)
+                if (i == count && count < (bounded ? batch : capacity))
                     break;
                 advanceRayPast(ray, last, RayEpsilon);
             }
@@ -172,7 +209,7 @@ namespace Pale::forward_path {
                     world.instanceIndex = knownInstance;
                     world.primitiveIndex = known->primitiveIndex;
                     world.t = known->tWorld;
-                    world.hitPositionW = known->hitPositionW;
+                    world.hitPositionW = known->position();
                     world.alphaGeom = known->alphaGeom;
                 }
                 if (!world.hit)
@@ -249,7 +286,7 @@ namespace Pale::forward_path {
                         if (layer.hits[j].primitiveIndex == record.primitiveIndex)
                             member = j;
                 if (member == kInvalidIndex && layer.hitCount &&
-                    dot(layer.hits[0].hitPositionW - ray.origin, ray.direction) > distance + RayEpsilon)
+                    dot(layer.hits[0].position() - ray.origin, ray.direction) > distance + RayEpsilon)
                     return true;
                 const float w = member == kInvalidIndex ? layer.transmission : layer.weight[member];
                 result.hasLayers = true;

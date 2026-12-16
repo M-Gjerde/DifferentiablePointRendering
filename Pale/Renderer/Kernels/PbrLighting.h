@@ -43,7 +43,7 @@ namespace Pale {
         forward_path::walkLayers<countQueries>(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t) {
-                if (layer.hitCount && dot(layer.hits[0].hitPositionW - ray.origin, ray.direction) >= distance)
+                if (layer.hitCount && dot(layer.hits[0].position() - ray.origin, ray.direction) >= distance)
                     return true;
                 transmission *= layer.transmission;
                 return transmission <= 0.f;

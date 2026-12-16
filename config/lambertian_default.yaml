@@ -132,8 +132,8 @@ renderer_settings:
   path_light_samples: 1
   emitter_samples: 1
   adjoint_shadow_footprint_samples: 0
-  max_splat_events_per_ray: 12
-  max_local_surfel_hits: 8
+  max_splat_events_per_ray: 16
+  max_local_surfel_hits: 20
   point_hit_batch_size: 8
   point_hit_batch_lookahead: true
   local_layer_depth_mode: symmetric_ray_depth

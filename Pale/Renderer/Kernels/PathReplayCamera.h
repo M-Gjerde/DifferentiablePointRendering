@@ -85,7 +85,7 @@ namespace Pale::replay {
                                      const CameraAdjointDraw* tape, uint32_t activePixels, Ray ray) {
         CameraAdjointDraw draws[cameraGroupSamples];
         uint32_t live = 0;
-        for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+        for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
             const auto& draw = tape[size_t(j) * activePixels];
             if (draw.distance > 0.f) {
                 draws[j] = draw;
@@ -106,7 +106,7 @@ namespace Pale::replay {
                 float factors[cameraGroupSamples]{};
                 bool hitWeight = false;
                 uint32_t finished = 0;
-                for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                     if (!(live & (1u << j)))
                         continue;
                     Choice c;
@@ -135,7 +135,7 @@ namespace Pale::replay {
                         computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
                     float alpha[cameraGroupSamples]{};
                     bool any = false;
-                    for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                    for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                         if (factors[j] == 0.f)
                             continue;
                         const float slope = chosen[j] == kInvalidIndex
@@ -148,7 +148,7 @@ namespace Pale::replay {
                         groupedCameraFootprints(sink, surfelVertex(sink.scene, layer.hits[i], instance), ray, alpha,
                                                 draws, ends);
                 }
-                for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
+                for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                     if (!(finished & (1u << j)))
                         continue;
                     const auto v = surfelVertex(sink.scene, layer.hits[chosen[j]], instance);

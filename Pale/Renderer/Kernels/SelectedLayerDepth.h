@@ -41,7 +41,7 @@ namespace Pale {
             for (uint32_t i = 0; i < layer.hitCount; ++i) {
                 const auto &member = layer.hits[i];
                 if (member.primitiveIndex == owner &&
-                    sycl::fabs(dot(member.hitPositionW - camera.pos, camera.forward) - ownerDepth) <= tolerance) {
+                    sycl::fabs(dot(member.position() - camera.pos, camera.forward) - ownerDepth) <= tolerance) {
                     containsOwner = true;
                     break;
                 }
@@ -58,7 +58,7 @@ namespace Pale {
                     const float weight = layer.alphaEff[i] * cosine * cosine;
                     if (weight <= 0.0f) continue;
                     ++contributors;
-                    const float depth = dot(member.hitPositionW - camera.pos, camera.forward);
+                    const float depth = dot(member.position() - camera.pos, camera.forward);
                     centeredNumerator += weight * (depth - ownerDepth);
                     totalWeight += weight;
                 }

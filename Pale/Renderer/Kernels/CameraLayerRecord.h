@@ -29,7 +29,8 @@ namespace Pale {
         static constexpr uint32_t meshTag = kInvalidIndex;
         static constexpr uint32_t resumeTraversal = kInvalidIndex - 1u;
         // Includes the resume marker when a complete slab no longer fits.
-        static constexpr uint32_t recordsPerRay = 16u;
+        static constexpr uint32_t recordsPerPixel = 16u;
+        static constexpr uint32_t recordsPerActiveRay = 48u;
     };
     static_assert(sizeof(PrimaryHitRecord) == 48);
     static_assert(std::is_trivially_copyable_v<PrimaryHitRecord>);
@@ -63,7 +64,7 @@ namespace Pale {
                                  n.x(),    n.y(),          n.z()};
         for (uint32_t j = 0; j < layer.hitCount; ++j) {
             const auto& hit = layer.hits[j];
-            const auto p = hit.hitPositionW;
+            const auto p = hit.position();
             records[1u + j].payload.member = {hit.primitiveIndex,
                                               uint32_t(hit.emitterFrontFacing),
                                               hit.tWorld,
@@ -71,8 +72,8 @@ namespace Pale {
                                               p.x(),
                                               p.y(),
                                               p.z(),
-                                              hit.uv.x(),
-                                              hit.uv.y(),
+                                              hit.uv().x(),
+                                              hit.uv().y(),
                                               layer.alphaEff[j],
                                               layer.weight[j],
                                               layer.directLightEpsilon[j]};

@@ -164,20 +164,38 @@ Folders without loadable outputs are skipped. The saved scene opens read-only,
 and editing creates a private working snapshot. Missing GT metrics
 are reported explicitly; opening a run does not recompute them.
 
-The browser and history loading run in the background. Opening a saved run
-restores it for inspection. For a run below 30,000 iterations, **Continue
-reconstruction** starts from its latest checkpoint with a recorded iteration,
-restores its optimization settings and global iteration, and trains toward
-30,000. The continuation writes to a new folder under the configured output
-root. The checkpoint stores point parameters, so Adam moments and RNG state
-restart. **Mark as completed** in the Reconstruction panel or menu records
-manual completion in the run folder. Reaching 30,000 also counts as completion,
-even when the run's configured target differs.
+### Continue optimizing with an edited YAML
 
-Use **Reconstruction → Start new reconstruction** to launch the selected
-dataset while inspecting an unfinished run. Finish or stop an active
-reconstruction before opening another output. Launching training returns to
-live inspection and follows the new output's plots.
+1. Finish or stop any running reconstruction. Choose **Reconstruction → Use
+   current run as basis** for a stopped, opened or dropped run. To pick a
+   different run, choose **Reconstruction → Select basis run...**, search for
+   a dataset such as `dragon`, and click **Use selected run as basis**.
+2. **Training setup** shows the run folder and saved iteration. The latest
+   saved PLY is selected by default. To use an earlier one, select it in
+   **Run monitor → Checkpoints**. Progress logs can extend past the last PLY.
+3. Select an **Optimization config** such as [ggx_default.yaml](../../config/ggx_default.yaml).
+   **Copy path** copies the exact preset location. Edit and save that file.
+   Leave the basis folder's `run_config.yaml` unchanged.
+   Set `iterations` to the desired **total**. For
+   example, a target of 7,600 from iteration 7,100 adds 500 updates.
+4. Click **Continue optimizing** in Training setup or the Reconstruction menu.
+   The trainer reads the YAML at launch. Its settings override the saved
+   settings, and omitted parameters inherit their checkpoint values. The run
+   keeps the original dataset, saved scene, PLY and global iteration even if
+   the preset names a different dataset. Training follows the new run's plots.
+
+Completed runs can serve as a basis too. A checkpoint needs a known iteration,
+a saved run config and accessible dataset images. Each continuation gets a
+fresh folder under **Output root**. The source stays intact. The PLY restores
+surfel parameters and the schedules continue from the checkpoint iteration.
+Adam moments and RNG state restart.
+
+**Clear basis** returns to the ordinary inspection controls. For an unfinished
+run, **Continue with saved settings** ignores the YAML picker and trains toward
+30,000. **Mark as completed** records manual completion in the run folder.
+Reaching 30,000 also counts as completion, even when the configured target
+differs. **Reconstruction → Start new reconstruction** starts from the selected
+dataset while inspecting a run.
 
 Both CLI training and the viewer discover dataset-local `gt.ply`. Disable
 **Evaluate with dataset ground truth** to skip evaluation (CLI:
@@ -280,7 +298,8 @@ for the densification interval, which is 200 iterations for Object level and
 and restores both profiles and the selected option when reopened. **Reset
 profile** restores the selected profile's factory values. **Current run values**
 shows the optimizer's recorded densification settings while you edit the profile
-for your next run. **Continue reconstruction** uses the checkpoint's saved settings.
+for your next run. **Continue with saved settings** uses the checkpoint's
+densification settings. **Continue optimizing** applies your selected YAML.
 
 Select **Python defaults**, clear the hyperparameter fields, and turn off the run
 settings override to pick up subsequent edits to `config.py`. Dataset, output, GT
@@ -481,7 +500,7 @@ The Properties rail opens six tabs.
 
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
 - **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting**. Hybrid composites every visible camera layer up to the traversal limit. It weights each surfel’s direct light, emission and bounced light by its coverage and the transmission through earlier layers. Reflected objects and diffuse color bleeding can still look noisy at one sample per pixel.
-- Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and default to a limit of 12 **Surfel layers per ray**. In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
+- Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and [surfel traversal limits](#surfel-traversal-limits). In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** contains **Training setup** for datasets, launch settings, hyperparameters and densification, and **Export mesh** for TSDF and optional textured glTF export.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera → Render 360° orbit** exports an MP4. With Path tracing or Hybrid lighting, choose **Use viewport settings**, **Draft**, **Preview**, **Balanced**, or **Final** under **Quality preset**. Enable **Denoise video (GPU)** to filter each frame before compositing. Exports default to viewport quality with video denoising off.
@@ -683,13 +702,41 @@ PALE_DENOISE_VIEWER="$PWD/build-realtime/PaleRealtimeViewer" \
   python -m unittest -v python.test.test_viewport_gpu_denoise
 ```
 
-### Slab distance modes
+### Surfel traversal limits
 
-**Renderer debug → Surfel traversal → Max splat events** defaults to **8**.
-The compiled per-ray capacity is also 8, so the slider and Python's
-`max_splat_events_per_ray` can reach that value. The separate local slab member
-limit remains 8. A larger event limit lets partially transparent rays visit more
-layers before traversal stops; the actual cost depends on opacity and overlap.
+Use **Engine → Surfel traversal** to change the current render. Increasing these
+limits can slow down scenes with many overlapping, partially transparent discs.
+
+| Control | Viewer and training defaults | Inspection | Range | Training flag |
+|---|---:|---:|---:|---|
+| Surfel layers per ray | 16 | 40 | 1–64 | `--max-splat-events-per-ray` |
+| Max local surfel hits | 20 | 32 | 1–32 | `--max-local-surfel-hits` |
+
+Opening an existing reconstruction or preset restores its recorded settings.
+Click **Inspection limits** to apply 40 layers and 32 hits with look-ahead to
+the current view.
+
+The first limit counts layers visited along a ray segment. The second counts
+surfels blended together in a layer, including the first hit. Leave **Point hit
+batch look-ahead** on so a layer can span multiple batches. The batch size
+controls the work per query and can stay at 8. For fast previews the smaller of
+**Moving surfel layers** and **Surfel layers per ray** applies. To inspect a
+close-up while moving the camera, raise both or disable the camera preview under
+**Interaction preview**.
+
+Enable profiling counters and inspect **Profiling → Forward gather work** for
+the current camera. **Max-splat terminations** counts camera rays stopped by the
+layer budget. **Layers at hit limit** counts layers that filled the local hit
+budget. A full layer may fit exactly. Compare against a larger limit at the
+same viewpoint to see if the image changes.
+
+For training, use **Setup → Surfel traversal**. Zero inherits the selected
+configuration. With **Continue with saved settings**, enable **Apply traversal
+overrides on Continue** to override the saved run. **Continue optimizing**
+reads traversal settings from your YAML. Training and live preview controls
+are independent.
+
+### Slab distance modes
 
 Under **Surfel traversal → Slab distance**, select:
 
@@ -855,7 +902,7 @@ At grazing angles the normal-distance interval widens along the ray without the
 renderer's grazing-angle clamp; intersections must still fall inside the neighbor's ellipse.
 
 Overlap mode and tolerance are independent of rendering slabs. Membership still
-inherits the normal cosine and maximum local surfel hits from **Renderer debug →
+inherits the normal cosine and maximum local surfel hits from **Engine →
 Surfel traversal**. Both normals are faced toward the camera before their dot
 product is compared. Cosine `-1` disables normal rejection. There is no alpha
 cutoff: the diagnostic measures full geometric footprints, excluding lights.

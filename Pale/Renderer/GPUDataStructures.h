@@ -12,6 +12,7 @@
 #include "Renderer/EmitterSpectrum.h"
 #include "Renderer/GPUDataTypes.h"
 #include "Renderer/LocalLayerMembership.h"
+#include "Renderer/SurfelLimits.h"
 
 
 namespace Pale {
@@ -292,6 +293,7 @@ namespace Pale {
         uint64_t forwardGatherPointHitCandidates = 0u;
         uint64_t forwardGatherLocalLayers = 0u;
         uint64_t forwardGatherLocalLayerHits = 0u;
+        uint64_t forwardGatherFullLocalLayers = 0u;
         uint64_t forwardGatherObjectProfileHits = 0u;
         uint64_t forwardGatherRegularizerHits = 0u;
         uint64_t forwardGatherDirectLightCalls = 0u;
@@ -388,8 +390,6 @@ namespace Pale {
 
     // ---- PODs ---------------------------------------------------------------
     // ---- Config -------------------------------------------------------------
-    constexpr uint32_t kMaxSplatEventsPerRay = 12;
-    constexpr uint32_t kMaxLocalSurfelHits = 8;
     constexpr uint32_t kMaxPointHitBatch = 8;
     constexpr uint32_t kMaxPointHitBatchWithLookahead = kMaxPointHitBatch + kMaxLocalSurfelHits - 1u;   
     // Camera visibility gathers a complete slab even when the batch cap is smaller.
@@ -423,14 +423,25 @@ namespace Pale {
     static_assert(std::is_trivially_copyable_v<Ray>);
     static_assert(sycl::is_device_copyable<Ray>::value);
 
+    // Per-ray arrays only populate their used prefix. SYCL vector constructors
+    // would clear every position and UV in every batch, even for empty rays.
     struct LocalSurfelLayerHit {
         float tWorld;
         uint32_t primitiveIndex;
         float alphaGeom;
-        float3 hitPositionW;
-        float2 uv{0.0f, 0.0f};
-        bool emitterFrontFacing = false;
+        float px, py, pz, u, v;
+        bool emitterFrontFacing;
+
+        LocalSurfelLayerHit() = default;
+        LocalSurfelLayerHit(float t, uint32_t id, float alpha, float3 p, float2 uv, bool facing)
+            : tWorld(t), primitiveIndex(id), alphaGeom(alpha), px(p.x()), py(p.y()), pz(p.z()),
+              u(uv.x()), v(uv.y()), emitterFrontFacing(facing) {}
+        float3 position() const { return {px, py, pz}; }
+        float2 uv() const { return {u, v}; }
+        void setPosition(float3 p) { px = p.x(); py = p.y(); pz = p.z(); }
+        void setUV(float2 value) { u = value.x(); v = value.y(); }
     };
+    static_assert(std::is_trivially_default_constructible_v<LocalSurfelLayerHit>);
 
     struct PointCloudLocalLayer {
         uint32_t hitCount = 0u;
@@ -441,7 +452,7 @@ namespace Pale {
         LocalSurfelLayerHit hits[kMaxLocalSurfelHits];
         float alphaEff[kMaxLocalSurfelHits];
         float weight[kMaxLocalSurfelHits];
-        float directLightEpsilon[kMaxLocalSurfelHits] = {RayEpsilon};
+        float directLightEpsilon[kMaxLocalSurfelHits];
     };
 
     struct alignas(16) LocalHit {
@@ -584,8 +595,8 @@ namespace Pale {
         float rendererDebugLocalLayerDepthEpsilon = LocalLayerDepthEpsilon;
         LocalLayerDepthMode rendererDebugLocalLayerDepthMode = LocalLayerDepthMode::SymmetricRayDepth;
         float rendererDebugLocalLayerNormalCosineThreshold = LocalLayerNormalCosineThreshold;
-        uint32_t rendererDebugMaxSplatEventsPerRay = kMaxSplatEventsPerRay;
-        uint32_t rendererDebugMaxLocalSurfelHits = 8;
+        uint32_t rendererDebugMaxSplatEventsPerRay = kDefaultSplatEventsPerRay;
+        uint32_t rendererDebugMaxLocalSurfelHits = kDefaultLocalSurfelHits;
         uint32_t rendererDebugPointHitBatchSize = 8;
         bool rendererDebugPointHitBatchLookahead = true;
         bool rendererDebugShareLocalLayerDirectLighting = false;

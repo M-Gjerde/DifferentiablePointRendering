@@ -8,6 +8,8 @@
 #include <cfloat>
 
 namespace viewer {
+    enum class ReconstructionPurpose { Inspect, Basis, Control };
+
     class ReconstructionBrowser {
         bool requested_=false,visible_=false,runsChanged_=false,revealSelection_=false;
         std::filesystem::path root_,folder_,scanRoot_,selection_;
@@ -78,20 +80,24 @@ namespace viewer {
         [[nodiscard]] const std::filesystem::path& selection() const {return selection_;}
         [[nodiscard]] bool scanning() const {return scan_.valid();}
         [[nodiscard]] const std::filesystem::path& currentFolder() const {return folder_;}
-        std::optional<std::filesystem::path> draw(bool enabled,bool control=false) {
+        std::optional<std::filesystem::path> draw(bool enabled, ReconstructionPurpose purpose) {
+            const bool control = purpose == ReconstructionPurpose::Control;
+            const bool basis = purpose == ReconstructionPurpose::Basis;
             if(scan_.valid()&&scan_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                 try {
                     auto runs=scan_.get();
                     if(scanRoot_==root_) {runs_=std::move(runs);runsChanged_=true;revealSelection_=true;}else refresh();
                 }catch(const std::exception& error) {error_=error.what();}
             }
-            const char* title=control?"Select control run":"Open reconstruction";
+            const char* title=control?"Select control run":basis?"Select basis run":"Open reconstruction";
             if(requested_) {ImGui::OpenPopup(title);requested_=false;}
             std::optional<std::filesystem::path> selected;
             ImGui::SetNextWindowSize(ImVec2(940,600),ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSizeConstraints(ImVec2(720,440),ImVec2(FLT_MAX,FLT_MAX));
             if(ImGui::BeginPopupModal(title,&visible_)) {
-                ImGui::TextUnformatted(control?"Choose a run with recorded mesh CD.":"Open a saved point cloud, objective history and recorded geometry metrics.");
+                ImGui::TextUnformatted(control?"Choose a run with recorded mesh CD.":
+                    basis?"Choose a starting checkpoint. Review the optimization config in Training setup before launching.":
+                          "Open a saved point cloud, objective history and recorded geometry metrics.");
                 if(!enabled)ImGui::TextWrapped("Stop the current reconstruction before opening a saved run.");
                 if(ImGui::BeginTabBar("Sources")) {
                     if(ImGui::BeginTabItem("App outputs")) {
@@ -159,7 +165,7 @@ namespace viewer {
                         }
                         ImGui::TextDisabled("Selected: %s",selection_.empty()?"None":selection_.lexically_relative(root_).string().c_str());
                         if(!enabled||selection_.empty())ImGui::BeginDisabled();
-                        if(ImGui::Button(control?"Use selected control":"Open selected reconstruction",ImVec2(-1,30)))selected=selection_;
+                        if(ImGui::Button(control?"Use selected control":basis?"Use selected run as basis":"Open selected reconstruction",ImVec2(-1,30)))selected=selection_;
                         if(!enabled||selection_.empty())ImGui::EndDisabled();
                         ImGui::EndTabItem();
                     }
@@ -175,7 +181,7 @@ namespace viewer {
                         ImGui::SameLine();ImGui::TextUnformatted(control?"Select the folder containing geometry_metrics.csv.":"Select the folder containing the run config and saved outputs.");
                         const bool valid=enabled&&(control?reconstructionFile(folder_/"geometry_metrics.csv"):isReconstructionDirectory(folder_));
                         if(!valid)ImGui::BeginDisabled();
-                        if(ImGui::Button(control?"Use this control":"Open this reconstruction",ImVec2(-1,30)))selected=folder_;
+                        if(ImGui::Button(control?"Use this control":basis?"Use this run as basis":"Open this reconstruction",ImVec2(-1,30)))selected=folder_;
                         if(!valid)ImGui::EndDisabled();
                         ImGui::TextDisabled("Folders · newest creation time first");
                         if(ImGui::BeginTable("RunFolders",2,ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_ScrollY,ImVec2(0,-42))) {

@@ -111,29 +111,31 @@ namespace Pale {
 
 
     struct SlabWeightNormalization {
-        float rawWeights[kMaxLocalSurfelHits]{};
-        float inverseFactors[kSlabQuadratureCount][kMaxLocalSurfelHits]{};
-        float weightedProducts[kSlabQuadratureCount]{};
+        float rawWeights[kMaxLocalSurfelHits];
+        float weightedProducts[kMaxSlabQuadratureCount];
         float rawWeightSum = 0.0f;
         float layerOpacity = 0.0f;
         float normalization = 1.0f;
     };
 
-    SYCL_EXTERNAL inline SlabWeightNormalization computeSlabWeightNormalization(
+    // Keep the per-node products. A full table of inverse factors would add
+    // 2 KiB to every conditional normalization in the replay kernels.
+    [[gnu::noinline]] SYCL_EXTERNAL inline SlabWeightNormalization computeSlabWeightNormalization(
         const float *alpha, uint32_t count) {
-        SlabWeightNormalization result{};
+        SlabWeightNormalization result;
         if (count == 1u) {
             result.rawWeights[0] = alpha[0];
             result.rawWeightSum = alpha[0];
             result.layerOpacity = alpha[0];
             return result;
         }
-        for (uint32_t node = 0u; node < kSlabQuadratureCount; ++node) {
-            result.weightedProducts[node] = evaluateSlabQuadratureProduct(
-                alpha, count, node, result.inverseFactors[node]);
+        for (uint32_t i = 0; i < count; ++i) result.rawWeights[i] = 0.f;
+        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
+            float inverseFactors[kMaxLocalSurfelHits];
+            result.weightedProducts[node] = evaluateSlabQuadratureProduct(alpha, count, node, inverseFactors);
             for (uint32_t i = 0u; i < count; ++i) {
                 result.rawWeights[i] += alpha[i] * result.weightedProducts[node] *
-                                        result.inverseFactors[node][i];
+                                        inverseFactors[i];
             }
         }
         for (uint32_t i = 0u; i < count; ++i) {
@@ -146,10 +148,10 @@ namespace Pale {
         return result;
     }
 
-    // Reuse the slab's four positive products for every derivative column.
+    // Reuse the slab's quadrature products for every derivative column.
     // Computing all columns costs O(n^2), without rebuilding polynomials or
     // dividing by a vanishing transmittance when alpha is exactly one.
-    SYCL_EXTERNAL inline void computeNormalizedSlabWeightDerivativeColumn(
+    [[gnu::noinline]] SYCL_EXTERNAL inline void computeNormalizedSlabWeightDerivativeColumn(
         const float *alpha, uint32_t count, uint32_t parameterIndex,
         const SlabWeightNormalization &normalization, float *derivatives) {
         if (count == 1u) {
@@ -157,12 +159,14 @@ namespace Pale {
             return;
         }
         for (uint32_t i = 0u; i < count; ++i) derivatives[i] = 0.0f;
-        for (uint32_t node = 0u; node < kSlabQuadratureCount; ++node) {
+        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
             const float product = normalization.weightedProducts[node];
-            const float inverseParameterFactor = normalization.inverseFactors[node][parameterIndex];
-            const float crossDerivative = -kSlabQuadratureNodes[node] * inverseParameterFactor;
+            const float z = slabQuadraturePoint(count, node).z;
+            const float inverseParameterFactor = 1.f / (1.f - z * alpha[parameterIndex]);
+            const float crossDerivative = -z * inverseParameterFactor;
             for (uint32_t i = 0u; i < count; ++i) {
-                derivatives[i] += product * normalization.inverseFactors[node][i] *
+                const float inverseFactor = 1.f / (1.f - z * alpha[i]);
+                derivatives[i] += product * inverseFactor *
                     (i == parameterIndex ? 1.0f : alpha[i] * crossDerivative);
             }
         }

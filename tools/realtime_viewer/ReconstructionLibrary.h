@@ -74,7 +74,14 @@ namespace viewer {
         entry.created=folderTimestamp(entry.directory);
         const auto config=reconstructionJson(findRunConfig(entry.directory));
         const auto dataset=reconstructionSetting(config,"dataset_path");
-        entry.label=dataset.IsScalar()?std::filesystem::path(dataset.as<std::string>()).filename().string():entry.directory.filename().string();
+        if (dataset.IsScalar()) {
+            auto path = std::filesystem::path(dataset.Scalar()).lexically_normal();
+            if (path.filename().empty()) path = path.parent_path();
+            entry.label = path.filename().string();
+            // The specular datasets share the same two capture variant names.
+            if ((entry.label == "visible" || entry.label == "hidden") && !path.parent_path().filename().empty())
+                entry.label = path.parent_path().filename().string() + " / " + entry.label;
+        }
         if(entry.label.empty())entry.label=entry.directory.filename().string();
         entry.hasLoss=reconstructionFile(entry.directory/"metrics.csv");
         entry.hasGeometry=reconstructionFile(entry.directory/"geometry_metrics.csv");

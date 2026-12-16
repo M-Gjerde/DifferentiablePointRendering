@@ -79,7 +79,7 @@
         uint32_t* counts;
         ShadowDraw* tasks;
         ShadowResult* results;
-        uint32_t* order;
+        uint32_t *order, *keys, *ranks;
         uint32_t* bucketCounts;
         ShadowOperand* spill;
         size_t stride;
@@ -124,11 +124,12 @@
             tape.tasks[index].index = task.index;
             if (task.index != kInvalidIndex) {
                 tape.tasks[index] = task;
+                const auto key = task.index * cellsPerLamp + shadowCell(sink.scene, s.hit.position);
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                                  sycl::access::address_space::global_space>
-                    counter(tape.bucketCounts[task.index]);
-                tape.order[task.index * tape.stride * settings.pathBounces + counter.fetch_add(1u)] =
-                    static_cast<uint32_t>(index);
+                    counter(tape.bucketCounts[key]);
+                tape.keys[index] = key;
+                tape.ranks[index] = counter.fetch_add(1u);
             }
             tape.save(lane, d, s);
             ++count;
