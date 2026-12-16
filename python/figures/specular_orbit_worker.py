@@ -184,6 +184,24 @@ def blender(work, job, display_only=None):
     scene.cycles.max_bounces = render["max_bounces"]
     scene.cycles.use_denoising = render["denoising"]
     scene.cycles.use_adaptive_sampling = render["adaptive_sampling"]
+    device = job.get("cycles_device")
+    if device and display_only is None:
+        scene.render.use_persistent_data = True
+        if device == "CPU":
+            scene.cycles.device = "CPU"
+        else:
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            prefs.compute_device_type = device
+            prefs.refresh_devices()
+            for entry in prefs.devices:
+                entry.use = entry.type == device
+            enabled = [entry.name for entry in prefs.devices if entry.use]
+            if not enabled:
+                raise RuntimeError(f"No {device} device available for Blender Cycles")
+            print(f"Cycles {device} devices {enabled}", flush=True)
+            scene.cycles.device = "GPU"
+            if hasattr(scene.cycles, "denoising_use_gpu"):
+                scene.cycles.denoising_use_gpu = True
     scene.world = bpy.data.worlds.new("Black capture world")
     scene.world.use_nodes = True
     nodes = scene.world.node_tree.nodes
@@ -214,6 +232,7 @@ def blender(work, job, display_only=None):
     scene.render.image_settings.color_mode = "RGB"
     scene.render.image_settings.color_depth = "8"
     scene.render.image_settings.color_management = "FOLLOW_SCENE"
+    scene.render.image_settings.compression = 15
     camera = blender_orbit_camera(scene, job)
     target = Vector(job["center"])
     for i, position in enumerate(job["positions"]):
@@ -239,6 +258,7 @@ def mesh_orbit(work, job):
     scene.render.film_transparent = False
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
+    scene.render.image_settings.compression = 15
     scene.view_settings.view_transform = "Standard"
     scene.world.color = (.034, .034, .034)
     shading = scene.display.shading
@@ -270,7 +290,7 @@ def mesh_orbit(work, job):
         mesh = obj.data
         bpy.ops.object.shade_smooth()
         directory = work / "mesh" / method
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         scene.render.filepath = str(directory / "#####")
         bpy.ops.render.render(animation=True)
         bpy.data.objects.remove(obj, do_unlink=True)

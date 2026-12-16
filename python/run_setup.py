@@ -180,6 +180,8 @@ def print_run_configuration(
         ),
         ("prune_interval", config.prune_interval),
         ("mesh_extraction_interval", config.mesh_extraction_interval),
+        ("mesh_extraction_depth_key", config.mesh_extraction_depth_key),
+        ("mesh_export_learned_normals", config.mesh_export_learned_normals),
         ("save_final_mesh", config.save_final_mesh),
         ("geometry_gt", config.ground_truth),
         ("metrics_viewer", config.enable_metrics),

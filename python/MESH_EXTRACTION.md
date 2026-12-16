@@ -54,8 +54,8 @@ python extract_mesh.py --run-dir OptimizationOutput/MY_RUN \
 ```
 
 PALE retains `fuse.ply` / `fuse_post.ply` naming and adds `extraction.json` in the
-mesh directory. Its depth flag is `--depth-key median_depth` (default) or
-`--depth-key mean_depth`. GLB export is still enabled unless disabled explicitly.
+mesh directory. Its depth choices are `median_depth` (default), `mean_depth`
+and `front_depth`. GLB export is still enabled unless disabled explicitly.
 Emissive beta-surfel meshes are included by default. Cameras are included when `--export-cameras`
 is passed. Use `--no-export-lights` to omit lights.
 
@@ -73,6 +73,49 @@ On `extract_mesh.py`, use `--surface-depth-use-slab-consensus` or
 `--no-surface-depth-use-slab-consensus` to override it for one extraction.
 Use a distinct `--mesh-output-subdir` for each result. The `mean_depth` map
 always uses the opacity-weighted average.
+
+### GGX surface options
+
+The GGX preset uses PGSR normal consistency at weight `0.001` from iteration
+2,000 and transfers learned normals to the cleaned PLY and GLB by default.
+The geometry still uses median depth. The following commands show how to
+select front depth explicitly during training or on a saved fit.
+
+```bash
+python main.py --config ../config/ggx_default.yaml -s /path/to/capture \
+  --mesh-extraction-depth-key front_depth
+python extract_mesh.py --run-dir /path/to/run \
+  --ply /path/to/run/mesh_inputs/iter_30000_before_topology_update.ply \
+  --depth-key front_depth --learned-normals --mesh-output-subdir mesh_front
+```
+
+Use the exact points listed in the original `mesh/extraction.json` for a matched
+comparison. The final point file can include a later topology change. Use
+`--tsdf-settings /path/to/run/mesh/extraction.json` to preserve an explicit grid.
+
+`render_forward(front_depth=True)` adds a depth image in the same pass as
+the median and mean. It selects the first hit at 35% accumulated opacity
+only when the ray reaches 65%. Otherwise the value is zero, even at the
+traversal limit. The automatic fusion grid for this option uses the ordinary
+unrefined median without last-hit retention so the depth choice alone does
+not rescale reconstruction. `extraction.json` lists the grid depth and valid
+front-depth counts separately. Median primitive provenance applies only to
+median extraction. Front depth can remove thin structures such as leaves.
+
+Use `--[no-]mesh-export-learned-normals` with `main.py` or
+`--[no-]learned-normals` with `extract_mesh.py`. The latter inherits the saved
+setting, with face normals as the fallback for older runs. The transfer uses
+the fitted surfel opacity profile, a plane-distance Gaussian with standard
+deviation 1.5 voxel widths and a four-voxel cutoff, squared normal alignment
+and a geometric normal weight of 0.125. It changes no positions or triangle
+indices in `fuse_post.ply`. The raw `fuse.ply` retains geometric normals.
+When opposite faces cancel exactly, the vertex takes a valid normal within
+0.0001 voxel widths or, if isolated, the nearest active surfel orientation.
+`vertex_normals.degenerate_normal_fallbacks` counts these cases.
+Material baking uses geometric normals and preserves learned normals across
+UV seams for shading. Keep imported normals enabled in the viewing program.
+For `--reuse-mesh`, provide the matching TSDF voxel size via the adjacent
+extraction metadata, `--tsdf-settings` or `--voxel-size`.
 
 PALE allocates backward buffers on first use. Mesh extraction only calls
 `render_forward()`, so it does not allocate adjoint ray/event scratch, gradient

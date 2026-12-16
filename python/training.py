@@ -56,6 +56,7 @@ def extract_mesh_from_point_cloud(
         str(mesh_output_subdir),
         "--depth-key",
         str(config.mesh_extraction_depth_key),
+        "--learned-normals" if config.mesh_export_learned_normals else "--no-learned-normals",
         "--mesh-res",
         str(int(config.mesh_extraction_mesh_res)),
         "--num-cluster",

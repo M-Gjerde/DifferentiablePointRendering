@@ -148,6 +148,16 @@ export namespace Pale {
         return sensorDevices;
     }
 
+    // Allocate on the owning sensor, even when only a copy is submitted for rendering.
+    float* ensureFrontDepthBuffer(sycl::queue queue, SensorGPU &sensor) {
+        if (!sensor.frontDepthBuffer) {
+            const size_t count = static_cast<size_t>(sensor.width) * sensor.height;
+            sensor.frontDepthBuffer = sycl::malloc_device<float>(count, queue);
+            if (!sensor.frontDepthBuffer) throw std::bad_alloc();
+        }
+        return sensor.frontDepthBuffer;
+    }
+
     // The owning sensor retains these pointers when a selected camera batch is copied.
     void ensureSensorAdjointBuffers(sycl::queue queue, SensorGPU &sensor) {
         const size_t pixelCount = static_cast<size_t>(sensor.width) * sensor.height;
@@ -183,6 +193,7 @@ export namespace Pale {
             free(sensor.depthDistortionBuffer);
             free(sensor.depthDistortionAdjointBuffer);
             free(sensor.medianDepthBuffer);
+            free(sensor.frontDepthBuffer);
             free(sensor.intraSlabDepthBuffer);
             free(sensor.intraSlabDepthAdjointBuffer);
             free(sensor.intraSlabDepthActiveSlabCountBuffer);

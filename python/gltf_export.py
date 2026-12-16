@@ -251,6 +251,73 @@ class SurfelMaterialSampler:
         return output
 
 
+def transfer_surfel_normals(mesh, parameters: dict, voxel_size: float) -> dict:
+    """Blend disk orientations onto the cleaned mesh without moving any geometry.
+
+    The support of an anisotropic disk can extend well beyond the nearest
+    centers. Query vertices inside each disk's bounding sphere, then test its
+    actual elliptical footprint. Distances perpendicular to it use TSDF units.
+    """
+    import open3d as o3d
+
+    if not math.isfinite(voxel_size) or voxel_size <= 0:
+        raise ValueError("Learned normals require a positive finite TSDF voxel size")
+    field = SurfelMaterialSampler(parameters)
+    p = field.p
+    positions = np.asarray(mesh.vertices)
+    mesh.compute_vertex_normals()
+    geometric = np.asarray(mesh.vertex_normals)
+    sigma, band, prior = 1.5, 4.0, 0.125
+    result = prior * geometric
+    tree = cKDTree(positions)
+    radii = np.hypot(p["scale"].max(axis=1), band * voxel_size)
+    exponents = 4.0 * np.exp(np.clip(p["beta"], -80, 12))
+    supported = np.zeros(len(positions), dtype=bool)
+    # Bound temporary storage even for large disks and dense room meshes.
+    for start in range(0, len(radii), 32):
+        batch = slice(start, start + 32)
+        neighbors = tree.query_ball_point(p["position"][batch], radii[batch], return_sorted=False)
+        for i, ids in enumerate(neighbors, start):
+            for offset in range(0, len(ids), 65536):
+                vertex = np.asarray(ids[offset:offset + 65536], dtype=np.intp)
+                delta = positions[vertex] - p["position"][i]
+                u = delta @ field.u[i] / p["scale"][i, 0]
+                v = delta @ field.v[i] / p["scale"][i, 1]
+                h = (delta @ field.n[i]) / voxel_size
+                base = 1.0 - u*u - v*v
+                keep = (base > 0) & (np.abs(h) <= band)
+                vertex = vertex[keep]
+                if not len(vertex):
+                    continue
+                alignment = geometric[vertex] @ field.n[i]
+                alpha = p["opacity"][i] * base[keep] ** exponents[i]
+                weight = alpha * np.exp(-0.5 * (h[keep] / sigma)**2) * alignment**2
+                result[vertex] += (weight * np.sign(alignment))[:, None] * field.n[i]
+                supported[vertex] |= weight > 0
+    lengths = np.linalg.norm(result, axis=1)
+    if not np.isfinite(lengths).all():
+        raise ValueError("Non-finite learned mesh normals")
+    valid = lengths > 1e-14
+    result /= np.where(valid, lengths, 1.)[:, None]
+    # Opposite TSDF slivers can cancel exactly, leaving no orientation for
+    # alignment. Reuse an effectively coincident normal without welding the
+    # vertices. If isolated, use the nearest active disk's own orientation.
+    missing = np.flatnonzero(~valid)
+    for i in missing:
+        ids = np.asarray(tree.query_ball_point(positions[i], voxel_size * 1e-4), dtype=np.intp)
+        ids = ids[valid[ids]]
+        if len(ids):
+            nearest = ids[np.argmin(np.linalg.norm(positions[ids] - positions[i], axis=1))]
+            result[i] = result[nearest]
+        else:
+            _, nearest = field.tree.query(positions[i])
+            result[i] = field.n[nearest]
+    mesh.vertex_normals = o3d.utility.Vector3dVector(result)
+    return {"source": "learned_surfels", "sigma_voxels": sigma, "band_voxels": band,
+            "mesh_prior": prior, "supported_vertices": int(supported.sum()), "vertices": len(positions),
+            "degenerate_normal_fallbacks": len(missing)}
+
+
 def split_disconnected_vertex_fans(mesh) -> int:
     """Separate pinched TSDF vertices without moving or removing any triangles."""
     import open3d as o3d
@@ -297,11 +364,15 @@ def split_disconnected_vertex_fans(mesh) -> int:
                 first = False
                 continue
             new_vertex = original_count + len(extra_vertices)
-            extra_vertices.append(vertices[vertex].copy())
+            extra_vertices.append(vertex)
             for face in component:
                 triangles[face, triangles[face] == vertex] = new_vertex
     if extra_vertices:
-        mesh.vertices = o3d.utility.Vector3dVector(np.vstack((vertices, extra_vertices)))
+        # A UV split must duplicate the shading normal along with its position.
+        if mesh.has_vertex_normals():
+            normals = np.asarray(mesh.vertex_normals)
+            mesh.vertex_normals = o3d.utility.Vector3dVector(np.vstack((normals, normals[extra_vertices])))
+        mesh.vertices = o3d.utility.Vector3dVector(np.vstack((vertices, vertices[extra_vertices])))
     mesh.triangles = o3d.utility.Vector3iVector(triangles)
     return len(extra_vertices)
 
@@ -326,7 +397,8 @@ def repair_non_manifold_edges(mesh) -> tuple[int, int]:
 
 
 def bake_material_atlas(mesh, parameters: dict, texture_size: int = 2048,
-                        *, ggx: bool = False, uv_partitions: int = 0, uv_threads: int = 0):
+                        *, ggx: bool = False, uv_partitions: int = 0, uv_threads: int = 0,
+                        preserve_vertex_normals: bool = False):
     """Return a UV-mapped mesh, albedo, optional metallic-roughness map and diagnostics."""
     import open3d as o3d
 
@@ -353,6 +425,13 @@ def bake_material_atlas(mesh, parameters: dict, texture_size: int = 2048,
     split_vertices = split_disconnected_vertex_fans(mesh)
     if not mesh.is_vertex_manifold():
         raise ValueError("UV unwrapping requires manifold vertices; repair the extracted mesh first")
+    # Keep geometric normals for the material lookup so a shading-only change
+    # cannot change albedo, roughness or metalness at a given texel.
+    shading_normals = None
+    if preserve_vertex_normals:
+        if not mesh.has_vertex_normals():
+            raise ValueError("Missing shading normals after mesh preparation")
+        shading_normals = np.array(mesh.vertex_normals, dtype=np.float32)
     mesh.compute_vertex_normals()
     tensor_mesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
     preparation_seconds = time.perf_counter() - preparation_started
@@ -411,6 +490,8 @@ def bake_material_atlas(mesh, parameters: dict, texture_size: int = 2048,
     if sampler.fallback_count:
         warnings.warn(f"Material transfer used nearest-surface fallback for "
                       f"{sampler.fallback_count / sampler.sample_count:.1%} of atlas samples")
+    if shading_normals is not None:
+        tensor_mesh.vertex.normals = o3d.core.Tensor(shading_normals)
     return tensor_mesh, albedo, metallic_roughness, diagnostics
 
 
@@ -525,7 +606,8 @@ def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
                               *, surfel_bsdf: str = "ggx", cameras=(), texture_size: int = 2048,
                               meters_per_unit: float = 1.0,
                               uv_partitions: int = 0, uv_threads: int = 0,
-                              include_lights: bool = True, emitter_response_matrix=None) -> Path:
+                              include_lights: bool = True, emitter_response_matrix=None,
+                              preserve_vertex_normals: bool = False) -> Path:
     """Export a textured Lambertian or metallic-roughness material and optional scene nodes.
 
     Input coordinates use PALE's Z-up convention. Cameras use OpenCV extrinsics.
@@ -543,7 +625,7 @@ def export_reconstruction_glb(mesh, parameters: dict, output_path: Path,
     parameters = validate_parameters(parameters)
     tensor_mesh, albedo, metallic_roughness, diagnostics = bake_material_atlas(
         mesh, parameters, texture_size, ggx=surfel_bsdf == "ggx",
-        uv_partitions=uv_partitions, uv_threads=uv_threads,
+        uv_partitions=uv_partitions, uv_threads=uv_threads, preserve_vertex_normals=preserve_vertex_normals,
     )
     print("Packing textured mesh, lights and cameras into GLB...", flush=True)
     positions = tensor_mesh.vertex.positions.numpy()

@@ -2,18 +2,14 @@
 
     // A pure-path tape needs only the forward vertex and scattering fields.
     // Direct-light pullbacks are evaluated in their own emitter bucket.
-    struct StoredVector {
-        float x, y, z;
-        StoredVector(float3 v) : x(v.x()), y(v.y()), z(v.z()) {}
-        float3 value() const { return {x, y, z}; }
-    };
     struct RecordedBounce {
         StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight;
         float u, v, profile, minimumT, eta, normalSign, offset, roulette, emissionWeight, pdf;
         fp::WeightProduct segment;
-        // Only camera rays use a cached member index. Reuse its word for
-        // the secondary segment's exact sampling probability or replay marker.
-        uint32_t primitive, instance, transform, cameraSlabs, cameraMemberOrProbability, flags;
+        // The secondary segment reuses the camera words for the selected
+        // weight/probability ratio and sampling probability (negative means replay).
+        uint32_t primitive, instance, transform, cameraSlabsOrRatio, cameraMemberOrProbability, flags;
+        static constexpr uint32_t nullCountShift = 8;
 
         enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32 };
         explicit RecordedBounce(const Step& s)
@@ -22,12 +18,13 @@
               scatterWeight(s.scatter.weight), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
               minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), offset(s.offset), roulette(s.roulette),
               emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
-              instance(s.hit.instance), transform(s.hit.transform), cameraSlabs(s.cameraSlabs),
+              instance(s.hit.instance), transform(s.hit.transform),
+              cameraSlabsOrRatio(s.ray.cameraRay ? s.cameraSlabs : std::bit_cast<uint32_t>(s.selectedRatio)),
               cameraMemberOrProbability(s.ray.cameraRay ? s.cameraMember
                                                         : std::bit_cast<uint32_t>(s.singleMemberProbability)),
               flags((s.hit.mesh ? mesh : 0u) | (s.ray.cameraRay ? camera : 0u) | (s.hasScatter ? scattered : 0u) |
                     (s.terminal ? terminal : 0u) | (s.scatter.delta ? delta : 0u) |
-                    (s.scatter.refracted ? refracted : 0u)) {}
+                    (s.scatter.refracted ? refracted : 0u) | (s.nullCount << nullCountShift)) {}
         void restoreVertex(Step& s) const {
             s.hit.position = position.value();
             s.hit.normal = normal.value();
@@ -45,11 +42,14 @@
         void restore(Step& s) const {
             restoreVertex(s);
             s.segment = segment;
-            s.cameraSlabs = cameraSlabs;
-            if (s.ray.cameraRay)
+            if (s.ray.cameraRay) {
+                s.cameraSlabs = cameraSlabsOrRatio;
                 s.cameraMember = cameraMemberOrProbability;
-            else
+            } else {
+                s.selectedRatio = std::bit_cast<float>(cameraSlabsOrRatio);
                 s.singleMemberProbability = std::bit_cast<float>(cameraMemberOrProbability);
+                s.nullCount = flags >> nullCountShift;
+            }
             s.source = source.value();
             s.continuation = continuation.value();
             s.roulette = roulette;
@@ -65,13 +65,9 @@
     };
     // All 42 words contain initialized scalar fields; there are no vector or flag padding bytes.
     static_assert(sizeof(RecordedBounce) == 42 * sizeof(uint32_t));
-    struct VertexPull {
-        StoredVector position, normal, rayScatter, nextDirection, parentStart;
-        float logArea;
-    };
     struct PathTape {
         uint32_t *sorted, *sortedCounts;
-        VertexPull* pulls;
+        VertexSlot* vertices;
         uint32_t* words;
         uint32_t* counts;
         ShadowDraw* tasks;
@@ -112,10 +108,12 @@
         for (uint32_t d = 0; d <= settings.pathBounces; ++d) {
             Step s;
             ShadowDraw task;
+            const size_t index = size_t(d) * tape.stride + lane;
+            if (d && d <= settings.maxAdjointBounces && tape.vertices && sink.scene.soleCloudInstance != kInvalidIndex)
+                s.slot = tape.vertices + index;
             if (!advanceReplay<true, true, true>(sink, settings, lights, sample, d, delta, path, s, true, prefix,
                                                  nullptr, &task))
                 break;
-            const size_t index = size_t(d) * tape.stride + lane;
             tape.tasks[index].index = task.index;
             if (task.index != kInvalidIndex) {
                 tape.tasks[index] = task;
@@ -228,6 +226,8 @@
         const size_t index = size_t(depth) * tape.stride + lane;
         Step s;
         v.restore(s);
+        if constexpr (!camera)
+            s.slot = tape.vertices + index;
         if (tape.tasks[index].index != kInvalidIndex) {
             const auto& direct = tape.results[index];
             s.source = direct.source;
@@ -240,8 +240,8 @@
         float3 nextDirection{};
         differentiateStep<camera>(sink, settings, sample, depth, s, camera ? nullptr : &parent, prefix, incident,
                                   nextDirection);
-        tape.pulls[index] = {s.bar.position, s.bar.normal,        s.barRayDirection,
-                             nextDirection,  parent.bar.position, s.barLogArea};
+        tape.vertices[index] = VertexSlot{.pull = {s.bar.position, s.bar.normal, s.barRayDirection,
+                                                   nextDirection, parent.bar.position, s.barLogArea}};
     }
 
     inline void reconnectRecordedVertices(const GradientSink& sink, const PathTracerSettings& settings, PathTape tape,
@@ -252,7 +252,7 @@
         for (uint32_t d = 0; d < limit; ++d) {
             const auto v = tape.load(lane, d);
             const size_t index = d * tape.stride + lane;
-            const auto pull = tape.pulls[index];
+            const auto pull = tape.vertices[index].pull;
             Step s;
             v.restoreVertex(s);
             s.fixedDirection = fixedIncidentDirection(sink, settings, s.hit, d ? &vertices[d - 1] : nullptr);

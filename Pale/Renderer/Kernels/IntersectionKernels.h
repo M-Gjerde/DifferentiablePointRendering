@@ -240,23 +240,25 @@ namespace Pale {
     // Keep all four child results in registers. Adjacent strict comparisons
     // preserve slot order on equal entry distances, as in stable insertion sort.
     template<int MaxN>
-    SYCL_EXTERNAL inline void visitPointQbvhNode(
+    SYCL_EXTERNAL inline PointQBVHTraversalEntry visitPointQbvhNode(
         PointQBVHTraversalStack<MaxN> &stack, const PackedPointQBVHNode &node,
         const Ray &ray, const float3 &inverseDirection, float limit,
         bool profile, uint64_t &tests, uint64_t &hits) {
         const auto child = [&](uint32_t slot) {
             float entry = std::numeric_limits<float>::infinity();
             const bool valid = pointQbvhChildValid(node, slot);
-            const bool hit = valid && slabIntersectAABB(
+            // Empty slots have initialized bounds. Testing all slots before masking
+            // lets the device load each four-wide row of the packed node together.
+            const bool hit = slabIntersectAABB(
                 ray, float3{node.minX[slot], node.minY[slot], node.minZ[slot]},
                 float3{node.maxX[slot], node.maxY[slot], node.maxZ[slot]},
-                inverseDirection, limit, entry);
+                inverseDirection, limit, entry) && valid;
             if (profile) {
                 tests += valid;
                 hits += hit;
             }
             return PointQBVHTraversalEntry{hit ? node.childIndex[slot] : UINT32_MAX,
-                                           node.childCount[slot], entry};
+                                           node.childCount[slot], hit ? entry : std::numeric_limits<float>::infinity()};
         };
         auto a = child(0), b = child(1), c = child(2), d = child(3);
         const auto order = [](PointQBVHTraversalEntry &left, PointQBVHTraversalEntry &right) {
@@ -279,7 +281,9 @@ namespace Pale {
         push(d);
         push(c);
         push(b);
-        push(a);
+        // Continue with the nearest child in registers instead of spilling
+        // and immediately reloading it from the per-ray stack.
+        return a;
     }
 
     // -----------------------------------------------------------------------------
@@ -460,21 +464,20 @@ namespace Pale {
             };
 
             PointQBVHTraversalStack<64> traversalStack;
-            traversalStack.push(0u, 0u, 0.0f);
-
-            while (!traversalStack.empty()) {
-                const PointQBVHTraversalEntry stackEntry = traversalStack.pop();
-                if (stackEntry.tEntry > bestTHit) {
-                    continue;
+            PointQBVHTraversalEntry next{0u, 0u, 0.0f};
+            while (true) {
+                if (next.tEntry <= bestTHit) {
+                    if (next.childCount > 0u) {
+                        processQbvhLeaf(next.childIndex, next.childCount);
+                    } else {
+                        next = visitPointQbvhNode(traversalStack, qbvhNodes[next.childIndex], rayObject,
+                                                  inverseDirection, bestTHit, profileEnabled,
+                                                  profileNodeTests, profileNodeHits);
+                        if (next.childIndex != UINT32_MAX) continue;
+                    }
                 }
-
-                if (stackEntry.childCount > 0u) {
-                    processQbvhLeaf(stackEntry.childIndex, stackEntry.childCount);
-                    continue;
-                }
-
-                visitPointQbvhNode(traversalStack, qbvhNodes[stackEntry.childIndex], rayObject,
-                                   inverseDirection, bestTHit, profileEnabled, profileNodeTests, profileNodeHits);
+                if (traversalStack.empty()) break;
+                next = traversalStack.pop();
             }
 
             if (!hitAny) {
@@ -793,21 +796,20 @@ namespace Pale {
             };
 
             PointQBVHTraversalStack<64> traversalStack;
-            traversalStack.push(0u, 0u, 0.0f);
-
-            while (!traversalStack.empty()) {
-                const PointQBVHTraversalEntry stackEntry = traversalStack.pop();
-                if (stackEntry.tEntry > objectTMaxLimit) {
-                    continue;
+            PointQBVHTraversalEntry next{0u, 0u, 0.0f};
+            while (true) {
+                if (next.tEntry <= objectTMaxLimit) {
+                    if (next.childCount > 0u) {
+                        processQbvhLeaf(next.childIndex, next.childCount);
+                    } else {
+                        next = visitPointQbvhNode(traversalStack, qbvhNodes[next.childIndex], rayObject,
+                                                  inverseDirectionObject, objectTMaxLimit, profileEnabled,
+                                                  profileNodeTests, profileNodeHits);
+                        if (next.childIndex != UINT32_MAX) continue;
+                    }
                 }
-
-                if (stackEntry.childCount > 0u) {
-                    processQbvhLeaf(stackEntry.childIndex, stackEntry.childCount);
-                    continue;
-                }
-
-                visitPointQbvhNode(traversalStack, qbvhNodes[stackEntry.childIndex], rayObject,
-                                   inverseDirectionObject, objectTMaxLimit, profileEnabled, profileNodeTests, profileNodeHits);
+                if (traversalStack.empty()) break;
+                next = traversalStack.pop();
             }
 
             if constexpr (countQueries)

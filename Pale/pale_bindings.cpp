@@ -889,7 +889,7 @@ public:
         return result;
     }
 
-    py::dict render_forward(std::string cameraName, bool depthProvenance = false)
+    py::dict render_forward(std::string cameraName, bool depthProvenance = false, bool frontDepth = false)
     {
         py::gil_scoped_release release;
         auto queue = deviceSelector->getQueue();
@@ -911,6 +911,10 @@ public:
                                     ? std::optional<std::string>{}
                                     : std::optional<std::string>{cameraName});
 
+        for (auto& sensor : selectedSensors) {
+            sensor.frontDepthBuffer = frontDepth
+                ? Pale::ensureFrontDepthBuffer(queue, sensorsForward.at(sensor.cameraSlotIndex)) : nullptr;
+        }
         pathTracer->renderForward(selectedSensors);
 
         struct HostImage
@@ -929,6 +933,7 @@ public:
             std::vector<std::uint32_t> medianPrimitiveIndexData;
 
             std::vector<float> medianDepthData;
+            std::vector<float> frontDepthData;
             std::vector<float> meanDepthData;
             std::vector<float> medianWorldPositionData;
             std::vector<float> visibleNormalData;
@@ -978,6 +983,8 @@ public:
 
             hostImage.medianDepthData =
                 Pale::downloadFloatBuffer(queue, sensor.medianDepthBuffer, pixelCount);
+            if (frontDepth)
+                hostImage.frontDepthData = Pale::downloadFloatBuffer(queue, sensor.frontDepthBuffer, pixelCount);
 
             hostImage.meanDepthData =
                 Pale::downloadFloatBuffer(queue, sensor.meanDepthBuffer, pixelCount);
@@ -1100,6 +1107,8 @@ public:
 
             cameraResult[py::str("median_depth")] =
                 makeScalarArray(hostImage.medianDepthData);
+            if (frontDepth)
+                cameraResult[py::str("front_depth")] = makeScalarArray(hostImage.frontDepthData);
             if (depthProvenance) {
                 cameraResult[py::str("median_primitive_index")] =
                     makeUintScalarArray(hostImage.medianPrimitiveIndexData);
@@ -6206,8 +6215,9 @@ PYBIND11_MODULE(pale, m)
         .def("set_path_scattering_order", &PythonRenderer::set_path_scattering_order, py::arg("order") = -1,
              "Select exactly this many scatters in primal and replay. -1 restores every order. Keep the path cap unchanged.")
         .def("render_forward", &PythonRenderer::render_forward, py::arg("camera_name") = "",
-             py::arg("depth_provenance") = false,
-             "Optional median_primitive_index identifies the hard surfel that selects the surface or slab. Missing and mesh owners return UINT32_MAX.")
+             py::arg("depth_provenance") = false, py::arg("front_depth") = false,
+             "Optional median_primitive_index identifies the hard surfel that selects the surface or slab. Missing and mesh owners return UINT32_MAX. "
+             "Optional front_depth reports the 35% opacity crossing on rays reaching 65%, otherwise zero.")
         .def("upload_training_targets",
              &PythonRenderer::upload_training_targets,
              py::arg("target_images"), py::arg("rgb_weights") = py::dict(),

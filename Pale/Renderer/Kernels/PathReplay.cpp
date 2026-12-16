@@ -26,12 +26,38 @@ namespace Pale::replay {
         bool fixedDirection = false;
     };
 
+    struct StoredVector {
+        float x, y, z;
+        StoredVector(float3 v) : x(v.x()), y(v.y()), z(v.z()) {}
+        float3 value() const { return {x, y, z}; }
+    };
+    struct VertexPull {
+        StoredVector position, normal, rayScatter, nextDirection, parentStart;
+        float logArea;
+    };
+
+    // A staged secondary pull owns its slot from hit selection through differentiation.
+    // The pull replaces the null hits only after the same lane has consumed them.
+    struct NullHit {
+        uint32_t primitive;
+        float px, py, pz, u, v, profile, probability, ratio;
+        LocalSurfelLayerHit hit() const { return {0.f, primitive, profile, float3{px, py, pz}, float2{u, v}, false}; }
+    };
+    union VertexSlot {
+        static constexpr uint32_t capacity = 2;
+        NullHit nulls[capacity];
+        VertexPull pull;
+    };
+    static_assert(sizeof(VertexSlot) == 72 && std::is_trivially_copyable_v<VertexSlot>);
+
     struct Step : Reconnection {
         fp::WeightProduct segment;
         uint32_t cameraSlabs = kInvalidIndex, cameraMember = kInvalidIndex;
-        // Secondary segments: zero for no surfel layers, positive for one
-        // selected singleton, negative if the layer choices must be replayed.
-        float singleMemberProbability = 0.f;
+        // Secondary segments: a nonnegative value denotes a cached chain of
+        // singleton layers ending at a mesh (zero) or a selected surfel (positive).
+        float singleMemberProbability = 0.f, selectedRatio = 1.f;
+        VertexSlot* slot = nullptr;
+        uint32_t nullCount = 0;
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
@@ -161,10 +187,22 @@ namespace Pale::replay {
             sink.scene, settings, s.ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 const auto c = sampleLayer(layer, rng, s.terminal);
-                s.singleMemberProbability =
-                    s.singleMemberProbability == 0.f && layer.hitCount == 1u && c.member == 0u
-                        ? c.probability : -1.f;
-                s.segment.multiply(c.weight / c.probability);
+                const float ratio = c.weight / c.probability;
+                if (s.singleMemberProbability >= 0.f) {
+                    if (layer.hitCount == 1u && c.member == 0u) {
+                        s.singleMemberProbability = c.probability;
+                        s.selectedRatio = ratio;
+                    } else if (s.slot && layer.hitCount == 1u && s.nullCount < VertexSlot::capacity) {
+                        const auto& h = layer.hits[0];
+                        const auto x = h.hitPositionW;
+                        s.slot->nulls[s.nullCount++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv.x(), h.uv.y(),
+                                                        h.alphaGeom, c.probability, ratio};
+                    } else {
+                        // Overflow and multi-member slabs replay the entire segment.
+                        s.singleMemberProbability = -1.f;
+                    }
+                }
+                s.segment.multiply(ratio);
                 if (footprint && footprint->instance == instance) {
                     const float slope = slidingMemberDerivative(layer, c.member, footprint->hit.primitiveIndex);
                     if (slope != 0.f) {
@@ -267,13 +305,22 @@ namespace Pale::replay {
         if (!shared && barWeight == 0.f)
             return;
         if (!cameraSegment && s.singleMemberProbability >= 0.f) {
-            // A mesh with no preceding layers has no footprint pullback. For a
-            // single selected surfel, d(weight)/d(alpha) and the product of all
-            // other weights are both one, even when its own weight is zero.
-            if (s.singleMemberProbability > 0.f)
-                footprintAdjoint(sink, s.hit, barWeight / s.singleMemberProbability, fixedUV,
-                                 s.ray.origin, s.ray.direction, length(s.hit.position - s.ray.origin),
-                                 barOrigin, barEnd, false, separateRim);
+            const float distance = length(s.hit.position - s.ray.origin);
+            // Null singleton slopes are -1. Only a selected endpoint can have
+            // fixed UVs. Keep traversal order and the full zero-factor rule.
+            for (uint32_t j = 0; j < s.nullCount; ++j) {
+                const auto& h = s.slot->nulls[j];
+                const float factor = barWeight * s.segment.excluding(h.ratio) / h.probability;
+                if (factor != 0.f)
+                    footprintAdjoint(sink, surfelVertex(sink.scene, h.hit(), sink.scene.soleCloudInstance),
+                                     -factor, false, s.ray.origin, s.ray.direction, distance,
+                                     barOrigin, barEnd, false, separateRim);
+            }
+            if (s.singleMemberProbability > 0.f) {
+                const float others = s.nullCount ? s.segment.excluding(s.selectedRatio) : 1.f;
+                footprintAdjoint(sink, s.hit, barWeight * others / s.singleMemberProbability, fixedUV,
+                                 s.ray.origin, s.ray.direction, distance, barOrigin, barEnd, false, separateRim);
+            }
             return;
         }
         const float distance = length(s.hit.position - s.ray.origin);
@@ -1103,31 +1150,35 @@ namespace Pale {
             });
             dispatch.submitted(event);
         }
-        if (!tape.pulls || !draws)
+        if (!tape.vertices || !draws)
             return transport.template operator()<false>();
         // Sort only scheduled secondary events, by starting region and ray octant.
         // Each entry retains its original path lane, tape location and random samples.
         constexpr uint32_t sortTile = 2048, groupSize = 128, slots = sortTile / groupSize;
+        // Put cached chains together so their warps skip the entire BVH walk.
+        constexpr uint32_t cachedBin = 8, binCount = cachedBin + 1;
         const size_t sortTiles = (count + sortTile - 1) / sortTile;
         const AdjointKernelDispatch sortDispatch("Short-path replay · Sort secondary vertices");
         const auto sortEvent = queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<uint32_t, 1> bins{sycl::range<1>{16}, cgh};
+            sycl::local_accessor<uint32_t, 1> bins{sycl::range<1>{2 * binCount}, cgh};
             cgh.parallel_for(
                 sycl::nd_range<1>{{sortTiles * bounces * groupSize}, {groupSize}}, [=](sycl::nd_item<1> item) {
                     const uint32_t thread = item.get_local_linear_id();
                     const size_t group = item.get_group_linear_id();
                     const uint32_t depth = 1u + uint32_t(group / sortTiles);
                     const uint32_t base = uint32_t(group % sortTiles) * sortTile;
-                    if (thread < 8)
+                    if (thread < binCount)
                         bins[thread] = 0u;
                     item.barrier(sycl::access::fence_space::local_space);
                     uint32_t keys[slots], ranks[slots];
                     for (uint32_t j = 0; j < slots; ++j) {
                         const uint32_t lane = base + j * groupSize + thread;
-                        uint32_t key = 8;
+                        uint32_t key = binCount;
                         if (lane < count && depth < tape.counts[lane]) {
-                            const auto dir = tape.load(lane, depth).direction;
-                            key = (dir.x < 0.f) + 2 * (dir.y < 0.f) + 4 * (dir.z < 0.f);
+                            const auto v = tape.load(lane, depth);
+                            const auto dir = v.direction;
+                            key = std::bit_cast<float>(v.cameraMemberOrProbability) >= 0.f
+                                ? cachedBin : (dir.x < 0.f) + 2 * (dir.y < 0.f) + 4 * (dir.z < 0.f);
                             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                              sycl::access::address_space::local_space>
                                 counter(bins[key]);
@@ -1136,19 +1187,19 @@ namespace Pale {
                         keys[j] = key;
                     }
                     item.barrier(sycl::access::fence_space::local_space);
-                    if (thread < 8) {
+                    if (thread < binCount) {
                         uint32_t start = 0;
                         for (uint32_t k = 0; k < thread; ++k)
                             start += bins[k];
-                        bins[8 + thread] = start;
-                        if (thread == 7)
-                            tape.sortedCounts[group] = start + bins[7];
+                        bins[binCount + thread] = start;
+                        if (thread + 1 == binCount)
+                            tape.sortedCounts[group] = start + bins[thread];
                     }
                     item.barrier(sycl::access::fence_space::local_space);
                     for (uint32_t j = 0; j < slots; ++j) {
                         const auto key = keys[j];
-                        if (key < 8)
-                            tape.sorted[(depth - 1) * tape.stride + base + bins[8 + key] + ranks[j]] =
+                        if (key < binCount)
+                            tape.sorted[(depth - 1) * tape.stride + base + bins[binCount + key] + ranks[j]] =
                                 base + j * groupSize + thread;
                     }
                 });
@@ -1275,7 +1326,7 @@ namespace Pale {
                 if (groupCamera) {
                     tape.sorted = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                     tape.sortedCounts = arena.take<uint32_t>(((tape.stride + 2047) / 2048) * settings.pathBounces);
-                    tape.pulls = arena.take<replay::VertexPull>(n);
+                    tape.vertices = arena.take<replay::VertexSlot>(n);
                 }
                 tape.words = arena.take<uint32_t>(n * tape.wordCount);
                 tape.counts = arena.take<uint32_t>(tape.stride);

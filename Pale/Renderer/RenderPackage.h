@@ -55,6 +55,8 @@ namespace Pale {
         float4 * normalFromDepthAdjointBuffer;
         // Optional viewer output from the deterministic camera coverage pass.
         DenoiseGuides* denoiseGuides = nullptr;
+        // Optional forward-only depth at 35% opacity on rays reaching 65%.
+        float* frontDepthBuffer = nullptr;
     };
 
     // GPU Struct

@@ -120,6 +120,7 @@ namespace Pale {
             .settings = m_settings,
             .scene = m_sceneGPU,
             .cameraArguments = m_cameraArguments,
+            .replayWorkspace = &m_replayWorkspace,
             .gradients = {},
             .primalActivityStats = m_primalActivityStats
                 ? *m_primalActivityStats

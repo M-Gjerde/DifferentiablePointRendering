@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
 NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs")
+MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
 
 
 def _add_typed_fields(parser, value_type, *field_names: str) -> None:
@@ -457,7 +458,10 @@ def _add_mesh_arguments(parser) -> None:
         type=int,
         help="Save a mesh checkpoint every N iterations. Use 0 to disable intermediate mesh checkpoints.",
     )
-    mesh.add_argument("--mesh-extraction-depth-key", type=str, choices=["median_depth", "mean_depth"])
+    mesh.add_argument("--mesh-extraction-depth-key", choices=MESH_DEPTH_KEYS,
+                      help="front_depth selects 35%% opacity on rays reaching 65%% during export only.")
+    _add_boolean_argument(mesh, "--mesh-export-learned-normals",
+                          help="Transfer fitted surfel normals to the post-processed PLY and GLB.")
     _add_boolean_argument(mesh, "--mesh-extraction-use-slab-consensus",
                           help="Use a fitted layer depth for median-depth mesh exports. Omit to inherit the training estimator.")
     mesh.add_argument("--mesh-tsdf-settings", type=Path, metavar="EXTRACTION_JSON",

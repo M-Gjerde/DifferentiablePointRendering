@@ -7,7 +7,8 @@
 
 namespace {
     constexpr auto modes = viewer::kViewImageModes.size();
-    static_assert(modes == 18);
+    static_assert(modes == 19);
+    static_assert(viewer::kViewImageModes.back().mode == viewer::ViewImageMode::FrontDepth);
     static_assert(viewer::kViewImageModes[0].mode == viewer::ViewImageMode::Rendered);
     static_assert(viewer::kViewImageModes[1].mode == viewer::ViewImageMode::MedianDepth);
     static_assert(viewer::kViewImageModes[2].mode == viewer::ViewImageMode::MedianDepthNormal);
@@ -83,6 +84,7 @@ namespace {
         tap(ImGuiKey_KeypadAdd);tap(ImGuiKey_KeypadAdd);drain(true);assert(queued==11);
         tap(ImGuiKey_Minus);drain(true);assert(queued==10);
         tap(ImGuiKey_1);tap(ImGuiKey_Minus);drain(true);assert(queued==modes-1);
+        assert(viewer::kViewImageModes[*queued].mode == viewer::ViewImageMode::FrontDepth);
         io.AddKeyEvent(ImGuiMod_Shift,true);tap(ImGuiKey_Equal);
         io.AddKeyEvent(ImGuiMod_Shift,false);drain(true);assert(queued==0);
         renderingMode=*queued;queued.reset();

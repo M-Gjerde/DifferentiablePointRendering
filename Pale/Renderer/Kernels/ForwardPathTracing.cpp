@@ -18,9 +18,79 @@ namespace Pale::forward_path {
         return path.throughput * path.environmentOcclusion * pbrEnvironmentRadiance(scene, path.ray.direction);
     }
 
-    template <bool countQueries = true>
+    // Preserve the sampled ray and the order of the scalar products around
+    // visibility. Folding throughput or the MIS weight into the BSDF here can
+    // change the rounded radiance. Store three floats per vector without padding.
+    struct ShadowDraw {
+        struct Vector {
+            float x, y, z;
+            Vector(float3 v) : x(v.x()), y(v.y()), z(v.z()) {}
+            float3 value() const { return {x, y, z}; }
+        };
+        Vector origin, direction, lightPosition, bsdfRadiance, throughput;
+        float absoluteCosine, emitterCosine, denominator, misWeight;
+        uint32_t triangle;
+    };
+
+    // With one light sample at most one draw can own each sample slot per
+    // bounce. Each lamp can receive the entire wave, even with a skewed CDF.
+    struct ShadowQueue {
+        ShadowDraw* draws = nullptr;
+        uint32_t* slots = nullptr;
+        uint32_t* counts = nullptr;
+        uint32_t stride = 0;
+
+        void append(uint32_t lamp, uint32_t slot, const ShadowDraw& draw) const {
+            draws[slot] = draw;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space> counter(counts[lamp]);
+            slots[size_t(lamp) * stride + counter.fetch_add(1u)] = slot;
+        }
+    };
+
+    static ShadowQueue prepareShadowQueue(RenderPackage& pkg, uint32_t capacity) {
+        // Forward and replay are disjoint on the renderer's in-order queue.
+        // The primary cache needed by both passes has separate storage.
+        const size_t lamps = pkg.scene.lightCount;
+        const size_t slotCount = lamps * capacity;
+        const size_t bytes = sizeof(ShadowDraw) * capacity + sizeof(uint32_t) * (slotCount + lamps);
+        auto* draws = static_cast<ShadowDraw*>(pkg.replayWorkspace->acquire(pkg.queue, bytes));
+        if (!draws) return {}; // Use inline lighting if scratch is unavailable.
+        auto* slots = reinterpret_cast<uint32_t*>(draws + capacity);
+        return {draws, slots, slots + slotCount, capacity};
+    }
+
+    static void resolveShadowQueue(sycl::queue& queue, const CameraGatherArguments* arguments,
+                                   ShadowQueue shadows, float3* samples, uint32_t count) {
+        queue.parallel_for<class ResolveForwardEmitterShadows>(sycl::range<1>(count), [=](sycl::id<1> id) {
+            auto scene = arguments->scene;
+            scene.pbrMaterials = nullptr;
+            scene.hasBlend = false;
+            uint32_t rank = id[0], lamp = 0;
+            for (; lamp < scene.lightCount; ++lamp) {
+                const auto n = shadows.counts[lamp];
+                if (rank < n) break;
+                rank -= n;
+            }
+            if (lamp == scene.lightCount) return;
+            const auto slot = shadows.slots[size_t(lamp) * shadows.stride + rank];
+            const auto& draw = shadows.draws[slot];
+            AreaLightSample light{};
+            light.positionW = draw.lightPosition.value();
+            light.meshTriangleIndex = draw.triangle;
+            const auto connection = connectLight<false>(
+                scene, arguments->settings, {draw.origin.value(), draw.direction.value()}, lamp, light,
+                [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
+            const auto direct = draw.bsdfRadiance.value() *
+                (connection.weight() * draw.absoluteCosine * draw.emitterCosine / draw.denominator * draw.misWeight);
+            samples[slot] += draw.throughput.value() * direct;
+        });
+    }
+
+    template <bool countQueries, bool deferShadows>
     inline float3 direct(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const Hit& hit,
-                         const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, float eps) {
+                         const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, float eps,
+                         const ForwardPathRay& path, ShadowQueue shadows) {
         float3 sum{0.f};
         if (!scene.lightCount || !settings.pathLightSamples) return sum;
         for (uint32_t s=0; s<settings.pathLightSamples; ++s) {
@@ -42,22 +112,29 @@ namespace Pale::forward_path {
             if (emitterCos<=0.f || ci*side<=0.f) continue;
             const auto bsdf=evaluate(m,wi,guide);
             if (peak(bsdf.f)<=0.f) continue;
-            const auto connection =
-                connectLight<countQueries>(scene, settings, {start, wi}, index, light,
-                                           [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
             const auto radianceOverPdf=emitterRadianceOverAreaPdf(scene,settings,index,light);
             const float p=selectPdf(scene,index);
             const float lightPdf=p*light.pdfArea*distance2/emitterCos;
-            sum+=bsdf.f*radianceOverPdf*(connection.weight()*sycl::fabs(ci)*emitterCos/(p*distance2)*
-                                        mis(settings.pathLightSamples*lightPdf,bsdf.pdf));
+            const float weight = mis(settings.pathLightSamples * lightPdf, bsdf.pdf);
+            if constexpr (deferShadows) {
+                shadows.append(index, path.sampleSlot,
+                               {start, wi, light.positionW, bsdf.f * radianceOverPdf, path.throughput,
+                                sycl::fabs(ci), emitterCos, p * distance2, weight, light.meshTriangleIndex});
+            } else {
+                const auto connection =
+                    connectLight<countQueries>(scene, settings, {start, wi}, index, light,
+                                               [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
+                sum += bsdf.f * radianceOverPdf * (connection.weight() * sycl::fabs(ci) * emitterCos /
+                                                   (p * distance2) * weight);
+            }
         }
         return sum/float(settings.pathLightSamples);
     }
 
-    template <bool countQueries = true>
+    template <bool countQueries = true, bool deferShadows = false>
     inline bool bounce(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const PlanarLightGuide& lights,
                        const CameraGPU& camera, const Hit& hit, uint32_t depth, ForwardPathRay& path,
-                       float3& radiance, rng::Xorshift128& rng) {
+                       float3& radiance, rng::Xorshift128& rng, ShadowQueue shadows = {}) {
         const auto& instance=scene.instances[hit.instance];
         const auto pbr = hit.mesh ? meshPbrIndex(scene, instance.materialIndex) : kInvalidIndex;
         const bool unlit = pbr != kInvalidIndex && scene.pbrMaterials[pbr].unlit;
@@ -111,12 +188,15 @@ namespace Pale::forward_path {
             guide=reflectedLightDirections(lights,hit.position,normal);
         if (!gatheredDirect && !material.idealConductor()) {
             // Consume the same random numbers even for a suppressed source.
-            auto light = direct<countQueries>(scene, settings, hit, material, guide, rng, eps);
-            if (scene.pbrLightCount) {
-                light += estimatePbrLights<countQueries>(scene, settings, hit.position, normal, eps,
-                    [&](float3 wi) { return evaluate(material, wi, guide).f; }, geometric);
+            auto light = direct<countQueries, deferShadows>(scene, settings, hit, material, guide, rng, eps,
+                                                           path, shadows);
+            if constexpr (!deferShadows) {
+                if (scene.pbrLightCount) {
+                    light += estimatePbrLights<countQueries>(scene, settings, hit.position, normal, eps,
+                        [&](float3 wi) { return evaluate(material, wi, guide).f; }, geometric);
+                }
+                if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
             }
-            if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
         }
         // A scatter straight to a lamp is also direct light. Later scatters can
         // still shade this same hit, even when the hit is itself emissive.
@@ -401,6 +481,12 @@ namespace Pale {
             const auto camera = sensor.camera;
             const auto* activeIds = primary.activePixelIds;
             const uint32_t activePixels = activeIds ? primary.activePixelCount : pixels;
+            const bool plainScene = !scene.pbrMaterials && !scene.pbrLightCount && !scene.hasBlend &&
+                                    scene.pbrEnvironmentIntensity == 0.f;
+            forward_path::ShadowQueue shadows{};
+            if (activePixels && !hybrid && plainScene && !scene.profileCounters && pkg.replayWorkspace &&
+                settings.pathLightSamples == 1 && scene.lightCount && scene.lightCount <= 8u)
+                shadows = forward_path::prepareShadowQueue(pkg, w.capacity);
             for (uint32_t first=0; first<activePixels;) {
                 const uint32_t tile=std::min(activePixels-first,w.capacity);
                 const auto pixelId = [=](uint32_t local) { return activeIds ? activeIds[first + local] : first + local; };
@@ -441,7 +527,7 @@ namespace Pale {
                             queue.fill(counts + (d+1)%2, 0u, 1);
                             // Exclude the texture and environment branches from the
                             // common training kernel only when the scene cannot use them.
-                            auto trace = [&]<bool countQueries, bool noPbr = false>() {
+                            auto trace = [&]<bool countQueries, bool noPbr = false, bool deferShadows = false>() {
                                 constexpr uint32_t group = 64;
                                 const uint32_t padded = (count + group - 1) / group * group;
                                 queue.parallel_for(sycl::nd_range<1>{{padded}, {group}}, [=](sycl::nd_item<1> it) {
@@ -468,8 +554,8 @@ namespace Pale {
                                         forward_path::Hit hit;
                                         if (forward_path::intersect<countQueries>(scene, settings, ray.ray, rng, hit,
                                                 d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces))
-                                            survives = forward_path::bounce<countQueries>(scene, settings, guide,
-                                                camera, hit, d, ray, color, rng);
+                                            survives = forward_path::bounce<countQueries, deferShadows>(
+                                                scene, settings, guide, camera, hit, d, ray, color, rng, shadows);
                                         else
                                             color += forward_path::environmentMiss(scene, settings, ray, d);
                                         samples[ray.sampleSlot] = color;
@@ -492,10 +578,15 @@ namespace Pale {
                                         out[start + offset] = ray;
                                 });
                             };
-                            if (scene.profileCounters)
+                            if (shadows.draws && d < settings.pathBounces && settings.includesScatteringOrder(d + 1u)) {
+                                // Resolve even paths that died at this scatter, before
+                                // the next bounce can add to their original sample.
+                                queue.fill(shadows.counts, 0u, scene.lightCount);
+                                trace.template operator()<false, true, true>();
+                                forward_path::resolveShadowQueue(queue, arguments, shadows, samples, count);
+                            } else if (scene.profileCounters)
                                 trace.template operator()<true>();
-                            else if (!scene.pbrMaterials && !scene.pbrLightCount && !scene.hasBlend &&
-                                     scene.pbrEnvironmentIntensity == 0.f)
+                            else if (plainScene)
                                 trace.template operator()<false, true>();
                             else
                                 trace.template operator()<false>();

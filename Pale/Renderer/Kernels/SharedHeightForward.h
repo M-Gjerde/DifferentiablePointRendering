@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SharedHeightSurface.h"
+#include "FrontDepth.h"
 #include "SharedSlabSurface.h"
 #include "IntersectionKernels.h"
 #include "Renderer/RenderPackage.h"
@@ -100,6 +101,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
         float3 rgb{0.0f};
         float transmission = 1.0f, weightedDepth = 0.0f, weightSum = 0.0f;
         float medianDepth = 0.0f;
+        FrontDepth frontDepth;
         bool medianFound = false;
         float4 medianPosition{0.0f}, medianNormal{0.0f};
         float tMin = RayEpsilon;
@@ -176,6 +178,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
                 medianFound = weightSum + weight >= settings.medianDepthThreshold;
             }
             weightSum += weight;
+            if (sensor.frontDepthBuffer) frontDepth.observe(weightSum, depth);
             transmission *= 1.0f - alpha;
             tMin = closest + sycl::fmax(RayEpsilon, 2.0e-6f * sceneExtent);
         }
@@ -187,6 +190,7 @@ inline void launchSharedHeightForward(RenderPackage &pkg, uint32_t cameraIndex) 
             medianNormal = float4{0.0f};
         }
         sensor.medianDepthBuffer[pixel] = medianDepth;
+        if (sensor.frontDepthBuffer) sensor.frontDepthBuffer[pixel] = frontDepth.resolve(weightSum);
         sensor.medianWorldPositionBuffer[pixel] = medianPosition;
         sensor.visibleNormalBuffer[pixel] = float4{medianNormal.x(), medianNormal.y(), medianNormal.z(),
             medianNormal.w() > 0.0f ? weightSum : 0.0f};

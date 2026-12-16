@@ -255,6 +255,7 @@ namespace {
         std::vector<float> terminalTransmittance;
         bool meanDepthValid = false;
         bool medianDepthValid = false;
+        bool frontDepthValid = false;
         bool visibleNormalValid = false;
         bool depthNormalValid = false;
         bool depthDistortionValid = false;
@@ -274,6 +275,7 @@ namespace {
         bool visiblePrimitiveIndicesValid = false;
         std::vector<float> meanDepth;
         std::vector<float> medianDepth;
+        std::vector<float> frontDepth;
         std::vector<float> visibleNormal;
         std::vector<float> depthNormal;
         std::vector<float> depthDistortion;
@@ -298,6 +300,7 @@ namespace {
             terminalTransmittanceValid = false;
             meanDepthValid = false;
             medianDepthValid = false;
+            frontDepthValid = false;
             visibleNormalValid = false;
             depthNormalValid = false;
             depthDistortionValid = false;
@@ -316,6 +319,7 @@ namespace {
             visiblePrimitiveIndicesValid = false;
             meanDepth.clear();
             medianDepth.clear();
+            frontDepth.clear();
             visibleNormal.clear();
             depthNormal.clear();
             depthDistortion.clear();
@@ -2038,6 +2042,7 @@ namespace {
         queue.memset(sensor.intraSlabDepthActiveSlabCountBuffer, 0, pixelCount * sizeof(std::uint32_t));
         queue.fill(sensor.visiblePrimitiveIndexBuffer, UINT32_MAX, pixelCount);
         queue.memset(sensor.medianDepthBuffer, 0, pixelCount * sizeof(float));
+        if (sensor.frontDepthBuffer) queue.memset(sensor.frontDepthBuffer, 0, pixelCount * sizeof(float));
         queue.memset(sensor.meanDepthBuffer, 0, pixelCount * sizeof(float));
         queue.memset(sensor.medianWorldPositionBuffer, 0, pixelCount * 4u * sizeof(float));
         queue.memset(sensor.visibleNormalBuffer, 0, pixelCount * 4u * sizeof(float));
@@ -2151,6 +2156,7 @@ namespace {
         freeDevicePtr(queue, sensor.intraSlabDepthActiveSlabCountBuffer);
         freeDevicePtr(queue, sensor.visiblePrimitiveIndexBuffer);
         freeDevicePtr(queue, sensor.medianDepthBuffer);
+        freeDevicePtr(queue, sensor.frontDepthBuffer);
         freeDevicePtr(queue, sensor.meanDepthBuffer);
         freeDevicePtr(queue, sensor.medianWorldPositionBuffer);
         freeDevicePtr(queue, sensor.visibleNormalBuffer);
@@ -4733,6 +4739,7 @@ int main(int argc, char** argv) {
                     case ViewImageMode::SurfelDensity: ready = debugDisplayBuffers.surfelDensityValid; break;
                     case ViewImageMode::MeanDepth: ready = debugDisplayBuffers.meanDepthValid; break;
                     case ViewImageMode::MedianDepth: ready = debugDisplayBuffers.medianDepthValid; break;
+                    case ViewImageMode::FrontDepth: ready = debugDisplayBuffers.frontDepthValid; break;
                     case ViewImageMode::VisibleNormal: ready = debugDisplayBuffers.visibleNormalValid; break;
                     case ViewImageMode::MedianDepthNormal:
                     case ViewImageMode::MeanDepthNormal: ready = debugDisplayBuffers.depthNormalValid; break;
@@ -5051,6 +5058,13 @@ int main(int argc, char** argv) {
                         debugDisplayBuffers.medianDepthValid = true;
                     }
                     return true;
+                case ViewImageMode::FrontDepth:
+                    if (!debugDisplayBuffers.frontDepthValid) {
+                        debugDisplayBuffers.frontDepth =
+                            Pale::downloadFloatBuffer(queue, sensor.frontDepthBuffer, pixelCount);
+                        debugDisplayBuffers.frontDepthValid = true;
+                    }
+                    return true;
                 case ViewImageMode::VisibleNormal:
                     if (!debugDisplayBuffers.visibleNormalValid) {
                         debugDisplayBuffers.visibleNormal =
@@ -5342,8 +5356,10 @@ int main(int argc, char** argv) {
                             pixels);
                         break;
                     case ViewImageMode::MedianDepth:
+                    case ViewImageMode::FrontDepth:
                         colorizeScalarBuffer(
-                            debugDisplayBuffers.medianDepth,
+                            viewImageMode == ViewImageMode::FrontDepth
+                                ? debugDisplayBuffers.frontDepth : debugDisplayBuffers.medianDepth,
                             displayedRenderWidth,
                             displayedRenderHeight,
                             true,
@@ -5778,6 +5794,8 @@ int main(int argc, char** argv) {
             }
 
             std::vector<Pale::SensorGPU> renderSensors{sensor};
+            renderSensors.front().frontDepthBuffer = viewImageMode == ViewImageMode::FrontDepth
+                ? Pale::ensureFrontDepthBuffer(queue, sensor) : nullptr;
             const auto start = std::chrono::steady_clock::now();
             // Deleting the last primitive leaves a transparent canvas with no rays to trace.
             const bool hasPrimitives = sceneGpu.pointCount != 0u || sceneGpu.triangleCount != 0u;
@@ -5799,7 +5817,7 @@ int main(int argc, char** argv) {
             } else {
                 auto aa = hasPrimitives && viewImageMode == ViewImageMode::Rendered && !interactivePreview
                     ? renderSurfelAa(tracer, queue, sensor, aaGrid) : std::vector<float>{};
-                clearSensor(queue, sensor);
+                clearSensor(queue, renderSensors.front());
                 if (readGroundDepth) tracer.getSettings().computeSurfaceDiagnostics = true;
                 if (hasPrimitives) tracer.renderForward(renderSensors);
                 rawRenderPixels = std::make_shared<std::vector<float>>(
@@ -8812,6 +8830,9 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    if (viewImageMode == ViewImageMode::FrontDepth) {
+                        ImGui::TextWrapped("Depth at 35%% accumulated opacity. Rays that do not reach 65%% are black.");
+                    }
                     if ((viewImageMode == ViewImageMode::MedianDepth || viewImageMode == ViewImageMode::MedianDepthNormal) &&
                         viewer::ui::section("Median depth settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                         const ScopedSectionIndent sectionIndent;
@@ -8840,6 +8861,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (viewImageMode == ViewImageMode::MeanDepth ||
+                        viewImageMode == ViewImageMode::FrontDepth ||
                         viewImageMode == ViewImageMode::MedianDepth ||
                         viewImageMode == ViewImageMode::DepthDistortion ||
                         viewImageMode == ViewImageMode::IntraSlabDepth ||

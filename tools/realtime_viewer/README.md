@@ -714,9 +714,9 @@ the mean ray-depth alternative is a diagnostic preview only.
 
 ### Diagnostic shortcuts
 
-The viewport and **View → Display** list the same 18 surfel views. Press
+The viewport and **View → Display** list the same 19 surfel views. Press
 **1–9** to select the corresponding view or **0** for view **10**.
-Use **+** and **-** to cycle through all 18 in order.
+Use **+** and **-** to cycle through all 19 in order.
 
 | Section | Views in order |
 |---|---|
@@ -725,6 +725,19 @@ Use **+** and **-** to cycle through all 18 in order.
 | Surfel scores | **9** Transport contribution score · **10** Position primitive score |
 | Losses | **11** Target RGB loss · **12** Depth distortion · **13** Intra-slab depth (plane distance) · **14** Intra-slab depth (mean ray depth) · **15** Terminal transmittance loss |
 | Surfel properties | **16** Surfel density · **17** Primitive age · **18** Densification split origin |
+| Depth comparison | **19** Front depth (35% / 65%) |
+
+Press **-** from Primal Render to inspect **Front depth (35% / 65%)**.
+It shows the camera depth where accumulated opacity first reaches 35%.
+Rays below 65% total opacity are black, including rays cut short by the hit
+budget. The median slider, last-hit retention and slab fitting have no effect
+on this image. Press **2** to compare against the ordinary median depth.
+Both views use the same colormap selection and rescale to their own valid depths.
+
+Viewing this map leaves mesh export and training unchanged. In the mesh
+export panel, choose **TSDF settings → Depth source → Front depth (35% / 65%)**
+to fuse it. **Vertex normals** independently selects the saved run setting,
+learned surfel orientations or normals calculated from the mesh faces.
 
 Shortcuts remain active while rendering or orbiting. Rapid selections are
 processed in order and the latest choice takes effect at the renderer handoff;

@@ -34,6 +34,25 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_ggx_surface_defaults_and_export_overrides(self):
+        presets = Path(__file__).resolve().parents[1] / "config"
+        args = ["--config", str(presets / "ggx_default.yaml")]
+        cfg = parse(*args)
+        self.assertEqual((cfg.normal_consistency_mode, cfg.normal_consistency_weight,
+                          cfg.normal_consistency_start_iteration), ("pgsr", .001, 2000))
+        self.assertTrue(cfg.mesh_export_learned_normals)
+        self.assertEqual(cfg.mesh_extraction_depth_key, "median_depth")
+        self.assertFalse(parse("--config", str(presets / "lambertian_default.yaml")).mesh_export_learned_normals)
+        front = parse(*args, "--mesh-extraction-depth-key", "front_depth", "--no-mesh-export-learned-normals")
+        self.assertFalse(front.mesh_export_learned_normals)
+        self.assertEqual(front.mesh_extraction_depth_key, "front_depth")
+        self.assertEqual(front.renderer_settings.as_dict(front), cfg.renderer_settings.as_dict(cfg))
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), front, "test")
+            restored = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME))
+            self.assertFalse(restored.mesh_export_learned_normals)
+            self.assertEqual(restored.mesh_extraction_depth_key, "front_depth")
+
     def test_final_only_mesh_scoring_defaults(self):
         preset_dir = Path(__file__).resolve().parents[1] / "config"
         for preset in (None, "ggx_default.yaml", "lambertian_default.yaml"):

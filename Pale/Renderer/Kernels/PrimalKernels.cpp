@@ -4,6 +4,7 @@
 #include "PrimalKernels.h"
 #include "CameraDirectLighting.h"
 #include "CameraLayerRecord.h"
+#include "FrontDepth.h"
 #include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
 #include "SharedHeightForward.h"
@@ -61,6 +62,7 @@ namespace Pale {
             float distortion = 0.0f;
             bool medianFound = false;
             float medianDepth = 0.0f;
+            FrontDepth frontDepth;
             uint32_t medianPrimitiveIndex = kInvalidIndex;
             float3 medianWorldPosition{0.0f};
             bool keepTracing = false;
@@ -122,6 +124,7 @@ namespace Pale {
             const float compositeWeight = surface.transmittance * alpha;
             surface.weight += compositeWeight;
             surface.weightedDepth += compositeWeight * depth;
+            if (inputs.sensor.frontDepthBuffer) surface.frontDepth.observe(surface.weight, depth);
 
             if (!surface.medianFound) {
                 // Retain the last valid candidate for the optional transparent-ray
@@ -622,6 +625,7 @@ namespace Pale {
                 const float coverage = s.transmittance * hit.alphaGeom;
                 s.weight += coverage;
                 s.weightedDepth += coverage * depth;
+                if (inputs.sensor.frontDepthBuffer) s.frontDepth.observe(s.weight, depth);
                 s.weightedNormal += coverage * surface.normal;
                 if (!s.medianFound) {
                     s.medianDepth = depth;
@@ -829,6 +833,8 @@ namespace Pale {
             }
             sensor.intraSlabDepthActiveSlabCountBuffer[pixelIndex] =
                     surface.intraSlabDepthActiveSlabCount;
+            if (sensor.frontDepthBuffer)
+                sensor.frontDepthBuffer[pixelIndex] = surface.frontDepth.resolve(surface.weight);
             if (surface.weight > 1.0e-6f) {
                 sensor.meanDepthBuffer[pixelIndex] = surface.weightedDepth / surface.weight;
             } else {

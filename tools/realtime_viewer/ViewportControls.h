@@ -11,7 +11,7 @@ namespace viewer {
         VisibleNormal, MeanDepth, MeanDepthNormal, SurfaceOverlap,
         TransportScore, PositionPrimitiveScore,
         TargetLoss, DepthDistortion, IntraSlabDepth, IntraSlabRayDepth, TerminalTransmittance,
-        SurfelDensity, PrimitiveAge, DensificationOrigin,
+        SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth,
     };
 
     struct ViewImageOption {
@@ -45,6 +45,7 @@ namespace viewer {
         {ViewImageMode::SurfelDensity, "Surfel density (projected centers)", "Surfel density", "Surfel properties"},
         {ViewImageMode::PrimitiveAge, "Primitive age"},
         {ViewImageMode::DensificationOrigin, "Densification split origin"},
+        {ViewImageMode::FrontDepth, "Front depth (35% / 65%)", nullptr, "Depth comparison"},
     });
 
     [[nodiscard]] constexpr std::size_t viewImageModeIndex(ViewImageMode mode) {

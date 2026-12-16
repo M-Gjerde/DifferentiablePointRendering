@@ -10,6 +10,7 @@ import numpy as np
 import open3d as o3d
 import imageio.v3 as iio
 
+from config_cli import MESH_DEPTH_KEYS
 from run_config import find_run_config, load_run_config
 from tsdf_settings import (
     DepthFrame, add_tsdf_arguments, clean_depth, post_process_mesh,
@@ -530,19 +531,24 @@ class PaleExtractor:
         self.forward_out = None
 
     def reconstruction(self) -> None:
-        self.forward_out = (self.renderer.render_forward(depth_provenance=True)
-                            if self.depth_provenance else self.renderer.render_forward())
+        options = {}
+        if self.depth_provenance:
+            options["depth_provenance"] = True
+        if self.depth_key == "front_depth":
+            options["front_depth"] = True
+        self.forward_out = self.renderer.render_forward(**options)
 
-    def depth_frames(self) -> list[DepthFrame]:
+    def depth_frames(self, depth_key: str | None = None) -> list[DepthFrame]:
         if self.forward_out is None:
             raise RuntimeError('Call reconstruction() before depth_frames().')
+        depth_key = depth_key or self.depth_key
         frames = []
         for camera_name in self.camera_names:
             camera_output = self.forward_out.get(camera_name)
-            if camera_output is None or self.depth_key not in camera_output:
-                raise RuntimeError(f'{camera_name}: missing {self.depth_key} renderer output')
+            if camera_output is None or depth_key not in camera_output:
+                raise RuntimeError(f'{camera_name}: missing {depth_key} renderer output')
             camera = self.cameras[camera_name]
-            depth = as_numpy(camera_output[self.depth_key])
+            depth = as_numpy(camera_output[depth_key])
             if depth.shape != (camera.height, camera.width):
                 raise RuntimeError(f'{camera_name}: depth/camera size mismatch: {depth.shape}')
             frames.append(
@@ -644,6 +650,25 @@ class PaleExtractor:
         return mesh
 
 
+def reuse_voxel_size(args, mesh_path: Path) -> float:
+    """Keep normal transfer in the units of the original fusion grid."""
+    if args.voxel_size > 0:
+        return args.voxel_size
+    metadata = args.tsdf_settings
+    if metadata is None:
+        stem = mesh_path.stem
+        suffix = ""
+        for prefix in ("fuse_post", "fuse"):
+            if stem == prefix or stem.startswith(prefix + "_"):
+                suffix = stem[len(prefix):]
+                break
+        metadata = mesh_path.with_name(f"extraction{suffix}.json")
+    if not metadata.is_file():
+        raise ValueError("Learned normals on a reused mesh need extraction.json, --tsdf-settings or --voxel-size")
+    data = json.loads(metadata.read_text())
+    return float(data.get("tsdf", data)["voxel_size"])
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="PALE TSDF extraction with depth-driven scale selection for objects and scenes")
@@ -705,7 +730,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--reuse-mesh", type=Path, default=None,
                         help="Bake/export an existing mesh instead of rerunning TSDF extraction.")
 
-    parser.add_argument("--depth-key", type=str, default="median_depth", choices=["median_depth", "mean_depth"])
+    parser.add_argument("--depth-key", default="median_depth", choices=MESH_DEPTH_KEYS,
+                        help="front_depth uses the 35%% opacity crossing on rays reaching 65%%.")
+    parser.add_argument("--learned-normals", action=argparse.BooleanOptionalAction, default=None,
+                        help="Transfer fitted surfel orientations to mesh vertices. Defaults to the saved run setting.")
     parser.add_argument('--save-depth-provenance', action='store_true',
                         help='Save the row ID of the surfel selecting each median-depth layer.')
     parser.add_argument("--surface-depth-use-slab-consensus", action=argparse.BooleanOptionalAction, default=None,
@@ -737,6 +765,9 @@ if __name__ == "__main__":
     args = parse_args()
 
     run_dir, points_path = find_run_and_points(args)
+    if args.learned_normals is None:
+        args.learned_normals = load_run_config(run_dir).get("optimization_config", {}).get(
+            "mesh_export_learned_normals", False)
 
     mesh_dir = args.mesh_output_subdir
     if not mesh_dir.is_absolute():
@@ -768,7 +799,7 @@ if __name__ == "__main__":
 
     if args.reuse_mesh is not None:
         # A saved mesh/point checkpoint needs no renderer initialization or GPU.
-        from gltf_export import export_reconstruction_glb, load_surfel_parameters
+        from gltf_export import export_reconstruction_glb, load_surfel_parameters, transfer_surfel_normals
 
         reuse_path = args.reuse_mesh.expanduser().resolve()
         if not reuse_path.is_file():
@@ -781,10 +812,14 @@ if __name__ == "__main__":
                 selected = ([name.strip() for name in args.camera_names.split(",") if name.strip()]
                             if args.camera_names else list(available_cameras))
                 export_cameras = [available_cameras[name] for name in selected]
+            reused = o3d.io.read_triangle_mesh(str(reuse_path))
+            parameters = load_surfel_parameters(points_path)
+            if args.learned_normals:
+                transfer_surfel_normals(reused, parameters, reuse_voxel_size(args, reuse_path))
             export_reconstruction_glb(
-                o3d.io.read_triangle_mesh(str(reuse_path)),
-                load_surfel_parameters(points_path),
+                reused, parameters,
                 mesh_dir / f"reconstruction{mesh_name_suffix}.glb",
+                preserve_vertex_normals=args.learned_normals,
                 emitter_response_matrix=saved_config.get("renderer_settings", {}).get("emitter_response_matrix"),
                 surfel_bsdf=saved_config.get("renderer_settings", {}).get("surfel_bsdf", "lambertian"),
                 cameras=export_cameras, texture_size=args.texture_size,
@@ -793,6 +828,10 @@ if __name__ == "__main__":
             )
         raise SystemExit(0)
 
+    if args.depth_key == "front_depth":
+        # Scale the grid with the unrefined median, as in the paired extraction.
+        args.median_depth_retain_last_hit = False
+        args.surface_depth_use_slab_consensus = False
     renderer, run_config = load_renderer(
         run_dir, points_path, median_depth_retain_last_hit=args.median_depth_retain_last_hit,
         surface_depth_use_slab_consensus=args.surface_depth_use_slab_consensus)
@@ -820,7 +859,8 @@ if __name__ == "__main__":
 
         pale_extractor.reconstruction()
 
-        tsdf = resolve_tsdf_settings(pale_extractor.depth_frames(), args)
+        grid_depth = "median_depth" if args.depth_key == "front_depth" else args.depth_key
+        tsdf = resolve_tsdf_settings(pale_extractor.depth_frames(grid_depth), args)
         print_tsdf_settings(tsdf)
 
         mesh = pale_extractor.extract_mesh_bounded(
@@ -841,11 +881,19 @@ if __name__ == "__main__":
         mesh_post = post_process_mesh(mesh, cluster_to_keep=args.num_cluster,
                                       min_cluster_triangles=args.min_cluster_triangles)
 
+        normal_info = {"source": "mesh_faces"}
+        if args.learned_normals:
+            from gltf_export import load_surfel_parameters, transfer_surfel_normals
+            normal_info = transfer_surfel_normals(mesh_post, load_surfel_parameters(points_path), tsdf["voxel_size"])
+            print(f"Transferred learned normals to {normal_info['supported_vertices']:,} of "
+                  f"{normal_info['vertices']:,} vertices", flush=True)
+
         mesh_post_path = mesh_dir / f"fuse_post{mesh_name_suffix}.ply"
         if not o3d.io.write_triangle_mesh(str(mesh_post_path), mesh_post):
             raise RuntimeError(f'Could not save {mesh_post_path}')
         print(f"mesh post processed saved at {mesh_post_path}")
         metadata = {'renderer': 'pale', 'points': str(points_path.resolve()), 'depth_key': args.depth_key,
+                    'tsdf_grid_depth_key': grid_depth, 'vertex_normals': normal_info,
                     'depth_provenance': args.save_depth_provenance,
                     'surface_depth_use_slab_consensus': resolve_extraction_consensus(
                         run_config, args.surface_depth_use_slab_consensus),
@@ -853,6 +901,10 @@ if __name__ == "__main__":
                     'tsdf': tsdf, 'num_cluster': args.num_cluster,
                     'min_cluster_triangles': args.min_cluster_triangles,
                     'raw_triangles': len(mesh.triangles), 'post_triangles': len(mesh_post.triangles)}
+        if args.depth_key == "front_depth":
+            metadata["front_depth"] = {"opacity": 0.35, "minimum_coverage": 0.65,
+                                       "valid_pixels": {f.name: int(np.count_nonzero(f.depth > 0))
+                                                        for f in pale_extractor.depth_frames()}}
         (mesh_dir / f'extraction{mesh_name_suffix}.json').write_text(json.dumps(metadata, indent=2))
         print(f"Triangles: {len(mesh.triangles):,} raw, {len(mesh_post.triangles):,} after requested cleanup")
 
@@ -863,6 +915,7 @@ if __name__ == "__main__":
             mesh_post,
             renderer.get_point_parameters(),
             mesh_dir / f"reconstruction{mesh_name_suffix}.glb",
+            preserve_vertex_normals=args.learned_normals,
             emitter_response_matrix=run_config["renderer_settings"].get("emitter_response_matrix"),
             surfel_bsdf=run_config["renderer_settings"].get("surfel_bsdf", "lambertian"),
             cameras=[cameras[name] for name in camera_names if name in cameras] if args.export_cameras else (),

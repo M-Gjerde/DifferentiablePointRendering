@@ -21,7 +21,7 @@ import open3d as o3d
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from gltf_export import (SurfelAlbedoSampler, export_reconstruction_glb,
+from gltf_export import (SurfelMaterialSampler, export_reconstruction_glb, transfer_surfel_normals,
                          linear_to_srgb8, Z_UP_TO_Y_UP, split_disconnected_vertex_fans,
                          load_surfel_parameters, resolve_uv_parallelism)
 
@@ -101,11 +101,11 @@ class AlbedoTransferTests(unittest.TestCase):
         p = parameters()
         samples = np.array([[-.5, -.5, 0], [.5, .5, 0]])
         normals = np.tile([0, 0, 1], (2, 1))
-        before = SurfelAlbedoSampler(p).sample(samples, normals)
+        before = SurfelMaterialSampler(p).sample(samples, normals)
         p["position"][-1] = samples[0]
         p["albedo"][-1] = [0, 1, 0]
         p["power"][-1] = 100000
-        np.testing.assert_array_equal(before, SurfelAlbedoSampler(p).sample(samples, normals))
+        np.testing.assert_array_equal(before, SurfelMaterialSampler(p).sample(samples, normals))
         self.assertGreater(float(before[1, 0] - before[0, 0]), .3)
 
     def test_thin_parallel_surfaces_do_not_blend(self):
@@ -113,11 +113,11 @@ class AlbedoTransferTests(unittest.TestCase):
              "rotation": np.array([[1., 0, 0, 0], [1., 0, 0, 0]]),
              "scale": np.full((2, 2), .05), "albedo": np.array([[1., 0, 0], [0., 0, 1]]),
              "opacity": np.ones(2), "beta": np.zeros(2), "power": np.zeros(2)}
-        actual = SurfelAlbedoSampler(p).sample(p["position"], np.tile([0, 0, 1], (2, 1)))
+        actual = SurfelMaterialSampler(p).sample(p["position"], np.tile([0, 0, 1], (2, 1)))
         np.testing.assert_allclose(actual, p["albedo"], atol=1e-6)
 
     def test_missing_coverage_is_reported(self):
-        sampler = SurfelAlbedoSampler(parameters())
+        sampler = SurfelMaterialSampler(parameters())
         color = sampler.sample(np.array([[100., 100, 0]]), np.array([[0., 0, 1]]))
         self.assertEqual(sampler.fallback_count, 1)
         self.assertTrue(np.isfinite(color).all())
@@ -126,17 +126,64 @@ class AlbedoTransferTests(unittest.TestCase):
         p = parameters()
         p["albedo"][0, 0] = float("nan")
         with self.assertRaises(ValueError):
-            SurfelAlbedoSampler(p)
+            SurfelMaterialSampler(p)
+
+    def test_learned_normals_are_scale_independent_and_preserve_uncovered_vertices(self):
+        expected = np.tile([0., 0., 1.], (4, 1))
+        # Only the first corner has a disk tilted by 30 degrees. Its opposite
+        # orientation must be flipped before blending with the geometric prior.
+        n = np.array([.5, 0, np.sqrt(.75)])
+        expected[0] = .75 * n + [0., 0., .125]
+        expected[0] /= np.linalg.norm(expected[0])
+        for scale in (.01, 1., 100.):
+            mesh = plane()
+            mesh.scale(scale, center=np.zeros(3))
+            vertices, faces = np.array(mesh.vertices), np.array(mesh.triangles)
+            p = parameters()
+            p["opacity"][:] = 0
+            p["opacity"][[0, 1, -1]] = 1.
+            p["scale"] *= scale
+            p["position"][0] = vertices[0]
+            p["rotation"][0] = [np.cos(7*np.pi/12), 0., np.sin(7*np.pi/12), 0.]
+            p["position"][1] = vertices[1] + [0., 0., .05*scale]  # beyond four voxels
+            p["rotation"][1] = p["rotation"][0]
+            p["position"][-1] = vertices[2]  # emitter
+            p["rotation"][-1] = p["rotation"][0]
+            info = transfer_surfel_normals(mesh, p, .01*scale)
+            self.assertEqual(info["supported_vertices"], 1)
+            np.testing.assert_allclose(np.asarray(mesh.vertex_normals), expected, atol=1e-8)
+            np.testing.assert_array_equal(np.asarray(mesh.vertices), vertices)
+            np.testing.assert_array_equal(np.asarray(mesh.triangles), faces)
+
+    def test_opposing_slivers_get_unit_normals_without_welding(self):
+        mesh = plane()
+        vertices = np.vstack((mesh.vertices, [-1., -1., 1e-14], [0., 0., 0.]))
+        faces = np.vstack((mesh.triangles, [0, 4, 1], [1, 4, 0], [1, 5, 2], [2, 5, 1]))
+        mesh.vertices = o3d.utility.Vector3dVector(vertices)
+        mesh.triangles = o3d.utility.Vector3iVector(faces)
+        p = parameters()
+        p["rotation"][:] = [np.cos(np.pi / 12), 0., np.sin(np.pi / 12), 0.]
+        info = transfer_surfel_normals(mesh, p, .01)
+        self.assertEqual(info["degenerate_normal_fallbacks"], 2)
+        normals = np.asarray(mesh.vertex_normals)
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.)
+        np.testing.assert_array_equal(normals[4], normals[0])
+        np.testing.assert_allclose(normals[5], [.5, 0., np.sqrt(.75)])
+        np.testing.assert_array_equal(np.asarray(mesh.vertices), vertices)
+        np.testing.assert_array_equal(np.asarray(mesh.triangles), faces)
 
     def test_pinched_vertices_split_without_changing_surface(self):
         mesh = o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]),
             o3d.utility.Vector3iVector([[0, 1, 2], [0, 3, 4]]))
         original_faces = np.asarray(mesh.vertices)[np.asarray(mesh.triangles)].copy()
+        mesh.vertex_normals = o3d.utility.Vector3dVector(np.eye(5, 3))
+        original_normals = np.asarray(mesh.vertex_normals)[np.asarray(mesh.triangles)].copy()
         self.assertFalse(mesh.is_vertex_manifold())
         self.assertEqual(split_disconnected_vertex_fans(mesh), 1)
         self.assertTrue(mesh.is_vertex_manifold())
         np.testing.assert_array_equal(np.asarray(mesh.vertices)[np.asarray(mesh.triangles)], original_faces)
+        np.testing.assert_array_equal(np.asarray(mesh.vertex_normals)[np.asarray(mesh.triangles)], original_normals)
 
     def test_checkpoint_reader_uses_named_albedo_fields(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -159,11 +206,32 @@ class GlbExportTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_ggx_export_preserves_learned_normals_on_both_sides_of_uv_seams(self):
+        mesh, p = plane(), parameters()
+        p["rotation"][:, :] = [np.cos(.2), 0., np.sin(.2), 0.]
+        transfer_surfel_normals(mesh, p, .01)
+        expected = np.array(mesh.vertex_normals)
+        self.assertTrue(np.all(expected[:, 0] > .2))
+        export_reconstruction_glb(mesh, p, self.path, texture_size=64, include_lights=False,
+                                  preserve_vertex_normals=True, uv_partitions=1)
+        doc, binary = read_glb(self.path)
+        self.assertEqual(len(doc["images"]), 2)
+        primitive = doc["meshes"][0]["primitives"][0]
+        attributes = primitive["attributes"]
+        xyz = accessor(doc, binary, attributes["POSITION"]) @ Z_UP_TO_Y_UP
+        normals = accessor(doc, binary, attributes["NORMAL"]) @ Z_UP_TO_Y_UP
+        indices = accessor(doc, binary, primitive["indices"]).reshape(-1, 3)
+        for tri in indices:
+            for idx in tri:
+                original, = np.flatnonzero(np.all(np.asarray(mesh.vertices) == xyz[idx], axis=1))
+                np.testing.assert_allclose(normals[idx], expected[original], atol=1e-6)
+
     def test_texture_coordinates_recover_surfel_albedo(self):
         p = parameters()
         mesh = plane()
         export_reconstruction_glb(mesh, p, self.path, cameras=[camera()], texture_size=128,
-                                  uv_partitions=2, uv_threads=2)
+                                  uv_partitions=2, uv_threads=2, surfel_bsdf="lambertian",
+                                  emitter_response_matrix=np.eye(3))
         doc, binary = read_glb(self.path)
         # Open3D may use fewer partitions on this tiny two-triangle fixture.
         self.assertGreaterEqual(doc["asset"]["extras"]["uv_partitions"], 1)
@@ -180,7 +248,7 @@ class GlbExportTests(unittest.TestCase):
         uvs = accessor(doc, binary, primitive["attributes"]["TEXCOORD_0"])
         triangles = accessor(doc, binary, primitive["indices"]).reshape(-1, 3)
         # Sample several asymmetric positions so a vertical texture flip fails.
-        sampler = SurfelAlbedoSampler(p)
+        sampler = SurfelMaterialSampler(p)
         for tri in triangles:
             for bary in ([.2, .3, .5], [.6, .3, .1], [.15, .7, .15]):
                 xyz = np.array(bary) @ vertices[tri]
@@ -191,10 +259,11 @@ class GlbExportTests(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, atol=4)
         # The source mesh and preview color remain intact.
         np.testing.assert_array_equal(np.asarray(mesh.vertex_colors), [[0, 0, 1]] * 4)
-        light = doc["extensions"]["KHR_lights_punctual"]["lights"][0]
-        self.assertAlmostEqual(light["intensity"] * 4 * math.pi / 683, 100)
-        light_node = next(n for n in doc["nodes"] if "extensions" in n)
-        np.testing.assert_allclose(light_node["translation"], [0, 2, 0])
+        light_node = next(n for n in doc["nodes"] if n["name"].startswith("Beta emitter"))
+        light = doc["meshes"][light_node["mesh"]]["primitives"][0]
+        np.testing.assert_allclose(accessor(doc, binary, light["attributes"]["POSITION"])[0], [0, 2, 0])
+        np.testing.assert_allclose(light_node["extras"]["emission_amplitudes"],
+                                   100 * 5 / (math.pi**2 * .6**2))
         camera_node = next(n for n in doc["nodes"] if "camera" in n)
         transform = np.array(camera_node["matrix"]).reshape(4, 4, order="F")
         np.testing.assert_allclose(transform[:3, 3], [0, 3, 0])
@@ -205,7 +274,8 @@ class GlbExportTests(unittest.TestCase):
         cam.cx = 10
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            export_reconstruction_glb(plane(), parameters(), self.path, cameras=[cam], texture_size=32)
+            export_reconstruction_glb(plane(), parameters(), self.path, cameras=[cam], texture_size=32,
+                                      include_lights=False)
         doc, _ = read_glb(self.path)
         self.assertNotIn("cameras", doc)
         self.assertEqual(doc["asset"]["extras"]["omitted_cameras"], [cam.name])

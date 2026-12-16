@@ -12,7 +12,7 @@ namespace viewer {
         int textureSize=1024,uvPartitions=30,uvThreads=8;
         int meshResolution=2048,components=0,minTriangles=50;
         float voxelSize=-1,sdfTrunc=-1,depthTrunc=-1,metersPerUnit=1;
-        int depthKind=0;
+        int depthKind=0, normalKind=0;
         std::string message,log,selectableLog;
         TrainingLog logReader;
         bool cancelled=false,expectedGltf=false;
@@ -53,8 +53,10 @@ namespace viewer {
             std::vector<std::string> args{"--mesh-res",std::to_string(meshResolution),
                 "--num-cluster",std::to_string(components),"--min-cluster-triangles",std::to_string(minTriangles),
                 "--voxel-size",trainingNumber(voxelSize),"--sdf-trunc",trainingNumber(sdfTrunc),
-                "--depth-trunc",trainingNumber(depthTrunc),"--depth-key",depthKind==0?"median_depth":"mean_depth",
+                "--depth-trunc",trainingNumber(depthTrunc),"--depth-key",
+                depthKind==2?"front_depth":depthKind==1?"mean_depth":"median_depth",
                 texturedGltf?"--export-gltf":"--no-export-gltf"};
+            if(normalKind!=0)args.emplace_back(normalKind==1?"--learned-normals":"--no-learned-normals");
             if(texturedGltf) {
                 if(textureSize<16||textureSize>16384||uvPartitions<0||uvThreads<0||
                     !std::isfinite(metersPerUnit)||metersPerUnit<=0)
@@ -120,6 +122,9 @@ namespace viewer {
             if (canExport) ImGui::TextWrapped("%s", sourceLabel.c_str());
             else ImGui::TextWrapped("Waiting for a point cloud preview.");
             ImGui::Separator();
+            ui::property("Vertex normals", [&] {
+                return ImGui::Combo("##value", &normalKind, "From run\0Learned surfels\0Mesh faces\0");
+            });
             ImGui::Checkbox("Textured glTF (.glb)",&texturedGltf);
             if(texturedGltf) {
                 integer("Texture size (px)", textureSize);
@@ -134,7 +139,7 @@ namespace viewer {
             if(ui::section("TSDF settings")) {
                 integer("Mesh resolution", meshResolution);
                 ui::property("Depth source", [&] {
-                    return ImGui::Combo("##value", &depthKind, "Median depth\0Mean depth\0");
+                    return ImGui::Combo("##value", &depthKind, "Median depth\0Mean depth\0Front depth (35% / 65%)\0");
                 });
                 ui::scalar("Voxel size", &voxelSize, .001f, -1.f, 10000.f, "%.6g");
                 ui::scalar("SDF truncation", &sdfTrunc, .001f, -1.f, 10000.f, "%.6g");

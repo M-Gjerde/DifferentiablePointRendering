@@ -15,6 +15,16 @@ int main(int argc,char** argv) {
     assert(std::find(options.begin(),options.end(),"--export-gltf")!=options.end());
     auto value=[&](const char* name) {const auto it=std::find(options.begin(),options.end(),name);assert(it!=options.end()&&it+1!=options.end());return *(it+1);};
     assert(value("--texture-size")=="2048"&&value("--uv-partitions")=="1"&&value("--uv-threads")=="4");
+    assert(value("--depth-key")=="median_depth");
+    controls.depthKind=2;controls.normalKind=1;
+    options=controls.extractionOptions();
+    assert(value("--depth-key")=="front_depth");
+    assert(std::find(options.begin(),options.end(),"--learned-normals")!=options.end());
+    controls.depthKind=1;controls.normalKind=2;
+    options=controls.extractionOptions();
+    assert(value("--depth-key")=="mean_depth");
+    assert(std::find(options.begin(),options.end(),"--no-learned-normals")!=options.end());
+    controls.depthKind=controls.normalKind=0;
     controls.voxelSize=0;bool rejected=false;
     try {(void)controls.extractionOptions();}catch(const std::runtime_error&) {rejected=true;}
     assert(rejected);

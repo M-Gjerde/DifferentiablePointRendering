@@ -7,7 +7,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from config_cli import (
-    ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, NORMAL_CONSISTENCY_MODES, build_parser, parse_overrides,
+    ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, MESH_DEPTH_KEYS, NORMAL_CONSISTENCY_MODES,
+    build_parser, parse_overrides,
 )
 
 
@@ -291,6 +292,7 @@ class OptimizationConfig:
     mesh_extraction_interval: int = 0  # Final export is controlled separately by save_final_mesh.
     mesh_tsdf_settings: Path | None = None
     mesh_extraction_depth_key: str = "median_depth"
+    mesh_export_learned_normals: bool = False
     mesh_extraction_use_slab_consensus: bool | None = None
     mesh_extraction_median_depth_retain_last_hit: bool = False
     mesh_extraction_mesh_res: int = 2048
@@ -340,6 +342,8 @@ class OptimizationConfig:
         self.renderer_settings.validate(self)
         if self.normal_consistency_mode not in NORMAL_CONSISTENCY_MODES:
             raise ValueError(f"normal_consistency_mode must be one of {NORMAL_CONSISTENCY_MODES}")
+        if self.mesh_extraction_depth_key not in MESH_DEPTH_KEYS:
+            raise ValueError(f"mesh_extraction_depth_key must be one of {MESH_DEPTH_KEYS}")
         if self.densification_split_method not in DENSIFICATION_SPLIT_METHODS:
             raise ValueError(f"densification_split_method must be one of {DENSIFICATION_SPLIT_METHODS}")
         if type(self.rebuild_bvh_interval) is not int or self.rebuild_bvh_interval < 0:

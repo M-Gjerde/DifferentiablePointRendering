@@ -47,8 +47,8 @@ class MedianDepthTest(unittest.TestCase):
     def render(self, batch_size, opacity=None, **options):
         self.renderer = None
         settings = {
-            "logging": 5, "photons": 16, "bounces": 1, "forward_passes": 1,
-            "adjoint_bounces": 1, "adjoint_passes": 1,
+            "logging": 5, "integrator": "path_tracing", "path_bounces": 1, "path_samples": 1,
+            "adjoint_bounces": 1, "adjoint_spp": 1,
             "point_hit_batch_size": batch_size, "local_layer_depth_epsilon": 0.05,
             "max_splat_events_per_ray": 8, "max_local_surfel_hits": 8,
         }
@@ -59,6 +59,33 @@ class MedianDepthTest(unittest.TestCase):
                 self.renderer.set_point_opacity(opacity, index)
         camera = self.renderer.get_camera_names()[0]
         return self.renderer.render_forward()[camera]
+
+    def test_front_depth_is_independent_and_matches_two_opacity_crossings(self):
+        for batch in (1, 6):
+            low, high = [self.render(batch, median_depth_threshold=t,
+                                     median_depth_retain_last_hit=False)["median_depth"]
+                         for t in (.35, .65)]
+            expected = np.where(high > 0, low, 0)
+            self.assertAlmostEqual(float(expected[2, 2]), 1.)
+            original = self.render(batch, median_depth_threshold=.9, median_depth_retain_last_hit=True)
+            self.assertNotIn("front_depth", original)
+            camera = self.renderer.get_camera_names()[0]
+            depth = self.renderer.render_forward(camera, front_depth=True)[camera]
+            np.testing.assert_array_equal(depth["front_depth"], expected)
+            for key in ("median_depth", "mean_depth", "visible_normal", "image"):
+                np.testing.assert_array_equal(depth[key], original[key])
+            self.assertNotIn("front_depth", self.renderer.render_forward()[camera])
+            # .4 + .6*.4 = .64. Crossing only the lower threshold is insufficient.
+            self.renderer.set_point_opacity(.4, 1)
+            weak = self.renderer.render_forward(front_depth=True)[camera]
+            self.assertGreater(float(weak["median_depth"][2, 2]), 0.)
+            np.testing.assert_array_equal(weak["front_depth"], 0.)
+
+    def test_front_depth_rejects_truncated_rays_without_coverage(self):
+        out = self.render(1, max_splat_events_per_ray=1, median_depth_retain_last_hit=False)
+        self.assertAlmostEqual(float(out["median_depth"][2, 2]), 1.)
+        camera = self.renderer.get_camera_names()[0]
+        np.testing.assert_array_equal(self.renderer.render_forward(front_depth=True)[camera]["front_depth"], 0.)
 
     def test_threshold_selects_first_crossing_and_fallback_preserves_it(self):
         # Weights are .4 and .3: .1 selects the front, .5 the back, .9 no hit.
