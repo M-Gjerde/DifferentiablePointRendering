@@ -10,6 +10,12 @@ endif()
 
 find_program(PALE_BUILD_PYTHON NAMES python3 python REQUIRED)
 
+option(PALE_DEFAULT_SURFEL_BUFFERS_ONLY
+    "Size native surfel traversal buffers for the default layer and hit limits" OFF)
+if(PALE_DEFAULT_SURFEL_BUFFERS_ONLY)
+    add_compile_definitions(PALE_DEFAULT_SURFEL_BUFFERS_ONLY=1)
+endif()
+
 # Additional sources are module-free kernels. Keep their device compiler
 # options out of clang-scan-deps.
 function(pale_add_sycl_to_target target)
