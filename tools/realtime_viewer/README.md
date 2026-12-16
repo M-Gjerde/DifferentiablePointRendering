@@ -712,9 +712,16 @@ limits can slow down scenes with many overlapping, partially transparent discs.
 | Surfel layers per ray | 16 | 40 | 1–64 | `--max-splat-events-per-ray` |
 | Max local surfel hits | 20 | 32 | 1–32 | `--max-local-surfel-hits` |
 
-Opening an existing reconstruction or preset restores its recorded settings.
-Click **Inspection limits** to apply 40 layers and 32 hits with look-ahead to
-the current view.
+To size the native buffers for the defaults, configure the viewer with
+`-DPALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON` and rebuild. This caps both the
+viewer and its bundled training module at 16 layers and 20 local hits.
+When using a separate `PALE_TRAINING_BUILD_DIR`, configure that build with
+the same option. Set the option to `OFF` and rebuild to restore the full
+ranges in the table.
+
+The viewer limits loaded settings and **Inspection limits** to the compiled
+capacities. Inspection enables look-ahead for the current view. Saved runs
+stay unchanged. Training rejects settings above its compiled limits.
 
 The first limit counts layers visited along a ray segment. The second counts
 surfels blended together in a layer, including the first hit. Leave **Point hit

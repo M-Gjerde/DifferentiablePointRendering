@@ -144,28 +144,34 @@ class MedianDepthTest(unittest.TestCase):
             for layer in range(layers) for member in range(members)) + lamp)
 
     def test_raise_layer_limit_without_reloading(self):
-        self.write_layers(64, 1, .02)
+        layers = pale.MAX_SPLAT_EVENTS_PER_RAY
+        # Cross 65% after the first twelve layers, within the compiled budget.
+        opacity = .07 if layers == 16 else .02
+        self.write_layers(layers, 1, opacity)
         self.render(8, max_splat_events_per_ray=12)
         before = self.renderer.render_forward(front_depth=True)["camera"]
         self.assertEqual(float(before["front_depth"][2, 2]), 0.)
-        self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": 64})
+        self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": layers})
         after = self.renderer.render_forward(front_depth=True)["camera"]
-        self.assertAlmostEqual(float(after["visible_normal"][2, 2, 3]), 1 - .98**64, places=5)
-        self.assertAlmostEqual(float(after["front_depth"][2, 2]), 1 + .2 * 21, places=4)
+        front = next(i for i in range(layers) if 1 - (1 - opacity)**(i + 1) >= .35)
+        self.assertAlmostEqual(float(after["visible_normal"][2, 2, 3]), 1 - (1 - opacity)**layers, places=5)
+        self.assertAlmostEqual(float(after["front_depth"][2, 2]), 1 + .2 * front, places=4)
 
     def test_large_slabs_cross_batches_and_coverage_replay_windows(self):
-        self.write_layers(4, 32, .01, light=True)
-        self.render(8, max_splat_events_per_ray=64, max_local_surfel_hits=8,
+        members = pale.MAX_LOCAL_SURFEL_HITS
+        count = 4 * members
+        self.write_layers(4, members, .01, light=True)
+        self.render(8, max_splat_events_per_ray=pale.MAX_SPLAT_EVENTS_PER_RAY, max_local_surfel_hits=8,
                     point_hit_batch_lookahead=True, adjoint_shadow_footprint_samples=0,
                     path_light_samples=1, adjoint_spp=8)
-        self.renderer.set_traversal_sampling_options({"max_local_surfel_hits": 32})
+        self.renderer.set_traversal_sampling_options({"max_local_surfel_hits": members})
         raw = self.renderer.render_forward()["camera"]["raw"]
-        self.assertAlmostEqual(float(raw[2, 2, 3]), 1 - .99**128, places=5)
+        self.assertAlmostEqual(float(raw[2, 2, 3]), 1 - .99**count, places=5)
         adjoint = np.zeros_like(raw)
         adjoint[2, 2, 3] = 1.
         gradients, _ = self.renderer.render_backward({"camera": adjoint})
-        np.testing.assert_allclose(gradients["opacity"][:128], .99**127, rtol=2e-5)
-        np.testing.assert_array_equal(gradients["opacity"][128:], 0.)
+        np.testing.assert_allclose(gradients["opacity"][:count], .99**(count - 1), rtol=2e-5)
+        np.testing.assert_array_equal(gradients["opacity"][count:], 0.)
 
     def test_partial_camera_cache_preserves_dense_alpha_and_adjoint(self):
         # A slab of 20 members fits in the active-ray cache. Four such slabs
@@ -189,13 +195,15 @@ class MedianDepthTest(unittest.TestCase):
                 np.testing.assert_array_equal(gradients["opacity"][80:], 0.)
 
     def test_limits_are_checked_in_constructor_and_live_updates(self):
-        for key, maximum in (("max_splat_events_per_ray", 64), ("max_local_surfel_hits", 32)):
+        for key, maximum in (("max_splat_events_per_ray", pale.MAX_SPLAT_EVENTS_PER_RAY),
+                             ("max_local_surfel_hits", pale.MAX_LOCAL_SURFEL_HITS)):
             for value in (0, maximum + 1):
                 with self.assertRaisesRegex(ValueError, key):
                     self.render(8, **{key: value})
         self.render(8)
         with self.assertRaisesRegex(ValueError, "max_local_surfel_hits"):
-            self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": 1, "max_local_surfel_hits": 33})
+            self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": 1,
+                                                         "max_local_surfel_hits": pale.MAX_LOCAL_SURFEL_HITS + 1})
         # Invalid updates cannot partially change the layer limit.
         self.assertAlmostEqual(float(self.renderer.render_forward()["camera"]["median_depth"][2, 2]), 1.2, places=5)
 

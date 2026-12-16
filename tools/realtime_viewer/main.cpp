@@ -2385,6 +2385,8 @@ namespace {
         settings.rendererDebugPointHitBatchSize = preset["point_hit_batch_size"].as<uint32_t>(settings.rendererDebugPointHitBatchSize);
         settings.rendererDebugPointHitBatchLookahead = preset["point_hit_batch_lookahead"].as<bool>(settings.rendererDebugPointHitBatchLookahead);
         settings.rendererDebugMaxLocalSurfelHits = preset["max_local_surfel_hits"].as<uint32_t>(settings.rendererDebugMaxLocalSurfelHits);
+        settings.rendererDebugMaxSplatEventsPerRay = Pale::rendererDebugMaxSplatEventsPerRay(settings);
+        settings.rendererDebugMaxLocalSurfelHits = Pale::rendererDebugMaxLocalSurfelHits(settings);
         settings.rendererDebugLocalLayerDepthEpsilon = preset["local_layer_depth_epsilon"].as<float>(settings.rendererDebugLocalLayerDepthEpsilon);
         settings.rendererDebugLocalLayerNormalCosineThreshold = preset["local_layer_normal_cosine_threshold"].as<float>(settings.rendererDebugLocalLayerNormalCosineThreshold);
         settings.rendererDebugShareLocalLayerDirectLighting = preset["share_local_layer_direct_lighting"].as<bool>(settings.rendererDebugShareLocalLayerDirectLighting);
@@ -7036,8 +7038,8 @@ int main(int argc, char** argv) {
             }
             if (viewer::ui::section("Surfel traversal", ImGuiTreeNodeFlags_DefaultOpen)) {
                 const ScopedSectionIndent sectionIndent;
-                constexpr uint32_t inspectionLayers = 40;
-                constexpr uint32_t inspectionHits = 32;
+                constexpr uint32_t inspectionLayers = std::min(40u, Pale::kMaxSplatEventsPerRay);
+                constexpr uint32_t inspectionHits = std::min(32u, Pale::kMaxLocalSurfelHits);
                 if (ImGui::Button("Inspection limits")) {
                     settings.rendererDebugMaxSplatEventsPerRay = inspectionLayers;
                     settings.rendererDebugMaxLocalSurfelHits = inspectionHits;
