@@ -276,7 +276,8 @@ namespace viewer {
                 std::pair{"Position threshold", "densification_grad_abs_min"},
                 std::pair{"Final threshold", "densification_grad_abs_min_final"},
                 std::pair{"Clone small surfels", "densification_use_cloning"},
-                std::pair{"Min scale fraction", "min_surfel_scale_fraction"},
+                std::pair{"Pruning radius fraction", "min_surfel_scale_fraction"},
+                std::pair{"Min split radius", "densification_scale_min"},
                 std::pair{"Clone scale fraction", "densification_clone_scale_fraction"},
                 std::pair{"Clone second-view ratio", "densification_clone_second_view_ratio"},
                 std::pair{"Clone second-view start", "densification_clone_second_view_start_iteration"},
@@ -286,7 +287,7 @@ namespace viewer {
                     trainingParameterRow(label);
                     const auto value = reconstructionSetting(config, key);
                     if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
-                    else if (std::string_view(key) == "min_surfel_scale_fraction") ImGui::TextUnformatted("Absolute limits");
+                    else if (std::string_view(key) == "min_surfel_scale_fraction") ImGui::TextUnformatted("Absolute area");
                     else ImGui::TextUnformatted("Unavailable");
                 }
                 ImGui::EndTable();
@@ -310,7 +311,7 @@ namespace viewer {
                 ImGui::EndCombo();
             }
             if (preset == Preset::PythonDefaults)
-                ImGui::TextWrapped("New runs use config.py. Select a profile to edit values.");
+                ImGui::TextWrapped("New runs use the selected YAML and Python defaults. Select a profile to edit values.");
             else ImGui::TextWrapped("Click a value to edit. Valid edits save and apply when you start a new run.");
             if (preset != Preset::PythonDefaults &&
                 ImGui::BeginTable("DensificationSettings", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
@@ -330,10 +331,10 @@ namespace viewer {
                 ImGui::InputDouble("##threshold", &settings.gradientThreshold, 0, 0, "%.7g");
                 trainingParameterRow("Clone small surfels");
                 ImGui::Checkbox("##cloning", &settings.useCloning);
-                trainingParameterRow("Min scale fraction");
+                trainingParameterRow("Pruning radius fraction");
                 ImGui::InputDouble("##min_surfel_scale_fraction", &settings.minSurfelScaleFraction, 0, 0, "%.7g");
-                ImGui::SetItemTooltip("Minimum split radius as a fraction of training-camera extent.\n"
-                                      "Prune at or below the corresponding circular area.\n"
+                ImGui::SetItemTooltip("Prune at or below the area of a circle with this fraction of the camera extent as its radius.\n"
+                                      "The minimum split radius is independent.\n"
                                       "Zero inherits the training configuration.");
                 ImGui::BeginDisabled(!settings.useCloning);
                 trainingParameterRow("Clone scale fraction");

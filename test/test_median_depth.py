@@ -174,7 +174,7 @@ class MedianDepthTest(unittest.TestCase):
         self.write_layers(4, 20, .01, light=True)
         settings = dict(max_splat_events_per_ray=16, max_local_surfel_hits=20,
                         point_hit_batch_lookahead=True, adjoint_shadow_footprint_samples=0,
-                        path_light_samples=1, path_samples=8, adjoint_spp=6)
+                        path_light_samples=1, path_samples=8, adjoint_spp=8)
         for batch_size in (1, 8):
             with self.subTest(batch_size=batch_size):
                 image = self.render(batch_size, **settings)["raw"].copy()

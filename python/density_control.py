@@ -207,9 +207,10 @@ def make_under_reconstruction_clones(
             torch.max(scales, dim=1).values <= float(clone_max_scale)
             if clone_max_scale is not None else torch.zeros(point_count, device=device, dtype=torch.bool)
         )
+        min_child_scale = max(float(min_clone_scale), MIN_SURFEL_SCALE)
         if split_method == "beta_footprint":
             split_scale_factor = max(float(clone_scale_factor), 1.0)
-            minimum_splittable_scale = float(min_clone_scale) * split_scale_factor * (1.0 + 1.0e-4)
+            minimum_splittable_scale = min_child_scale * split_scale_factor * (1.0 + 1.0e-4)
             split_eligible = min_source_scale >= minimum_splittable_scale
         elif split_method == "ev_split":
             split_scale_factor = None  # Each beta profile determines its own major-axis shrinkage.
@@ -244,7 +245,7 @@ def make_under_reconstruction_clones(
             # Defer infeasible splits before ranking. Clipping a child after the
             # split would destroy the moment match and spend the new-point budget.
             selected[ev_sources] = (
-                (ev_scales.amin(dim=1) >= max(float(min_clone_scale), MIN_SURFEL_SCALE))
+                (ev_scales.amin(dim=1) >= min_child_scale)
                 & (ev_centers.abs() <= MAX_ABS_SURFEL_POSITION).all(dim=(1, 2))
                 & torch.isfinite(ev_opacities.reshape(-1))
             )

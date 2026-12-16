@@ -52,6 +52,16 @@ class ConfigurationTests(unittest.TestCase):
                 with self.subTest(flag=flag, value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     parse(flag, str(value))
 
+    def test_bundled_viewer_traversal_matches_ggx_training(self):
+        root = Path(__file__).resolve().parents[1]
+        ggx = parse("--config", str(root / "config/ggx_default.yaml")).renderer_settings
+        assets = root / "Assets"
+        for path in (assets / "Starter/viewer.yaml", *sorted((assets / "PathTracing").glob("*/viewer.yaml"))):
+            with self.subTest(preset=path):
+                preset = yaml.safe_load(path.read_text())
+                self.assertEqual(preset["max_splat_events_per_ray"], ggx.max_splat_events_per_ray)
+                self.assertEqual(preset["max_local_surfel_hits"], ggx.max_local_surfel_hits)
+
     def test_ggx_surface_defaults_and_export_overrides(self):
         presets = Path(__file__).resolve().parents[1] / "config"
         args = ["--config", str(presets / "ggx_default.yaml")]
@@ -151,7 +161,9 @@ class ConfigurationTests(unittest.TestCase):
     def test_huber_objective_and_radiance_threshold(self):
         from losses import compute_l2_grad, compute_l2_loss
 
-        self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, 5.)
+        self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, .1)
+        ggx = parse("--config", str(Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"))
+        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("huber", .1, .05))
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "huber.yaml"
             preset.write_text("rgb_objective: huber\nrgb_huber_delta: 2.5\n")
@@ -178,7 +190,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_split_method_yaml_cli_and_checkpoint(self):
         key = "densification_split_method"
         flag = "--densification-split-method"
-        self.assertEqual(parse().densification_split_method, "beta_footprint")
+        self.assertEqual(parse().densification_split_method, "ev_split")
         with TemporaryDirectory() as tmp:
             run = Path(tmp)
             preset = run / "ev.yaml"
@@ -263,15 +275,13 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(restored.output_dir, run)
             self.assertIsNone(restored.viewer_session)
 
-    def test_legacy_preset_paths_require_separate_launch_arguments(self):
+    def test_preset_paths_expand_home_and_accept_launch_overrides(self):
         with TemporaryDirectory() as tmp:
-            preset = Path(tmp) / "legacy.yaml"
+            preset = Path(tmp) / "paths.yaml"
             for key, flag in (("dataset_path", "-s"), ("output_dir", "-o")):
                 with self.subTest(key=key):
-                    preset.write_text(f"{key}: legacy-location\n")
-                    with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
-                        parse("--config", str(preset))
-                    self.assertIn(f"pass {key} with {flag}", error.getvalue())
+                    preset.write_text(f"{key}: ${{HOME}}/example\n")
+                    self.assertEqual(getattr(parse("--config", str(preset)), key), Path.home() / "example")
                     cfg = parse("--config", str(preset), flag, tmp)
                     self.assertEqual(getattr(cfg, key), Path(tmp))
 
@@ -406,11 +416,15 @@ class ConfigurationTests(unittest.TestCase):
                 parse(flag, "1")
 
     def test_presets_and_independent_sample_budgets(self):
-        from config_presets import object_level_reconstruction, scene_level_reconstruction
-
         self.assertEqual(parse().renderer_settings.integrator, "path_tracing")
-        self.assertEqual(object_level_reconstruction.OptimizationConfig().renderer_settings.adjoint_spp, 16)
-        self.assertEqual(scene_level_reconstruction.OptimizationConfig().rebuild_bvh_interval, 1000)
+        presets = Path(__file__).resolve().parents[1] / "config"
+        for name in ("ggx_default.yaml", "lambertian_default.yaml"):
+            cfg = parse("--config", str(presets / name))
+            settings = cfg.renderer_settings.as_dict(cfg)
+            self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (8, 8))
+            self.assertEqual(cfg.rebuild_bvh_interval, 0)
+            if name == "ggx_default.yaml":
+                self.assertEqual((settings["path_bounces"], settings["adjoint_bounces"]), (3, 3))
         for mode in ("hybrid", "direct", "path_tracing"):
             cfg = parse("--integrator", mode, "--forward-spp", "3", "--adjoint-quality", "final",
                         "--renderer-seed", "53", "--emitter-samples", "2")

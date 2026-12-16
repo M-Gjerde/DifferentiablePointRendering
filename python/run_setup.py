@@ -168,7 +168,8 @@ def print_run_configuration(
         ("densify_grad_abs_min", config.densification_grad_abs_min),
         ("densify_grad_abs_min_final", config.densification_grad_abs_min_final),
         (("min_surfel_scale_fraction", config.min_surfel_scale_fraction)
-         if config.min_surfel_scale_fraction is not None else ("densification_scale_min", config.densification_scale_min)),
+         if config.min_surfel_scale_fraction is not None else ("min_surfel_area", config.min_surfel_area)),
+        ("densification_scale_min", config.densification_scale_min),
         ("densification_split_method", config.densification_split_method),
         ("densification_use_cloning", config.densification_use_cloning),
         ("densification_clone_scale_fraction", config.densification_clone_scale_fraction),

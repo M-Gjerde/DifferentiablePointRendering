@@ -719,7 +719,7 @@ def compute_iteration_gradients(
 
 
 def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequence[str]) -> float | None:
-    """Resolve size limits and return the shared training-camera extent for LR scaling."""
+    """Resolve area pruning and cloning independently of the per-axis split limit."""
     fraction = config.min_surfel_scale_fraction
     extent = None
     if config.use_position_lr_scene_scale or config.densification_use_cloning or fraction is not None:
@@ -731,13 +731,12 @@ def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequ
         radius = fraction * extent
         area = math.pi * radius * radius
         if radius <= 0 or area <= 0 or not math.isfinite(area):
-            raise ValueError("Scene-scaled minimum surfel radius and area must be finite and positive")
-        config.densification_scale_min = radius
+            raise ValueError("Scene-scaled pruning radius and area must be finite and positive")
         config.min_surfel_area = area
         # prepare_run saves before the renderer reports the training camera subset.
-        # Record the effective thresholds alongside the fraction for reproducible resumes.
+        # Record the effective area alongside the fraction for reproducible resumes.
         io_utils.save_run_config(config.output_dir, config, config.output_dir.name)
-        print_status(f"Minimum split radius={radius:.6g}, pruning area={area:.6g}, scene extent={extent:.6g}")
+        print_status(f"Equivalent pruning radius={radius:.6g}, pruning area={area:.6g}, scene extent={extent:.6g}")
     clone_max_scale = helpers.cloning_max_scale_for_config(config, extent)
     (config.output_dir / "densification_size_policy.json").write_text(json.dumps({
         "use_cloning": config.densification_use_cloning,
@@ -749,9 +748,10 @@ def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequ
         "densification_scale_min": config.densification_scale_min,
         "min_surfel_area": config.min_surfel_area,
         "definition": "When cloning is enabled, clone if max(su, sv) <= clone_max_scale, otherwise split.",
-        "minimum_definition": ("Use absolute split radius and pruning area." if fraction is None else
-                               "r = min_surfel_scale_fraction * scene_extent. Split minimum per axis is r. "
-                               "Prune at ellipse area <= pi * r^2."),
+        "minimum_definition": ("Prune at ellipse area <= min_surfel_area." if fraction is None else
+                               "Prune at ellipse area <= pi * (min_surfel_scale_fraction * scene_extent)^2."),
+        "split_minimum_definition": "Minimum child radius per axis is densification_scale_min. "
+                                    "Zero keeps only the numerical limit.",
     }, indent=2))
     if clone_max_scale is not None:
         print_status(f"Cloning enabled: max(su,sv) <= {clone_max_scale:.6g}, scene extent={extent:.6g}")

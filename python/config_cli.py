@@ -211,12 +211,12 @@ def _add_objective_arguments(parser) -> None:
                                 "using the asinh slope at the reference. Linear uses radiance half-MSE. "
                                 "Huber caps the gradient of each linear radiance residual at rgb_huber_delta.")
     objective.add_argument("--rgb-huber-delta", type=float,
-                           help="Positive Huber threshold in linear radiance units (default: 5).")
+                           help="Positive Huber threshold in linear radiance units.")
     _add_boolean_argument(objective, "--rgb-highlight-weighting",
                           help="Weight each pixel's RGB loss and adjoint using its target luminance "
                                "and the initialized emitters' direct diffuse bound.")
     objective.add_argument("--rgb-highlight-floor", type=float,
-                           help="Minimum RGB adjoint weight for bright highlights throughout the run (default: 0).")
+                           help="Minimum RGB adjoint weight for bright highlights throughout the run.")
     objective.add_argument("--rgb-highlight-bound-fraction", type=float,
                            help="Fraction of the direct white diffuse bound used as the brightness reference. "
                                 "Smaller values dampen fainter highlights. Use 1 for the full bound.")
@@ -362,19 +362,23 @@ def _add_densification_arguments(parser) -> None:
     densification_split = parser.add_argument_group("densification: split policy")
     densification_split.add_argument(
         "--densification-split-method", choices=DENSIFICATION_SPLIT_METHODS,
-        help="Split into two independent beta-footprint samples (default) or use ev_split "
-             "to match the opacity moments of the two halves of the parent.",
+        help="Use ev_split (default) to match opacity moments on each half of the parent "
+             "or beta_footprint to sample two independent children.",
     )
     densification_split.add_argument(
         "--densification-split-scale-factor", type=float,
         help="Divisor for both child radii with beta_footprint splitting (default: 1.6).",
     )
-    _add_typed_fields(
-        densification_split,
-        float,
-        "densification_scale_min",
-        "densification_max_new_fraction",
-        "densification_clone_scale_fraction",
+    densification_split.add_argument(
+        "--densification-scale-min", type=float,
+        help="Minimum child radius on each axis in scene units, independent of area pruning. "
+             "Zero keeps only the numerical limit.",
+    )
+    _add_typed_fields(densification_split, float, "densification_max_new_fraction")
+    densification_split.add_argument(
+        "--densification-clone-scale-fraction", type=float, metavar="F",
+        help="With cloning enabled, clone eligible surfels whose largest radius is at most "
+             "F times the training-camera extent. Larger surfels are candidates for splitting.",
     )
     _add_boolean_argument(
         densification_split, "--densification-use-cloning",
@@ -400,18 +404,21 @@ def _add_pruning_arguments(parser) -> None:
     size = pruning.add_mutually_exclusive_group()
     size.add_argument(
         "--min-surfel-scale-fraction", type=float, metavar="F",
-        help="Set split minimum radius r = F times the training-camera extent (1.1 times the "
-             "maximum distance from the mean camera center). Set pruning area to pi*r^2. "
-             "Overrides --densification-scale-min and --min-surfel-area.",
+        help="Set pruning area to pi * (F * training-camera extent)^2. The extent is 1.1 times "
+             "the maximum distance from the mean camera center. The split limit is independent.",
     )
     size.add_argument(
         "--no-min-surfel-scale-fraction", dest="min_surfel_scale_fraction", action="store_const", const=None,
-        help="Use absolute split and pruning limits, disabling any preset or checkpoint fraction.",
+        help="Use the absolute minimum surfel area, disabling any preset or checkpoint fraction.",
+    )
+    pruning.add_argument(
+        "--min-surfel-area", type=float,
+        help="Absolute pruning threshold for ellipse area. Overrides an inherited scale fraction.",
     )
     pruning.add_argument(
         "--min-surfel-opacity",
         type=float,
-        help="Prune trainable surfels with stored opacity strictly below this threshold (default: 0.3); 0 disables opacity pruning.",
+        help="Prune trainable surfels with stored opacity strictly below this threshold. Zero disables opacity pruning.",
     )
     _add_typed_fields(
         pruning,
@@ -420,12 +427,7 @@ def _add_pruning_arguments(parser) -> None:
         "prune_after",
         "topology_freeze_last_iterations",
     )
-    _add_typed_fields(
-        pruning,
-        float,
-        "min_surfel_area",
-        "inactive_transport_min_score",
-    )
+    _add_typed_fields(pruning, float, "inactive_transport_min_score")
 
 
 def _add_output_arguments(parser) -> None:

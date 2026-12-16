@@ -10,8 +10,8 @@ integrator: path_tracing
 quality_preset: draft
 denoise_start_sample: 1
 exposure: 1.0
-max_splat_events_per_ray: 12
-max_local_surfel_hits: 6
+max_splat_events_per_ray: 16
+max_local_surfel_hits: 20
 share_local_layer_direct_lighting: true
 local_layer_depth_epsilon: 0.002
 point_hit_batch_size: 6

@@ -26,6 +26,7 @@ _CHECKPOINT_DEFAULTS = {
     "adjoint_spp": 4, "path_bounces": 2, "path_roulette_start": 2, "adjoint_shadow_footprint_samples": 1,
     "denoise_forward": False, "save_snapshot_rgb_denoised": False, "rgb_objective": "linear",
     "minimum_roughness": 0.01, "stable_ggx": False,
+    "densification_split_method": "beta_footprint",
 }
 
 
@@ -183,7 +184,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         target = config.renderer_settings if field_name in RENDERER_FIELDS else config
         if field_name == "densification_seed" and value is None:
             config.densification_seed = None  # Legacy runs used the ambient Torch generator.
-        if field_name == "adjoint_bounces" and value is None:
+        if field_name in ("adjoint_bounces", "min_surfel_scale_fraction") and value is None:
             setattr(target, field_name, None)
         elif value is not None:
             if field_name in ("ground_truth", "mesh_tsdf_settings"):

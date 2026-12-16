@@ -248,8 +248,8 @@ class OptimizationConfig:
 
     # Pruning and topology maintenance
     min_surfel_area: float = math.pi * 1.0e-4
-    # When set, the training-camera extent determines both absolute size limits.
-    min_surfel_scale_fraction: float | None = field(default=None, kw_only=True)
+    # When set, use pi * (fraction * training-camera extent)^2 for area pruning.
+    min_surfel_scale_fraction: float | None = field(default=0.0007, kw_only=True)
     min_surfel_opacity: float = 0.2  # Strict opacity < threshold; 0 disables opacity pruning.
     topology_freeze_last_iterations: int = 0  # 0 disables the final densification/pruning freeze.
     prune_interval: int = 100
@@ -283,9 +283,9 @@ class OptimizationConfig:
     densification_grad_abs_min_final: float = 0.0010
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
-    densification_split_method: str = field(default="beta_footprint", kw_only=True)
+    densification_split_method: str = field(default="ev_split", kw_only=True)
     densification_split_scale_factor: float = 1.6  # Radius divisor for beta_footprint splitting.
-    densification_scale_min: float = math.sqrt(min_surfel_area / math.pi)
+    densification_scale_min: float = 0.0  # Minimum child radius per axis. Zero keeps only the numerical limit.
     densification_use_cloning: bool = True  # Split eligible surfels. Enable to clone small ones within their beta footprint.
     densification_clone_scale_fraction: float = 0.003  # Clone when max(su,sv) <= this * training-camera extent.
     densification_clone_second_view_ratio: float = 0.40  # Zero disables the second-view requirement.
@@ -385,6 +385,10 @@ class OptimizationConfig:
         if self.min_surfel_scale_fraction is not None and (
                 not math.isfinite(self.min_surfel_scale_fraction) or self.min_surfel_scale_fraction <= 0):
             raise ValueError("--min-surfel-scale-fraction must be finite and positive")
+        if not math.isfinite(self.min_surfel_area) or self.min_surfel_area < 0:
+            raise ValueError("--min-surfel-area must be finite and non-negative")
+        if not math.isfinite(self.densification_scale_min) or self.densification_scale_min < 0:
+            raise ValueError("--densification-scale-min must be finite and non-negative")
         if not math.isfinite(self.inactive_transport_min_score) or self.inactive_transport_min_score < 0:
             raise ValueError("--inactive-transport-min-score must be finite and non-negative")
         if self.topology_freeze_last_iterations < 0:
@@ -432,12 +436,18 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
     """Apply YAML and then CLI overrides to fresh or restored settings."""
     config = config_type()
     parser = build_parser(config)
-    overrides = parse_overrides(parser, argv)
-    config_path = overrides.pop("config", None)
+    cli = parse_overrides(parser, argv)
+    config_path = cli.pop("config", None)
+    preset = {}
     if config_path is not None:
         from config_yaml import load_yaml_overrides
         preset = load_yaml_overrides(config_path.expanduser(), config, parser)
-        overrides = preset | overrides
+    # An explicit area overrides an inherited fraction. A preset or saved run
+    # with both keys keeps the area as a fallback for --no-min-surfel-scale-fraction.
+    for source in (preset, cli):
+        if "min_surfel_area" in source:
+            source.setdefault("min_surfel_scale_fraction", None)
+    overrides = preset | cli
     for key, value in overrides.items():
         target = config.renderer_settings if key in RENDERER_FIELDS else config
         if not hasattr(target, key):
