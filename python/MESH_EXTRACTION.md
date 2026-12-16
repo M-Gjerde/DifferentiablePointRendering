@@ -54,8 +54,10 @@ python extract_mesh.py --run-dir OptimizationOutput/MY_RUN \
 ```
 
 PALE retains `fuse.ply` / `fuse_post.ply` naming and adds `extraction.json` in the
-mesh directory. Its depth choices are `median_depth` (default), `mean_depth`
-and `front_depth`. GLB export is still enabled unless disabled explicitly.
+mesh directory. Standalone `extract_mesh.py` defaults to `median_depth`.
+Use `--depth-key` to select `mean_depth` or `front_depth`. When training launches
+the extractor, it passes the depth key from the active preset. GLB export is
+still enabled unless disabled explicitly.
 Emissive beta-surfel meshes are included by default. Cameras are included when `--export-cameras`
 is passed. Use `--no-export-lights` to omit lights.
 
@@ -76,22 +78,38 @@ always uses the opacity-weighted average.
 
 ### GGX surface options
 
-The GGX preset uses PGSR normal consistency at weight `0.001` from iteration
-2,000 and transfers learned normals to the cleaned PLY and GLB by default.
-The geometry still uses median depth. The following commands show how to
-select front depth explicitly during training or on a saved fit.
+The [GGX preset](../config/ggx_default.yaml) uses **front depth (35% / 65%)**
+for periodic and final mesh extraction. It transfers learned normals to the
+cleaned PLY and GLB by default. PGSR normal consistency still uses median depth
+at weight `0.001` from iteration 2,000. The Lambertian preset keeps median
+extraction and geometric normals.
+
+From `python/`, start a GGX run with the new defaults or override only the
+mesh depth for a median baseline.
 
 ```bash
+python main.py --config ../config/ggx_default.yaml -s /path/to/capture
 python main.py --config ../config/ggx_default.yaml -s /path/to/capture \
-  --mesh-extraction-depth-key front_depth
-python extract_mesh.py --run-dir /path/to/run \
-  --ply /path/to/run/mesh_inputs/iter_30000_before_topology_update.ply \
-  --depth-key front_depth --learned-normals --mesh-output-subdir mesh_front
+  --mesh-extraction-depth-key median_depth
 ```
 
-Use the exact points listed in the original `mesh/extraction.json` for a matched
-comparison. The final point file can include a later topology change. Use
-`--tsdf-settings /path/to/run/mesh/extraction.json` to preserve an explicit grid.
+To compare both depths without retraining, use the points listed in the
+original `mesh/extraction.json`. The final point file can include a later
+topology change. These commands use the same grid and shading settings and
+write to separate directories. Replace the example snapshot with the one
+recorded for your run.
+
+```bash
+python extract_mesh.py --run-dir /path/to/run \
+  --ply /path/to/run/mesh_inputs/iter_30000_before_topology_update.ply \
+  --tsdf-settings /path/to/run/mesh/extraction.json \
+  --depth-key front_depth --learned-normals --mesh-output-subdir mesh_front
+python extract_mesh.py --run-dir /path/to/run \
+  --ply /path/to/run/mesh_inputs/iter_30000_before_topology_update.ply \
+  --tsdf-settings /path/to/run/mesh/extraction.json \
+  --depth-key median_depth --no-median-depth-retain-last-hit \
+  --no-surface-depth-use-slab-consensus --learned-normals --mesh-output-subdir mesh_median
+```
 
 `render_forward(front_depth=True)` adds a depth image in the same pass as
 the median and mean. It selects the first hit at 35% accumulated opacity

@@ -101,7 +101,7 @@ enable_metrics: false
 enable_image_preview: false
 auto_dataset_ground_truth: true
 mesh_extraction_interval: 1000
-# Opt in to the 35% crossing on rays reaching 65% with front_depth.
+# Fuse the 35% crossing on rays reaching 65%. Use median_depth for the original extraction.
 mesh_extraction_depth_key: front_depth
 mesh_export_learned_normals: true
 mesh_extraction_use_slab_consensus: null

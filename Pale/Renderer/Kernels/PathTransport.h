@@ -54,11 +54,12 @@ namespace Pale::forward_path {
 
     // Each cached camera slab retains all members and weights, including
     // zero-weight derivatives. Resume at the original depth and visit count.
-    template <bool countQueries = true, class VisitLayer, class VisitMesh>
+    template <bool countQueries = true, bool shadowBatch = false, bool secondaryBatch = false,
+              class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
                            uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
-                           bool onlyEmission = false, bool computeWeights = true) {
+                           bool onlyEmission = false, bool computeWeights = true, uint32_t targetTriangle = kInvalidIndex) {
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -68,13 +69,19 @@ namespace Pale::forward_path {
         // The primary sampler must match camera gather and its coverage/guide
         // traversal, including tie breaking at slab boundaries.
         const bool mixedCamera = scene.triangleCount && ray.cameraRay;
-        if (rendererDebugPointHitBatchSize(settings) > 1 && instanceId != kInvalidIndex &&
-            !mixedCamera && !scene.hasBlend) {
+        // Specialized queued kernels guarantee one cloud, no BLEND and a non-camera ray.
+        if (shadowBatch || secondaryBatch || (rendererDebugPointHitBatchSize(settings) > 1 && instanceId != kInvalidIndex &&
+            !mixedCamera && !scene.hasBlend)) {
             // The ray line stays fixed through null events. Find its nearest
             // opaque triangle once, then batch only the surfels in front of it.
             WorldHit mesh{};
             if (scene.triangleCount)
                 intersectTransportMeshes<countQueries>(ray, &mesh, scene);
+            // For a fixed mesh endpoint in an opaque scene the first triangle
+            // already determines whether the connection can contribute.
+            if constexpr (shadowBatch)
+                if (targetTriangle != kInvalidIndex && (!mesh.hit || mesh.primitiveIndex != targetTriangle))
+                    return false;
             const float end = mesh.hit ? mesh.t : std::numeric_limits<float>::infinity();
             const auto& instance = scene.instances[instanceId];
             // On a terminal ray with no possible emission there is no radiance or
@@ -119,7 +126,7 @@ namespace Pale::forward_path {
                 advanceRayPast(ray, last, RayEpsilon);
             }
             if (visits < layers && mesh.hit) {
-                buildIntersectionNormal(scene, mesh);
+                if constexpr (!shadowBatch) buildIntersectionNormal(scene, mesh);
                 visitMesh(mesh);
                 return true;
             }
@@ -221,7 +228,7 @@ namespace Pale::forward_path {
         float weight() const { return connected ? value() : 0.f; }
     };
 
-    template <bool countQueries = true, class Visit>
+    template <bool countQueries = true, bool shadowBatch = false, class Visit>
     inline Connection connectLight(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                                    uint32_t index, const AreaLightSample& light, Visit visit,
                                    const LocalSurfelLayerHit* materialHit = nullptr,
@@ -232,7 +239,7 @@ namespace Pale::forward_path {
                                           : dot(light.positionW - ray.origin, ray.direction);
         // Share the BVH walk between emitter types so the device compiler only
         // has one traversal to optimize. Mesh lamps need only layer transmission.
-        walkLayers<countQueries>(
+        walkLayers<countQueries, shadowBatch>(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 uint32_t member = kInvalidIndex;
@@ -268,15 +275,16 @@ namespace Pale::forward_path {
                 result.multiply(1.f - hit.alphaGeom);
                 return false;
             },
-            materialHit, materialInstance, {}, 0, false, record.lightType != LightType::Mesh);
+            materialHit, materialInstance, {}, 0, false, record.lightType != LightType::Mesh,
+            record.lightType == LightType::Mesh ? light.meshTriangleIndex : kInvalidIndex);
         return result;
     }
 
-    template <bool countQueries = true>
+    template <bool countQueries = true, bool secondaryBatch = false>
     inline bool intersect(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                           rng::Xorshift128& rng, Hit& hit, PrimaryHitCache primary = {}, uint32_t pixel = 0,
                           bool onlyEmission = false) {
-        if (primary.instances && ray.cameraRay && !onlyEmission) {
+        if (!secondaryBatch && primary.instances && ray.cameraRay && !onlyEmission) {
             uint32_t index = primary.instances[pixel];
             if (index == kInvalidIndex) return false;
             auto sample = rng;
@@ -308,7 +316,7 @@ namespace Pale::forward_path {
                 index += 1 + header.count;
             }
         }
-        return walkLayers<countQueries>(
+        return walkLayers<countQueries, false, secondaryBatch>(
             scene, settings, ray,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 return selectMember(scene, layer, instance, rng, hit);

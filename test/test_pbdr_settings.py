@@ -40,18 +40,26 @@ class ConfigurationTests(unittest.TestCase):
         cfg = parse(*args)
         self.assertEqual((cfg.normal_consistency_mode, cfg.normal_consistency_weight,
                           cfg.normal_consistency_start_iteration), ("pgsr", .001, 2000))
+        self.assertFalse(cfg.normal_from_depth_use_mean_depth)
+        self.assertEqual(cfg.mesh_extraction_depth_key, "front_depth")
         self.assertTrue(cfg.mesh_export_learned_normals)
-        self.assertEqual(cfg.mesh_extraction_depth_key, "median_depth")
-        self.assertFalse(parse("--config", str(presets / "lambertian_default.yaml")).mesh_export_learned_normals)
-        front = parse(*args, "--mesh-extraction-depth-key", "front_depth", "--no-mesh-export-learned-normals")
-        self.assertFalse(front.mesh_export_learned_normals)
-        self.assertEqual(front.mesh_extraction_depth_key, "front_depth")
-        self.assertEqual(front.renderer_settings.as_dict(front), cfg.renderer_settings.as_dict(cfg))
-        with TemporaryDirectory() as tmp:
-            save_run_config(Path(tmp), front, "test")
-            restored = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME))
-            self.assertFalse(restored.mesh_export_learned_normals)
-            self.assertEqual(restored.mesh_extraction_depth_key, "front_depth")
+        lambertian = parse("--config", str(presets / "lambertian_default.yaml"))
+        self.assertEqual(lambertian.mesh_extraction_depth_key, "median_depth")
+        self.assertFalse(lambertian.mesh_export_learned_normals)
+
+        median = parse(*args, "--mesh-extraction-depth-key", "median_depth")
+        faces = parse(*args, "--no-mesh-export-learned-normals")
+        for run, depth, learned in ((cfg, "front_depth", True),
+                                    (median, "median_depth", True),
+                                    (faces, "front_depth", False)):
+            with self.subTest(depth=depth, learned=learned), TemporaryDirectory() as tmp:
+                self.assertEqual(run.mesh_extraction_depth_key, depth)
+                self.assertEqual(run.mesh_export_learned_normals, learned)
+                self.assertEqual(run.renderer_settings.as_dict(run), cfg.renderer_settings.as_dict(cfg))
+                save_run_config(Path(tmp), run, "test")
+                restored = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME))
+                self.assertEqual(restored.mesh_extraction_depth_key, depth)
+                self.assertEqual(restored.mesh_export_learned_normals, learned)
 
     def test_final_only_mesh_scoring_defaults(self):
         preset_dir = Path(__file__).resolve().parents[1] / "config"

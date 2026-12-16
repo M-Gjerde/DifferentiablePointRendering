@@ -9,9 +9,11 @@
         // The secondary segment reuses the camera words for the selected
         // weight/probability ratio and sampling probability (negative means replay).
         uint32_t primitive, instance, transform, cameraSlabsOrRatio, cameraMemberOrProbability, flags;
-        static constexpr uint32_t nullCountShift = 8;
+        static constexpr uint32_t nullCountShift = 8, selectedCountShift = 16, selectedMemberShift = 24;
+        uint32_t selectedCount() const { return (flags >> selectedCountShift) & 255u; }
 
-        enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32 };
+        enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32,
+                               pairedNull = 64 };
         explicit RecordedBounce(const Step& s)
             : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
               source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
@@ -21,10 +23,12 @@
               instance(s.hit.instance), transform(s.hit.transform),
               cameraSlabsOrRatio(s.ray.cameraRay ? s.cameraSlabs : std::bit_cast<uint32_t>(s.selectedRatio)),
               cameraMemberOrProbability(s.ray.cameraRay ? s.cameraMember
-                                                        : std::bit_cast<uint32_t>(s.singleMemberProbability)),
+                                                        : std::bit_cast<uint32_t>(s.selectedProbability)),
               flags((s.hit.mesh ? mesh : 0u) | (s.ray.cameraRay ? camera : 0u) | (s.hasScatter ? scattered : 0u) |
                     (s.terminal ? terminal : 0u) | (s.scatter.delta ? delta : 0u) |
-                    (s.scatter.refracted ? refracted : 0u) | (s.nullCount << nullCountShift)) {}
+                    (s.scatter.refracted ? refracted : 0u) | (s.pairedNull ? pairedNull : 0u) |
+                    (s.nullCount << nullCountShift) | (s.selectedCount << selectedCountShift) |
+                    (s.selectedMember << selectedMemberShift)) {}
         void restoreVertex(Step& s) const {
             s.hit.position = position.value();
             s.hit.normal = normal.value();
@@ -47,8 +51,11 @@
                 s.cameraMember = cameraMemberOrProbability;
             } else {
                 s.selectedRatio = std::bit_cast<float>(cameraSlabsOrRatio);
-                s.singleMemberProbability = std::bit_cast<float>(cameraMemberOrProbability);
-                s.nullCount = flags >> nullCountShift;
+                s.selectedProbability = std::bit_cast<float>(cameraMemberOrProbability);
+                s.nullCount = (flags >> nullCountShift) & 255u;
+                s.selectedCount = selectedCount();
+                s.selectedMember = flags >> selectedMemberShift;
+                s.pairedNull = (flags & pairedNull) != 0;
             }
             s.source = source.value();
             s.continuation = continuation.value();
@@ -132,6 +139,7 @@
         }
         tape.counts[lane] = count;
     }
+    template <bool shadowBatch>
     inline void shadeSaved(const GradientSink& sink, const PathTracerSettings& settings, const PlanarLightGuide& lights,
                            PathTape tape, size_t lane, uint32_t d) {
         const size_t index = size_t(d) * tape.stride + lane;
@@ -144,7 +152,7 @@
         const auto m = materialAt(sink.scene, settings, s);
         const auto guide = guideAt(settings, lights, s, m, d);
         ShadingAdjoint bar;
-        auto light = directConnection(sink, settings, s.hit, m, s.hit.position, m.n, s.offset, task.index, task.light,
+        auto light = directConnection<shadowBatch>(sink, settings, s.hit, m, s.hit.position, m.n, s.offset, task.index, task.light,
                                       task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
         tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal + bar.shadowNormal,
                                bar.outgoing};

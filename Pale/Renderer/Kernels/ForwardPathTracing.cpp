@@ -9,6 +9,84 @@
 #include <stdexcept>
 
 namespace Pale::forward_path {
+    // Replace counts with exclusive bucket starts. One group scans contiguous
+    // tiles on the in-order renderer queue, without a host count or readback.
+    static void prefixRayBins(sycl::queue& queue, uint32_t* bins, uint32_t binCount) {
+        constexpr uint32_t threads = 128, width = 8;
+        queue.parallel_for(sycl::nd_range<1>{{threads}, {threads}}, [=](sycl::nd_item<1> it) {
+            uint32_t carry = 0;
+            for (uint32_t base = 0; base < binCount; base += threads * width) {
+                const uint32_t first = base + it.get_local_linear_id() * width;
+                uint32_t local[width], total = 0;
+                for (uint32_t j = 0; j < width; ++j) {
+                    local[j] = total;
+                    if (first + j < binCount) total += bins[first + j];
+                }
+                const auto group = it.get_group();
+                const uint32_t start = carry + sycl::exclusive_scan_over_group(group, total, sycl::plus<uint32_t>{});
+                for (uint32_t j = 0; j < width; ++j)
+                    if (first + j < binCount) bins[first + j] = start + local[j];
+                carry = sycl::group_broadcast(group, start + total, threads - 1);
+            }
+        });
+    }
+
+    // The first two words remain the ping-pong ray counters. Reuse the
+    // remaining workspace at each depth, after the preceding trace finishes.
+    struct SecondaryOrder {
+        static constexpr uint32_t bins = 512u * 64u;
+        static constexpr uint32_t threshold = 65536u;
+
+        static size_t storage(uint32_t capacity) {
+            return 2u + (capacity >= threshold ? bins + 3u * size_t(capacity) : 0u);
+        }
+
+        // Quantization only affects scheduling. The path, including its
+        // origin, direction, sample slot and medium stack, stays untouched.
+        static uint32_t key(const Ray& ray, const TLASNode& root) {
+            auto cell = [](float x) {
+                return uint32_t(sycl::fmin(7.f, sycl::fmax(0.f, 8.f * x)));
+            };
+            const auto o = (ray.origin - root.aabbMin) / (root.aabbMax - root.aabbMin);
+            const uint32_t position = (cell(o.x()) << 6) | (cell(o.y()) << 3) | cell(o.z());
+            // Octahedral projection. Morton order keeps adjacent direction
+            // cells together when one cell contains less than a subgroup.
+            const auto d = ray.direction;
+            const float scale = 1.f / (sycl::fabs(d.x()) + sycl::fabs(d.y()) + sycl::fabs(d.z()));
+            const float x = d.x() * scale, y = d.y() * scale;
+            const float u = d.z() < 0.f ? sycl::copysign(1.f - sycl::fabs(y), x) : x;
+            const float v = d.z() < 0.f ? sycl::copysign(1.f - sycl::fabs(x), y) : y;
+            const auto spread = [](uint32_t a) {
+                return (a & 1u) | ((a & 2u) << 1) | ((a & 4u) << 2);
+            };
+            return (position << 6) | spread(cell(.5f * u + .5f)) | (spread(cell(.5f * v + .5f)) << 1);
+        }
+
+        static const uint32_t* sort(sycl::queue& queue, const TLASNode* root, const ForwardPathRay* rays,
+                                    const uint32_t* active, uint32_t* scratch, uint32_t count) {
+            auto* offsets = scratch;
+            auto* keys = offsets + bins;
+            auto* ranks = keys + count;
+            auto* order = ranks + count;
+            queue.fill(offsets, 0u, bins);
+            queue.parallel_for<class RankForwardSecondaryRays>(sycl::range<1>(count), [=](sycl::id<1> id) {
+                const uint32_t i = id[0];
+                if (i >= *active) return;
+                const uint32_t k = key(rays[i].ray, *root);
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space> counter(offsets[k]);
+                keys[i] = k;
+                ranks[i] = counter.fetch_add(1u);
+            });
+            prefixRayBins(queue, offsets, bins);
+            queue.parallel_for<class OrderForwardSecondaryRays>(sycl::range<1>(count), [=](sycl::id<1> id) {
+                const uint32_t i = id[0];
+                if (i < *active) order[offsets[keys[i]] + ranks[i]] = i;
+            });
+            return order;
+        }
+    };
+
     inline float3 environmentMiss(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                   const ForwardPathRay& path, uint32_t depth) {
         // A primary miss remains transparent. Hybrid gathers already include
@@ -60,9 +138,10 @@ namespace Pale::forward_path {
         return {draws, slots, slots + slotCount, capacity};
     }
 
+    template <bool shadowBatch>
     static void resolveShadowQueue(sycl::queue& queue, const CameraGatherArguments* arguments,
                                    ShadowQueue shadows, float3* samples, uint32_t count) {
-        queue.parallel_for<class ResolveForwardEmitterShadows>(sycl::range<1>(count), [=](sycl::id<1> id) {
+        queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
             auto scene = arguments->scene;
             scene.pbrMaterials = nullptr;
             scene.hasBlend = false;
@@ -78,7 +157,7 @@ namespace Pale::forward_path {
             AreaLightSample light{};
             light.positionW = draw.lightPosition.value();
             light.meshTriangleIndex = draw.triangle;
-            const auto connection = connectLight<false>(
+            const auto connection = connectLight<false, shadowBatch>(
                 scene, arguments->settings, {draw.origin.value(), draw.direction.value()}, lamp, light,
                 [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
             const auto direct = draw.bsdfRadiance.value() *
@@ -399,6 +478,7 @@ namespace Pale {
         if (!settings.pathSamples || !settings.pathBounces || settings.pathBounces>12)
             throw std::invalid_argument("Path tracing requires 1–12 bounces and at least one sample");
         const bool hybrid = settings.integratorKind == IntegratorKind::hybrid;
+        const bool sortSecondary = scene.pointCount && scene.tlasNodeCount;
         if (uint64_t(settings.pathSampleOffset) + settings.pathSamples - 1 > UINT32_MAX)
             throw std::invalid_argument("Path sample interval exceeds the index range");
         if (hybrid && settings.sharedHeightEnabled)
@@ -428,7 +508,7 @@ namespace Pale {
                                 if (!rays)
                                     throw std::bad_alloc();
                             }
-                            w.counts = sycl::malloc_device<uint32_t>(2, queue);
+                            w.counts = sycl::malloc_device<uint32_t>(forward_path::SecondaryOrder::storage(n), queue);
                             if (!w.counts)
                                 throw std::bad_alloc();
                         }
@@ -525,9 +605,15 @@ namespace Pale {
                             // odd and even bounces compile identical kernels twice.
                             auto* counts = w.counts;
                             queue.fill(counts + (d+1)%2, 0u, 1);
+                            const uint32_t* order = nullptr;
+                            if (sortSecondary && d && d < settings.pathBounces &&
+                                count >= forward_path::SecondaryOrder::threshold)
+                                order = forward_path::SecondaryOrder::sort(
+                                    queue, scene.tlasNodes, in, counts + d%2, counts + 2, count);
                             // Exclude the texture and environment branches from the
                             // common training kernel only when the scene cannot use them.
-                            auto trace = [&]<bool countQueries, bool noPbr = false, bool deferShadows = false>() {
+                            auto trace = [&]<bool countQueries, bool noPbr = false, bool deferShadows = false,
+                                             bool secondaryBatch = false>() {
                                 constexpr uint32_t group = 64;
                                 const uint32_t padded = (count + group - 1) / group * group;
                                 queue.parallel_for(sycl::nd_range<1>{{padded}, {group}}, [=](sycl::nd_item<1> it) {
@@ -543,7 +629,7 @@ namespace Pale {
                                             scene.hasBlend = false;
                                         }
                                         const auto& primary = arguments->cache;
-                                        ray = in[slot];
+                                        ray = in[order ? order[slot] : slot];
                                         const uint32_t local = first + ray.sampleSlot % tile;
                                         const uint32_t pixel = primary.activePixelIds ? primary.activePixelIds[local] : local;
                                         const uint32_t sample =
@@ -552,7 +638,7 @@ namespace Pale {
                                             rng::makeSeed(settings.seed, pixel, d, rng::kStreamTraversal, sample));
                                         auto color = samples[ray.sampleSlot];
                                         forward_path::Hit hit;
-                                        if (forward_path::intersect<countQueries>(scene, settings, ray.ray, rng, hit,
+                                        if (forward_path::intersect<countQueries, secondaryBatch>(scene, settings, ray.ray, rng, hit,
                                                 d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces))
                                             survives = forward_path::bounce<countQueries, deferShadows>(
                                                 scene, settings, guide, camera, hit, d, ray, color, rng, shadows);
@@ -582,8 +668,16 @@ namespace Pale {
                                 // Resolve even paths that died at this scatter, before
                                 // the next bounce can add to their original sample.
                                 queue.fill(shadows.counts, 0u, scene.lightCount);
-                                trace.template operator()<false, true, true>();
-                                forward_path::resolveShadowQueue(queue, arguments, shadows, samples, count);
+                                const bool batched = scene.soleCloudInstance != kInvalidIndex &&
+                                                     rendererDebugPointHitBatchSize(settings) > 1;
+                                if (batched && d)
+                                    trace.template operator()<false, true, true, true>();
+                                else
+                                    trace.template operator()<false, true, true>();
+                                if (batched)
+                                    forward_path::resolveShadowQueue<true>(queue, arguments, shadows, samples, count);
+                                else
+                                    forward_path::resolveShadowQueue<false>(queue, arguments, shadows, samples, count);
                             } else if (scene.profileCounters)
                                 trace.template operator()<true>();
                             else if (plainScene)

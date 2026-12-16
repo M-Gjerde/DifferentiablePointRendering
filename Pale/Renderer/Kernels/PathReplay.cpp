@@ -37,15 +37,16 @@ namespace Pale::replay {
     };
 
     // A staged secondary pull owns its slot from hit selection through differentiation.
-    // The pull replaces the null hits only after the same lane has consumed them.
-    struct NullHit {
+    // Store null hits first, then the unselected neighbors of a sampled member.
+    // The sampled member itself is already on the path tape.
+    struct SegmentHit {
         uint32_t primitive;
         float px, py, pz, u, v, profile, probability, ratio;
         LocalSurfelLayerHit hit() const { return {0.f, primitive, profile, float3{px, py, pz}, float2{u, v}, false}; }
     };
     union VertexSlot {
         static constexpr uint32_t capacity = 2;
-        NullHit nulls[capacity];
+        SegmentHit hits[capacity];
         VertexPull pull;
     };
     static_assert(sizeof(VertexSlot) == 72 && std::is_trivially_copyable_v<VertexSlot>);
@@ -54,10 +55,11 @@ namespace Pale::replay {
         fp::WeightProduct segment;
         uint32_t cameraSlabs = kInvalidIndex, cameraMember = kInvalidIndex;
         // Secondary segments: a nonnegative value denotes a cached chain of
-        // singleton layers ending at a mesh (zero) or a selected surfel (positive).
-        float singleMemberProbability = 0.f, selectedRatio = 1.f;
+        // layers ending at a mesh (zero) or a selected surfel (positive).
+        float selectedProbability = 0.f, selectedRatio = 1.f;
         VertexSlot* slot = nullptr;
-        uint32_t nullCount = 0;
+        uint32_t nullCount = 0, selectedCount = 1, selectedMember = 0;
+        bool pairedNull = false;
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
@@ -188,18 +190,34 @@ namespace Pale::replay {
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 const auto c = sampleLayer(layer, rng, s.terminal);
                 const float ratio = c.weight / c.probability;
-                if (s.singleMemberProbability >= 0.f) {
+                if (s.selectedProbability >= 0.f) {
                     if (layer.hitCount == 1u && c.member == 0u) {
-                        s.singleMemberProbability = c.probability;
+                        s.selectedProbability = c.probability;
                         s.selectedRatio = ratio;
-                    } else if (s.slot && layer.hitCount == 1u && s.nullCount < VertexSlot::capacity) {
-                        const auto& h = layer.hits[0];
-                        const auto x = h.hitPositionW;
-                        s.slot->nulls[s.nullCount++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv.x(), h.uv.y(),
-                                                        h.alphaGeom, c.probability, ratio};
+                    } else if (s.slot && layer.hitCount &&
+                               s.nullCount + layer.hitCount <= VertexSlot::capacity + (c.member != kInvalidIndex)) {
+                        uint32_t write = s.nullCount;
+                        for (uint32_t j = 0; j < layer.hitCount; ++j) {
+                            if (j == c.member) continue;
+                            const auto& h = layer.hits[j];
+                            const auto x = h.hitPositionW;
+                            s.slot->hits[write++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv.x(), h.uv.y(),
+                                                    h.alphaGeom, c.probability, ratio};
+                        }
+                        if (c.member != kInvalidIndex) {
+                            s.selectedCount = layer.hitCount;
+                            s.selectedMember = c.member;
+                            s.selectedProbability = c.probability;
+                            s.selectedRatio = ratio;
+                        } else {
+                            // Two stored null members can be two singleton layers
+                            // or one pair. In the latter each slope includes its neighbor.
+                            s.pairedNull = layer.hitCount == 2;
+                            s.nullCount = write;
+                        }
                     } else {
-                        // Overflow and multi-member slabs replay the entire segment.
-                        s.singleMemberProbability = -1.f;
+                        // An incomplete cache always replays the entire segment.
+                        s.selectedProbability = -1.f;
                     }
                 }
                 s.segment.multiply(ratio);
@@ -297,6 +315,32 @@ namespace Pale::replay {
         }
     }
 
+    // Rebuild just the alpha vector in original slab order, using the exact
+    // profile returned by intersection. Keep the native quadrature and VJP.
+    [[gnu::noinline]] inline void cachedSelectedAdjoint(const GradientSink& sink, const Step& s,
+                                                        float factor, bool fixedUV, float distance,
+                                                        float3& start, float3& end, bool separateRim) {
+        constexpr uint32_t maxMembers = VertexSlot::capacity + 1;
+        float alpha[maxMembers], column[maxMembers];
+        const auto neighbor = [&](uint32_t j) -> const SegmentHit& {
+            return s.slot->hits[s.nullCount + j - (j > s.selectedMember)];
+        };
+        for (uint32_t j = 0; j < s.selectedCount; ++j) {
+            const bool endpoint = j == s.selectedMember;
+            const auto primitive = endpoint ? s.hit.primitive : neighbor(j).primitive;
+            const float profile = endpoint ? s.hit.profile : neighbor(j).profile;
+            alpha[j] = sycl::clamp(sink.scene.points[primitive].opacity * profile, 0.f, 1.f);
+        }
+        const auto norm = computeSlabWeightNormalization(alpha, s.selectedCount);
+        for (uint32_t j = 0; j < s.selectedCount; ++j) {
+            computeNormalizedSlabWeightDerivativeColumn(alpha, s.selectedCount, j, norm, column);
+            const bool endpoint = j == s.selectedMember;
+            const auto vertex = endpoint ? s.hit : surfelVertex(sink.scene, neighbor(j).hit(), s.hit.instance);
+            footprintAdjoint(sink, vertex, factor * column[s.selectedMember], fixedUV && endpoint,
+                             s.ray.origin, s.ray.direction, distance, start, end, false, separateRim);
+        }
+    }
+
     inline void segmentAdjoint(const GradientSink& sink, const PathTracerSettings& settings, const Step& s,
                                bool fixedUV, uint64_t seed, float barWeight, float3& barOrigin,
                                float3& barEnd, bool cameraSegment, bool separateRim) {
@@ -304,22 +348,32 @@ namespace Pale::replay {
             s.gatherVisible && !s.hit.mesh && settings.rendererDebugShareLocalLayerDirectLighting;
         if (!shared && barWeight == 0.f)
             return;
-        if (!cameraSegment && s.singleMemberProbability >= 0.f) {
+        if (!cameraSegment && s.selectedProbability >= 0.f) {
             const float distance = length(s.hit.position - s.ray.origin);
-            // Null singleton slopes are -1. Only a selected endpoint can have
-            // fixed UVs. Keep traversal order and the full zero-factor rule.
+            // Only a selected endpoint can have fixed UVs. Keep traversal
+            // order and the full zero-factor rule.
             for (uint32_t j = 0; j < s.nullCount; ++j) {
-                const auto& h = s.slot->nulls[j];
+                const auto& h = s.slot->hits[j];
                 const float factor = barWeight * s.segment.excluding(h.ratio) / h.probability;
-                if (factor != 0.f)
-                    footprintAdjoint(sink, surfelVertex(sink.scene, h.hit(), sink.scene.soleCloudInstance),
-                                     -factor, false, s.ray.origin, s.ray.direction, distance,
-                                     barOrigin, barEnd, false, separateRim);
+                if (factor == 0.f) continue;
+                float slope = -1.f;
+                if (s.pairedNull) {
+                    static_assert(VertexSlot::capacity == 2, "Larger caches need explicit slab boundaries");
+                    const auto& other = s.slot->hits[1u - j];
+                    slope *= 1.f - sycl::clamp(sink.scene.points[other.primitive].opacity * other.profile, 0.f, 1.f);
+                }
+                footprintAdjoint(sink, surfelVertex(sink.scene, h.hit(), sink.scene.soleCloudInstance),
+                                 factor * slope, false, s.ray.origin, s.ray.direction, distance,
+                                 barOrigin, barEnd, false, separateRim);
             }
-            if (s.singleMemberProbability > 0.f) {
+            if (s.selectedProbability > 0.f) {
                 const float others = s.nullCount ? s.segment.excluding(s.selectedRatio) : 1.f;
-                footprintAdjoint(sink, s.hit, barWeight * others / s.singleMemberProbability, fixedUV,
-                                 s.ray.origin, s.ray.direction, distance, barOrigin, barEnd, false, separateRim);
+                const float factor = barWeight * others / s.selectedProbability;
+                if (s.selectedCount == 1)
+                    footprintAdjoint(sink, s.hit, factor, fixedUV, s.ray.origin, s.ray.direction, distance,
+                                     barOrigin, barEnd, false, separateRim);
+                else if (factor != 0.f)
+                    cachedSelectedAdjoint(sink, s, factor, fixedUV, distance, barOrigin, barEnd, separateRim);
             }
             return;
         }
@@ -1078,7 +1132,7 @@ namespace Pale {
     static void submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
                                     uint32_t activePixels, size_t first, size_t count,
                                     uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
-                                    replay::CameraAdjointDraw* draws) {
+                                    replay::CameraAdjointDraw* draws, bool shadowBatch) {
         queue.fill(tape.bucketCounts, 0u, lightCount);
         const auto makeSink = [=](uint32_t pixel, replay::CameraAdjointDraw* draw) {
             const auto& settings = args->settings;
@@ -1128,26 +1182,29 @@ namespace Pale {
         for (size_t firstShadow = 0; firstShadow < count * bounces; firstShadow += shadowStride) {
             const size_t work = std::min(count * bounces - firstShadow, shadowStride);
             const AdjointKernelDispatch dispatch("Short-path replay · Evaluate shadow visibility");
-            const auto event = queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
-                size_t offset = firstShadow + id[0];
-                uint32_t lamp = 0;
-                for (; lamp < lightCount; ++lamp) {
-                    auto n = tape.bucketCounts[lamp];
-                    if (offset < n)
-                        break;
-                    offset -= n;
-                }
-                if (lamp == lightCount)
-                    return;
-                size_t task = tape.order[size_t(lamp) * tape.stride * bounces + offset];
-                const uint32_t depth = uint32_t(task / tape.stride);
-                const size_t lane = task % tape.stride;
-                const auto pixel = replayPixel(args, (first + lane) % activePixels);
-                auto sink = makeSink(pixel, nullptr);
-                sink.shadowOverflow = tape.spill + id[0];
-                sink.shadowStride = uint32_t(shadowStride);
-                replay::shadeSaved(sink, args->settings, args->lights, tape, lane, depth);
-            });
+            auto launch = [&]<bool fast>() {
+                return queue.parallel_for(sycl::range<1>(work), [=](sycl::id<1> id) {
+                    size_t offset = firstShadow + id[0];
+                    uint32_t lamp = 0;
+                    for (; lamp < lightCount; ++lamp) {
+                        auto n = tape.bucketCounts[lamp];
+                        if (offset < n)
+                            break;
+                        offset -= n;
+                    }
+                    if (lamp == lightCount)
+                        return;
+                    size_t task = tape.order[size_t(lamp) * tape.stride * bounces + offset];
+                    const uint32_t depth = uint32_t(task / tape.stride);
+                    const size_t lane = task % tape.stride;
+                    const auto pixel = replayPixel(args, (first + lane) % activePixels);
+                    auto sink = makeSink(pixel, nullptr);
+                    sink.shadowOverflow = tape.spill + id[0];
+                    sink.shadowStride = uint32_t(shadowStride);
+                    replay::shadeSaved<fast>(sink, args->settings, args->lights, tape, lane, depth);
+                });
+            };
+            const auto event = shadowBatch ? launch.template operator()<true>() : launch.template operator()<false>();
             dispatch.submitted(event);
         }
         if (!tape.vertices || !draws)
@@ -1156,7 +1213,7 @@ namespace Pale {
         // Each entry retains its original path lane, tape location and random samples.
         constexpr uint32_t sortTile = 2048, groupSize = 128, slots = sortTile / groupSize;
         // Put cached chains together so their warps skip the entire BVH walk.
-        constexpr uint32_t cachedBin = 8, binCount = cachedBin + 1;
+        constexpr uint32_t cachedBin = 8, cachedSlabBin = 9, binCount = cachedSlabBin + 1;
         const size_t sortTiles = (count + sortTile - 1) / sortTile;
         const AdjointKernelDispatch sortDispatch("Short-path replay · Sort secondary vertices");
         const auto sortEvent = queue.submit([&](sycl::handler& cgh) {
@@ -1177,8 +1234,10 @@ namespace Pale {
                         if (lane < count && depth < tape.counts[lane]) {
                             const auto v = tape.load(lane, depth);
                             const auto dir = v.direction;
-                            key = std::bit_cast<float>(v.cameraMemberOrProbability) >= 0.f
-                                ? cachedBin : (dir.x < 0.f) + 2 * (dir.y < 0.f) + 4 * (dir.z < 0.f);
+                            if (std::bit_cast<float>(v.cameraMemberOrProbability) >= 0.f)
+                                key = v.selectedCount() > 1 ? cachedSlabBin : cachedBin;
+                            else
+                                key = (dir.x < 0.f) + 2 * (dir.y < 0.f) + 4 * (dir.z < 0.f);
                             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                              sycl::access::address_space::local_space>
                                 counter(bins[key]);
@@ -1365,7 +1424,9 @@ namespace Pale {
                     for (size_t first = 0; first < total; first += tape.stride) {
                         submitShadowBuckets(pkg.queue, arguments, activePixels, first,
                                             std::min(total - first, tape.stride), scene.lightCount,
-                                            settings.pathBounces, tape, cameraDraws);
+                                            settings.pathBounces, tape, cameraDraws,
+                                            scene.soleCloudInstance != kInvalidIndex && !scene.hasBlend &&
+                                                rendererDebugPointHitBatchSize(settings) > 1);
                     }
                     return;
                 }

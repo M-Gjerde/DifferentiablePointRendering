@@ -54,6 +54,7 @@ namespace Pale::replay {
     // The gather evaluates the BSDF and G at the actual primary shading point.
     // Path MIS uses the normal-offset origin for its corresponding BSDF strategy.
     // Both traverse the same slab propagation to the selected endpoint member.
+    template <bool shadowBatch = false>
     inline float3 directConnection(const GradientSink& sink, const PathTracerSettings& settings,
                                    const Vertex& receiver, const Material& m, float3 position,
                                    float3 shadowNormal, float eps, uint32_t lightIndex,
@@ -90,7 +91,7 @@ namespace Pale::replay {
         ShadowPullbackCache cached;
         cached.overflow = sink.shadowOverflow;
         cached.stride = sink.shadowStride;
-        const auto connection = forward_path::connectLight<false>(
+        const auto connection = forward_path::connectLight<false, shadowBatch>(
             sink.scene, settings, shadowRay, lightIndex, light,
             [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                 if (differentiate)
@@ -140,7 +141,7 @@ namespace Pale::replay {
                                          shadowRay.direction, shadowDistance, barStart, barEnd, false, separateRim);
                 }
             } else if (barWeight != 0.f && connection.hasLayers) {
-                forward_path::connectLight<false>(
+                forward_path::connectLight<false, shadowBatch>(
                     sink.scene, settings, shadowRay, lightIndex, light,
                     [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                         const float factor = barWeight * connection.excluding(w);
