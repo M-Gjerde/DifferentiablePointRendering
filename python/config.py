@@ -247,6 +247,8 @@ class OptimizationConfig:
 
     # Pruning and topology maintenance
     min_surfel_area: float = math.pi * 1.0e-4
+    # When set, the training-camera extent determines both absolute size limits.
+    min_surfel_scale_fraction: float | None = field(default=None, kw_only=True)
     min_surfel_opacity: float = 0.2  # Strict opacity < threshold; 0 disables opacity pruning.
     topology_freeze_last_iterations: int = 0  # 0 disables the final densification/pruning freeze.
     prune_interval: int = 100
@@ -370,6 +372,9 @@ class OptimizationConfig:
             raise ValueError("--densification-seed must be an unsigned 64-bit integer")
         if not math.isfinite(self.min_surfel_opacity) or not 0.0 <= self.min_surfel_opacity <= 1.0:
             raise ValueError("--min-surfel-opacity must be finite and in [0, 1]")
+        if self.min_surfel_scale_fraction is not None and (
+                not math.isfinite(self.min_surfel_scale_fraction) or self.min_surfel_scale_fraction <= 0):
+            raise ValueError("--min-surfel-scale-fraction must be finite and positive")
         if not math.isfinite(self.inactive_transport_min_score) or self.inactive_transport_min_score < 0:
             raise ValueError("--inactive-transport-min-score must be finite and non-negative")
         if self.topology_freeze_last_iterations < 0:

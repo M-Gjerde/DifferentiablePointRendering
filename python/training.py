@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -721,6 +722,46 @@ def compute_iteration_gradients(
     )
 
 
+def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequence[str]) -> float | None:
+    """Resolve size limits and return the shared training-camera extent for LR scaling."""
+    fraction = config.min_surfel_scale_fraction
+    extent = None
+    if config.use_position_lr_scene_scale or config.densification_use_cloning or fraction is not None:
+        from extract_mesh import load_scene_xml_cameras
+        cameras = load_scene_xml_cameras(Path(config.scene_xml))
+        origins = [np.linalg.inv(cameras[name].world_to_camera)[:3, 3] for name in training_camera_ids]
+        extent = optimizers.camera_extent_lr_scale(origins)
+    if fraction is not None:
+        radius = fraction * extent
+        area = math.pi * radius * radius
+        if radius <= 0 or area <= 0 or not math.isfinite(area):
+            raise ValueError("Scene-scaled minimum surfel radius and area must be finite and positive")
+        config.densification_scale_min = radius
+        config.min_surfel_area = area
+        # prepare_run saves before the renderer reports the training camera subset.
+        # Record the effective thresholds alongside the fraction for reproducible resumes.
+        io_utils.save_run_config(config.output_dir, config, config.output_dir.name)
+        print_status(f"Minimum split radius={radius:.6g}, pruning area={area:.6g}, scene extent={extent:.6g}")
+    clone_max_scale = helpers.cloning_max_scale_for_config(config, extent)
+    (config.output_dir / "densification_size_policy.json").write_text(json.dumps({
+        "use_cloning": config.densification_use_cloning,
+        "clone_scale_fraction": config.densification_clone_scale_fraction,
+        "scene_extent": extent,
+        "clone_max_scale": clone_max_scale,
+        "split_method": config.densification_split_method,
+        "min_surfel_scale_fraction": fraction,
+        "densification_scale_min": config.densification_scale_min,
+        "min_surfel_area": config.min_surfel_area,
+        "definition": "When cloning is enabled, clone if max(su, sv) <= clone_max_scale, otherwise split.",
+        "minimum_definition": ("Use absolute split radius and pruning area." if fraction is None else
+                               "r = min_surfel_scale_fraction * scene_extent. Split minimum per axis is r. "
+                               "Prune at ellipse area <= pi * r^2."),
+    }, indent=2))
+    if clone_max_scale is not None:
+        print_status(f"Cloning enabled: max(su,sv) <= {clone_max_scale:.6g}, scene extent={extent:.6g}")
+    return extent
+
+
 def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer_session=None) -> None:
     if viewer_session:
         viewer_session.set_activity("Preparing training cameras, targets and optimizer")
@@ -904,26 +945,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         config, positions, rotation_delta, scales, albedos, opacities, betas, powers,
         roughness=roughness, metalness=metalness,
     )
-    training_scene_extent = None
-    if config.use_position_lr_scene_scale or config.densification_use_cloning:
-        from extract_mesh import load_scene_xml_cameras
-        lr_cameras = load_scene_xml_cameras(Path(config.scene_xml))
-        lr_camera_origins = [np.linalg.inv(lr_cameras[name].world_to_camera)[:3, 3]
-                             for name in training_camera_ids]
-        training_scene_extent = optimizers.camera_extent_lr_scale(lr_camera_origins)
+    training_scene_extent = configure_surfel_sizes(config, training_camera_ids)
     position_scene_scale = training_scene_extent if config.use_position_lr_scene_scale else 1.0
-    clone_max_scale = helpers.cloning_max_scale_for_config(config, training_scene_extent)
-    (config.output_dir / "densification_size_policy.json").write_text(json.dumps({
-        "use_cloning": config.densification_use_cloning,
-        "clone_scale_fraction": config.densification_clone_scale_fraction,
-        "scene_extent": training_scene_extent,
-        "clone_max_scale": clone_max_scale,
-        "split_method": config.densification_split_method,
-        "definition": "clone if max(su, sv) <= fraction * training-camera extent; otherwise use existing split policy",
-    }, indent=2))
-    if clone_max_scale is not None:
-        print_status(f"Cloning enabled: max(su,sv) <= {clone_max_scale:.6g}, "
-                     f"scene extent={training_scene_extent:.6g}")
     learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
     (config.output_dir / "position_lr_scene_scale.json").write_text(json.dumps({
         "enabled": config.use_position_lr_scene_scale,

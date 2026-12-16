@@ -393,6 +393,17 @@ def _add_densification_arguments(parser) -> None:
 
 def _add_pruning_arguments(parser) -> None:
     pruning = parser.add_argument_group("pruning and topology maintenance")
+    size = pruning.add_mutually_exclusive_group()
+    size.add_argument(
+        "--min-surfel-scale-fraction", type=float, metavar="F",
+        help="Set split minimum radius r = F times the training-camera extent (1.1 times the "
+             "maximum distance from the mean camera center). Set pruning area to pi*r^2. "
+             "Overrides --densification-scale-min and --min-surfel-area.",
+    )
+    size.add_argument(
+        "--no-min-surfel-scale-fraction", dest="min_surfel_scale_fraction", action="store_const", const=None,
+        help="Use absolute split and pruning limits, disabling any preset or checkpoint fraction.",
+    )
     pruning.add_argument(
         "--min-surfel-opacity",
         type=float,
