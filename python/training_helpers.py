@@ -4,7 +4,9 @@ import copy
 import csv
 import math
 import select
+import statistics
 import sys
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -645,6 +647,42 @@ def scheduled_densification_grad_abs_min(
     # Remaining fraction of (initial - final):          100%   56.25%  25%    6.25%   0%
     # These percentages describe the gap, not the full threshold (unless final=0).
     return final_threshold + (initial_threshold - final_threshold) * (1.0 - t) ** decay_power
+
+
+@dataclass(frozen=True)
+class DelayedRefinement:
+    """Couple split, clone and pruning limits to the training cameras' pixel scale."""
+
+    scene_extent: float
+    median_focal_pixels: float
+    total_iterations: int
+    start_fraction = 0.00125
+
+    @classmethod
+    def from_cameras(cls, scene_extent, cameras, total_iterations):
+        focal = []
+        for camera in cameras:
+            if camera.fx <= 0 or camera.fy <= 0 or not math.isfinite(camera.fx * camera.fy):
+                raise ValueError("Delayed refinement requires finite positive focal lengths")
+            focal.append(math.sqrt(camera.fx * camera.fy))
+        if not focal or total_iterations <= 0 or not math.isfinite(scene_extent) or scene_extent <= 0:
+            raise ValueError("Delayed refinement requires training cameras, positive extent and iterations")
+        return cls(scene_extent, statistics.median(focal), total_iterations)
+
+    @property
+    def end_fraction(self) -> float:
+        return min(self.start_fraction, max(0.0005, 1.0 / self.median_focal_pixels))
+
+    def at(self, config: OptimizationConfig, iteration: int) -> OptimizationConfig:
+        # Smoothstep in log radius over the middle third of the global run.
+        t = min(1.0, max(0.0, (3 * iteration - self.total_iterations) / self.total_iterations))
+        fraction = self.start_fraction * (self.end_fraction / self.start_fraction) ** (t * t * (3 - 2 * t))
+        radius = self.scene_extent * fraction
+        # The support threshold scales with footprint area. Preserve explicitly disabled pruning.
+        score = 10.0 * (fraction / self.start_fraction) ** 2 if config.inactive_transport_min_score else 0.0
+        return replace(config, min_surfel_scale_fraction=fraction, min_surfel_area=math.pi * radius ** 2,
+                       densification_scale_min=radius, densification_clone_scale_fraction=4 * fraction,
+                       inactive_transport_min_score=score)
 
 
 def cloning_max_scale_for_config(config: OptimizationConfig, scene_extent: float | None) -> float | None:

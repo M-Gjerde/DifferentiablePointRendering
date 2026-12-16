@@ -71,6 +71,9 @@ prune_after: 400
 inactive_transport_min_score: 5
 
 # Densification
+# Optionally lower the split and pruning radii, clone boundary and transport
+# threshold over the middle third of training. The gradient schedule is independent.
+densification_delayed_refinement: false
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0

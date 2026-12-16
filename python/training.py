@@ -718,16 +718,40 @@ def compute_iteration_gradients(
     )
 
 
-def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequence[str]) -> float | None:
-    """Resolve area pruning and cloning independently of the per-axis split limit."""
-    fraction = config.min_surfel_scale_fraction
+def configure_surfel_sizes(
+        config: OptimizationConfig, training_camera_ids: Sequence[str], final_iteration: int,
+) -> tuple[float | None, helpers.DelayedRefinement | None]:
+    """Resolve fixed limits or a camera-based schedule without overwriting the saved preset."""
     extent = None
-    if config.use_position_lr_scene_scale or config.densification_use_cloning or fraction is not None:
+    schedule = None
+    schedule_info = {}
+    if (config.use_position_lr_scene_scale or config.densification_use_cloning
+            or config.min_surfel_scale_fraction is not None or config.densification_delayed_refinement):
         from extract_mesh import load_scene_xml_cameras
         cameras = load_scene_xml_cameras(Path(config.scene_xml))
-        origins = [np.linalg.inv(cameras[name].world_to_camera)[:3, 3] for name in training_camera_ids]
+        training_cameras = [cameras[name] for name in training_camera_ids]
+        origins = [np.linalg.inv(camera.world_to_camera)[:3, 3] for camera in training_cameras]
         extent = optimizers.camera_extent_lr_scale(origins)
-    if fraction is not None:
+        if config.densification_delayed_refinement:
+            schedule = helpers.DelayedRefinement.from_cameras(extent, training_cameras, final_iteration)
+            # Report sizes at the start of this segment, even when resuming in the middle.
+            config = schedule.at(config, config.resume_iteration_offset)
+            final = schedule.at(config, final_iteration)
+            schedule_info = {"delayed_refinement": {
+                "initial_iteration": config.resume_iteration_offset,
+                "total_iterations": final_iteration,
+                "median_focal_pixels": schedule.median_focal_pixels,
+                "start_fraction": schedule.start_fraction,
+                "end_fraction": schedule.end_fraction,
+                "final_split_radius": final.densification_scale_min,
+                "final_pruning_area": final.min_surfel_area,
+                "final_clone_max_scale": helpers.cloning_max_scale_for_config(final, extent),
+                "final_transport_min_score": final.inactive_transport_min_score,
+            }}
+            print_status(f"Delayed refinement: split radius {config.densification_scale_min:.6g} "
+                         f"to {final.densification_scale_min:.6g} over the middle third of training.")
+    fraction = config.min_surfel_scale_fraction
+    if schedule is None and fraction is not None:
         radius = fraction * extent
         area = math.pi * radius * radius
         if radius <= 0 or area <= 0 or not math.isfinite(area):
@@ -739,6 +763,7 @@ def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequ
         print_status(f"Equivalent pruning radius={radius:.6g}, pruning area={area:.6g}, scene extent={extent:.6g}")
     clone_max_scale = helpers.cloning_max_scale_for_config(config, extent)
     (config.output_dir / "densification_size_policy.json").write_text(json.dumps({
+        **schedule_info,
         "use_cloning": config.densification_use_cloning,
         "clone_scale_fraction": config.densification_clone_scale_fraction,
         "scene_extent": extent,
@@ -747,6 +772,7 @@ def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequ
         "min_surfel_scale_fraction": fraction,
         "densification_scale_min": config.densification_scale_min,
         "min_surfel_area": config.min_surfel_area,
+        "inactive_transport_min_score": config.inactive_transport_min_score,
         "definition": "When cloning is enabled, clone if max(su, sv) <= clone_max_scale, otherwise split.",
         "minimum_definition": ("Prune at ellipse area <= min_surfel_area." if fraction is None else
                                "Prune at ellipse area <= pi * (min_surfel_scale_fraction * scene_extent)^2."),
@@ -755,7 +781,7 @@ def configure_surfel_sizes(config: OptimizationConfig, training_camera_ids: Sequ
     }, indent=2))
     if clone_max_scale is not None:
         print_status(f"Cloning enabled: max(su,sv) <= {clone_max_scale:.6g}, scene extent={extent:.6g}")
-    return extent
+    return extent, schedule
 
 
 def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer_session=None) -> None:
@@ -941,7 +967,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         config, positions, rotation_delta, scales, albedos, opacities, betas, powers,
         roughness=roughness, metalness=metalness,
     )
-    training_scene_extent = configure_surfel_sizes(config, training_camera_ids)
+    resume_iteration_offset = max(0, int(config.resume_iteration_offset))
+    final_global_iteration = resume_iteration_offset + int(config.iterations)
+    training_scene_extent, refinement = configure_surfel_sizes(config, training_camera_ids, final_global_iteration)
     position_scene_scale = training_scene_extent if config.use_position_lr_scene_scale else 1.0
     learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
     (config.output_dir / "position_lr_scene_scale.json").write_text(json.dumps({
@@ -953,8 +981,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     }, indent=2))
     print_status(f"Position LR scene scale={position_scene_scale:.6g}, "
                  f"scaled base LR={learning_rate_schedules['base_learning_rates']['position']:.6g}")
-    resume_iteration_offset = max(0, int(config.resume_iteration_offset))
-    final_global_iteration = resume_iteration_offset + int(config.iterations)
     if resume_iteration_offset > 0:
         print_status(
             "[checkpoint] Continuing iteration-dependent schedules from "
@@ -1050,6 +1076,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     if not np.isfinite(inactive_transport_min_score) or inactive_transport_min_score < 0.0:
         raise ValueError("inactive_transport_min_score must be finite and non-negative")
     if transport_pruning_enabled:
+        if refinement:
+            inactive_transport_min_score = refinement.at(config, resume_iteration_offset).inactive_transport_min_score
         print_status(
             f"Transport pruning: mean camera-pass score < {inactive_transport_min_score:g}; "
             f"every {prune_interval} iterations; "
@@ -1355,6 +1383,20 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 topology_updates_enabled = helpers.topology_updates_allowed(
                     global_iteration, final_global_iteration, int(config.topology_freeze_last_iterations),
                 )
+                densification_is_due = (
+                    topology_updates_enabled and densification_interval > 0
+                    and next_densification_iteration is not None and global_iteration >= next_densification_iteration
+                )
+                should_check_prune = (
+                    topology_updates_enabled and prune_interval > 0
+                    and global_iteration >= prune_after and global_iteration % prune_interval == 0
+                )
+                should_check_inactive_prune = should_check_prune and transport_pruning_enabled
+                # Both optimizer paths use the same limits. Only resolve them on topology decisions.
+                topology_config = config
+                if refinement and (densification_is_due or should_check_prune):
+                    topology_config = refinement.at(config, global_iteration)
+                    inactive_transport_min_score = topology_config.inactive_transport_min_score
                 pre_topology_mesh_points_path = None
                 final_mesh_is_due = config.save_final_mesh and global_iteration == final_global_iteration
                 save_checkpoint_mesh = False
@@ -1493,41 +1535,15 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             len(visited_training_camera_ids_this_cycle) == len(training_camera_ids)
                     )
 
-                    densification_is_due = (
-                            topology_updates_enabled
-                            and densification_interval > 0
-                            and next_densification_iteration is not None
-                            and global_iteration >= next_densification_iteration
-                    )
-                    should_check_densification = densification_is_due
-                    should_check_prune = (
-                            topology_updates_enabled
-                            and prune_interval > 0
-                            and global_iteration >= prune_after
-                            and global_iteration % prune_interval == 0
-                    )
-                    should_check_inactive_prune = (
-                            topology_updates_enabled
-                            and prune_interval > 0
-                            and global_iteration % prune_interval == 0
-                            and global_iteration >= prune_after
-                            and transport_pruning_enabled
-                    )
                     density_window_downloaded = False
-                    if densification_interval > 0 and (
-                            should_check_densification or should_save_point_cloud):
+                    if densification_interval > 0 and (densification_is_due or should_save_point_cloud):
                         (
                             densify_position_grad_accum_np, densify_position_grad_denom_np,
                             densify_position_grad_vector_accum_np,
                         ) = helpers.download_densification_statistics(renderer, int(positions.shape[0]))
                         density_window_downloaded = True
 
-                    if (
-                            needs_pre_topology_mesh
-                            or should_check_densification
-                            or should_check_prune
-                            or should_check_inactive_prune
-                    ):
+                    if needs_pre_topology_mesh or densification_is_due or should_check_prune:
                         renderer.sync_point_parameters_from_gpu()
                         positions, rotations, scales, albedos, opacities, betas, powers, roughness, metalness = (
                             helpers.refetch_parameters_as_torch(renderer, device, include_material=True)
@@ -1562,7 +1578,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
                     if should_check_prune:
                         scale_prune_indices, opacity_prune_indices, indices_to_remove_list = helpers.maybe_make_prune_indices(
-                            iteration=global_iteration, config=config, scales=scales, opacities=opacities,
+                            iteration=global_iteration, config=topology_config, scales=scales, opacities=opacities,
                             trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
                             prune_interval=prune_interval,
                         )
@@ -1579,11 +1595,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             indices_to_remove_list.extend(int(index) for index in transport_prune_indices_np)
 
                     camera_sum = None
-                    if track_camera_window and (should_check_densification or indices_to_remove_list):
+                    if track_camera_window and (densification_is_due or indices_to_remove_list):
                         camera_sum = renderer.get_densification_camera_sums()
-                    if should_check_densification:
+                    if densification_is_due:
                         densification_result = helpers.maybe_make_densification_result(
-                            iteration=global_iteration, config=config, positions=positions, rotations=rotations,
+                            iteration=global_iteration, config=topology_config, positions=positions, rotations=rotations,
                             scales=scales, albedos=albedos, opacities=opacities,
                             betas=betas, powers=powers, trainable_surfel_mask=trainable_surfel_mask,
                             densify_position_grad_accum_np=densify_position_grad_accum_np,
@@ -1599,7 +1615,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             roughness=roughness, metalness=metalness,
                         )
 
-                    if should_check_densification and density_diagnostics:
+                    if densification_is_due and density_diagnostics:
                         density_diagnostics.decision(
                             global_iteration,
                             dict(position=positions, rotation=rotations, scale=scales,
@@ -2294,14 +2310,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         (positions, rotations, scales, albedos, opacities, betas, powers),
                     )
 
-
-                densification_is_due = (
-                        topology_updates_enabled
-                        and densification_interval > 0
-                        and next_densification_iteration is not None
-                        and global_iteration >= next_densification_iteration
-                )
-
                 helpers.verify_parameters_inplane(positions, rotations, scales, albedos, opacities, betas,
                                           trainable_surfel_mask=trainable_surfel_mask)
                 render.apply_point_parameters(
@@ -2319,20 +2327,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 prune_opacity_points = 0
                 prune_inactive_transport_points = 0
 
-                if topology_updates_enabled:
+                if should_check_prune:
                     scale_prune_indices, opacity_prune_indices, indices_to_remove_list = helpers.maybe_make_prune_indices(
-                        iteration=global_iteration, config=config, scales=scales, opacities=opacities,
+                        iteration=global_iteration, config=topology_config, scales=scales, opacities=opacities,
                         trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
                         prune_interval=prune_interval,
                     )
 
-                if (
-                        topology_updates_enabled
-                        and prune_interval > 0
-                        and global_iteration % prune_interval == 0
-                        and global_iteration >= prune_after
-                        and transport_pruning_enabled
-                ):
+                if should_check_inactive_prune:
                     trainable_surfel_mask_np = (
                         trainable_surfel_mask.detach().cpu().numpy().astype(bool).reshape(-1))
                     transport_prune_indices_np = helpers.transport_prune_indices(
@@ -2345,7 +2347,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
                 if densification_is_due:
                     densification_result = helpers.maybe_make_densification_result(
-                        iteration=global_iteration, config=config, positions=positions, rotations=rotations,
+                        iteration=global_iteration, config=topology_config, positions=positions, rotations=rotations,
                         scales=scales, albedos=albedos, opacities=opacities,
                         betas=betas, powers=powers, trainable_surfel_mask=trainable_surfel_mask,
                         densify_position_grad_accum_np=densify_position_grad_accum_np,
@@ -2515,9 +2517,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     trainable_surfel_mask = helpers.make_trainable_surfel_mask_from_powers(powers)
                     frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
 
-                if (topology_updates_enabled and prune_interval > 0
-                        and global_iteration >= prune_after
-                        and global_iteration % prune_interval == 0):
+                if should_check_prune:
                     transport_score_during_prune_window_np.fill(0)
                     transport_camera_samples_np.fill(0)
                 if camera_cycle_complete:

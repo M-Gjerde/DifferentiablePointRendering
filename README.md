@@ -229,6 +229,27 @@ sample counts and seed and skips retired options. Old PLYs may have an extra
 `shape` property. New exports omit it. Direct-light gradients and sample
 sequences can differ from earlier runs.
 
+### Delayed densification refinement
+
+Set `densification_delayed_refinement: true` in the GGX preset or add
+`--densification-delayed-refinement` to a training command. It defaults to
+`false`. Use `--no-densification-delayed-refinement` to override a saved preset.
+
+Splitting and cloning start on their usual schedule. For the first third of
+training the minimum split radius is 0.00125 times the training-camera extent.
+Over the middle third, a smoothstep in log radius reduces that fraction to
+`clamp(1 / median_focal_pixels, 0.0005, 0.00125)`. The final third holds it
+fixed. The median uses `sqrt(fx * fy)` in pixels over training cameras only.
+For 30,000 steps the transition runs from step 10,000 through 20,000.
+Resuming uses the global iteration and target iteration count.
+
+This option overrides the fixed split radius and area settings. At radius
+`r`, the pruning area is `πr²` and the clone boundary is `4r`. Enabled
+transport pruning uses `10 * (r / initial_radius)²`. A zero transport
+threshold still disables it. The opacity cutoff, gradient schedule and
+switches for cloning and pruning keep their configured values. Inspect
+`densification_size_policy.json` in the run folder for the resolved limits.
+
 ### Troubleshooting
 
 If CMake cannot find AdaptiveCpp, verify that these environment variables are set:

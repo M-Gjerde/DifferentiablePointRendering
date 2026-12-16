@@ -34,6 +34,7 @@ RUN_CONFIG_PARAMETERS = [
     "iterations",
     "optimizer_type",
     "learning_rate",
+    "densification_delayed_refinement",
     "densification_interval",
     "prune_interval",
     "densify_after",

@@ -290,6 +290,11 @@ def _add_renderer_arguments(parser, config) -> None:
 
 def _add_densification_arguments(parser) -> None:
     densification_schedule = parser.add_argument_group("densification: schedule")
+    _add_boolean_argument(
+        densification_schedule, "--densification-delayed-refinement",
+        help="Reduce the split radius, pruning area, clone boundary and enabled transport pruning "
+             "threshold over the middle third of training using training-camera extent and focal length.",
+    )
     densification_schedule.add_argument("--rebuild-bvh-interval", type=int,
         help="Minimum updates between full BVH rebuilds at densification checks. 0 skips optional rebuilds.")
     densification_schedule.add_argument("--densification-seed", type=int,

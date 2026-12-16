@@ -258,6 +258,7 @@ class OptimizationConfig:
     inactive_transport_min_score: float = 10.0
 
     # Densification: schedule
+    densification_delayed_refinement: bool = field(default=False, kw_only=True)
     densification_seed: int | None = 42  # Torch seed for placing split and clone children.
     densification_interval: int = 200
     rebuild_bvh_interval: int = 0  # Minimum steps between rebuilds at densification checks. 0 skips optional rebuilds.
