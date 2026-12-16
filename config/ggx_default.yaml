@@ -63,8 +63,8 @@ intra_slab_depth_weight: 0.0
 # Prune by ellipse area using pi * (fraction * training-camera extent)^2.
 min_surfel_scale_fraction: 0.000657665
 # Absolute fallback for --no-min-surfel-scale-fraction.
-min_surfel_area: 0.0003141592653589793
-min_surfel_opacity: 0.2
+min_surfel_area: 0.000314
+min_surfel_opacity: 0.3
 topology_freeze_last_iterations: 0
 prune_interval: 100
 prune_after: 400
@@ -86,8 +86,8 @@ densification_max_new_fraction: 1
 densification_diagnostics: true
 densification_grad_abs_min: 0.0003
 densification_grad_abs_min_final: 0.00015
-densification_grad_abs_min_decay_start_iteration: 0
-densification_grad_abs_min_decay_end_iteration: 10000
+densification_grad_abs_min_decay_start_iteration: 10000
+densification_grad_abs_min_decay_end_iteration: 15000
 densification_split_method: ev_split
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_scale_min: 0.0  # Allow thin children down to the numerical limit.
