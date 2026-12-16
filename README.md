@@ -231,24 +231,38 @@ sequences can differ from earlier runs.
 
 ### Delayed densification refinement
 
-Set `densification_delayed_refinement: true` in the GGX preset or add
-`--densification-delayed-refinement` to a training command. It defaults to
-`false`. Use `--no-densification-delayed-refinement` to override a saved preset.
+The [GGX preset](config/ggx_default.yaml) enables delayed refinement. Other
+presets can enable it with `--densification-delayed-refinement`. Splitting,
+cloning and pruning start on their usual schedules. During the middle third
+of training, the minimum radius for split children decreases smoothly.
 
-Splitting and cloning start on their usual schedule. For the first third of
-training the minimum split radius is 0.00125 times the training-camera extent.
-Over the middle third, a smoothstep in log radius reduces that fraction to
-`clamp(1 / median_focal_pixels, 0.0005, 0.00125)`. The final third holds it
-fixed. The median uses `sqrt(fx * fy)` in pixels over training cameras only.
-For 30,000 steps the transition runs from step 10,000 through 20,000.
-Resuming uses the global iteration and target iteration count.
+The training cameras determine the scene extent `E` (1.1 times the maximum
+distance from their mean center) and focal length `F` (the median of
+`sqrt(fx * fy)` in pixels). At global step `i` of `N`, including resumed steps,
+the radius follows a smoothstep interpolation in log space.
 
-This option overrides the fixed split radius and area settings. At radius
-`r`, the pruning area is `πr²` and the clone boundary is `4r`. Enabled
-transport pruning uses `10 * (r / initial_radius)²`. A zero transport
-threshold still disables it. The opacity cutoff, gradient schedule and
-switches for cloning and pruning keep their configured values. Inspect
-`densification_size_policy.json` in the run folder for the resolved limits.
+```text
+r0 = E * 0.00125
+r1 = E * clamp(1 / F, 0.0005, 0.00125)
+t  = clamp(3 * i / N - 1, 0, 1)
+r  = r0 * (r1 / r0) ** (t * t * (3 - 2 * t))
+```
+
+For 30,000 steps, the radius stays at `r0` through step 10,000 and reaches
+`r1` at step 20,000. Each topology check uses the current radius.
+
+* **Pruning** removes surfels with ellipse area `π su sv <= π r²`.
+* **Cloning** applies to eligible parents with `max(su, sv) <= 4r` when enabled.
+* **Splitting** requires each proposed child axis to be at least `r`. A thin
+  surfel can survive area pruning and still fail this check.
+* **Transport pruning** uses a minimum support score of `10 * (r / r0)²`.
+  Setting `inactive_transport_min_score` to zero keeps this check disabled.
+
+The opacity cutoff, gradient schedule and switches for cloning and pruning
+remain independent. See `densification_size_policy.json` for the starting
+and final limits. Use `--no-densification-delayed-refinement` to use the
+fixed `min_surfel_area`, `densification_scale_min`, `densification_clone_scale_fraction`
+and transport score instead.
 
 ### Troubleshooting
 

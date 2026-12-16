@@ -376,14 +376,13 @@ def _add_densification_arguments(parser) -> None:
     )
     densification_split.add_argument(
         "--densification-scale-min", type=float,
-        help="Minimum child radius on each axis in scene units, independent of area pruning. "
-             "Zero keeps only the numerical limit.",
+        help="Minimum child radius per axis when delayed refinement is off. Zero keeps only the numerical limit.",
     )
     _add_typed_fields(densification_split, float, "densification_max_new_fraction")
     densification_split.add_argument(
         "--densification-clone-scale-fraction", type=float, metavar="F",
-        help="With cloning enabled, clone eligible surfels whose largest radius is at most "
-             "F times the training-camera extent. Larger surfels are candidates for splitting.",
+        help="With delayed refinement off, clone eligible surfels whose largest radius is at most "
+             "F times the training-camera extent. Delayed refinement uses four times the scheduled radius.",
     )
     _add_boolean_argument(
         densification_split, "--densification-use-cloning",
@@ -406,19 +405,9 @@ def _add_densification_arguments(parser) -> None:
 
 def _add_pruning_arguments(parser) -> None:
     pruning = parser.add_argument_group("pruning and topology maintenance")
-    size = pruning.add_mutually_exclusive_group()
-    size.add_argument(
-        "--min-surfel-scale-fraction", type=float, metavar="F",
-        help="Set pruning area to pi * (F * training-camera extent)^2. The extent is 1.1 times "
-             "the maximum distance from the mean camera center. The split limit is independent.",
-    )
-    size.add_argument(
-        "--no-min-surfel-scale-fraction", dest="min_surfel_scale_fraction", action="store_const", const=None,
-        help="Use the absolute minimum surfel area, disabling any preset or checkpoint fraction.",
-    )
     pruning.add_argument(
         "--min-surfel-area", type=float,
-        help="Absolute pruning threshold for ellipse area. Overrides an inherited scale fraction.",
+        help="Absolute pruning threshold for ellipse area when delayed refinement is off.",
     )
     pruning.add_argument(
         "--min-surfel-opacity",

@@ -16,6 +16,14 @@ namespace {
     static_assert(viewer::kViewImageModes[7].mode == viewer::ViewImageMode::SurfaceOverlap);
     static_assert(viewer::kViewImageModes[8].mode == viewer::ViewImageMode::TransportScore);
     static_assert(viewer::kViewImageModes[9].mode == viewer::ViewImageMode::PositionPrimitiveScore);
+    static_assert(!viewer::isDepthOrNormalView(viewer::ViewImageMode::Rendered));
+    static_assert(!viewer::isDepthOrNormalView(viewer::ViewImageMode::AdjointDerivative));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MedianDepth));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MeanDepth));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::FrontDepth));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::VisibleNormal));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MedianDepthNormal));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MeanDepthNormal));
     void tap(ImGuiKey key) {
         auto& io=ImGui::GetIO();
         io.AddKeyEvent(key,true);io.AddKeyEvent(key,false);

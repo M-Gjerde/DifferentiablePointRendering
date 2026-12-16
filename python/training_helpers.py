@@ -680,7 +680,7 @@ class DelayedRefinement:
         radius = self.scene_extent * fraction
         # The support threshold scales with footprint area. Preserve explicitly disabled pruning.
         score = 10.0 * (fraction / self.start_fraction) ** 2 if config.inactive_transport_min_score else 0.0
-        return replace(config, min_surfel_scale_fraction=fraction, min_surfel_area=math.pi * radius ** 2,
+        return replace(config, min_surfel_area=math.pi * radius ** 2,
                        densification_scale_min=radius, densification_clone_scale_fraction=4 * fraction,
                        inactive_transport_min_score=score)
 

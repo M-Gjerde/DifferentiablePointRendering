@@ -124,7 +124,7 @@ namespace viewer {
             double splitFactor = 1.6;
             double maxNewFraction = 1.0;
             double gradientThreshold = 0.0004;
-            double minSurfelScaleFraction = 0.0; // Zero inherits the training configuration.
+            bool delayedRefinement = false;
             double cloneScaleFraction = 0.0035;
             double cloneSecondViewRatio = 0.30;
             int cloneSecondViewStart = 4000;
@@ -165,8 +165,6 @@ namespace viewer {
                 return "Max new fraction must be between 0 and 1";
             if (!std::isfinite(settings.gradientThreshold) || settings.gradientThreshold < 0.0)
                 return "Position threshold must be finite and non-negative";
-            if (!std::isfinite(settings.minSurfelScaleFraction) || settings.minSurfelScaleFraction < 0.0)
-                return "Min scale fraction must be finite and non-negative";
             if (!std::isfinite(settings.cloneScaleFraction) || settings.cloneScaleFraction <= 0.0)
                 return "Clone scale fraction must be finite and positive";
             if (!std::isfinite(settings.cloneSecondViewRatio) || settings.cloneSecondViewRatio < 0.0 ||
@@ -195,13 +193,13 @@ namespace viewer {
                 "--densification-max-new-fraction", trainingNumber(settings.maxNewFraction),
                 "--densification-grad-abs-min", trainingNumber(settings.gradientThreshold),
                 "--densification-grad-abs-min-final", trainingNumber(settings.gradientThreshold),
-                "--densification-clone-scale-fraction", trainingNumber(settings.cloneScaleFraction),
+                settings.delayedRefinement ? "--densification-delayed-refinement" : "--no-densification-delayed-refinement",
                 "--densification-clone-second-view-ratio", trainingNumber(settings.cloneSecondViewRatio),
                 "--densification-clone-second-view-start-iteration", std::to_string(settings.cloneSecondViewStart),
                 settings.useCloning ? "--densification-use-cloning" : "--no-densification-use-cloning"
             });
-            if (settings.minSurfelScaleFraction > 0.0)
-                args.insert(args.end(), {"--min-surfel-scale-fraction", trainingNumber(settings.minSurfelScaleFraction)});
+            if (!settings.delayedRefinement)
+                args.insert(args.end(), {"--densification-clone-scale-fraction", trainingNumber(settings.cloneScaleFraction)});
         }
 
         [[nodiscard]] static YAML::Node saveProfile(const Settings& settings) {
@@ -211,7 +209,8 @@ namespace viewer {
             saved["split_factor"] = jsonNumber(settings.splitFactor);
             saved["max_new_fraction"] = jsonNumber(settings.maxNewFraction);
             saved["gradient_threshold"] = jsonNumber(settings.gradientThreshold);
-            saved["min_surfel_scale_fraction"] = jsonNumber(settings.minSurfelScaleFraction);
+            saved["delayed_refinement"] = settings.delayedRefinement;
+            saved["delayed_refinement"].SetTag("?");
             saved["clone_scale_fraction"] = jsonNumber(settings.cloneScaleFraction);
             saved["clone_second_view_ratio"] = jsonNumber(settings.cloneSecondViewRatio);
             saved["clone_second_view_start"] = jsonNumber(settings.cloneSecondViewStart);
@@ -238,7 +237,7 @@ namespace viewer {
             settings.splitFactor = saved["split_factor"].as<double>(settings.splitFactor);
             settings.maxNewFraction = saved["max_new_fraction"].as<double>(settings.maxNewFraction);
             settings.gradientThreshold = saved["gradient_threshold"].as<double>(settings.gradientThreshold);
-            settings.minSurfelScaleFraction = saved["min_surfel_scale_fraction"].as<double>(settings.minSurfelScaleFraction);
+            settings.delayedRefinement = saved["delayed_refinement"].as<bool>(settings.delayedRefinement);
             settings.cloneScaleFraction = saved["clone_scale_fraction"].as<double>(settings.cloneScaleFraction);
             settings.cloneSecondViewRatio = saved["clone_second_view_ratio"].as<double>(settings.cloneSecondViewRatio);
             settings.cloneSecondViewStart = saved["clone_second_view_start"].as<int>(settings.cloneSecondViewStart);
@@ -268,6 +267,7 @@ namespace viewer {
 
         static void drawRecordedSettings(const YAML::Node& config, const char* title) {
             if (!config.IsMap() || !ui::section(title)) return;
+            const bool delayed = reconstructionSetting(config, "densification_delayed_refinement").as<bool>(false);
             const std::array fields{
                 std::pair{"Interval", "densification_interval"},
                 std::pair{"Start iteration", "densify_after"},
@@ -276,7 +276,8 @@ namespace viewer {
                 std::pair{"Position threshold", "densification_grad_abs_min"},
                 std::pair{"Final threshold", "densification_grad_abs_min_final"},
                 std::pair{"Clone small surfels", "densification_use_cloning"},
-                std::pair{"Pruning radius fraction", "min_surfel_scale_fraction"},
+                std::pair{"Delayed refinement", "densification_delayed_refinement"},
+                std::pair{"Min surfel area", "min_surfel_area"},
                 std::pair{"Min split radius", "densification_scale_min"},
                 std::pair{"Clone scale fraction", "densification_clone_scale_fraction"},
                 std::pair{"Clone second-view ratio", "densification_clone_second_view_ratio"},
@@ -286,8 +287,11 @@ namespace viewer {
                 for (const auto& [label, key] : fields) {
                     trainingParameterRow(label);
                     const auto value = reconstructionSetting(config, key);
-                    if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
-                    else if (std::string_view(key) == "min_surfel_scale_fraction") ImGui::TextUnformatted("Absolute area");
+                    const std::string_view name = key;
+                    if (delayed && (name == "min_surfel_area" || name == "densification_scale_min" ||
+                                    name == "densification_clone_scale_fraction"))
+                        ImGui::TextUnformatted("Scheduled");
+                    else if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
                     else ImGui::TextUnformatted("Unavailable");
                 }
                 ImGui::EndTable();
@@ -331,14 +335,14 @@ namespace viewer {
                 ImGui::InputDouble("##threshold", &settings.gradientThreshold, 0, 0, "%.7g");
                 trainingParameterRow("Clone small surfels");
                 ImGui::Checkbox("##cloning", &settings.useCloning);
-                trainingParameterRow("Pruning radius fraction");
-                ImGui::InputDouble("##min_surfel_scale_fraction", &settings.minSurfelScaleFraction, 0, 0, "%.7g");
-                ImGui::SetItemTooltip("Prune at or below the area of a circle with this fraction of the camera extent as its radius.\n"
-                                      "The minimum split radius is independent.\n"
-                                      "Zero inherits the training configuration.");
+                trainingParameterRow("Delayed refinement");
+                ImGui::Checkbox("##delayed_refinement", &settings.delayedRefinement);
+                ImGui::SetItemTooltip("Use camera extent and focal length to lower the minimum split radius,\n"
+                                      "pruning area, clone boundary and transport threshold over the middle third of training.");
                 ImGui::BeginDisabled(!settings.useCloning);
                 trainingParameterRow("Clone scale fraction");
-                ImGui::InputDouble("##clone_fraction", &settings.cloneScaleFraction, 0, 0, "%.7g");
+                if (settings.delayedRefinement) ImGui::TextUnformatted("Scheduled");
+                else ImGui::InputDouble("##clone_fraction", &settings.cloneScaleFraction, 0, 0, "%.7g");
                 trainingParameterRow("Clone second-view ratio");
                 ImGui::InputDouble("##clone_second_view_ratio", &settings.cloneSecondViewRatio, 0, 0, "%.3g");
                 ImGui::SetItemTooltip("Minimum second-strongest camera score as a fraction of the strongest. Zero disables the requirement.");

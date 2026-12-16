@@ -184,7 +184,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         target = config.renderer_settings if field_name in RENDERER_FIELDS else config
         if field_name == "densification_seed" and value is None:
             config.densification_seed = None  # Legacy runs used the ambient Torch generator.
-        if field_name in ("adjoint_bounces", "min_surfel_scale_fraction") and value is None:
+        if field_name == "adjoint_bounces" and value is None:
             setattr(target, field_name, None)
         elif value is not None:
             if field_name in ("ground_truth", "mesh_tsdf_settings"):

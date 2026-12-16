@@ -2424,23 +2424,15 @@ namespace {
         if (settings.sharedHeightEnabled || settings.meshDisplay != Pale::pbr::Display::Rendered) {
             settings.integratorKind = Pale::IntegratorKind::direct;
         }
+        settings.computeVisiblePrimitiveDiagnostics = requiresVisibleSlabSearch(mode);
         settings.computeSurfaceDiagnostics =
-            mode != ViewImageMode::Rendered &&
-            mode != ViewImageMode::TerminalTransmittance &&
-            mode != ViewImageMode::SurfelDensity &&
-            mode != ViewImageMode::SurfaceOverlap &&
-            mode != ViewImageMode::TargetLoss &&
-            mode != ViewImageMode::TransportScore &&
-            mode != ViewImageMode::PositionPrimitiveScore &&
-            mode != ViewImageMode::AdjointDerivative;
+            viewer::isDepthOrNormalView(mode) || settings.computeVisiblePrimitiveDiagnostics;
         settings.computeDepthNormalDiagnostics =
             mode == ViewImageMode::MedianDepthNormal ||
             mode == ViewImageMode::MeanDepthNormal;
-        if (mode == ViewImageMode::MedianDepthNormal || mode == ViewImageMode::MeanDepthNormal) {
+        if (settings.computeDepthNormalDiagnostics) {
             settings.normalFromDepthUseMeanDepth = mode == ViewImageMode::MeanDepthNormal;
         }
-        settings.computeVisiblePrimitiveDiagnostics =
-            requiresVisibleSlabSearch(mode);
         return settings;
     }
 
@@ -5804,11 +5796,14 @@ int main(int argc, char** argv) {
             // Deleting the last primitive leaves a transparent canvas with no rays to trace.
             const bool hasPrimitives = sceneGpu.pointCount != 0u || sceneGpu.triangleCount != 0u;
             const bool readGroundDepth = viewImageMode == ViewImageMode::Rendered;
-            // Loss/adjoint passes overwrite this buffer. Keep the completed primal
-            // and its display settings together, even during diagnostic views.
+            const bool depthOrNormal = viewer::isDepthOrNormalView(viewImageMode);
             displayedPathGeneration = 0;
-            previewStage = "Rendering forward pass";
-            if (progressivePath && hasPrimitives) {
+            previewStage = depthOrNormal ? "Computing depth and normals" : "Rendering forward pass";
+            if (depthOrNormal) {
+                // Settling the camera restores the full layer limit, but needs no lighting samples.
+                if (hasPrimitives) tracer.renderCameraDiagnostics(renderSensors.front());
+                else clearSensor(queue, renderSensors.front());
+            } else if (progressivePath && hasPrimitives) {
                 const auto batch = activeTracerSettings.pathSamples;
                 const int grid = effectiveAaGrid(camera, activeTracerSettings, aaGrid);
                 const bool wantGuides = viewportDenoise && accumulatedPathSamples > 0 && accumulatedPathSamples + batch >=
@@ -5829,7 +5824,7 @@ int main(int argc, char** argv) {
             }
             displayedTransform = display;
             previewStage = "Computing preview diagnostics";
-            runViewerAdjointPass(renderSensors, activeTracerSettings);
+            if (!depthOrNormal) runViewerAdjointPass(renderSensors, activeTracerSettings);
             const auto stop = std::chrono::steady_clock::now();
             Pale::RenderProfilingCounters counters{};
             if (desiredProfilingCounters)
@@ -6978,7 +6973,10 @@ int main(int argc, char** argv) {
                             edits.settings=true;
                         }
                     };
-                    ImGui::TextDisabled("Viewport samples  %u / %u", edits.requestsRender() ? 0u : status.samples, settings.pathSamples);
+                    if (viewer::isDepthOrNormalView(edits.view.value_or(status.viewMode)))
+                        ImGui::TextDisabled("Primal sampling paused");
+                    else
+                        ImGui::TextDisabled("Viewport samples  %u / %u", edits.requestsRender() ? 0u : status.samples, settings.pathSamples);
                     pathControl("Max path bounces",settings.pathBounces,1,12);
                     pathControl(hybrid ? "Continuation samples per pixel" : "Samples per pixel",settings.pathSamples,1,512);
 #ifdef PALE_VIEWER_OIDN
@@ -7323,6 +7321,8 @@ int main(int argc, char** argv) {
                         "98th percentile of nonzero magnitudes.");
                     ImGui::TextWrapped("Path replay differentiates continuous changes along sampled paths. "
                         "Visibility boundary terms are omitted.");
+                } else if (viewer::isDepthOrNormalView(edits.view.value_or(status.viewMode))) {
+                    ImGui::TextWrapped("RGB loss profiling is paused in depth and normal views.");
                 } else {
                     ImGui::SeparatorText("RGB loss");
                     if (ImGui::Button("Run adjoint once")) edits.adjointOnce = edits.render = true;

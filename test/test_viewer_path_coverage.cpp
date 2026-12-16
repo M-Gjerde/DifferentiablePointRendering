@@ -83,6 +83,7 @@ int main(int argc, char **argv) {
     CHECK(sensors.size() == 1);
     auto &sensor = sensors.front();
     const size_t pixels = sensor.width * sensor.height;
+    ensureFrontDepthBuffer(queue, sensor);
 
     PathTracer tracer(queue);
     tracer.setScene(gpu, data);
@@ -102,7 +103,44 @@ int main(int argc, char **argv) {
         return readback(queue, sensor.framebuffer, pixels);
     };
     const auto plain = forward();
-    const auto depth = readback(queue, sensor.meanDepthBuffer, pixels);
+    const auto diagnostics = [&] {
+        return std::array{
+            downloadFloatBuffer(queue, sensor.meanDepthBuffer, pixels),
+            downloadFloatBuffer(queue, sensor.medianDepthBuffer, pixels),
+            downloadFloatBuffer(queue, sensor.frontDepthBuffer, pixels),
+            downloadFloatBuffer(queue, sensor.depthDistortionBuffer, pixels),
+            downloadFloatBuffer(queue, sensor.intraSlabDepthBuffer, pixels),
+            downloadFloat4Buffer(queue, sensor.visibleNormalBuffer, pixels),
+            downloadFloat4Buffer(queue, sensor.normalFromDepthBuffer, pixels)};
+    };
+    const auto expected = diagnostics();
+    const auto& depth = expected.front();
+    const auto rgba = downloadSensorRGBA(queue, sensor);
+    const auto original = settings;
+    for (auto kind : {IntegratorKind::pathTracing, IntegratorKind::hybrid, IntegratorKind::direct}) {
+        settings.integratorKind = kind;
+        settings.pathSamples = 512;
+        // A stale buffer from the full render must not pass the comparison.
+        for (auto* buffer : {sensor.meanDepthBuffer, sensor.medianDepthBuffer, sensor.frontDepthBuffer,
+                             sensor.depthDistortionBuffer, sensor.intraSlabDepthBuffer})
+            queue.fill(buffer, -1.f, pixels);
+        for (auto* buffer : {sensor.visibleNormalBuffer, sensor.normalFromDepthBuffer})
+            queue.fill(buffer, float4{-1.f}, pixels);
+        queue.memset(sensor.outputFramebuffer, 0, pixels * sizeof(sycl::uchar4));
+        tracer.renderCameraDiagnostics(sensor);
+        const auto actual = diagnostics();
+        for (size_t j = 0; j < actual.size(); ++j)
+            for (size_t i = 0; i < actual[j].size(); ++i)
+                CHECK(std::abs(actual[j][i] - expected[j][i]) < 1.e-5f);
+        const auto frame = readback(queue, sensor.framebuffer, pixels);
+        const auto preview = downloadSensorRGBA(queue, sensor);
+        for (size_t i = 0; i < pixels; ++i) {
+            for (int c = 0; c < 3; ++c) CHECK(frame[i][c] == 0.f);
+            CHECK(preview[4*i+3] == rgba[4*i+3]);
+        }
+        CHECK(settings.pathSamples == 512 && settings.emitterSamples == original.emitterSamples);
+    }
+    settings = original;
     auto compare = [&](const auto &frame) {
         const auto current = readback(queue, sensor.meanDepthBuffer, pixels);
         size_t lit = 0;
@@ -141,8 +179,15 @@ int main(int argc, char **argv) {
         CHECK(gpu.profileCounters);
         queue.memset(gpu.profileCounters, 0, sizeof(RenderProfilingCounters));
         tracer.setScene(gpu, data);
-        compare(forward());
+        settings.integratorKind = IntegratorKind::direct;
+        tracer.renderCameraDiagnostics(sensor);
         auto counters = readback(queue, gpu.profileCounters, 1).front();
+        CHECK(counters.forwardGatherPixels == pixels);
+        CHECK(counters.forwardGatherDirectLightCalls == 0);
+        settings = original;
+        queue.memset(gpu.profileCounters, 0, sizeof(RenderProfilingCounters));
+        compare(forward());
+        counters = readback(queue, gpu.profileCounters, 1).front();
         CHECK(counters.forwardGatherPixels == pixels);
         sycl::free(gpu.profileCounters, queue);
         gpu.profileCounters = nullptr;

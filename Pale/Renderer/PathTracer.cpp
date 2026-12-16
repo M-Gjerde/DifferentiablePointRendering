@@ -9,6 +9,7 @@ module;
 #include <stdexcept>
 #include "Kernels/SyclBridge.h"
 #include "Kernels/ForwardPathTracing.h"
+#include "Kernels/PostprocessKernel.h"
 #include "Kernels/PrimalKernels.h"
 #include "Kernels/KernelHelpers.h"
 #include "AdjointKernelProgress.h"
@@ -102,6 +103,23 @@ namespace Pale {
         m_replayWorkspace.release(m_queue);
         if (m_hasShadowRims) sycl::free(m_hasShadowRims, m_queue);
         if (m_replayArguments) sycl::free(m_replayArguments, m_queue);
+    }
+
+    void PathTracer::renderCameraDiagnostics(const SensorGPU& sensor) {
+        ScopedTimer timer("Camera diagnostics", spdlog::level::debug);
+        RenderPackage pkg{
+            .queue = m_queue,
+            .settings = m_settings,
+            .scene = m_sceneGPU,
+            .cameraArguments = m_cameraArguments,
+            .sensors = {sensor},
+            .numSensors = 1u
+        };
+        pkg.settings.computeSurfaceDiagnostics = true;
+        pkg.settings.emitterSamples = 0u; // The shared-height experiment has its own lighting loop.
+        launchCameraGatherKernel(pkg, 0u, /*pathCoverage=*/true);
+        launchPostProcessKernel(pkg); // Preserve coverage alpha for transparent screenshots.
+        m_queue.wait_and_throw();
     }
 
     void PathTracer::renderDenoiseGuides(const GPUSceneBuffers& scene, PathTracerSettings settings,

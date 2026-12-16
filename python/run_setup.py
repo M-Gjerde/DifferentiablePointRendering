@@ -120,6 +120,7 @@ def print_run_configuration(
     main_camera: str,
 ) -> None:
     renderer_settings = config.renderer_settings
+    delayed = config.densification_delayed_refinement
     rows = (
         ("assets_root", config.assets_root),
         ("scene_xml", config.scene_xml),
@@ -167,12 +168,12 @@ def print_run_configuration(
         ("densification_score_coordinates", "normalized_image" if config.densification_image_space else "world"),
         ("densify_grad_abs_min", config.densification_grad_abs_min),
         ("densify_grad_abs_min_final", config.densification_grad_abs_min_final),
-        (("min_surfel_scale_fraction", config.min_surfel_scale_fraction)
-         if config.min_surfel_scale_fraction is not None else ("min_surfel_area", config.min_surfel_area)),
-        ("densification_scale_min", config.densification_scale_min),
+        ("densification_delayed_refinement", delayed),
+        ("min_surfel_area", "scheduled" if delayed else config.min_surfel_area),
+        ("densification_scale_min", "scheduled" if delayed else config.densification_scale_min),
         ("densification_split_method", config.densification_split_method),
         ("densification_use_cloning", config.densification_use_cloning),
-        ("densification_clone_scale_fraction", config.densification_clone_scale_fraction),
+        ("densification_clone_scale_fraction", "scheduled" if delayed else config.densification_clone_scale_fraction),
         ("densification_clone_second_view_ratio", config.densification_clone_second_view_ratio),
         ("densification_clone_second_view_start_iteration", config.densification_clone_second_view_start_iteration),
         (

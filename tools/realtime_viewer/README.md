@@ -294,7 +294,10 @@ are omitted from the rate chart.
 The separate **Densification** section offers **Python defaults**, **Object level**,
 and **Scene level** for new reconstructions. The factory profiles share the same defaults except
 for the densification interval, which is 200 iterations for Object level and
-1,000 for Scene level. The viewer saves edits to each profile as you make them
+1,000 for Scene level. In either manual profile, **Delayed refinement**
+uses the [camera-based schedule](../../README.md#delayed-densification-refinement)
+for split size, pruning and the clone boundary. The GGX YAML preset enables it
+by default. The viewer saves edits to each profile as you make them
 and restores both profiles and the selected option when reopened. **Reset
 profile** restores the selected profile's factory values. **Current run values**
 shows the optimizer's recorded densification settings while you edit the profile
@@ -637,6 +640,11 @@ fast previews are on by default. Surfel fast preview is off by default.
 Fast preview temporarily limits viewport rendering to two splat events and uses
 shared local-layer direct lighting. After 180 ms without input, the viewer
 renders at the configured quality. Hover the viewport footer for preview timing.
+
+Depth and normal views skip primal lighting samples during navigation and
+while stationary. When movement stops, the viewer restores the full surfel
+layer limit. RGB loss profiling pauses in these views. Switch back to
+**Primal Render** to resume sampling with your existing settings.
 
 ### Path tracing and hybrid quality
 

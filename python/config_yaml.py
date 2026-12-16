@@ -17,6 +17,9 @@ def _saved_run_preset(document):
     settings = settings.copy()
     renderer = renderer.copy()
 
+    # Older snapshots also store the resolved min_surfel_area. Reuse that area for fixed runs.
+    settings.pop("min_surfel_scale_fraction", None)
+
     # Preserve explicit input overrides while letting a new dataset supply its own defaults.
     for field in ("scene_xml", "pointcloud_ply"):
         if not settings.pop(f"{field}_is_explicit", False):

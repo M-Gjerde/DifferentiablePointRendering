@@ -71,7 +71,6 @@ RUN_CONFIG_PARAMETERS = [
     "learning_rate_beta",
     "densification_downweight_normal_gradients",
     "inactive_transport_min_score",
-    "min_surfel_scale_fraction",
     "min_surfel_area",
     "ground_truth",
     "geometry_samples",

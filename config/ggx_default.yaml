@@ -60,20 +60,23 @@ alpha_loss_absolute: true
 alpha_loss_opacity_only: true
 intra_slab_depth_weight: 0.0
 
-# Prune by ellipse area using pi * (fraction * training-camera extent)^2.
-min_surfel_scale_fraction: 0.000657665
-# Absolute fallback for --no-min-surfel-scale-fraction.
-min_surfel_area: 0.000314
+# Pruning
 min_surfel_opacity: 0.3
 topology_freeze_last_iterations: 0
 prune_interval: 100
 prune_after: 400
-inactive_transport_min_score: 5
+inactive_transport_min_score: 5  # Delayed refinement schedules positive scores. Zero disables transport pruning.
+
+# Delayed refinement schedules the minimum split radius r, pruning area pi*r^2
+# and clone boundary 4*r using the training cameras. Gradient decay is independent.
+densification_delayed_refinement: true
+
+# Fixed limits used only with --no-densification-delayed-refinement.
+min_surfel_area: 0.000314
+densification_scale_min: 0.0
+densification_clone_scale_fraction: 0.0025
 
 # Densification
-# Optionally lower the split and pruning radii, clone boundary and transport
-# threshold over the middle third of training. The gradient schedule is independent.
-densification_delayed_refinement: false
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
@@ -87,15 +90,13 @@ densification_full_position: false
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0003
-densification_grad_abs_min_final: 0.00015
-densification_grad_abs_min_decay_start_iteration: 10000
-densification_grad_abs_min_decay_end_iteration: 15000
+densification_grad_abs_min: 0.0004
+densification_grad_abs_min_final: 0.0004
+densification_grad_abs_min_decay_start_iteration: 0
+densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
-densification_scale_min: 0.0  # Allow thin children down to the numerical limit.
 densification_use_cloning: true
-densification_clone_scale_fraction: 0.0025  # Clone if the larger radius is at most 0.25% of the extent.
 densification_clone_second_view_ratio: 0.4
 densification_clone_second_view_start_iteration: 0
 

@@ -38,7 +38,7 @@ namespace {
         assert(rejected);
     }
 
-    void testMinimumSurfelScale() {
+    void testDelayedRefinement() {
         using Controls = viewer::DensificationControls;
         using Preset = Controls::Preset;
         Controls controls;
@@ -47,16 +47,18 @@ namespace {
             controls.appendArguments(args);
             return args;
         };
-        const auto flag = "--min-surfel-scale-fraction";
+        const auto flag = "--densification-delayed-refinement";
+        const auto cloneFlag = "--densification-clone-scale-fraction";
         assert(arguments().empty());
         controls.selectPreset(Preset::ObjectLevel);
         const auto inherited = arguments();
-        assert(std::find(inherited.begin(), inherited.end(), flag) == inherited.end());
-        controls.settings.minSurfelScaleFraction = .00055;
+        assert(std::count(inherited.begin(), inherited.end(), "--no-densification-delayed-refinement") == 1);
+        assert(std::count(inherited.begin(), inherited.end(), cloneFlag) == 1);
+        controls.settings.delayedRefinement = true;
         controls.settings.useCloning = false;
         const auto args = arguments();
-        const auto pos = std::find(args.begin(), args.end(), flag);
-        assert(pos != args.end() && pos + 1 != args.end() && std::stod(*(pos + 1)) == .00055);
+        assert(std::count(args.begin(), args.end(), flag) == 1);
+        assert(std::count(args.begin(), args.end(), cloneFlag) == 0);
         assert(std::find(args.begin(), args.end(), "--no-densification-use-cloning") != args.end());
         assert(controls.rememberCurrentProfile());
         std::ostringstream json;
@@ -66,12 +68,15 @@ namespace {
         restored.restore(saved);
         assert(restored.settings == controls.settings);
         restored.selectPreset(Preset::SceneLevel);
-        assert(restored.settings.minSurfelScaleFraction == 0.);
-        saved["profiles"]["object"].remove("min_surfel_scale_fraction");
+        assert(!restored.settings.delayedRefinement);
+        saved["profiles"]["object"].remove("delayed_refinement");
+        saved["profiles"]["object"]["min_surfel_scale_fraction"] = .00055;
         restored.restore(saved);
-        assert(!restored.settings.useCloning && restored.settings.minSurfelScaleFraction == 0.);
+        assert(!restored.settings.useCloning && !restored.settings.delayedRefinement);
+        assert(!restored.preferences()["profiles"]["object"]["min_surfel_scale_fraction"]);
+        controls.settings.delayedRefinement = false;
         for (double invalid : {-1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
-            controls.settings.minSurfelScaleFraction = invalid;
+            controls.settings.cloneScaleFraction = invalid;
             assert(Controls::validationError(controls.settings));
             assert(!controls.rememberCurrentProfile());
             bool rejected = false;
@@ -170,7 +175,7 @@ namespace {
 
 int main(int argc,char** argv) {
     testTrainingTraversal();
-    testMinimumSurfelScale();
+    testDelayedRefinement();
     if(argc==2) {
         const auto saved=viewer::loadSavedReconstruction(argv[1]);
         std::cout<<saved.entry.label<<": "<<saved.metrics.iterations.size()<<" loss rows, "

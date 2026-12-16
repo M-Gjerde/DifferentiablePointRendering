@@ -14,6 +14,14 @@ namespace viewer {
         SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth,
     };
 
+    [[nodiscard]] constexpr bool isDepthOrNormalView(ViewImageMode mode) {
+        return mode == ViewImageMode::MedianDepth || mode == ViewImageMode::MeanDepth ||
+               mode == ViewImageMode::FrontDepth || mode == ViewImageMode::VisibleNormal ||
+               mode == ViewImageMode::MedianDepthNormal || mode == ViewImageMode::MeanDepthNormal ||
+               mode == ViewImageMode::DepthDistortion || mode == ViewImageMode::IntraSlabDepth ||
+               mode == ViewImageMode::IntraSlabRayDepth;
+    }
+
     struct ViewImageOption {
         ViewImageMode mode;
         const char* name;

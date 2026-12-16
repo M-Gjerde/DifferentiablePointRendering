@@ -33,6 +33,8 @@ export namespace Pale {
         // Borrowed by a paired backward submission only. Any subsequent render or
         // scene, camera or traversal-settings change invalidates the contents.
         PrimaryHitCache renderForward(std::vector<SensorGPU> &sensors, bool waitForCompletion = true);
+        // Compute surface buffers and coverage alpha without sampling lighting.
+        void renderCameraDiagnostics(const SensorGPU& sensor);
         void renderDenoiseGuides(const GPUSceneBuffers& scene, PathTracerSettings settings,
                                  CameraGPU camera, DenoiseGuides* output);
 

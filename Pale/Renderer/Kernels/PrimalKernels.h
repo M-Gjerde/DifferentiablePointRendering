@@ -3,8 +3,8 @@
 #include "Renderer/RenderPackage.h"
 
 namespace Pale {
-    // Only the path integrator supplies its own primary radiance. Direct gather
-    // callers still own that radiance even when their settings use path tracing.
+    // Paths and camera diagnostics request coverage without RGB lighting.
+    // Direct gather callers still need radiance regardless of integrator settings.
     void launchCameraGatherKernel(RenderPackage& pkg, uint32_t cameraIndex, bool pathCoverage = false);
     void submitCameraDenoiseGuides(sycl::queue& queue, const GPUSceneBuffers& scene,
                                    PathTracerSettings settings, CameraGPU camera, DenoiseGuides* output,
