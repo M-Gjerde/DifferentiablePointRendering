@@ -185,9 +185,17 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
-The [config folder](config) contains Lambertian and GGX presets. The horse run
-that reached 0.24477 CD × 100 used a native PRB build that holds the sampled
-world direction fixed on continuous paths hitting a non-emitting surfel.
+The [GGX preset](config/ggx_default.yaml) exports meshes with learned normals
+and front depth by default. It takes the depth at 35% accumulated opacity on
+rays that reach 65% and discards the other rays. Use
+`--mesh-extraction-depth-key median_depth` to reproduce the original extraction.
+The PGSR training loss still uses median depth. The [Lambertian preset](config/lambertian_default.yaml)
+keeps median mesh extraction. See [mesh extraction](python/MESH_EXTRACTION.md#ggx-surface-options)
+for a comparison on the same saved fit.
+
+The horse run that reached 0.24477 CD × 100 used a native PRB build that
+holds the sampled world direction fixed on continuous paths hitting a
+non-emitting surfel.
 From the repository's `python/` directory on the study workstation, run
 
 ```bash

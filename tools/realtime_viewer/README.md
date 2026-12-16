@@ -734,10 +734,14 @@ budget. The median slider, last-hit retention and slab fitting have no effect
 on this image. Press **2** to compare against the ordinary median depth.
 Both views use the same colormap selection and rescale to their own valid depths.
 
-Viewing this map leaves mesh export and training unchanged. In the mesh
-export panel, choose **TSDF settings → Depth source → Front depth (35% / 65%)**
-to fuse it. **Vertex normals** independently selects the saved run setting,
-learned surfel orientations or normals calculated from the mesh faces.
+Viewing this map leaves mesh export and training unchanged. New runs using
+the [GGX preset](../../config/ggx_default.yaml) automatically fuse front depth
+and export learned normals. The training normal loss still uses median depth.
+The manual mesh export panel starts with **Median depth**. To match the GGX
+preset, choose **TSDF settings → Depth source → Front depth (35% / 65%)**
+and **Vertex normals → Learned surfels**. **From run** uses the saved normal
+setting. See [mesh extraction](../../python/MESH_EXTRACTION.md#ggx-surface-options)
+for a comparison of both depths on one fit.
 
 Shortcuts remain active while rendering or orbiting. Rapid selections are
 processed in order and the latest choice takes effect at the renderer handoff;
