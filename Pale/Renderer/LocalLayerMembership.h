@@ -9,12 +9,22 @@ namespace Pale {
         SymmetricRayDepth = 1u
     };
 
+    struct LocalLayerDepth {
+        LocalLayerDepthMode mode = LocalLayerDepthMode::SymmetricRayDepth;
+        float minViewCosine = 0.05f; // Cap the normal-distance search at 20h by default.
+
+        bool valid() const {
+            return minViewCosine >= 1.e-6f && minViewCosine <= 1.f;
+        }
+    };
+
     // Shared scalar predicates for renderer slab assembly and uncapped overlap
     // diagnostics. Keep capacity/opacity/visibility decisions at the call site.
     inline float localLayerRayHalfWidth(float referenceViewCosine, float depthEpsilon,
-                                        LocalLayerDepthMode mode) {
-        return mode == LocalLayerDepthMode::SymmetricRayDepth
-            ? depthEpsilon : depthEpsilon / std::fmax(std::fabs(referenceViewCosine), 0.05f);
+                                        LocalLayerDepth depth) {
+        // Use the geometric anchor before computing any shading-normal blend.
+        return depth.mode == LocalLayerDepthMode::SymmetricRayDepth
+            ? depthEpsilon : depthEpsilon / std::fmax(std::fabs(referenceViewCosine), depth.minViewCosine);
     }
 
     inline float localLayerFacingNormalAgreement(float normalDot, float referenceDotRay,

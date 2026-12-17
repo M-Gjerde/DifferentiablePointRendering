@@ -93,10 +93,11 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_fixed_radiance_training_override_and_restore(self):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
-        args = ["--config", str(preset), "--ggx-slab-shading-normal"]
-        baseline = parse(*args)
+        args = ["--config", str(preset)]
+        cfg = parse(*args)
+        baseline = parse(*args, "--no-densification-fixed-radiance")
+        self.assertFalse(OptimizationConfig().densification_fixed_radiance)
         self.assertFalse(baseline.densification_fixed_radiance)
-        cfg = parse(*args, "--densification-fixed-radiance")
         self.assertEqual(asdict(cfg), dict(asdict(baseline), densification_fixed_radiance=True))
         with TemporaryDirectory() as tmp:
             save_run_config(Path(tmp), cfg, "test")
@@ -119,8 +120,9 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_slab_normal_training_override_and_restore(self):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
-        original = parse("--config", str(preset))
-        cfg = parse("--config", str(preset), "--ggx-slab-shading-normal")
+        cfg = parse("--config", str(preset))
+        original = parse("--config", str(preset), "--no-ggx-slab-shading-normal")
+        self.assertFalse(RendererSettingsConfig().ggx_slab_shading_normal)
         baseline = original.renderer_settings.as_dict(original)
         self.assertFalse(baseline["ggx_slab_shading_normal"])
         self.assertEqual(cfg.renderer_settings.as_dict(cfg), dict(baseline, ggx_slab_shading_normal=True))
@@ -136,11 +138,26 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ggx-slab-shading-normal"):
                 bad.as_dict(cfg)
 
+    def test_grazing_slab_limit_and_saved_config(self):
+        key = "local_layer_min_view_cosine"
+        self.assertEqual(RendererSettingsConfig().local_layer_min_view_cosine, .05)
+        cfg = parse("--local-layer-depth-mode", "normal_distance", "--local-layer-min-view-cosine", ".25",
+                    "--ggx-slab-shading-normal")
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            self.assertEqual(saved_renderer_settings(load_run_config(Path(tmp)))[key], .25)
+            restored = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).renderer_settings
+            self.assertEqual(restored, cfg.renderer_settings)
+        for value in (0., -1., 1.01, np.inf, np.nan):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, key):
+                RendererSettingsConfig(local_layer_min_view_cosine=value).as_dict(cfg)
+
     def test_traversal_limits_and_saved_config(self):
         presets = Path(__file__).resolve().parents[1] / "config"
         for args in ([], ["--config", str(presets / "ggx_default.yaml")],
                      ["--config", str(presets / "lambertian_default.yaml")]):
             defaults = parse(*args).renderer_settings
+            self.assertFalse(defaults.share_local_layer_direct_lighting)
             self.assertEqual((defaults.max_splat_events_per_ray, defaults.max_local_surfel_hits), (16, 20))
         flags = ("--max-splat-events-per-ray", "--max-local-surfel-hits")
         cfg = parse(flags[0], "64", flags[1], "32", "--point-hit-batch-lookahead")
@@ -163,6 +180,29 @@ class ConfigurationTests(unittest.TestCase):
                 preset = yaml.safe_load(path.read_text())
                 self.assertEqual(preset["max_splat_events_per_ray"], ggx.max_splat_events_per_ray)
                 self.assertEqual(preset["max_local_surfel_hits"], ggx.max_local_surfel_hits)
+                self.assertFalse(preset.get("share_local_layer_direct_lighting", False))
+
+    def test_ggx_shared_training_schedule(self):
+        from training import next_densification_iteration_after
+        from training_helpers import scheduled_densification_grad_abs_min
+
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        cfg = parse("--config", str(preset))
+        self.assertTrue(cfg.use_position_lr_scene_scale)
+        self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.00018, .0075))
+        self.assertEqual((cfg.rgb_highlight_bound_fraction, cfg.rgb_highlight_floor), (.025, .05))
+        self.assertTrue(cfg.densification_delayed_refinement)
+        self.assertTrue(cfg.densification_use_cloning)
+        self.assertEqual(next_densification_iteration_after(0, cfg.densify_after, cfg.densification_interval), 401)
+        self.assertEqual((cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final),
+                         (.00035, .00035))
+        for step in (0, 10000, 15000, 20000, cfg.iterations):
+            with self.subTest(step=step):
+                self.assertEqual(scheduled_densification_grad_abs_min(
+                    cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final, step,
+                    cfg.densification_grad_abs_min_decay_start_iteration,
+                    cfg.densification_grad_abs_min_decay_end_iteration,
+                ), .00035)
 
     def test_ggx_surface_defaults_and_export_overrides(self):
         presets = Path(__file__).resolve().parents[1] / "config"
@@ -523,7 +563,8 @@ class ConfigurationTests(unittest.TestCase):
         for name in ("ggx_default.yaml", "lambertian_default.yaml"):
             cfg = parse("--config", str(presets / name))
             settings = cfg.renderer_settings.as_dict(cfg)
-            self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (8, 8))
+            samples = 12 if name == "ggx_default.yaml" else 8
+            self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (samples, samples))
             self.assertEqual(cfg.rebuild_bvh_interval, 0)
             if name == "ggx_default.yaml":
                 self.assertEqual((settings["path_bounces"], settings["adjoint_bounces"]), (3, 3))
@@ -592,22 +633,80 @@ SCENE = """<scene version="3.0.0">
 </scene>"""
 
 
-def write_scene(root, old_ply=False):
+def write_scene(root, old_ply=False, second_receiver=False):
     (root / "scene.xml").write_text(SCENE)
     fields = "x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta power emission_r emission_g emission_b".split()
     rows = [
         "0 0 0  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0",
         "0.5 0 1  0 1 0 0  0.1 0.1  0 0 0  1 0  1  40 30 20",
     ]
+    if second_receiver:
+        rows.insert(1, "0 0 -0.08  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0")
     if old_ply:
         fields.append("shape")
         rows = [row + " 1" for row in rows]
-    header = ["ply", "format ascii 1.0", "element vertex 2",
+    header = ["ply", "format ascii 1.0", f"element vertex {len(rows)}",
               *["property float " + field for field in fields], "end_header"]
     (root / "points.ply").write_text("\n".join(header + rows) + "\n")
 
 
 class RendererTests(unittest.TestCase):
+    def test_parallel_slab_keeps_normal_gap_across_views(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp), second_receiver=True)
+            settings = dict(integrator="path_tracing", surfel_bsdf="ggx", ggx_slab_shading_normal=True,
+                            path_samples=1, path_bounces=1, logging=5, local_layer_depth_mode="normal_distance",
+                            local_layer_depth_epsilon=.05, local_layer_min_view_cosine=.1)
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            for angle in (0., 60., 80.):
+                for index in (0, 1):
+                    renderer.set_point_rotation_degrees(angle, 1, index)
+                for gap in (.04, .06):
+                    with self.subTest(angle=angle, gap=gap):
+                        # Recenter the parallel disks on the ray at fixed plane separation.
+                        renderer.set_point_translation(-gap / np.cos(np.deg2rad(angle)), 2, 1)
+                        image = renderer.render_forward()["camera"]
+                        self.assertEqual(image["intra_slab_depth_active_slab_count"][2, 2], int(gap < .05))
+
+    def test_grazing_slab_membership_precedes_ggx_normal_blending(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp), second_receiver=True)
+            for value in (0., 1.01, np.nan):
+                with self.assertRaisesRegex(ValueError, "local_layer_min_view_cosine"):
+                    pale.Renderer(tmp, "scene.xml", "points.ply", dict(local_layer_min_view_cosine=value))
+
+            def sample(batch, floor, blend, mode="normal_distance"):
+                settings = dict(integrator="path_tracing", surfel_bsdf="ggx", ggx_slab_shading_normal=blend,
+                                path_samples=64, path_bounces=1, logging=5, point_hit_batch_size=batch,
+                                local_layer_depth_mode=mode, local_layer_depth_epsilon=.05,
+                                local_layer_min_view_cosine=floor, intra_slab_depth_weight=1.)
+                renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                # Centre ray gap 0.08, projected gap 0.04. A floor of 0.75
+                # caps the ray interval at 0.067, while 0.5 admits both hits.
+                renderer.set_point_rotation_degrees(60., 1, 0)
+                renderer.set_point_rotation_degrees(25., 1, 1)
+                image = renderer.render_forward()["camera"]
+                count = image["intra_slab_depth_active_slab_count"][2, 2]
+                source = np.zeros((5, 5), np.float32)
+                source[2, 2] = 1.
+                grad = renderer.render_surface_regularizers_backward(
+                    ["camera"], {}, {}, {}, {"camera": source})["intra_slab_depth"]["position"]
+                self.assertEqual(bool(np.linalg.norm(grad) > 0), bool(count))
+                return count, image["raw"][2, 2, :3].copy()
+
+            for batch in (1, 8):
+                with self.subTest(batch=batch):
+                    self.assertEqual(sample(batch, .05, True, "symmetric_ray_depth")[0], 0)
+                    self.assertEqual(sample(batch, .75, True)[0], 0)
+                    grouped, blended = sample(batch, .5, True)
+                    plain, unblended = sample(batch, .5, False)
+                    self.assertEqual((grouped, plain), (1, 1))
+                    self.assertFalse(np.allclose(blended, unblended))
+
     def test_black_background_reverses_spurious_hit_alpha_gradient(self):
         import pale
         from losses import camera_loss_targets

@@ -1328,8 +1328,8 @@ namespace Pale {
         const float3 &referenceNormalW,
         const float3 &rayDirectionW,
         float depthEpsilon,
-        LocalLayerDepthMode depthMode) {
-        return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depthMode);
+        LocalLayerDepth depth) {
+        return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depth);
     }
 
     [[gnu::noinline]] SYCL_EXTERNAL static PointCloudLocalLayer
@@ -1337,7 +1337,7 @@ namespace Pale {
                                       const LocalSurfelLayerHit* candidateHits, uint32_t candidateCount,
                                       const GPUSceneBuffers& scene, float localLayerDepthEpsilon,
                                       uint32_t maxLocalSurfelHits, float localLayerNormalCosineThreshold,
-                                      LocalLayerDepthMode depthMode, const Transform* transform = nullptr,
+                                      LocalLayerDepth depth, const Transform* transform = nullptr,
                                       bool sortedAtAnchor = false, bool computeWeights = true) {
         PointCloudLocalLayer layer;
         layer.hitCount = 0u;
@@ -1352,7 +1352,7 @@ namespace Pale {
         }
 
         if (sortedAtAnchor) {
-            if (candidateCount == 1 || (candidateCount > 1 && depthMode == LocalLayerDepthMode::SymmetricRayDepth &&
+            if (candidateCount == 1 || (candidateCount > 1 && depth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
                                         candidateHits[1].tWorld > firstHit.tWorld + localLayerDepthEpsilon)) {
                 return makeSingleHitPointCloudLocalLayer(rayWorld, firstHit, scene, localLayerDepthEpsilon, transform);
             }
@@ -1363,7 +1363,7 @@ namespace Pale {
         if (dot(layer.referenceNormalW, -rayWorld.direction) < 0.0f) layer.referenceNormalW = -layer.referenceNormalW;
 
         const float raySearchDepth = pointCloudLocalLayerRayHalfWidth(
-            layer.referenceNormalW, rayWorld.direction, localLayerDepthEpsilon, depthMode);
+            layer.referenceNormalW, rayWorld.direction, localLayerDepthEpsilon, depth);
 
         // Symmetric mode uses [t_anchor-h, t_anchor+h] on the active ray.
         // Normal-distance mode also tests the physical anchor-normal separation.
@@ -1377,7 +1377,7 @@ namespace Pale {
                     break;
             if (candidate.primitiveIndex == kInvalidIndex) continue;
             if (!localLayerDepthRangeContains(firstHit.tWorld, candidate.tWorld, raySearchDepth,
-                                               depthMode, RayEpsilon)) continue;
+                                               depth.mode, RayEpsilon)) continue;
 
             const Point &candidateSurfel = scene.points[candidate.primitiveIndex];
 
@@ -1392,7 +1392,7 @@ namespace Pale {
 
             const float normalDistance = sycl::fabs(dot(anchorToCandidate, layer.referenceNormalW));
             if (!localLayerSurfaceMatches(normalAgreement, normalDistance,
-                                          localLayerNormalCosineThreshold, localLayerDepthEpsilon, depthMode)) continue;
+                                          localLayerNormalCosineThreshold, localLayerDepthEpsilon, depth.mode)) continue;
 
             layer.hits[layer.hitCount] = candidate;
             ++layer.hitCount;
@@ -1446,7 +1446,7 @@ namespace Pale {
     [[gnu::noinline]] SYCL_EXTERNAL static PointCloudLocalLayer
     collectPointCloudLocalLayer(const Ray& rayWorld, const WorldHit& firstHit, const InstanceRecord& instance,
                                 const GPUSceneBuffers& scene, float localLayerDepthEpsilon, uint32_t maxLocalSurfelHits,
-                                float localLayerNormalCosineThreshold, LocalLayerDepthMode depthMode,
+                                float localLayerNormalCosineThreshold, LocalLayerDepth depth,
                                 bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr) {
         if (maxLocalSurfelHits == 0u) {
             return PointCloudLocalLayer{};
@@ -1459,8 +1459,8 @@ namespace Pale {
         if (dot(referenceNormalW, -rayWorld.direction) < 0.0f) referenceNormalW = -referenceNormalW;
 
         const float raySearchDepth = pointCloudLocalLayerRayHalfWidth(
-            referenceNormalW, rayWorld.direction, localLayerDepthEpsilon, depthMode);
-        const float localTMin = depthMode == LocalLayerDepthMode::SymmetricRayDepth
+            referenceNormalW, rayWorld.direction, localLayerDepthEpsilon, depth);
+        const float localTMin = depth.mode == LocalLayerDepthMode::SymmetricRayDepth
             ? sycl::fmax(RayEpsilon, firstHit.t - raySearchDepth) : firstHit.t;
         const float localTMax = firstHit.t + raySearchDepth;
 
@@ -1493,7 +1493,7 @@ namespace Pale {
             localLayerDepthEpsilon,
             maxLocalSurfelHits,
             localLayerNormalCosineThreshold,
-            depthMode, chartTransform);
+            depth, chartTransform);
     }
 
     template <bool MeshesOnly = false, bool countQueries = true>

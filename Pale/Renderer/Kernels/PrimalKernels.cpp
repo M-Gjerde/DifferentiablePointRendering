@@ -549,7 +549,7 @@ namespace Pale {
                         inputs.localLayerDepthEpsilon,
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
-                        settings.rendererDebugLocalLayerDepthMode, &scene.transforms[scene.instances[pointInstanceIndex].transformIndex]);
+                        settings.rendererDebugLocalLayerDepth, &scene.transforms[scene.instances[pointInstanceIndex].transformIndex]);
 
                     renderPointLocalLayer<SharedLighting, ProfileCounters, CoverageOnly>(
                         inputs, localLayer, renderingRay, pointInstanceIndex, pixel);
@@ -773,7 +773,7 @@ namespace Pale {
                         inputs.localLayerDepthEpsilon,
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
-                        settings.rendererDebugLocalLayerDepthMode, true);
+                        settings.rendererDebugLocalLayerDepth, true);
                     if (write < end) {
                         // The gather advances to furthestT. Transport also includes its anchor.
                         // Resume native transport if these two rays would advance differently.
@@ -1171,7 +1171,7 @@ namespace Pale {
 
             const PointCloudLocalLayer localLayer = collectPointCloudLocalLayer(
                 visiblePrimitiveRay, worldHit, instance, scene, slabThickness, maxLocalSurfelHits,
-                localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepthMode);
+                localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepth);
             if (localLayer.hitCount == 0u) { break; }
 
             const LocalSurfelLayerHit &anchorHit = localLayer.hits[0];

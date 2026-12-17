@@ -30,7 +30,7 @@ namespace viewer {
                 Pale::rendererDebugLocalLayerDepthEpsilon(settings),
                 Pale::rendererDebugMaxLocalSurfelHits(settings),
                 Pale::rendererDebugLocalLayerNormalCosineThreshold(settings),
-                settings.rendererDebugLocalLayerDepthMode);
+                settings.rendererDebugLocalLayerDepth);
             if (layer.hitCount == 0u) return -1.0f;
             transmission *= sycl::clamp(layer.transmission, 0.0f, 1.0f);
             // Further attenuation cannot increase this loss.

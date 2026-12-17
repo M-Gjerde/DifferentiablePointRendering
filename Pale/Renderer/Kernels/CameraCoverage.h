@@ -50,7 +50,7 @@ namespace Pale {
                     const auto layer = buildPointCloudLocalLayerFromHits(ray, hits[cursor],
                         hits + cursor, count - cursor, scene,
                         rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                        rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode,
+                        rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepth,
                         &scene.transforms[scene.instances[instanceIndex].transformIndex]);
                     apply(layer, instanceIndex);
                     ++event;
@@ -100,7 +100,7 @@ namespace Pale {
                 buildIntersectionNormal(scene, hit);
                 const auto layer = collectPointCloudLocalLayer(ray, hit, instance, scene,
                     rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                    rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode,
+                    rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepth,
                     true);
                 if (layer.hitCount == 0u) return result;
                 apply(layer, hit.instanceIndex);

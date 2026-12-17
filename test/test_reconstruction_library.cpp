@@ -4,22 +4,10 @@
 #include <iostream>
 
 namespace {
-    void testSlabTrainingSettings() {
-        using Lighting = viewer::ReconstructionLighting;
-        Lighting lighting;
-        const auto arguments = [&](bool manual) {
-            std::vector<std::string> args;
-            if (manual) lighting.appendArguments(args, {});
-            else lighting.appendSlabSettings(args);
-            return args;
-        };
-        assert(arguments(false).empty() && arguments(true).empty());
-        lighting.fixedRadiance = Lighting::On;
-        assert(arguments(false) == std::vector<std::string>{"--densification-fixed-radiance"});
-        lighting.slabNormals = Lighting::On;
-        lighting.fixedRadiance = Lighting::Off;
-        const std::vector<std::string> expected{"--ggx-slab-shading-normal", "--no-densification-fixed-radiance"};
-        assert(arguments(true) == expected && arguments(false) == expected);
+    void assertNoSlabOverrides(const std::vector<std::string>& args) {
+        for (auto flag : {"--ggx-slab-shading-normal", "--no-ggx-slab-shading-normal",
+                          "--densification-fixed-radiance", "--no-densification-fixed-radiance"})
+            assert(std::find(args.begin(), args.end(), flag) == args.end());
     }
 
     void testTrainingTraversal() {
@@ -153,15 +141,19 @@ namespace {
         // Editing the preset after selection is sufficient. A different dataset or
         // lingering launch overrides must not change the checkpoint inputs.
         std::ofstream(preset) << "dataset_path: /another/dataset\niterations: 7200\nlearning_rate: 0.1\n";
+        std::vector<std::string> fresh;
+        controls.addNewRunArguments(fresh, root, {});
+        const auto config = std::find(fresh.begin(), fresh.end(), "--config");
+        assert(config != fresh.end() && config + 1 != fresh.end() && *(config + 1) == preset);
+        assertNoSlabOverrides(fresh);
         controls.view = viewer::TrainingView::History;
         controls.historyPath = run / "points/iter_07000_points.ply";
         assert(controls.continuationCheckpoint().iteration == 7000);
         controls.basisSelected = false;
         assert(std::string_view(controls.startLabel()) == "Continue with saved settings");
-        controls.lighting.fixedRadiance = viewer::ReconstructionLighting::On;
         std::vector<std::string> resume;
         controls.addContinuationArguments(resume, root);
-        assert(std::find(resume.begin(), resume.end(), "--densification-fixed-radiance") == resume.end());
+        assertNoSlabOverrides(resume);
         assert(std::find(resume.begin(), resume.end(), "--config") == resume.end());
         assert(std::find(resume.begin(), resume.end(), "30000") != resume.end());
         assert(controls.continuationCheckpoint().iteration == 7100);
@@ -181,7 +173,7 @@ namespace {
             return *(next + 1);
         };
         assert(argument("--config") == preset && argument("-s") == dataset);
-        assert(std::count(args.begin(), args.end(), "--densification-fixed-radiance") == 1);
+        assertNoSlabOverrides(args);
         assert(argument("--checkpoint") == run && argument("--scene") == run / "scene.xml");
         assert(argument("--ply") == checkpoint && argument("--resume-iteration-offset") == "7100");
         assert(argument("-o") == controls.runDirectory() && controls.runDirectory() != run);
@@ -195,7 +187,6 @@ namespace {
 }
 
 int main(int argc,char** argv) {
-    testSlabTrainingSettings();
     testTrainingTraversal();
     testDelayedRefinement();
     if(argc==2) {
@@ -412,6 +403,7 @@ int main(int argc,char** argv) {
     controls.traversal.applyOnContinue=true;
     controls.launch();assert(!controls.openedReconstruction&&controls.process.active()&&controls.metrics.iterations.empty());
     const auto& launched = controls.process.arguments;
+    assertNoSlabOverrides(launched);
     assert(std::count(launched.begin(),launched.end(),"--max-splat-events-per-ray")==1);
     assert(std::count(launched.begin(),launched.end(),"--max-local-surfel-hits")==1);
     const viewer::TrainingControls reopened(root);

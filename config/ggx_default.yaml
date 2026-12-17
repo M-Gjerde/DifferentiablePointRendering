@@ -1,4 +1,4 @@
-# GGX GI PRB, shared 30k training. Original AAU settings in study/transfer/local025_f05.yaml.
+# GGX GI PRB, shared 30k training from the dataset's initial surfels.
 # Final export uses strict 35/65 depth and optimized surfel normals. Training uses median depth.
 # The specular Horse dataset starts with five surfels. Use -s to switch datasets.
 # Each dataset supplies scene.xml, points.ply and optionally gt.ply.
@@ -16,6 +16,7 @@ rgb_asinh_scale: 5  # Inactive with the Huber objective.
 rgb_huber_delta: 0.1
 rgb_highlight_weighting: true
 rgb_highlight_bound_fraction: 0.025
+rgb_highlight_use_initialization_bounds: false  # A room can extend beyond the initial points.
 rgb_highlight_floor: 0.05
 
 # Adam and learning rates
@@ -24,9 +25,9 @@ use_device_training_step: true
 skip_zero_gradient_surfels: false
 use_log_scale: true
 learning_rate: 1
-learning_rate_position: 0.00014
+learning_rate_position: 0.00018
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.006
+learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0005
 learning_rate_opacity: 0.001
@@ -58,6 +59,7 @@ alpha_loss_weight: 0.0006
 alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
+alpha_loss_black_background: false  # Dark pixels can belong to the scene.
 intra_slab_depth_weight: 0.0
 
 # Pruning
@@ -80,18 +82,20 @@ densification_clone_scale_fraction: 0.0025
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0
-densify_after: 500
+densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
 densification_full_gradient_norm: false
 densification_relative_error: true
 densification_radiance_floor: 0.1
 densification_full_position: false
+densification_fixed_radiance: true  # Score footprint changes at fixed radiance. Adam keeps the full gradients.
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.0004
-densification_grad_abs_min_final: 0.0004
+# One constant gradient cutoff for both cloning and splitting, independent of radius.
+densification_grad_abs_min: 0.00035
+densification_grad_abs_min_final: 0.00035
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split
@@ -125,13 +129,14 @@ renderer_settings:
   surfel_bsdf: ggx
   minimum_roughness: 0.12
   stable_ggx: true
+  ggx_slab_shading_normal: true  # Blend GGX normals within each slab by opacity.
   denoise_forward: true
   denoise_adjoint_source: true
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 8
-  adjoint_spp: 8
+  path_samples: 12
+  adjoint_spp: 12
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
@@ -145,8 +150,9 @@ renderer_settings:
   max_local_surfel_hits: 20
   point_hit_batch_size: 8
   point_hit_batch_lookahead: true
-  local_layer_depth_mode: symmetric_ray_depth
+  local_layer_depth_mode: symmetric_ray_depth  # Use normal_distance to widen slabs at grazing angles.
   local_layer_depth_epsilon: null
+  local_layer_min_view_cosine: 0.05  # normal_distance only. Limit the ray interval to 20x the tolerance.
   local_layer_normal_cosine_threshold: -1
   share_local_layer_direct_lighting: false
   parallel_bvh_refit: true

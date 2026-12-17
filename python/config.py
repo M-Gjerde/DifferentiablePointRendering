@@ -78,6 +78,7 @@ class RendererSettingsConfig:
     # "normal_distance" looks forward from the anchor and tests distance to its tangent plane.
     local_layer_depth_mode: str = "symmetric_ray_depth"
     local_layer_depth_epsilon: float | None = None  # h in scene units (>1e-6). None uses native 0.005.
+    local_layer_min_view_cosine: float = 0.05  # normal_distance only. Cap grazing ray length at h / this value.
     local_layer_normal_cosine_threshold: float = -1.0  # Minimum dot of ray-facing normals (−1 to 1). −1 accepts all.
     share_local_layer_direct_lighting: bool = False  # Approximate the gather with one lighting evaluation per layer.
     parallel_bvh_refit: bool = True  # Update the bounding volume hierarchy in parallel after geometry moves.
@@ -116,6 +117,8 @@ class RendererSettingsConfig:
                 raise ValueError(f"{key} must be an integer in [{lo}, {hi}]")
         if self.local_layer_depth_mode not in ("symmetric_ray_depth", "normal_distance"):
             raise ValueError("local_layer_depth_mode must be symmetric_ray_depth or normal_distance")
+        if not 1e-6 <= self.local_layer_min_view_cosine <= 1:
+            raise ValueError("local_layer_min_view_cosine must be in [1e-6, 1]")
         if self.local_layer_depth_epsilon is not None and (
                 not math.isfinite(self.local_layer_depth_epsilon) or self.local_layer_depth_epsilon <= 1e-6):
             raise ValueError("local_layer_depth_epsilon must be finite and greater than 1e-6")

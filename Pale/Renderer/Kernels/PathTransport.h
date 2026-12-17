@@ -95,7 +95,7 @@ namespace Pale::forward_path {
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
         const auto cosine = rendererDebugLocalLayerNormalCosineThreshold(settings);
-        const auto mode = settings.rendererDebugLocalLayerDepthMode;
+        const auto depth = settings.rendererDebugLocalLayerDepth;
         const uint32_t instanceId = scene.soleCloudInstance;
         // The primary sampler must match camera gather and its coverage/guide
         // traversal, including tie breaking at slab boundaries.
@@ -122,10 +122,10 @@ namespace Pale::forward_path {
             const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
-            const bool symmetricLookahead = !known && mode == LocalLayerDepthMode::SymmetricRayDepth && capacity > batch;
+            const bool symmetricLookahead = !known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth && capacity > batch;
             const bool bounded = symmetricLookahead && computeWeights;
             const bool reuse = symmetricLookahead && !computeWeights;
-            const bool contiguous = !known && mode == LocalLayerDepthMode::SymmetricRayDepth && cosine <= -1.f &&
+            const bool contiguous = !known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth && cosine <= -1.f &&
                                     !ray.cameraRay;
             uint32_t visits = 0;
             while (visits < layers) {
@@ -178,7 +178,7 @@ namespace Pale::forward_path {
                             computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
                     } else {
                         layer = buildPointCloudLocalLayerFromHits(
-                            ray, hits[i], hits + i, count - i, scene, eps, members, cosine, mode, &transform,
+                            ray, hits[i], hits + i, count - i, scene, eps, members, cosine, depth, &transform,
                             !hasKnownEndpoint, computeWeights);
                     }
                     if (visitLayer(layer, instanceId))
@@ -260,7 +260,7 @@ namespace Pale::forward_path {
                     }
                 }
                 const auto layer = collectPointCloudLocalLayer<countQueries>(
-                    ray, world, instance, scene, eps, members, cosine, mode, true,
+                    ray, world, instance, scene, eps, members, cosine, depth, true,
                     world.instanceIndex == knownInstance ? known : nullptr);
                 if (visitLayer(layer, world.instanceIndex))
                     return true;

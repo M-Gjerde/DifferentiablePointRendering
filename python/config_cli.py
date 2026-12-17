@@ -66,6 +66,9 @@ def _add_sampling_arguments(parser) -> None:
     sampling.add_argument("--local-layer-depth-mode", choices=["symmetric_ray_depth", "normal_distance"],
                           help="Group hits by distance along the ray or to the anchor plane.")
     sampling.add_argument("--local-layer-depth-epsilon", type=float, help="Layer tolerance h in scene units (>1e-6).")
+    sampling.add_argument("--local-layer-min-view-cosine", type=float,
+                          help="In normal_distance mode, cap the grazing ray interval at h divided by this value "
+                               "(1e-6 to 1, default 0.05 for 20h).")
     sampling.add_argument("--local-layer-normal-cosine-threshold", type=float,
                           help="Minimum dot of ray-facing layer normals (-1 disables rejection).")
     _add_boolean_argument(sampling, "--share-local-layer-direct-lighting",

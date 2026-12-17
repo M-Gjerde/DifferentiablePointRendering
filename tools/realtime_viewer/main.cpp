@@ -2337,7 +2337,6 @@ namespace {
         settings.renderDebugGradientImages = false;
         settings.depthDistortionWorldSpace = true;
         settings.medianDepthRetainLastHit = false;
-        settings.rendererDebugShareLocalLayerDirectLighting = true;
         return settings;
     }
 
@@ -2350,7 +2349,8 @@ namespace {
             "renderer_seed", "emitter_response_matrix", "emitter_samples", "path_bounces", "path_samples",
             "path_light_samples", "path_roulette_start", "max_splat_events_per_ray", "point_hit_batch_size",
             "point_hit_batch_lookahead", "max_local_surfel_hits", "local_layer_depth_epsilon",
-            "local_layer_normal_cosine_threshold", "local_layer_depth_mode", "share_local_layer_direct_lighting",
+            "local_layer_normal_cosine_threshold", "local_layer_depth_mode", "local_layer_min_view_cosine",
+            "share_local_layer_direct_lighting",
             "median_depth_retain_last_hit", "orbit_eye", "path_scattering_order", "stable_ggx", "ggx_slab_shading_normal"
         };
         const auto preset = YAML::LoadFile(path.string());
@@ -2404,12 +2404,17 @@ namespace {
         settings.rendererDebugMaxSplatEventsPerRay = Pale::rendererDebugMaxSplatEventsPerRay(settings);
         settings.rendererDebugMaxLocalSurfelHits = Pale::rendererDebugMaxLocalSurfelHits(settings);
         settings.rendererDebugLocalLayerDepthEpsilon = preset["local_layer_depth_epsilon"].as<float>(settings.rendererDebugLocalLayerDepthEpsilon);
+        auto& depth = settings.rendererDebugLocalLayerDepth;
+        if (const auto option = preset["local_layer_min_view_cosine"]) {
+            depth.minViewCosine = option.as<float>();
+            if (!depth.valid()) throw std::runtime_error("local_layer_min_view_cosine must be in [1e-6, 1]");
+        }
         settings.rendererDebugLocalLayerNormalCosineThreshold = preset["local_layer_normal_cosine_threshold"].as<float>(settings.rendererDebugLocalLayerNormalCosineThreshold);
         settings.rendererDebugShareLocalLayerDirectLighting = preset["share_local_layer_direct_lighting"].as<bool>(settings.rendererDebugShareLocalLayerDirectLighting);
         if (const auto option = preset["local_layer_depth_mode"]) {
             const auto mode = option.as<std::string>();
-            if (mode == "normal_distance") settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
-            else if (mode == "symmetric_ray_depth") settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
+            if (mode == "normal_distance") depth.mode = Pale::LocalLayerDepthMode::NormalDistance;
+            else if (mode == "symmetric_ray_depth") depth.mode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
             else throw std::runtime_error("Unknown local layer depth mode: " + mode);
         }
         settings.medianDepthRetainLastHit = preset["median_depth_retain_last_hit"].as<bool>(settings.medianDepthRetainLastHit);
@@ -2422,9 +2427,12 @@ namespace {
         preset["integrator"] = "direct";
         preset["surfel_bsdf"] = "lambertian";
         preset["ggx_slab_shading_normal"] = false;
+        preset["share_local_layer_direct_lighting"] = false;
+        preset["local_layer_min_view_cosine"] = Pale::LocalLayerDepth{}.minViewCosine;
         for (const char* key : {"integrator", "surfel_bsdf", "ggx_slab_shading_normal", "path_bounces", "path_samples",
                                 "path_light_samples", "path_roulette_start", "emitter_samples", "renderer_seed",
                                 "local_layer_depth_epsilon", "local_layer_normal_cosine_threshold", "local_layer_depth_mode",
+                                "local_layer_min_view_cosine",
                                 "max_splat_events_per_ray", "max_local_surfel_hits", "point_hit_batch_size",
                                 "point_hit_batch_lookahead", "share_local_layer_direct_lighting", "median_depth_retain_last_hit"}) {
             const auto value = viewer::reconstructionRendererSetting(config, key);
@@ -5840,7 +5848,6 @@ int main(int argc, char** argv) {
             active.emitterSamples = std::min(active.emitterSamples, 1u);
             active.rendererDebugMaxSplatEventsPerRay = std::min(
                 Pale::rendererDebugMaxSplatEventsPerRay(active), static_cast<uint32_t>(layers));
-            active.rendererDebugShareLocalLayerDirectLighting = true;
         };
         const auto accumulateViewportPaths = [&tracer, &queue, &pathFilm](
             const Pale::SensorGPU& target, int grid, uint32_t previousSpp, bool wantGuides, bool needCenterDiagnostics,
@@ -6427,7 +6434,7 @@ int main(int argc, char** argv) {
                 ImGui::BeginTooltip();
                 ImGui::Text("Last preview: %.1f ms",busy?busyRenderMs:lastRenderMs);
                 if (ui.mesh) ImGui::TextUnformatted("Click a mesh to select it. Right-click for mesh actions. Drag RMB to pan.");
-                else ImGui::TextUnformatted("Fast preview uses 2 splat events and shared lighting; full quality returns when idle.");
+                else ImGui::TextUnformatted("Fast preview limits splat events. Full quality returns when idle.");
                 ImGui::TextUnformatted("Preview updates run in the background; navigation and edits remain available.");
                 ImGui::EndTooltip();
             }
@@ -7355,22 +7362,31 @@ int main(int argc, char** argv) {
                 if (batch > 1 && members > 1 && !settings.rendererDebugPointHitBatchLookahead)
                     ImGui::TextWrapped("Without look-ahead, a batch boundary can cut a layer short.");
 
-                int slabDepthMode = static_cast<int>(settings.rendererDebugLocalLayerDepthMode);
+                auto& slabDepth = settings.rendererDebugLocalLayerDepth;
+                int slabDepthMode = static_cast<int>(slabDepth.mode);
                 const char* slabDepthModes[] = {
                     "Along surface normal", "Symmetric along ray"
                 };
                 if (ImGui::Combo("Slab distance", &slabDepthMode, slabDepthModes, 2)) {
-                    settings.rendererDebugLocalLayerDepthMode =
-                        static_cast<Pale::LocalLayerDepthMode>(slabDepthMode);
+                    slabDepth.mode = static_cast<Pale::LocalLayerDepthMode>(slabDepthMode);
                     edits.tracer = true;
                     edits.settings = true;
                 }
-                const bool symmetricSlabDepth = settings.rendererDebugLocalLayerDepthMode ==
-                    Pale::LocalLayerDepthMode::SymmetricRayDepth;
+                const bool symmetricSlabDepth = slabDepth.mode == Pale::LocalLayerDepthMode::SymmetricRayDepth;
                 ImGui::TextWrapped(symmetricSlabDepth
                     ? "Fixed distance before and after the first hit along the ray."
                     : "Distance measured along the first hit's surface normal; the ray interval widens at grazing angles.");
                 ImGui::TextWrapped("Normal alignment and member limits apply in both modes.");
+                if (!symmetricSlabDepth) {
+                    if (ImGui::SliderFloat("Minimum view cosine", &slabDepth.minViewCosine,
+                                           1.e-6f, 1.f, "%.6f", ImGuiSliderFlags_AlwaysClamp)) {
+                        edits.tracer = true;
+                        edits.settings = true;
+                    }
+                    ImGui::SetItemTooltip("Cap the ray interval at %.2fx the normal distance tolerance.\n"
+                                          "The first hit defines the slab before GGX normal blending.",
+                                          1.f / slabDepth.minViewCosine);
+                }
                 float localLayerDepthEpsilon = settings.rendererDebugLocalLayerDepthEpsilon;
                 if (ImGui::DragFloat(
                         symmetricSlabDepth
@@ -7399,11 +7415,12 @@ int main(int argc, char** argv) {
                     edits.settings = true;
                 }
 
-                if (ImGui::Checkbox(
-                        "Share layer direct light",
-                        &settings.rendererDebugShareLocalLayerDirectLighting)) {
-                    edits.settings = true;
-                }
+                ImGui::BeginDisabled(settings.integratorKind == Pale::IntegratorKind::pathTracing);
+                edits.settings |= ImGui::Checkbox("Share layer direct light",
+                                                  &settings.rendererDebugShareLocalLayerDirectLighting);
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Direct and hybrid only. Evaluate incident light once per camera slab.");
 
             }
             if (viewer::ui::section("Point BVH")) {

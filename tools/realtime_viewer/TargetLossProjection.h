@@ -68,7 +68,7 @@ namespace viewer {
                         Pale::rendererDebugLocalLayerDepthEpsilon(settings),
                         Pale::rendererDebugMaxLocalSurfelHits(settings),
                         Pale::rendererDebugLocalLayerNormalCosineThreshold(settings),
-                        settings.rendererDebugLocalLayerDepthMode);
+                        settings.rendererDebugLocalLayerDepth);
                     applyLayer(layer, instanceIndex);
                     ++event;
                     consumed = sycl::fmax(consumed, layer.furthestT);
@@ -93,7 +93,7 @@ namespace viewer {
                 Pale::rendererDebugLocalLayerDepthEpsilon(settings),
                 Pale::rendererDebugMaxLocalSurfelHits(settings),
                 Pale::rendererDebugLocalLayerNormalCosineThreshold(settings),
-                settings.rendererDebugLocalLayerDepthMode);
+                settings.rendererDebugLocalLayerDepth);
             if (layer.hitCount == 0) break;
             applyLayer(layer, hit.instanceIndex);
             if (transmission <= 1.0e-8f) break;

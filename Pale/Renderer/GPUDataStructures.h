@@ -594,7 +594,7 @@ namespace Pale {
 
         // Renderer debug controls. These clamp to the compile-time stack capacities above.
         float rendererDebugLocalLayerDepthEpsilon = LocalLayerDepthEpsilon;
-        LocalLayerDepthMode rendererDebugLocalLayerDepthMode = LocalLayerDepthMode::SymmetricRayDepth;
+        LocalLayerDepth rendererDebugLocalLayerDepth{};
         float rendererDebugLocalLayerNormalCosineThreshold = LocalLayerNormalCosineThreshold;
         uint32_t rendererDebugMaxSplatEventsPerRay = kDefaultSplatEventsPerRay;
         uint32_t rendererDebugMaxLocalSurfelHits = kDefaultLocalSurfelHits;

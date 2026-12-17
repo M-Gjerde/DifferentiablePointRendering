@@ -35,7 +35,7 @@ namespace Pale {
             buildIntersectionNormal(scene, first);
             const auto layer = collectPointCloudLocalLayer(ray, first, instance, scene,
                 rendererDebugLocalLayerDepthEpsilon(settings), rendererDebugMaxLocalSurfelHits(settings),
-                rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepthMode);
+                rendererDebugLocalLayerNormalCosineThreshold(settings), settings.rendererDebugLocalLayerDepth);
             if (layer.hitCount == 0u) return false;
             bool containsOwner = false;
             for (uint32_t i = 0; i < layer.hitCount; ++i) {

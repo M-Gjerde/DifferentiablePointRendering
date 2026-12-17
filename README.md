@@ -185,7 +185,36 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
-The [GGX preset](config/ggx_default.yaml) exports meshes with learned normals
+The [GGX preset](config/ggx_default.yaml) starts from the dataset's surfels.
+It uses a scene-scaled position rate of `0.00018`, a rotation rate of `0.0075`
+and PGSR normal consistency at `0.001` from step 2,000. The first
+densification check falls at step 401 with the 200-step interval. The gradient
+cutoff for cloning and splitting stays at `0.00035` throughout
+[delayed refinement](#delayed-densification-refinement).
+To test a different constant cutoff, change both `densification_grad_abs_min`
+and `densification_grad_abs_min_final`.
+
+The preset uses 12 forward and 12 adjoint samples. GGX shading blends
+normals within each slab by opacity. Densification scores footprint changes
+at fixed outgoing radiance. The optimizer still uses the full shading
+gradients. Use `--no-ggx-slab-shading-normal` for per-surfel shading and
+`--no-densification-fixed-radiance` for the original densification score.
+The [bounded highlight preset](config/ggx_bounded_highlights.yaml)
+assumes a black background and known receiver bounds. The shared preset
+needs neither assumption.
+
+To test grazing-angle grouping with the GGX preset, add
+`--local-layer-depth-mode normal_distance --local-layer-min-view-cosine 0.25`.
+The first hit's geometric normal defines the slab before GGX blends its members.
+For tolerance `h`, the ray interval extends
+`h / max(abs(dot(n_anchor, ray_direction)), local_layer_min_view_cosine)`
+past that hit. At 60° it spans `2h`. A floor of `0.25` caps it at `4h`,
+and the default `0.05` caps it at `20h`. Parallel planes keep the same
+normal-distance test across views until the cap applies. Footprint overlap,
+which surfel comes first, and member limits can still change with the view.
+The default `symmetric_ray_depth` mode ignores the cosine floor.
+
+The GGX preset exports meshes with learned normals
 and front depth by default. It takes the depth at 35% accumulated opacity on
 rays that reach 65% and discards the other rays. Use
 `--mesh-extraction-depth-key median_depth` to reproduce the original extraction.

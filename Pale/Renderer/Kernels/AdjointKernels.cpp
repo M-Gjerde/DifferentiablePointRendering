@@ -1100,7 +1100,7 @@ namespace Pale {
                                     scene,
                                     localLayerDepthEpsilon,
                                     maxLocalSurfelHits,
-                                    localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepthMode);
+                                    localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepth);
                                 accumulateIntraSlabLayerGradient(localLayer);
                                 ++traversalIndex;
                                 furthestConsumedT = sycl::fmax(furthestConsumedT, localLayer.furthestT);
@@ -1150,7 +1150,7 @@ namespace Pale {
                                 scene,
                                 localLayerDepthEpsilon,
                                 maxLocalSurfelHits,
-                                localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepthMode);
+                                localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepth);
                             accumulateIntraSlabLayerGradient(localLayer);
                             advanceRayPast(slabRay, localLayer.furthestT, RayEpsilon);
                         }

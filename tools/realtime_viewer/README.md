@@ -142,14 +142,17 @@ passes the preset with `--config`, the selected dataset with `-s`, and a fresh
 run directory under **Output root** with `-o`.
 Choose **Manual (config.py defaults)** to edit individual launch settings.
 
-**Fixed radiance densification** is beside **GGX training normals** in Training setup
-or under **Lighting & gradients** for manual runs. **On** holds outgoing radiance
-fixed when scoring splits and clones. Changes to camera coverage, slab weights
-and transmission still count. The optimizer keeps the full GGX shading gradient.
-**Off** includes the blended normal's response to footprint changes in the score.
-**Inherit** uses the YAML or saved run, defaulting to **Off** for older runs.
-The YAML key is `densification_fixed_radiance` and the CLI flag is
-`--densification-fixed-radiance`. This mode requires `densification_full_position: false`.
+Set GGX training normals and fixed radiance densification in the selected YAML
+preset. Manual runs use Python defaults for both settings. Continuing with saved
+settings preserves the run's values.
+
+- Under `renderer_settings`, set `ggx_slab_shading_normal: true` to blend normals
+  by opacity within each slab during GGX path tracing. Set it to `false` for
+  per-surfel normals.
+- Set `densification_fixed_radiance: true` at the top level to hold outgoing
+  radiance fixed when scoring splits and clones. Camera coverage, slab weights
+  and transmission still count. The optimizer keeps the full GGX shading
+  gradient. This mode requires `densification_full_position: false`.
 
 The dataset dropdown discovers complete datasets directly beneath
 `~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic`. A complete entry has `images/`,
@@ -545,7 +548,7 @@ The Properties rail opens six tabs.
 - **Selection** contains the selected object’s geometry, material or emission. Enable **Emits light** on a surfel to select it in the **Emitters** tree. **Brightness** multiplies its three spectral amplitudes by a common factor. **Normalize by area** keeps integrated output constant during ellipse resizing. With the toggle off, the radiance amplitudes stay fixed.
 - **Engine → Render quality → Integrator** offers **Direct lighting**, **Path tracing**, and **Hybrid lighting**. Hybrid composites every visible camera layer up to the traversal limit. It weights each surfel’s direct light, emission and bounced light by its coverage and the transmission through earlier layers. Reflected objects and diffuse color bleeding can still look noisy at one sample per pixel.
 - To compare highlights in **Primal Render**, select **Path tracing** and set **Surfel BSDF** to **GGX**. Toggle **Opacity-blended GGX normals** under **Engine → Render quality**. Off uses each surfel’s normal. On uses the normalized, opacity-weighted average of the shading normals in each slab. Each change restarts sampling at the current camera pose. Orbit exports follow the toggle.
-- For optimization, select **Reconstruction → Training setup → GGX training normals → Opacity blend**. With a YAML preset the control is next to the configuration picker. Manual runs have it under **Lighting & gradients**. This passes `--ggx-slab-shading-normal` and requires GGX path tracing. **Inherit** uses the preset or saved run. Runs predating this switch use per-surfel normals. Reopening a reconstruction restores its training mode in the viewer.
+- The viewport toggle is independent of the [training preset](#start-a-reconstruction). Reopening a reconstruction restores its training mode in the viewer.
 - Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and [surfel traversal limits](#surfel-traversal-limits). In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
 - **Reconstruction** contains **Training setup** for datasets, launch settings, hyperparameters and densification, and **Export mesh** for TSDF and optional textured glTF export.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
@@ -680,8 +683,9 @@ Under **View → Interaction preview**, clear **Fast preview for viewport camera
 edits** to keep full render quality while moving the camera. Camera and emitter
 fast previews are on by default. Surfel fast preview is off by default.
 
-Fast preview temporarily limits viewport rendering to two splat events and uses
-shared local-layer direct lighting. After 180 ms without input, the viewer
+Fast preview temporarily limits viewport rendering to two splat events.
+It preserves **Share layer direct light**, which defaults to off and applies
+only to the direct and hybrid camera gather. After 180 ms without input, the viewer
 renders at the configured quality. Hover the viewport footer for preview timing.
 
 Depth and normal views skip primal lighting samples during navigation and
@@ -800,7 +804,9 @@ Under **Surfel traversal → Slab distance**, select:
 
 - **Along surface normal**: use the anchor-normal distance
   `abs(dot(x_i - x_anchor, n_anchor)) <= h`. The candidate ray interval expands
-  by `h / max(abs(dot(n_anchor, ray_direction)), 0.05)` at grazing angles.
+  to `h / max(abs(dot(n_anchor, ray_direction)), local_layer_min_view_cosine)`
+  at grazing angles. **Minimum view cosine** defaults to `0.05` (up to `20h`).
+  Set it to `0.5` for at most `2h` or `1` for a fixed distance.
 - **Symmetric along ray** (default for the viewer and training): use the fixed interval
   `[t_anchor - h, t_anchor + h]`, where `h` is the **Ray depth half-width**.
   The interval is clipped to the active ray; because the anchor is its first
@@ -814,6 +820,10 @@ disabled.
 
 Python renderer settings expose the same choice as
 `local_layer_depth_mode="normal_distance"` or `"symmetric_ray_depth"`.
+For GGX path tracing, toggle **Opacity-blended GGX normals** to compare
+shading with the same membership. The first hit's geometric normal determines
+the interval before blending. **Local layer normal cosine** separately filters
+members by their agreement with that normal.
 The existing point-to-plane intra-slab regularizer remains the training loss;
 the mean ray-depth alternative is a diagnostic preview only.
 

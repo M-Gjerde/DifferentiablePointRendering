@@ -4,6 +4,7 @@ a PALE Python environment and each baseline's native Gaussian rasterizer.
 Pass --python-2dgs / --python-pgsr for separate baseline environments.
 """
 import argparse
+import csv
 from fractions import Fraction
 import hashlib
 import json
@@ -20,6 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / "specular_orbit_worker.py"
+SSD_WORKER = HERE.parent / "experiments/ssd_gs/orbit.py"
 BASELINE_ITERATIONS = {"2dgs": 7000, "pgsr": 30000}
 PANELS = (
     ("blender", "Blender reference"),
@@ -49,8 +51,28 @@ def camera_path(cameras, count, size, elevation):
                 focal=cameras[0]["fy"] * size / cameras[0]["height"])
 
 
+def training_view_count(metrics, cameras):
+    """Count cameras actually sampled by PBdR and check the shared training set."""
+    with metrics.open(newline="") as stream:
+        reader = csv.reader(stream)
+        column = next(reader).index("active_camera_name")
+        used = {row[column] for row in reader if row and row[column]}
+    if not used or used != {Path(camera["img_name"]).stem for camera in cameras}:
+        raise ValueError(f"{metrics} and the orbit camera list have different training views")
+    return len(used)
+
+
 def header_height(size):
     return max(32, 2 * round(size * .055))
+
+
+def encoded_panel_size(size, columns, max_width):
+    """Keep the rendered PNGs full size and fit even, square panels in the MP4."""
+    if max_width is None:
+        return size
+    if max_width < 2 * columns:
+        raise ValueError("Video width must allow at least two pixels per panel")
+    return min(size, 2 * (max_width // (2 * columns)))
 
 
 def check_rgb_video(video, count, fps, size, panels=PANELS, *, mesh_row=False):
@@ -70,16 +92,29 @@ def check_rgb_video(video, count, fps, size, panels=PANELS, *, mesh_row=False):
 
 
 def encode(work, count, fps, size, output, *, mesh_row=False, rgb_video=None, background_gray=0.0,
-           panels=PANELS, crf=17, keyint=None):
+           panels=PANELS, crf=17, keyint=None, source_size=None, training_views=None):
     header = header_height(size)
+    resize = source_size is not None and source_size != size
+    scale = f"scale={size}:{size}:flags=lanczos,setsar=1"
     header_color = "0x292929" if background_gray else "black"
     filters = []
     inputs = []
     if rgb_video is None:
         for i, (method, label) in enumerate(panels):
             inputs.extend(["-threads", "2", "-framerate", str(fps), "-i", str(work / method / "%05d.png")])
-            filters.append(f"[{i}:v]pad=iw:ih+{header}:0:{header}:color={header_color},drawtext=text='{label}':"
-                           f"fontsize={round(header*.54)}:fontcolor=white:x=(w-tw)/2:y=({header}-th)/2[p{i}]")
+            prefix = scale + "," if resize else ""
+            title = f"[{i}:v]{prefix}pad=iw:ih+{header}:0:{header}:color={header_color},"
+            left = 0
+            if i == 0 and training_views is not None:
+                # Share the first header so the annotation never covers the reference image.
+                left = round(size * .40)
+                views = "view" if training_views == 1 else "views"
+                title += (f"drawtext=text='{training_views} training {views}':fontsize={round(size*.041)}:"
+                          f"fontcolor=0x9bd9ff:x=({left}-tw)/2:y=({header}-ascent)/2,"
+                          f"drawbox=x={left}:y={round(header*.23)}:w={max(1, round(size*.002))}:"
+                          f"h={round(header*.54)}:color=0x505b66:t=fill,")
+            filters.append(title + f"drawtext=text='{label}':fontsize={round(header*.54)}:"
+                           f"fontcolor=white:x=(w+{left}-tw)/2:y=({header}-th)/2[p{i}]")
         columns = "".join(f"[p{i}]" for i in range(len(panels)))
         filters.append(f"{columns}hstack=inputs={len(panels)}:shortest=1[rgb]")
         rgb = "[rgb]"
@@ -87,12 +122,18 @@ def encode(work, count, fps, size, output, *, mesh_row=False, rgb_video=None, ba
     else:
         inputs.extend(["-i", str(rgb_video)])
         rgb = "[0:v]"
+        if resize:
+            filters.append(f"[0:v]scale={len(panels)*size}:{size+header}:flags=lanczos,setsar=1[rgb]")
+            rgb = "[rgb]"
         mesh_input = 1
     output_stream = rgb
     if mesh_row:
         for method, _ in panels:
             inputs.extend(["-threads", "2", "-framerate", str(fps), "-i", str(work / "mesh" / method / "%05d.png")])
-        columns = "".join(f"[{mesh_input+i}:v]" for i in range(len(panels)))
+        if resize:
+            for i in range(len(panels)):
+                filters.append(f"[{mesh_input+i}:v]{scale}[m{i}]")
+        columns = "".join(f"[m{i}]" if resize else f"[{mesh_input+i}:v]" for i in range(len(panels)))
         filters.append(f"{columns}hstack=inputs={len(panels)}:shortest=1[mesh]")
         filters.append(f"{rgb}[mesh]vstack=inputs=2:shortest=1[v]")
         output_stream = "[v]"
@@ -182,13 +223,41 @@ def completed_radiosity(root, scene):
     return {"radiosity_model": str(model), "iteration_radiosity": 30000}
 
 
-def record_video(work, a, panels, output):
+def ssd_inputs(root, scene):
+    """Pair a scored 30k SSD-GS surface with the exact native shading checkpoint."""
+    root = root.resolve()
+    array = (root / "train-30k.job").read_text().strip()
+    if not array.isdecimal():
+        raise ValueError("Invalid SSD-GS array ID")
+    measure = root / scene / "measure/30000"
+    score = json.loads((measure / "geometry.json").read_text())
+    run = root / "runs" / array / scene
+    mesh = measure / "fuse_post.ply"
+    checkpoint = run / "chkpnt30000.pth"
+    if (score["scene"], score["iteration"], score["job"]) != (scene, 30000, array):
+        raise ValueError(f"{scene} SSD-GS score belongs to another fit")
+    for path, key in [(checkpoint, "checkpoint_sha256"), (mesh, "mesh_sha256"),
+                      (root / "inputs" / scene / "fixed_point_lights.json", "rig_sha256"),
+                      (run / "settings.json", "settings_sha256"),
+                      (measure / "extraction.json", "extraction_sha256")]:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != score[key]:
+            raise ValueError(f"{path} differs from the scored SSD-GS fit")
+    return checkpoint, mesh
+
+
+def record_video(work, a, panels, output, *, video_size=None, training_views=None):
     """Keep a receipt for each verified video, optionally updating the frame viewer."""
     cache = a.cache_dir.resolve()
     view = dict(scene=a.scene, folder=work.relative_to(cache).as_posix(), size=a.size,
                 count=a.frames, fps=a.fps, panels=panels, video=output.as_uri(), video_only=a.video_only)
+    if video_size is not None:
+        view["video_panel_size"] = video_size
+    if training_views is not None:
+        view["training_views"] = training_views
     with tempfile.TemporaryDirectory(dir=cache, prefix=".receipt-") as tmp:
-        info = Path(tmp) / "view.json"
+        separate = a.video_only and any(name == "ssd_gs" for name, _ in panels)
+        variant = f"-{video_size}px" if video_size and video_size != a.size else ""
+        info = Path(tmp) / (f"video-ssdgs{variant}.json" if separate else "view.json")
         info.write_text(json.dumps(view, indent=2) + "\n")
         info.replace(work.parent / info.name)
         if a.video_only:
@@ -239,6 +308,7 @@ def render_scene(argv):
     parser.add_argument("--pbdr-final", type=Path, help="Study final/ with result.json and per-scene surface receipts")
     parser.add_argument("--cache-dir", type=Path, help="Reuse unchanged RGB and mesh columns by scene and resolution")
     parser.add_argument("--encode-only", action="store_true", help="Require a complete matching cache, with no rendering")
+    parser.add_argument("--render-only", action="store_true", help="Cache requested frames and skip encoding")
     parser.add_argument("--inspect-only", action="store_true", help="Verify existing movies and rebuild the PNG viewer")
     parser.add_argument("--video-only", action="store_true", help="Publish just the MP4 without updating the frame viewer")
     parser.add_argument("--output-dir", type=Path, default=Path.cwd())
@@ -246,10 +316,13 @@ def render_scene(argv):
     parser.add_argument("--keyint", type=int, help="Maximum number of frames between keyframes")
     parser.add_argument("--iteration-pbdr", type=int, help="Step for the PBdR heading when labeling training iterations")
     parser.add_argument("--label-iterations", action="store_true", help="Include training steps in each method heading")
+    parser.add_argument("--label-training-views", action="store_true",
+                        help="Show the shared training camera count from PBdR metrics in the top left")
     parser.add_argument("--output", type=Path, help="Default: SCENE-specular.mp4, with a -with-meshes suffix for two rows")
     parser.add_argument("--frames", type=int, default=180)
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--size", type=int, default=480, help="Even pixel width and height per panel")
+    parser.add_argument("--max-video-width", type=int, help="Cap MP4 width without changing the source frames")
     parser.add_argument("--elevation", type=float, default=20)
     parser.add_argument("--ev", type=float, default=0, help="Shared Blender display exposure in stops")
     parser.add_argument("--background-gray", type=float, default=0.0,
@@ -267,11 +340,15 @@ def render_scene(argv):
     parser.add_argument("--iteration-radiosity", type=int, default=30000)
     parser.add_argument("--python-radiosity", default=sys.executable)
     parser.add_argument("--repo-radiosity", type=Path, default=Path.home() / "phd/pbdr/RadiosityGS")
+    parser.add_argument("--ssd-gs-root", type=Path, help="Include the scored 30k SSD-GS batch")
+    parser.add_argument("--python-ssd-gs", default=sys.executable, help="Python for the staged SSD-GS CUDA extensions")
     for method, iteration in BASELINE_ITERATIONS.items():
         parser.add_argument(f"--python-{method}", default=sys.executable)
         parser.add_argument(f"--repo-{method}", type=Path)
         parser.add_argument(f"--iteration-{method}", type=int, default=iteration)
     a = parser.parse_args(argv)
+    if a.render_only and (not a.cache_dir or a.encode_only or a.inspect_only):
+        parser.error("--render-only requires --cache-dir and cannot be combined with --encode-only or --inspect-only")
     if not 0 <= a.crf <= 51 or (a.keyint is not None and a.keyint <= 0):
         parser.error("Use a CRF between 0 and 51 and a positive keyframe interval")
     if min(a.frames, a.fps, a.size) <= 0 or a.size % 2 or not -89 < a.elevation < 89:
@@ -291,6 +368,9 @@ def render_scene(argv):
         a.run_dir, a.points, a.mesh_pbdr = final_inputs(a.pbdr_final, a.scene, a.iteration_pbdr)
     radiosity = a.radiosity_model.resolve() if a.radiosity_model else None
     panels = RADIOSITY_PANELS if radiosity else PANELS
+    if a.ssd_gs_root:
+        ssd_checkpoint, ssd_mesh = ssd_inputs(a.ssd_gs_root, a.scene)
+        panels = (*panels[:-2], ("ssd_gs", "SSD-GS"), *panels[-2:])
     base = root / "results/specular_baselines"
     pbdr = (a.run_dir or root / "results/specular_pbdr" / a.scene).resolve()
     blend_dir = root / "datasets/blender/specular" / a.scene
@@ -302,6 +382,8 @@ def render_scene(argv):
         parser.error("Iterations must be positive")
     if a.label_iterations:
         steps = {**iterations, "radiosity_gs": a.iteration_radiosity}
+        if a.ssd_gs_root:
+            steps["ssd_gs"] = 30000
         if a.iteration_pbdr:
             steps["pbdr"] = a.iteration_pbdr
 
@@ -320,6 +402,8 @@ def render_scene(argv):
             parser.error("--inspect-only requires --cache-dir, --mesh-row and independent RGB frames")
         a.encode_only = True
     if rgb_video is not None:
+        if a.label_training_views:
+            parser.error("--label-training-views requires independent RGB frames to lay out the header")
         if a.background_gray:
             parser.error("--background-gray requires a fresh RGB render")
         if not rgb_video.is_file():
@@ -343,6 +427,9 @@ def render_scene(argv):
                  "pgsr": a.repo_pgsr or base / "pgsr" / a.scene}
         if radiosity:
             repos["radiosity_gs"] = a.repo_radiosity
+        if a.ssd_gs_root:
+            repos["ssd_gs"] = a.ssd_gs_root.resolve() / "SSD-GS"
+            cloud["ssd_gs"] = ssd_checkpoint
         for method, repo in repos.items():
             if not (repo / "gaussian_renderer/__init__.py").is_file():
                 parser.error(f"Supply --repo-{method} pointing to the {method} renderer checkout")
@@ -358,20 +445,26 @@ def render_scene(argv):
                       pbdr=a.mesh_pbdr or (extracted if extracted.exists() else points.with_name("fuse_post.ply")))
         if radiosity:
             meshes["radiosity_gs"] = radiosity / f"train/ours_{a.iteration_radiosity}/fuse_post.ply"
+        if a.ssd_gs_root:
+            meshes["ssd_gs"] = ssd_mesh
         for method, path in meshes.items():
             if not path.is_file():
                 parser.error(f"Missing {method} mesh: {path}")
     cameras = json.loads((base / "2dgs" / a.scene / "cameras.json").read_text())
+    views = training_view_count(pbdr / "metrics.csv", cameras) if a.label_training_views else None
     path = camera_path(cameras, a.frames, a.size, a.elevation)
+    video_size = encoded_panel_size(a.size, len(panels), a.max_video_width)
     suffix = "-with-meshes" if mesh_row else ""
     if a.cache_dir and a.run_dir:
         suffix += f"-{a.run_dir.name}"
         if a.use_mesh_checkpoint:
             suffix += f"-pbdr{a.iteration_pbdr}"
     if a.cache_dir:
-        suffix += f"-{a.size}px"
+        suffix += f"-{video_size}px"
         if radiosity:
             suffix += f"-rgs{a.iteration_radiosity}"
+    if a.ssd_gs_root:
+        suffix += "-ssdgs30000"
     output = (a.output or a.output_dir / f"{a.scene}-specular{suffix}.mp4").resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     job = dict(**path, meshes={m: str(p.resolve()) for m, p in meshes.items()})
@@ -391,15 +484,18 @@ def render_scene(argv):
             work = a.cache_dir.resolve() / a.scene / f"{a.size}px-{a.frames}"
             work.mkdir(parents=True, exist_ok=True)
         render_panels(a, work, job, blend, repos, cloud)
+        if a.render_only:
+            return
         movie = output if a.inspect_only else Path(tmp) / "comparison.mp4"
         if not a.inspect_only:
-            encode(work, a.frames, a.fps, a.size, movie, mesh_row=mesh_row, rgb_video=rgb_video,
-                   background_gray=a.background_gray, panels=panels, crf=a.crf, keyint=a.keyint)
-        check_rgb_video(movie, a.frames, a.fps, a.size, panels, mesh_row=mesh_row)
+            encode(work, a.frames, a.fps, video_size, movie, source_size=a.size, mesh_row=mesh_row, rgb_video=rgb_video,
+                   background_gray=a.background_gray, panels=panels, crf=a.crf, keyint=a.keyint,
+                   training_views=views)
+        check_rgb_video(movie, a.frames, a.fps, video_size, panels, mesh_row=mesh_row)
         if not a.inspect_only:
             movie.replace(output)
         if a.cache_dir and mesh_row and rgb_video is None:
-            record_video(work, a, panels, output)
+            record_video(work, a, panels, output, video_size=video_size, training_views=views)
     print(output, flush=True)
 
 
@@ -424,6 +520,11 @@ def panel_keys(job, blend, repos, cloud):
             model = ply.parents[2]
             assets += [model / "cfg_args", model / "input/fixed_point_lights.json",
                        ply.with_name("light_sources.pth")]
+        if name == "ssd_gs":
+            repo = repos[name]
+            assets += [SSD_WORKER, repo / "gaussian_renderer/fixed_rig.py",
+                       repo / "scene/gaussian_model.py", repo.parent / "runtime.sha256",
+                       repo.parent / "inputs" / ply.parent.name / "fixed_point_lights.json"]
         keys[name] = panel_key([view, color], *common, *assets)
     return keys
 
@@ -466,6 +567,9 @@ def render_missing(a, work, job, blend, repos, cloud, missing):
                 env["PYTHONPATH"] = os.pathsep.join([str(a.pale_path.resolve()), env.get("PYTHONPATH", "")])
                 env.setdefault("ACPP_VISIBILITY_MASK", "cuda")
             cmd = [a.python_pbdr, WORKER, method, work]
+        elif method == "ssd_gs":
+            env.update(OPENCV_IO_ENABLE_OPENEXR="1", PYTHONNOUSERSITE="1")
+            cmd = [a.python_ssd_gs, "-B", "-u", SSD_WORKER, work, repos[method], cloud[method]]
         else:
             python = a.python_radiosity if method == "radiosity_gs" else getattr(a, "python_"+method)
             if method == "radiosity_gs":

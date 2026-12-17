@@ -12,7 +12,7 @@ denoise_start_sample: 1
 exposure: 1.0
 max_splat_events_per_ray: 16
 max_local_surfel_hits: 20
-share_local_layer_direct_lighting: true
+share_local_layer_direct_lighting: false
 local_layer_depth_epsilon: 0.002
 point_hit_batch_size: 6
 point_hit_batch_lookahead: true

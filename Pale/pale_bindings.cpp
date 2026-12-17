@@ -503,16 +503,20 @@ public:
             m_settings.rendererDebugLocalLayerDepthEpsilon =
                 read("local_layer_depth_epsilon",
                       m_settings.rendererDebugLocalLayerDepthEpsilon);
+            auto& depth = m_settings.rendererDebugLocalLayerDepth;
+            depth.minViewCosine = read("local_layer_min_view_cosine", depth.minViewCosine);
+            if (!depth.valid())
+                throw std::invalid_argument("local_layer_min_view_cosine must be in [1e-6, 1]");
             if (options.contains("local_layer_depth_mode"))
             {
                 const std::string mode = read("local_layer_depth_mode", std::string{});
                 if (mode == "normal_distance")
                 {
-                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::NormalDistance;
+                    depth.mode = Pale::LocalLayerDepthMode::NormalDistance;
                 }
                 else if (mode == "symmetric_ray_depth")
                 {
-                    m_settings.rendererDebugLocalLayerDepthMode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
+                    depth.mode = Pale::LocalLayerDepthMode::SymmetricRayDepth;
                 }
                 else
                 {
