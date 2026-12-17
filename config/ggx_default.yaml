@@ -15,9 +15,9 @@ rgb_objective: huber
 rgb_asinh_scale: 5  # Inactive with the Huber objective.
 rgb_huber_delta: 0.1
 rgb_highlight_weighting: true
-rgb_highlight_bound_fraction: 0.025
+rgb_highlight_bound_fraction: 0.0175
 rgb_highlight_use_initialization_bounds: false  # A room can extend beyond the initial points.
-rgb_highlight_floor: 0.05
+rgb_highlight_floor: 0.03
 
 # Adam and learning rates
 optimizer_type: adam
@@ -76,7 +76,7 @@ densification_delayed_refinement: true
 # Fixed limits used only with --no-densification-delayed-refinement.
 min_surfel_area: 0.000314
 densification_scale_min: 0.0
-densification_clone_scale_fraction: 0.0025
+densification_clone_scale_fraction: 0.004
 
 # Densification
 densification_seed: 42
@@ -89,15 +89,16 @@ densification_full_gradient_norm: false
 densification_relative_error: true
 densification_radiance_floor: 0.1
 densification_full_position: false
-densification_fixed_radiance: true  # Score footprint changes at fixed radiance. Adam keeps the full gradients.
+densification_fixed_radiance: false  # Score footprint changes at fixed radiance. Is automatically disabled when blended normals is also disabled.
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
 # One constant gradient cutoff for both cloning and splitting, independent of radius.
-densification_grad_abs_min: 0.00035
-densification_grad_abs_min_final: 0.00035
-densification_grad_abs_min_decay_start_iteration: 0
-densification_grad_abs_min_decay_end_iteration: 0
+densification_grad_abs_min: 0.00030
+densification_grad_abs_min_final: 0.000315
+densification_grad_abs_min_decay_start_iteration: 10000
+densification_grad_abs_min_decay_end_iteration: 20000
+
 densification_split_method: ev_split
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
@@ -129,14 +130,14 @@ renderer_settings:
   surfel_bsdf: ggx
   minimum_roughness: 0.12
   stable_ggx: true
-  ggx_slab_shading_normal: true  # Blend GGX normals within each slab by opacity.
+  ggx_slab_shading_normal: false  # Blend GGX normals within each slab by opacity.
   denoise_forward: true
   denoise_adjoint_source: true
   emitter_response_matrix: null
   surface_depth_use_slab_consensus: false
   median_depth_retain_last_hit: false
-  path_samples: 12
-  adjoint_spp: 12
+  path_samples: 8
+  adjoint_spp: 8
   renderer_seed: 137
   path_sample_offset: 0
   path_bounces: 3
