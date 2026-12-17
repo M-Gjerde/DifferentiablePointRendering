@@ -1,10 +1,51 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
+from pathlib import Path
 
 import numpy as np
 
 _REC709_LUMINANCE = (0.2126, 0.7152, 0.0722)
+
+
+def highlight_receiver_bounds(dataset_path: Path) -> list[list[float]]:
+    """Read the fixed world-space receiver volume, independent of the current surfels."""
+    path = dataset_path / "initialization.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))["settings"]
+        bounds = np.array([settings["bounds_min"], settings["bounds_max"]], dtype=np.float64)
+        if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or np.any(bounds[0] >= bounds[1]):
+            raise ValueError("Invalid bounds")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"--rgb-highlight-use-initialization-bounds requires finite settings.bounds_min "
+                         f"and settings.bounds_max (three increasing coordinate pairs) in {path}") from exc
+    return bounds.tolist()
+
+
+def camera_loss_targets(
+    targets: dict[str, np.ndarray], *, black_background: bool,
+) -> dict[str, np.ndarray]:
+    """Prepare native loss targets without changing RGB previews or residuals.
+
+    The renderer interprets three-channel targets as fully opaque. For captures
+    with a black backdrop, supply a coverage channel explicitly. An existing
+    alpha channel always takes precedence over inference.
+    """
+    if not black_background:
+        return targets
+    result = {}
+    for camera, image in targets.items():
+        if image.ndim != 3 or image.shape[-1] not in (3, 4):
+            raise ValueError(f"Expected HxWx3 or HxWx4 targets for '{camera}'")
+        if image.shape[-1] == 4:
+            result[camera] = image
+            continue
+        rgba = np.empty((*image.shape[:2], 4), dtype=np.float32)
+        rgba[..., :3] = image
+        rgba[..., 3] = np.any(image > 0, axis=-1)
+        result[camera] = rgba
+    return result
 
 
 def compute_rgb_highlight_weights(

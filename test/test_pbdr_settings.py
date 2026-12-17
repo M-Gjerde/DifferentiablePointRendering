@@ -34,6 +34,63 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_highlight_receiver_bounds_are_opt_in_and_checked(self):
+        from losses import highlight_receiver_bounds
+
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        args = ["--config", str(preset)]
+        self.assertFalse(parse(*args).rgb_highlight_use_initialization_bounds)
+        cfg = parse(*args, "--rgb-highlight-use-initialization-bounds")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            save_run_config(path, cfg, "test")
+            (path / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertTrue(parse(*resume).rgb_highlight_use_initialization_bounds)
+            self.assertFalse(parse(*resume, "--no-rgb-highlight-use-initialization-bounds")
+                             .rgb_highlight_use_initialization_bounds)
+            with self.assertRaisesRegex(ValueError, "initialization.json"):
+                highlight_receiver_bounds(path)
+            box = path / "initialization.json"
+            for hi in ([1., 1.], [1., 1., -1.], [1., float("inf"), 1.]):
+                box.write_text(json.dumps({"settings": {"bounds_min": [0., 0., 0.], "bounds_max": hi}}))
+                with self.assertRaisesRegex(ValueError, "bounds_min"):
+                    highlight_receiver_bounds(path)
+            box.write_text(json.dumps({"settings": {"bounds_min": [-1, -2, -3], "bounds_max": [4, 5, 6]}}))
+            self.assertEqual(highlight_receiver_bounds(path), [[-1, -2, -3], [4, 5, 6]])
+
+    def test_black_background_only_changes_implicit_coverage(self):
+        from losses import camera_loss_targets
+
+        rgb = np.array([[[0, 0, 0], [0, 1.e-10, 0], [3, 0, 0], [-.1, 0, 0]]], dtype=np.float32)
+        explicit = np.full((1, 4, 4), .25, dtype=np.float32)
+        images = {"rgb": rgb, "rgba": explicit}
+        self.assertIs(camera_loss_targets(images, black_background=False), images)
+        packed = camera_loss_targets(images, black_background=True)
+        self.assertIs(packed["rgba"], explicit)
+        np.testing.assert_array_equal(packed["rgb"][..., :3], rgb)
+        np.testing.assert_array_equal(packed["rgb"][..., 3], [[0, 1, 1, 0]])
+        self.assertTrue(packed["rgb"].flags.c_contiguous)
+        self.assertEqual(packed["rgb"].dtype, np.float32)
+        self.assertEqual(images["rgb"].shape, (1, 4, 3))
+
+    def test_black_background_training_preset_and_checkpoint(self):
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        args = ["--config", str(preset)]
+        self.assertFalse(parse(*args).alpha_loss_black_background)
+        cfg = parse(*args, "--alpha-loss-black-background")
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            self.assertTrue(parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).alpha_loss_black_background)
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertTrue(parse(*resume).alpha_loss_black_background)
+            self.assertFalse(parse(*resume, "--no-alpha-loss-black-background").alpha_loss_black_background)
+            old = load_run_config(Path(tmp))
+            del old["optimization_config"]["alpha_loss_black_background"]
+            (Path(tmp) / RUN_CONFIG_FILENAME).write_text(yaml.safe_dump(old))
+            self.assertFalse(parse(*resume).alpha_loss_black_background)
+
     def test_fixed_radiance_training_override_and_restore(self):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
         args = ["--config", str(preset), "--ggx-slab-shading-normal"]
@@ -551,6 +608,34 @@ def write_scene(root, old_ply=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_black_background_reverses_spurious_hit_alpha_gradient(self):
+        import pale
+        from losses import camera_loss_targets
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp))
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(
+                integrator="path_tracing", surfel_bsdf="ggx", ggx_slab_shading_normal=True,
+                path_samples=8, adjoint_spp=8, path_bounces=2, renderer_seed=137,
+                adjoint_shadow_footprint_samples=0, logging=5))
+            try:
+                # Disable RGB gradients so the opacity derivative only measures coverage.
+                weights = {"camera": np.zeros((5, 5), dtype=np.float32)}
+                black = {"camera": np.zeros((5, 5, 3), dtype=np.float32)}
+                options = dict(alpha_loss_weight=.25, alpha_loss_absolute=True, alpha_loss_opacity_only=True)
+                for infer in [False, True]:
+                    renderer.upload_training_targets(
+                        camera_loss_targets(black, black_background=infer), rgb_weights=weights)
+                    gradient, stats = renderer.render_rgb_loss_backward(["camera"], options)
+                    sign = 1. if infer else -1.
+                    self.assertGreater(sign * float(gradient["opacity"].flat[0]), 0.)
+                    self.assertEqual(stats["rgb_loss_values"]["camera"], 0.)
+                    alpha = renderer.render_forward()["camera"]["raw"][..., 3]
+                    expected = .25 * np.mean(np.abs(alpha - float(not infer)))
+                    self.assertAlmostEqual(stats["alpha_loss_values"]["camera"], expected, places=5)
+            finally:
+                del renderer
+
     def test_long_camera_ids_remain_distinct_in_sensor_selection(self):
         import pale
         import xml.etree.ElementTree as ET
@@ -616,6 +701,21 @@ class RendererTests(unittest.TestCase):
                 self.assertAlmostEqual(reference[2, 2], fraction * bound[2, 2], places=5)
                 self.assertAlmostEqual(reference[2, 3], fraction * (bound[2, 3] - surfel_y) + surfel_y, places=5)
                 self.assertAlmostEqual(reference[2, 4], fraction * (bound[2, 4] - mesh_y) + mesh_y, places=5)
+                # The closest admissible centre-ray receiver is at z=0.1.
+                # Lamp visibility is still evaluated along the entire ray.
+                get_ref = renderer.get_rgb_highlight_reference_luminance
+                limited = get_ref(fraction, receiver_bounds=[[-3, -3, -.1], [3, 3, .1]])["camera"]
+                expected = mesh_y * .08 / (np.pi * (np.hypot(1., .9) - r)**2)
+                expected += surfel_y * .01 / (np.hypot(.5, .9) - .1)**2
+                self.assertAlmostEqual(limited[2, 2], fraction * expected, places=5)
+                self.assertLess(limited[2, 2], reference[2, 2])
+                self.assertGreaterEqual(limited[2, 3], surfel_y - 1.e-5)
+                self.assertGreaterEqual(limited[2, 4], mesh_y - 1.e-5)
+                self.assertTrue(np.all(limited <= reference + 1.e-12))
+                missed = get_ref(fraction, [[3, 3, 3], [4, 4, 4]])["camera"]
+                np.testing.assert_array_equal(missed, reference)
+                with self.assertRaisesRegex(ValueError, "Receiver bounds"):
+                    get_ref(fraction, [[0, 0, 0], [1, 0, 1]])
             finally:
                 del renderer
 

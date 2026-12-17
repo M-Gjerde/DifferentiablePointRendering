@@ -27,6 +27,8 @@ _CHECKPOINT_DEFAULTS = {
     "denoise_forward": False, "save_snapshot_rgb_denoised": False, "rgb_objective": "linear",
     "minimum_roughness": 0.01, "stable_ggx": False, "ggx_slab_shading_normal": False,
     "densification_split_method": "beta_footprint", "densification_fixed_radiance": False,
+    "alpha_loss_black_background": False,
+    "rgb_highlight_use_initialization_bounds": False,
 }
 
 

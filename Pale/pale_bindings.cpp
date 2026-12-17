@@ -201,6 +201,32 @@ static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, py::object 
 }
 #endif
 
+using HighlightBounds = std::array<std::array<double, 3>, 2>;
+
+// Restrict possible diffuse receivers to the part of the ray inside the
+// initialization volume. Keep the original full ray for a box miss.
+static std::pair<double, double> diffuseReceiverInterval(
+    const glm::dvec3& origin, const glm::dvec3& direction,
+    const std::optional<HighlightBounds>& box)
+{
+    constexpr std::pair<double, double> full{0., DBL_MAX};
+    if (!box) return full;
+    auto [start, end] = full;
+    for (int k = 0; k < 3; ++k) {
+        const double lo = (*box)[0][k], hi = (*box)[1][k];
+        if (direction[k] == 0.) {
+            if (origin[k] < lo || origin[k] > hi) return full;
+            continue;
+        }
+        const double a = (lo - origin[k]) / direction[k];
+        const double b = (hi - origin[k]) / direction[k];
+        start = std::max(start, std::min(a, b));
+        end = std::min(end, std::max(a, b));
+        if (start > end) return full;
+    }
+    return {start, end};
+}
+
 struct DiffuseBoundEmitter
 {
     glm::dvec3 center{};
@@ -209,13 +235,17 @@ struct DiffuseBoundEmitter
     double luminance = 0.0;
     bool cameraVisible = true;
 
-    double referenceLuminance(const glm::dvec3& origin, const glm::dvec3& direction, double diffuseFraction) const
+    double referenceLuminance(const glm::dvec3& origin, const glm::dvec3& direction, double diffuseFraction,
+                              std::pair<double, double> receivers) const
     {
         const auto offset = center - origin;
         const double t = std::max(0.0, glm::dot(offset, direction));
-        const double distance = std::max(0.0, glm::length(offset - t * direction) - radius);
-        // A ray entering a visible lamp's sphere could image the emitter itself.
+        double distance = std::max(0.0, glm::length(offset - t * direction) - radius);
+        // A visible light can be outside the receiver volume.
         if (cameraVisible && distance == 0.0) return luminance;
+        const double receiver = std::clamp(t, receivers.first, receivers.second);
+        if (receiver != t)
+            distance = std::max(0.0, glm::length(offset - receiver * direction) - radius);
         // The projected solid angle is at most pi and at most area / distance^2.
         return diffuseFraction * luminance * (areaOverPi / std::max(areaOverPi, distance * distance));
     }
@@ -3929,10 +3959,18 @@ public:
         return names;
     }
 
-    py::dict get_rgb_highlight_reference_luminance(double diffuseFraction)
+    py::dict get_rgb_highlight_reference_luminance(
+        double diffuseFraction, const std::optional<HighlightBounds>& receiverBounds)
     {
         if (!(diffuseFraction > 0.0 && diffuseFraction <= 1.0))
             throw std::invalid_argument("Diffuse bound fraction must be in (0, 1]");
+        if (receiverBounds) {
+            for (int i = 0; i < 3; ++i) {
+                const double lo = (*receiverBounds)[0][i], hi = (*receiverBounds)[1][i];
+                if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi))
+                    throw std::invalid_argument("Receiver bounds must be finite with min < max on each axis");
+            }
+        }
         syncPointParametersFromGpuIfDirty();
         std::vector<DiffuseBoundEmitter> emitters;
         for (const auto& instance : buildProducts.instances) {
@@ -3957,9 +3995,10 @@ public:
                         const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(sensor.camera, x, y, 0.f, 0.f);
                         const glm::dvec3 origin = Pale::sycl2glm(ray.origin);
                         const auto direction = glm::normalize(glm::dvec3(Pale::sycl2glm(ray.direction)));
+                        const auto receivers = diffuseReceiverInterval(origin, direction, receiverBounds);
                         double sum = 0.0;
                         for (const auto& emitter : emitters)
-                            sum += emitter.referenceLuminance(origin, direction, diffuseFraction);
+                            sum += emitter.referenceLuminance(origin, direction, diffuseFraction, receivers);
                         bounds(y, x) = sum;
                     }
                 }
@@ -6176,6 +6215,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
     m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
+    m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;
@@ -6270,8 +6310,8 @@ PYBIND11_MODULE(pale, m)
              py::arg("options") = py::dict())
         .def("get_training_camera_names", &PythonRenderer::getTrainingCameras)
         .def("get_rgb_highlight_reference_luminance", &PythonRenderer::get_rgb_highlight_reference_luminance,
-             py::arg("diffuse_fraction") = 1.0,
-             "Per-ray reference from the initialized lights. At fraction 1 this is the direct white diffuse bound.")
+             py::arg("diffuse_fraction") = 1.0, py::arg("receiver_bounds") = py::none(),
+             "Per-ray white diffuse reference from initialized lights. Optional receiver bounds are (min, max) in world space.")
         .def("get_camera_names", &PythonRenderer::getCameraNames)
         .def("render_backward", &PythonRenderer::render_backward, py::arg("targetRgb32f"))
         .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)

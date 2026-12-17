@@ -191,6 +191,7 @@ class OptimizationConfig:
     rgb_highlight_floor: float = 0.001
     # Smaller fractions of the white diffuse bound attenuate less intense highlights.
     rgb_highlight_bound_fraction: float = 0.025
+    rgb_highlight_use_initialization_bounds: bool = False
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 
@@ -247,6 +248,7 @@ class OptimizationConfig:
     alpha_loss_start_iteration: int = 0  # Global iteration at which alpha loss becomes active.
     alpha_loss_absolute: bool = True  # False selects half squared error.
     alpha_loss_opacity_only: bool = True  # Detach position, rotation, scales, and beta for alpha loss.
+    alpha_loss_black_background: bool = False  # Infer zero target coverage for black RGB pixels.
     intra_slab_depth_weight: float = 0.0
 
     # Pruning and topology maintenance

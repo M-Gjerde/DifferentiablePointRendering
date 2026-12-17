@@ -798,11 +798,19 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         target_color_space=config.target_color_space,
     )
     rgb_weights = {}
+    highlight_receiver_bounds = None
     if config.rgb_highlight_weighting:
         if not hasattr(renderer, "get_rgb_highlight_reference_luminance"):
             raise RuntimeError(f"RGB highlight weighting requires rebuilding the pale module at {pale.__file__}")
+        options = {}
+        if config.rgb_highlight_use_initialization_bounds:
+            if not getattr(pale, "SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS", False):
+                raise RuntimeError(f"Bounded highlight weighting requires rebuilding the pale module at {pale.__file__}")
+            highlight_receiver_bounds = losses.highlight_receiver_bounds(Path(config.dataset_path))
+            options["receiver_bounds"] = highlight_receiver_bounds
+            print_status(f"Limiting the diffuse lighting reference to {highlight_receiver_bounds}.")
         rgb_weights = losses.compute_rgb_highlight_weights(
-            target_images, renderer.get_rgb_highlight_reference_luminance(config.rgb_highlight_bound_fraction),
+            target_images, renderer.get_rgb_highlight_reference_luminance(config.rgb_highlight_bound_fraction, **options),
             config.rgb_highlight_floor,
         )
         if rgb_weights:
@@ -849,6 +857,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if rgb_weights else None,
         "rgb_highlight_floor": config.rgb_highlight_floor,
         "rgb_highlight_bound_fraction": config.rgb_highlight_bound_fraction,
+        "rgb_highlight_receiver_bounds": highlight_receiver_bounds,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
                          "rgb_huber_delta" if config.rgb_objective == "huber" else
                          "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
@@ -886,6 +895,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         f"denoise_forward={renderer_settings.denoise_forward}, denoise_adjoint_source={renderer_settings.denoise_adjoint_source}, "
         f"alpha_weight={config.alpha_loss_weight:.3e}, "
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
+        f"alpha_black_background={config.alpha_loss_black_background}, "
         f"depth_distortion={use_depth_distortion} "
         f"base_weight={depth_distortion_base_weight:.3e} "
         f"start_iter={depth_distortion_start_iteration}, "
@@ -901,10 +911,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             "statistics. Rebuild the pale module to expose "
             "get_primal_activity_stats()."
         )
+    upload_targets = losses.camera_loss_targets(
+        target_images, black_background=config.alpha_loss_black_background,
+    )
     if rgb_weights:
-        renderer.upload_training_targets(target_images, rgb_weights=rgb_weights)
+        renderer.upload_training_targets(upload_targets, rgb_weights=rgb_weights)
     else:
-        renderer.upload_training_targets(target_images)
+        renderer.upload_training_targets(upload_targets)
+    del upload_targets
 
     initial_params = render.fetch_parameters(renderer)
     print_status(f"Fetched {initial_params['position'].shape[0]} initial points from PLY.")

@@ -220,6 +220,9 @@ def _add_objective_arguments(parser) -> None:
     objective.add_argument("--rgb-highlight-bound-fraction", type=float,
                            help="Fraction of the direct white diffuse bound used as the brightness reference. "
                                 "Smaller values dampen fainter highlights. Use 1 for the full bound.")
+    _add_boolean_argument(objective, "--rgb-highlight-use-initialization-bounds",
+                          help="Limit the diffuse lighting bound along each training ray to the volume in "
+                               "initialization.json. Use only if this box contains the reconstructed surfaces.")
     objective.add_argument("--rgb-asinh-scale", type=float,
                            help="Positive radiance scale. By default use training luminance percentile 75.")
     _add_boolean_argument(
@@ -229,6 +232,11 @@ def _add_objective_arguments(parser) -> None:
     _add_boolean_argument(
         objective, "--alpha-loss-opacity-only",
         help="Apply camera alpha loss only to stored opacity; detach all footprint geometry and beta for this loss.",
+    )
+    _add_boolean_argument(
+        objective, "--alpha-loss-black-background",
+        help="Treat pixels with no positive linear RGB channel as transparent for the alpha loss. "
+             "Use only for images captured against black. The default assumes opaque RGB targets.",
     )
     _add_typed_fields(
         objective,
