@@ -1045,6 +1045,7 @@ def draw_metrics_figure(
             "prune_scale_area_points",
             "prune_opacity_points",
             "prune_inactive_transport_points",
+            "prune_near_frustum_points",
         ],
     )
 
@@ -1171,6 +1172,12 @@ def draw_metrics_figure(
             linewidth=2.1,
             linestyle=":",
             alpha=1.0,
+        ),
+        "prune_near_frustum_points_total": dict(
+            color="tab:purple",
+            linewidth=1.8,
+            linestyle="--",
+            alpha=0.95,
         ),
         "prune_opacity_points_total": dict(
             color="tab:orange",
@@ -1426,6 +1433,7 @@ def draw_metrics_figure(
             "prune_scale_area_points": "pruned: small area total",
             "prune_opacity_points": "pruned: low opacity total",
             "prune_inactive_transport_points": "pruned: inactive transport total",
+            "prune_near_frustum_points": "pruned: near frustum total",
         }
         for column_name in point_prune_event_columns:
             values = np.nancumsum(

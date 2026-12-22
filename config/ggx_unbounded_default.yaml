@@ -1,0 +1,160 @@
+# GGX GI PRB, shared 30k training from the dataset's initial surfels.
+# Final export uses strict 35/65 depth and optimized surfel normals. Training uses median depth.
+# The specular Horse dataset starts with five surfels. Use -s to switch datasets.
+# Each dataset supplies scene.xml, points.ply and optionally gt.ply.
+dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/synthetic/specular/horse/visible
+
+# Camera sampling and photometric loss
+iterations: 30000
+one_camera_per_iteration: true
+camera_sampling_mode: round_robin
+camera_sampling_seed: 0
+scale_single_camera_gradients: false
+target_color_space: linear
+rgb_objective: huber
+rgb_asinh_scale: 5  # Inactive with the Huber objective.
+rgb_huber_delta: 0.1
+rgb_highlight_weighting: true
+rgb_highlight_bound_fraction: 0.0175
+rgb_highlight_use_initialization_bounds: false  # A room can extend beyond the initial points.
+rgb_highlight_floor: 0.03
+
+# Adam and learning rates
+optimizer_type: adam
+use_device_training_step: true
+skip_zero_gradient_surfels: false
+use_log_scale: true
+learning_rate: 1
+learning_rate_position: 0.00018
+use_position_lr_scene_scale: true
+learning_rate_rotation: 0.0075
+learning_rate_scale: 0.008
+learning_rate_albedo: 0.0005
+learning_rate_opacity: 0.001
+learning_rate_beta: 0.0005
+learning_rate_roughness: 0.002
+learning_rate_metalness: 0.001
+learning_rate_emission: 0
+optimize_emitter_geometry: false
+use_global_lr_decay: false
+global_lr_scale_init: 1
+global_lr_scale_final: 0.5
+use_position_lr_decay: true
+position_lr_decay_exponential: true
+position_lr_scale_init: 1
+position_lr_scale_final: 0.01
+lr_decay_start_iteration: 0
+lr_decay_max_steps: 30000
+
+# Surface regularization
+normal_consistency_mode: pgsr
+normal_consistency_weight: 0.001
+normal_consistency_start_iteration: 2000
+normal_from_depth_use_mean_depth: false
+depth_distort_weight: 0.004
+depth_distort_start_iteration: 3000
+depth_distort_world_space: true
+depth_distort_squared: false
+alpha_loss_weight: 0.0006
+alpha_loss_start_iteration: 0
+alpha_loss_absolute: true
+alpha_loss_opacity_only: true
+alpha_loss_black_background: false  # Dark pixels can belong to the scene.
+intra_slab_depth_weight: 0.0
+
+# Pruning
+min_surfel_opacity: 0.3
+topology_freeze_last_iterations: 0
+prune_interval: 100
+prune_after: 400
+prune_near_frustum: 0.125  # 0.025 * 5 in scene units. Use null for each camera's near_clip, or 0 to disable.
+inactive_transport_min_score: 5  # Delayed refinement schedules positive scores. Zero disables transport pruning.
+
+# Delayed refinement schedules the minimum split radius r, pruning area pi*r^2
+# and clone boundary 4*r using the training cameras. Gradient decay is independent.
+densification_delayed_refinement: true
+
+# Fixed limits used only with --no-densification-delayed-refinement.
+min_surfel_area: 0.000314
+densification_scale_min: 0.0
+densification_clone_scale_fraction: 0.004
+
+# Densification
+densification_seed: 42
+densification_interval: 200
+rebuild_bvh_interval: 0
+densify_after: 400
+densification_stats_skip_interval_start: false
+densification_image_space: true
+densification_full_gradient_norm: false
+densification_relative_error: true
+densification_radiance_floor: 0.1
+densification_full_position: false
+densification_fixed_radiance: false  # Score footprint changes at fixed radiance. Is automatically disabled when blended normals is also disabled.
+densification_downweight_normal_gradients: true
+densification_max_new_fraction: 1
+densification_diagnostics: true
+# One constant gradient cutoff for both cloning and splitting, independent of radius.
+densification_grad_abs_min: 0.0007
+densification_grad_abs_min_final: 0.000315
+densification_grad_abs_min_decay_start_iteration: 10000
+densification_grad_abs_min_decay_end_iteration: 20000
+
+densification_split_method: ev_split
+densification_split_scale_factor: 1.6  # Only used by beta_footprint.
+densification_use_cloning: true
+densification_clone_second_view_ratio: 0.4
+densification_clone_second_view_start_iteration: 0
+
+# Snapshots and mesh extraction
+save_ply_files_interval: 500
+save_ply_before_densification: false
+log_interval: 100
+save_interval: 0
+enable_metrics: false
+enable_image_preview: false
+auto_dataset_ground_truth: true
+mesh_extraction_interval: 1000
+mesh_extraction_depth_key: front_depth
+mesh_extraction_use_slab_consensus: null
+mesh_extraction_median_depth_retain_last_hit: false
+mesh_extraction_mesh_res: 1024
+mesh_extraction_num_cluster: 0
+mesh_export_learned_normals: true
+geometry_samples: 5000000
+geometry_seed: 0
+save_final_mesh: true
+
+renderer_settings:
+  integrator: path_tracing
+  logging: 3
+  surfel_bsdf: ggx
+  minimum_roughness: 0.12
+  stable_ggx: true
+  ggx_slab_shading_normal: false  # Blend GGX normals within each slab by opacity.
+  denoise_forward: true
+  denoise_adjoint_source: true
+  emitter_response_matrix: null
+  surface_depth_use_slab_consensus: false
+  median_depth_retain_last_hit: false
+  path_samples: 8
+  adjoint_spp: 8
+  renderer_seed: 137
+  path_sample_offset: 0
+  path_bounces: 1
+  adjoint_bounces: null
+  adjoint_short_path_cache: true
+  path_roulette_start: 3
+  path_light_samples: 1
+  emitter_samples: 1
+  adjoint_shadow_footprint_samples: 0
+  max_splat_events_per_ray: 16
+  max_local_surfel_hits: 20
+  point_hit_batch_size: 8
+  point_hit_batch_lookahead: true
+  local_layer_depth_mode: symmetric_ray_depth  # Use normal_distance to widen slabs at grazing angles.
+  local_layer_depth_epsilon: null
+  local_layer_min_view_cosine: 0.05  # normal_distance only. Limit the ray interval to 20x the tolerance.
+  local_layer_normal_cosine_threshold: -1
+  share_local_layer_direct_lighting: false
+  parallel_bvh_refit: true

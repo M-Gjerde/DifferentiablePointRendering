@@ -49,9 +49,11 @@ def camera_loss_targets(
 
 
 def compute_rgb_highlight_weights(
-    targets: dict[str, np.ndarray], references: dict[str, np.ndarray], floor: float,
+    targets: dict[str, np.ndarray], references: dict[str, np.ndarray], floor: float, *, offset: float = 0.01,
 ) -> dict[str, np.ndarray]:
     """Weight HDR target luminance above the fixed brightness reference for each ray."""
+    if not np.isfinite(offset) or offset <= 0:
+        raise ValueError("RGB highlight offset must be finite and positive")
     if not 0.0 <= floor <= 1.0:
         raise ValueError("RGB highlight floor must be in [0, 1]")
     if not references:
@@ -66,7 +68,7 @@ def compute_rgb_highlight_weights(
         luminance = target[..., :3] @ _REC709_LUMINANCE
         if not np.isfinite(luminance).all() or not np.isfinite(reference).all() or (reference < 0.0).any():
             raise ValueError(f"Expected finite target luminance and finite nonnegative highlight references for '{camera}'")
-        ratio = np.maximum(1.0, (luminance + 0.01) / (reference + 0.01))
+        ratio = np.maximum(1.0, (luminance + offset) / (reference + offset))
         weights[camera] = (floor + (1.0 - floor) / (1.0 + (ratio / 2.0) ** 4)).astype(np.float32)
     return weights
 
@@ -75,7 +77,7 @@ def resolve_rgb_asinh_scale(
     images: Iterable[np.ndarray], objective: str, explicit_scale: float | None = None,
 ) -> float:
     """Resolve the scale for asinh and target weighting. Zero leaves radiances untransformed."""
-    if objective in ("linear", "huber"):
+    if objective in ("linear", "huber", "relative_huber"):
         return 0.0
     if objective not in ("asinh", "target"):
         raise ValueError(f"Unsupported RGB objective {objective!r}")
@@ -122,10 +124,21 @@ def _validate_huber_delta(delta: float, asinh_scale: float, target_scale: float)
         raise ValueError("Huber delta must be finite, positive and exclusive with other RGB scales")
 
 
+def _relative_huber_weight(target, delta, anchor, floor):
+    """Fixed per-pixel multiplier shared by the RGB channels."""
+    if anchor == 0 and floor == 0:
+        return 1.0
+    if not (delta > 0 and np.isfinite(anchor) and anchor > 0 and np.isfinite(floor) and floor > 0):
+        raise ValueError("Relative Huber requires positive finite delta, anchor and floor")
+    rgb = np.asarray(target, dtype=np.float64)
+    return anchor / np.hypot(np.sqrt(np.mean(rgb ** 2, axis=-1, keepdims=True)), floor)
+
+
 def compute_l2_grad(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
     denoise_adjoint_source: bool | None = None, rgb_target_scale: float = 0.0, denoise_forward: bool = False,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
+    rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
 ) -> np.ndarray:
     """Camera source for independent replay. Evaluate the loss derivative at
     the estimated linear RGB, treating OIDN as a radiance estimate only.
@@ -133,9 +146,12 @@ def compute_l2_grad(
     # Older callers passed only denoise_forward. Training supplies the source switch explicitly.
     prediction = _prediction(rendered, denoise_forward if denoise_adjoint_source is None else denoise_adjoint_source)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
+    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_asinh_scale, rgb_target_scale)
+        diff *= weight
         np.clip(diff, -rgb_huber_delta, rgb_huber_delta, out=diff)
+        diff *= weight
     if rgb_asinh_scale:
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
     if rgb_target_scale:
@@ -149,13 +165,15 @@ def compute_l2_loss(
     rendered: np.ndarray, target: np.ndarray, rgb_asinh_scale: float = 0.0, *,
     denoise_forward: bool = False, rgb_target_scale: float = 0.0, denoise_adjoint_source: bool | None = None,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
+    rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
 ) -> float:
     """Mean forward RGB objective. Only denoise_forward affects the reported prediction."""
     prediction = _prediction(rendered, denoise_forward)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
+    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_asinh_scale, rgb_target_scale)
-        magnitude = np.abs(diff)
+        magnitude = np.abs(weight * diff)
         quadratic = np.minimum(magnitude, rgb_huber_delta)
         contributions = quadratic * (magnitude - 0.5 * quadratic)
     else:

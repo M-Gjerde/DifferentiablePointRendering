@@ -94,8 +94,8 @@ class ConfigurationTests(unittest.TestCase):
     def test_fixed_radiance_training_override_and_restore(self):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
         args = ["--config", str(preset)]
-        cfg = parse(*args)
-        baseline = parse(*args, "--no-densification-fixed-radiance")
+        cfg = parse(*args, "--densification-fixed-radiance")
+        baseline = parse(*args)
         self.assertFalse(OptimizationConfig().densification_fixed_radiance)
         self.assertFalse(baseline.densification_fixed_radiance)
         self.assertEqual(asdict(cfg), dict(asdict(baseline), densification_fixed_radiance=True))
@@ -120,8 +120,8 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_slab_normal_training_override_and_restore(self):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
-        cfg = parse("--config", str(preset))
-        original = parse("--config", str(preset), "--no-ggx-slab-shading-normal")
+        cfg = parse("--config", str(preset), "--ggx-slab-shading-normal")
+        original = parse("--config", str(preset))
         self.assertFalse(RendererSettingsConfig().ggx_slab_shading_normal)
         baseline = original.renderer_settings.as_dict(original)
         self.assertFalse(baseline["ggx_slab_shading_normal"])
@@ -190,19 +190,22 @@ class ConfigurationTests(unittest.TestCase):
         cfg = parse("--config", str(preset))
         self.assertTrue(cfg.use_position_lr_scene_scale)
         self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.00018, .0075))
-        self.assertEqual((cfg.rgb_highlight_bound_fraction, cfg.rgb_highlight_floor), (.025, .05))
+        self.assertEqual((cfg.rgb_highlight_bound_fraction, cfg.rgb_highlight_floor), (.0175, .03))
+        self.assertEqual(cfg.densification_clone_second_view_ratio, .4)
+        self.assertIsNone(cfg.prune_near_frustum)
         self.assertTrue(cfg.densification_delayed_refinement)
         self.assertTrue(cfg.densification_use_cloning)
         self.assertEqual(next_densification_iteration_after(0, cfg.densify_after, cfg.densification_interval), 401)
         self.assertEqual((cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final),
-                         (.00035, .00035))
-        for step in (0, 10000, 15000, 20000, cfg.iterations):
+                         (.00030, .000315))
+        for step, expected in ((0, .00030), (10000, .00030), (15000, .0003096966991411),
+                               (20000, .000315), (cfg.iterations, .000315)):
             with self.subTest(step=step):
-                self.assertEqual(scheduled_densification_grad_abs_min(
+                self.assertAlmostEqual(scheduled_densification_grad_abs_min(
                     cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final, step,
                     cfg.densification_grad_abs_min_decay_start_iteration,
                     cfg.densification_grad_abs_min_decay_end_iteration,
-                ), .00035)
+                ), expected, places=12)
 
     def test_ggx_surface_defaults_and_export_overrides(self):
         presets = Path(__file__).resolve().parents[1] / "config"
@@ -300,12 +303,40 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing.*'C'"):
             compute_rgb_highlight_weights({"C": image}, bounds, floor)
 
+    def test_relative_huber_source_and_gain(self):
+        from losses import compute_l2_loss, compute_l2_grad
+
+        for flag in ("--rgb-relative-anchor", "--rgb-relative-floor"):
+            for bad in ("0", "-1", "nan", "inf"):
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    parse("--rgb-objective", "relative_huber", flag, bad)
+        ref = np.array([[[0., 0., 0.], [.01, .04, .2], [1., 2., 4.]]])
+        image = ref + np.array([[[.005, -.04, .1], [-.2, .02, .4], [.2, -.1, 4.]]])
+        opts = dict(rgb_huber_delta=.1, rgb_relative_anchor=.1, rgb_relative_floor=.02)
+        weights = np.array([[.2, .5, 1.]])
+        factor = .1 / np.sqrt(np.mean(ref**2, axis=-1, keepdims=True) + .02**2)
+        expected = weights[..., None] * factor * np.clip(factor * (image-ref), -.1, .1) / image.size
+        grad = compute_l2_grad(image, ref, rgb_weights=weights, **opts)
+        np.testing.assert_allclose(grad, expected, rtol=1e-6)
+        for i in np.ndindex(image.shape):
+            step = np.zeros_like(image)
+            step[i] = 1.e-6
+            plus = compute_l2_loss(image + step, ref, rgb_weights=weights, **opts)
+            minus = compute_l2_loss(image - step, ref, rgb_weights=weights, **opts)
+            self.assertAlmostEqual((plus - minus) / 2.e-6, grad[i], places=7)
+        for r in (.0625, .46, 8.):
+            scaled = {k: v*r for k, v in opts.items()}
+            self.assertAlmostEqual(compute_l2_loss(image*r, ref*r, **scaled),
+                                   r*r*compute_l2_loss(image, ref, **opts))
+            np.testing.assert_allclose(compute_l2_grad(image*r, ref*r, rgb_weights=weights, **scaled),
+                                       r*grad, rtol=1.e-6)
+
     def test_huber_objective_and_radiance_threshold(self):
         from losses import compute_l2_grad, compute_l2_loss
 
         self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, .1)
         ggx = parse("--config", str(Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"))
-        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("huber", .1, .05))
+        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("relative_huber", .1, .03))
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "huber.yaml"
             preset.write_text("rgb_objective: huber\nrgb_huber_delta: 2.5\n")
@@ -563,8 +594,7 @@ class ConfigurationTests(unittest.TestCase):
         for name in ("ggx_default.yaml", "lambertian_default.yaml"):
             cfg = parse("--config", str(presets / name))
             settings = cfg.renderer_settings.as_dict(cfg)
-            samples = 12 if name == "ggx_default.yaml" else 8
-            self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (samples, samples))
+            self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (8, 8))
             self.assertEqual(cfg.rebuild_bvh_interval, 0)
             if name == "ggx_default.yaml":
                 self.assertEqual((settings["path_bounces"], settings["adjoint_bounces"]), (3, 3))
@@ -1088,7 +1118,8 @@ class OidnTrainingTests(unittest.TestCase):
                     r.upload_training_targets({"camera": target})
                     raw_loss = compute_l2_loss(raw[..., :3], target[..., :3])
                     alpha = raw[..., 3] - target[..., 3]
-                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2}, {"rgb_huber_delta": .2})
+                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2}, {"rgb_huber_delta": .2},
+                             {"rgb_huber_delta": .1, "rgb_relative_anchor": .1, "rgb_relative_floor": .02})
                     for forward, adjoint, hdr in product((False, True), (True, False), modes):
                         rgb = dict(denoise_forward=forward, denoise_adjoint_source=adjoint, **hdr)
                         opts = dict(rgb, alpha_loss_weight=.25)

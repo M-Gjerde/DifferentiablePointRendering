@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, fields
+from dataclasses import KW_ONLY, dataclass, field, fields
 from pathlib import Path
 
 from config_cli import (
@@ -184,11 +184,13 @@ class OptimizationConfig:
     pointcloud_ply: str = "initial.ply"
     dataset_path: Path = Path("./Output/target")
     target_color_space: str = "linear"
-    rgb_objective: str = "linear"  # linear, asinh, target (fixed reference weights), or huber.
+    rgb_objective: str = "linear"  # linear, asinh, target (fixed reference weights), huber, or relative_huber.
     # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
     # across the training images. rgb_objective.json records the resolved scale for the active objective.
     rgb_asinh_scale: float | None = None
-    rgb_huber_delta: float = 0.1  # Absolute per-channel residual where Huber switches to linear growth.
+    rgb_huber_delta: float = 0.1  # Threshold after any reference normalization.
+    rgb_relative_anchor: float = 0.1  # Global radiance anchor for full relative Huber.
+    rgb_relative_floor: float = 0.02  # Smooth floor on reference RMS radiance.
     # Weight every RGB camera adjoint once using target luminance and the initial lights' direct diffuse bound.
     rgb_highlight_weighting: bool = True
     rgb_highlight_floor: float = 0.001
@@ -260,12 +262,13 @@ class OptimizationConfig:
     topology_freeze_last_iterations: int = 0  # 0 disables the final densification/pruning freeze.
     prune_interval: int = 100
     prune_after: int = 0
+    prune_near_frustum: float | None = None  # Axial depth in scene units. None uses each near_clip, 0 disables.
     # Mean support per camera pass over the pruning interval; 0 disables transport pruning.
     inactive_transport_min_score: float = 10.0
 
     # Densification: schedule
     # Schedule split radius, pruning area, clone boundary and enabled transport pruning from the cameras.
-    densification_delayed_refinement: bool = field(default=False, kw_only=True)
+    densification_delayed_refinement: bool = True
     densification_seed: int | None = 42  # Torch seed for placing split and clone children.
     densification_interval: int = 200
     rebuild_bvh_interval: int = 0  # Minimum steps between rebuilds at densification checks. 0 skips optional rebuilds.
@@ -292,7 +295,6 @@ class OptimizationConfig:
     densification_grad_abs_min_final: float = 0.0010
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
-    densification_split_method: str = field(default="ev_split", kw_only=True)
     densification_split_scale_factor: float = 1.6  # Radius divisor for beta_footprint splitting.
     densification_scale_min: float = 0.0  # Minimum child radius per axis. Zero keeps only the numerical limit.
     densification_use_cloning: bool = True  # Split eligible surfels. Enable to clone small ones within their beta footprint.
@@ -311,7 +313,7 @@ class OptimizationConfig:
     mesh_extraction_use_slab_consensus: bool | None = None
     mesh_extraction_median_depth_retain_last_hit: bool = False
     mesh_extraction_mesh_res: int = 2048
-    mesh_extraction_num_cluster: int = 0  # Keep all components with at least 50 triangles.
+    mesh_extraction_num_cluster: int = 0  # Zero keeps all triangles in training exports.
     mesh_albedo_texture_size: int = 1024
     mesh_uv_partitions: int = 30
     mesh_uv_threads: int = 8
@@ -353,6 +355,27 @@ class OptimizationConfig:
     viewer_session: Path | None = None
     viewer_live_interval: float = 10.0
 
+    # Pass the following settings by name to preserve the existing positional arguments.
+    _: KW_ONLY
+
+    # Fixed calibrated area lights. Use "unscaled" for the original optimizer settings.
+    radiance_scaling: str = "known_lighting"
+
+    # Global quadratic patch regularizer, independent of the camera losses.
+    mls_weight: float = 0.003112014732766925
+    mls_start_iteration: int = 7_000
+    mls_full_iteration: int = 20_000
+    mls_eta: float = 0.25
+    mls_candidates: int = 32
+    mls_rebuild_interval: int = 50
+    mls_align_signs: bool = False
+    mls_diagnostics: bool = False
+
+    densification_split_method: str = "ev_split"
+
+    def supports_mls(self) -> bool:
+        return self.use_device_training_step and self.optimizer_type.lower() == "adam"
+
     def validate(self) -> None:
         self.renderer_settings.validate(self)
         if self.normal_consistency_mode not in NORMAL_CONSISTENCY_MODES:
@@ -381,6 +404,14 @@ class OptimizationConfig:
 
         if self.rgb_asinh_scale is not None and (not math.isfinite(self.rgb_asinh_scale) or self.rgb_asinh_scale <= 0):
             raise ValueError("--rgb-asinh-scale must be finite and positive")
+        if self.radiance_scaling not in ("known_lighting", "unscaled"):
+            raise ValueError("radiance_scaling must be 'known_lighting' or 'unscaled'")
+        if self.rgb_objective == "relative_huber" and self.target_color_space != "linear":
+            raise ValueError("Relative Huber requires linear RGB targets")
+        for name in ("rgb_relative_anchor", "rgb_relative_floor"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"--{name.replace('_', '-')} must be finite and positive")
         if not math.isfinite(self.rgb_huber_delta) or self.rgb_huber_delta <= 0:
             raise ValueError("--rgb-huber-delta must be finite and positive")
         if not 0.0 <= self.rgb_highlight_floor <= 1.0:
@@ -393,6 +424,7 @@ class OptimizationConfig:
             raise ValueError("--min-surfel-opacity must be finite and in [0, 1]")
         if not math.isfinite(self.min_surfel_area) or self.min_surfel_area < 0:
             raise ValueError("--min-surfel-area must be finite and non-negative")
+        validate_near_frustum_threshold(self.prune_near_frustum)
         if not math.isfinite(self.densification_scale_min) or self.densification_scale_min < 0:
             raise ValueError("--densification-scale-min must be finite and non-negative")
         if not math.isfinite(self.inactive_transport_min_score) or self.inactive_transport_min_score < 0:
@@ -401,6 +433,22 @@ class OptimizationConfig:
             raise ValueError("--topology-freeze-last-iterations must be non-negative")
         if not math.isfinite(self.alpha_loss_weight) or self.alpha_loss_weight < 0:
             raise ValueError("--alpha-loss-weight must be finite and nonnegative")
+        if not math.isfinite(self.mls_weight) or self.mls_weight < 0:
+            raise ValueError("--mls-weight must be finite and nonnegative")
+        if not math.isfinite(self.mls_eta) or self.mls_eta <= 0:
+            raise ValueError("--mls-eta must be finite and positive")
+        if type(self.mls_candidates) is not int or not 6 <= self.mls_candidates <= 32:
+            raise ValueError("--mls-candidates must be an integer in [6, 32]")
+        if type(self.mls_rebuild_interval) is not int or self.mls_rebuild_interval < 1:
+            raise ValueError("--mls-rebuild-interval must be a positive integer")
+        if (type(self.mls_start_iteration) is not int or type(self.mls_full_iteration) is not int
+                or not 0 <= self.mls_start_iteration <= self.mls_full_iteration):
+            raise ValueError("MLS requires 0 <= mls_start_iteration <= mls_full_iteration")
+        if (self.mls_weight or self.mls_diagnostics) and not self.supports_mls():
+            raise ValueError("Quadratic MLS requires the device Adam training step. "
+                             "Use --mls-weight 0 --no-mls-diagnostics to disable it.")
+        if self.mls_diagnostics and self.alpha_loss_weight and not self.alpha_loss_opacity_only:
+            raise ValueError("MLS RGB calibration requires alpha geometry gradients disabled")
         if not math.isfinite(self.densification_radiance_floor) or self.densification_radiance_floor <= 0:
             raise ValueError("--densification-radiance-floor must be finite and positive")
 
@@ -412,6 +460,11 @@ class OptimizationConfig:
             raise ValueError("--densification-full-gradient-norm requires --no-densification-image-space")
         if not math.isfinite(self.densification_clone_scale_fraction) or self.densification_clone_scale_fraction <= 0:
             raise ValueError("--densification-clone-scale-fraction must be finite and positive")
+
+
+def validate_near_frustum_threshold(threshold: float | None) -> None:
+    if threshold is not None and (type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0):
+        raise ValueError("--prune-near-frustum must be a finite non-negative distance or null")
 
 
 def resolve_learning_rates(config: OptimizationConfig) -> None:
@@ -461,6 +514,9 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
     if config.checkpoint is not None:
         from config_checkpoint import configure_checkpoint
         configure_checkpoint(config, set(overrides))
+    elif "mls_weight" not in overrides and not config.supports_mls():
+        # Host training and SGD have no MLS implementation. Still reject explicit requests.
+        config.mls_weight = 0.0
 
     if config.renderer_settings.integrator == "direct" and (
         overrides.get("path_bounces", 1) != 1 or overrides.get("adjoint_bounces") not in (None, 1)

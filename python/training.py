@@ -29,6 +29,7 @@ from geometry_metrics import GeometryMetricsTrail
 from iteration_profile import profiled_step
 from mesh_subprocess import run_mesh_subprocess
 from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter
+from known_lighting import resolve_radiance
 from densification_diagnostics import DensificationDiagnostics
 from terminal_output import print_status, supports_color
 from training_progress import make_training_progress_postfix
@@ -62,6 +63,7 @@ def extract_mesh_from_point_cloud(
         "--learned-normals" if config.mesh_export_learned_normals else "--no-learned-normals",
         "--mesh-res",
         str(int(config.mesh_extraction_mesh_res)),
+        "--min-cluster-triangles", "0",
         "--num-cluster",
         str(int(config.mesh_extraction_num_cluster)),
     ]
@@ -455,6 +457,20 @@ def add_regularizer_loss_state(
     )
 
 
+def mls_step_options(config: OptimizationConfig, iteration: int, topology_changed: bool) -> dict[str, Any]:
+    """The ramp uses the global iteration, including the checkpoint offset."""
+    start, full = config.mls_start_iteration, config.mls_full_iteration
+    if iteration < start:
+        return {}
+    fraction = 1.0 if iteration >= full else (iteration - start) / (full - start)
+    weight = config.mls_weight * fraction
+    if not weight and not config.mls_diagnostics:
+        return {}
+    return dict(mls_weight=weight, mls_eta=config.mls_eta, mls_candidates=config.mls_candidates,
+                mls_align_signs=config.mls_align_signs, mls_rebuild_interval=config.mls_rebuild_interval,
+                mls_diagnostics=config.mls_diagnostics, mls_topology_changed=topology_changed)
+
+
 def make_device_training_step_options(
         config: OptimizationConfig,
         active_learning_rates: dict[str, float],
@@ -467,6 +483,8 @@ def make_device_training_step_options(
         rgb_asinh_scale: float = 0.0,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
+        rgb_relative_anchor: float = 0.0,
+        rgb_relative_floor: float = 0.0,
 ) -> dict[str, Any]:
     renderer_settings = config.renderer_settings
     return {
@@ -475,6 +493,8 @@ def make_device_training_step_options(
         "rgb_asinh_scale": rgb_asinh_scale,
         "rgb_target_scale": rgb_target_scale,
         "rgb_huber_delta": rgb_huber_delta,
+        "rgb_relative_anchor": rgb_relative_anchor,
+        "rgb_relative_floor": rgb_relative_floor,
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
@@ -588,6 +608,8 @@ def compute_iteration_gradients(
         denoise_adjoint_source: bool = False,
         normal_consistency_mode: str = "pgsr",
         rgb_huber_delta: float = 0.0,
+        rgb_relative_anchor: float = 0.0,
+        rgb_relative_floor: float = 0.0,
         densification_fixed_radiance: bool = False,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
@@ -600,6 +622,8 @@ def compute_iteration_gradients(
             "rgb_asinh_scale": rgb_asinh_scale,
             "rgb_target_scale": rgb_target_scale,
             "rgb_huber_delta": rgb_huber_delta,
+            "rgb_relative_anchor": rgb_relative_anchor,
+            "rgb_relative_floor": rgb_relative_floor,
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
             "densification_relative_error": densification_relative_error,
@@ -774,6 +798,9 @@ def configure_surfel_sizes(
 
 
 def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer_session=None) -> None:
+    mls_enabled = config.mls_weight > 0 or config.mls_diagnostics
+    if mls_enabled and not getattr(pale, "SUPPORTS_QUADRATIC_MLS", False):
+        raise RuntimeError("Quadratic MLS requires rebuilding the pale module")
     if viewer_session:
         viewer_session.set_activity("Preparing training cameras, targets and optimizer")
     renderer_settings = config.renderer_settings
@@ -797,6 +824,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         Path(config.dataset_path),
         target_color_space=config.target_color_space,
     )
+    config, radiance = resolve_radiance(config)
+    if radiance is not None:
+        print_status(f"Known-light radiance ratio {radiance['ratio']:.8g}, "
+                     f"density floor {config.densification_radiance_floor:.8g}, "
+                     f"Adam epsilon {radiance['adam_epsilon']:.8g}")
     rgb_weights = {}
     highlight_receiver_bounds = None
     if config.rgb_highlight_weighting:
@@ -811,7 +843,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             print_status(f"Limiting the diffuse lighting reference to {highlight_receiver_bounds}.")
         rgb_weights = losses.compute_rgb_highlight_weights(
             target_images, renderer.get_rgb_highlight_reference_luminance(config.rgb_highlight_bound_fraction, **options),
-            config.rgb_highlight_floor,
+            config.rgb_highlight_floor, offset=radiance["highlight_offset"] if radiance else 0.01,
         )
         if rgb_weights:
             print_status(f"Computed RGB highlight weights from initialized emitters for {len(rgb_weights)} cameras "
@@ -823,7 +855,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
     )
     rgb_target_scale = 0.0
-    rgb_huber_delta = config.rgb_huber_delta if config.rgb_objective == "huber" else 0.0
+    relative = config.rgb_objective == "relative_huber"
+    rgb_relative_anchor = config.rgb_relative_anchor if relative else 0.0
+    rgb_relative_floor = config.rgb_relative_floor if relative else 0.0
+    rgb_huber_delta = config.rgb_huber_delta if relative or config.rgb_objective == "huber" else 0.0
+    if relative and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
+        raise RuntimeError(f"Relative Huber requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
         raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if config.rgb_objective == "target":
@@ -845,6 +882,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             "Use a current pale build."
         )
     config.output_dir.mkdir(parents=True, exist_ok=True)
+    if radiance is not None:
+        (config.output_dir / "radiance_scaling.json").write_text(json.dumps(radiance, indent=2, allow_nan=False))
     (config.output_dir / "rgb_objective.json").write_text(json.dumps({
         "objective": config.rgb_objective,
         "denoise_forward": renderer_settings.denoise_forward,
@@ -853,13 +892,15 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_asinh_scale": rgb_asinh_scale,
         "resolved_target_scale": rgb_target_scale,
         "resolved_huber_delta": rgb_huber_delta,
+        "resolved_relative_anchor": rgb_relative_anchor,
+        "resolved_relative_floor": rgb_relative_floor,
         "rgb_highlight_weighting": config.rgb_highlight_weighting,
         "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if rgb_weights else None,
         "rgb_highlight_floor": config.rgb_highlight_floor,
         "rgb_highlight_bound_fraction": config.rgb_highlight_bound_fraction,
         "rgb_highlight_receiver_bounds": highlight_receiver_bounds,
         "scale_source": ("linear" if config.rgb_objective == "linear" else
-                         "rgb_huber_delta" if config.rgb_objective == "huber" else
+                         "rgb_huber_delta" if rgb_huber_delta else
                          "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
     }, indent=2))
 
@@ -887,8 +928,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     use_normal_consistency = normal_consistency_weight != 0.0
     use_intra_slab_depth = intra_slab_depth_weight != 0.0
 
-    rgb_description = (f"huber, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
+    rgb_description = (f"{config.rgb_objective}, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
                        f"{config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}")
+    if relative:
+        rgb_description += f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}"
     print_status(
         "Loss terms: "
         f"rgb={rgb_description}, "
@@ -904,6 +947,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         f"start_iter={normal_consistency_start_iteration}, "
         f"intra_slab_depth={use_intra_slab_depth} weight={intra_slab_depth_weight:.3e}, "
     )
+    if mls_enabled:
+        print_status(f"Quadratic MLS weight={config.mls_weight:g}, eta={config.mls_eta:g}, "
+                     f"ramp={config.mls_start_iteration}..{config.mls_full_iteration}, "
+                     f"candidates={config.mls_candidates}, rebuild interval={config.mls_rebuild_interval}, "
+                     f"align signs={config.mls_align_signs}, diagnostics={config.mls_diagnostics}")
     if ((config.prune_interval > 0 and config.inactive_transport_min_score > 0) and
             not hasattr(renderer, "get_primal_activity_stats")):
         raise RuntimeError(
@@ -1047,6 +1095,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_asinh_scale=rgb_asinh_scale,
         rgb_target_scale=rgb_target_scale,
         rgb_huber_delta=rgb_huber_delta,
+        rgb_relative_anchor=rgb_relative_anchor,
+        rgb_relative_floor=rgb_relative_floor,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         emitter_cone_angles=emitter_cone_angles,
@@ -1079,6 +1129,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     )
 
     transport_pruning_enabled = prune_interval > 0 and config.inactive_transport_min_score > 0
+    near_frustum = None
+    if prune_interval > 0 and config.prune_near_frustum != 0:
+        from near_frustum import NearFrustumPruner
+        threshold = config.prune_near_frustum
+        near_frustum = NearFrustumPruner.from_scene(Path(config.scene_xml), training_camera_ids, threshold)
+        limit = "each camera's near_clip" if threshold is None else f"{threshold:g} scene units"
+        print_status(f"Near-frustum pruning for {len(near_frustum.origins)}/{len(training_camera_ids)} "
+                     f"training cameras up to {limit} every {prune_interval} iterations.")
     inactive_transport_min_score = float(config.inactive_transport_min_score)
     if not np.isfinite(inactive_transport_min_score) or inactive_transport_min_score < 0.0:
         raise ValueError("inactive_transport_min_score must be finite and non-negative")
@@ -1121,6 +1179,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     if str(config.optimizer_type).lower() != "adam":
         device_training_disabled_reasons.append("device path currently matches Adam only")
     use_device_training_step = use_device_training_step and not device_training_disabled_reasons
+    if radiance is not None and not use_device_training_step:
+        raise RuntimeError("Radiance scaling requires device Adam")
+    if mls_enabled and not use_device_training_step:
+        raise RuntimeError("Quadratic MLS requires the fused device Adam training step")
     if use_device_training_step and config.densification_full_gradient_norm and not getattr(
         pale, "SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION", False
     ):
@@ -1349,9 +1411,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     with open(metrics_csv_path, "w", newline="") as csv_file, (
         (config.output_dir / "iteration_profile.jsonl").open("w", buffering=1)
         if config.profile_iterations else nullcontext()
-    ) as profile_file:
+    ) as profile_file, (
+        (config.output_dir / "mls.jsonl").open("w", buffering=1) if mls_enabled else nullcontext()
+    ) as mls_file:
         csv_writer = csv.writer(csv_file)
-        metrics_columns = (*METRICS_COLUMNS, *(density_diagnostics.columns if density_diagnostics else ()))
+        mls_topology_changed = True
+        mls_columns = ("loss_mls_raw", "loss_mls_weighted", "mls_valid", "mls_rebuilt") if mls_enabled else ()
+        metrics_columns = (*METRICS_COLUMNS, *mls_columns, *(density_diagnostics.columns if density_diagnostics else ()))
         csv_writer.writerow(metrics_columns)
         metrics_writer = MetricsCSVWriter(csv_writer, metrics_columns)
         progress_bar = tqdm(
@@ -1399,6 +1465,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     and global_iteration >= prune_after and global_iteration % prune_interval == 0
                 )
                 should_check_inactive_prune = should_check_prune and transport_pruning_enabled
+                near_frustum_indices = ()
                 # Both optimizer paths use the same limits. Only resolve them on topology decisions.
                 topology_config = config
                 if refinement and (densification_is_due or should_check_prune):
@@ -1489,7 +1556,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         rgb_asinh_scale=rgb_asinh_scale,
                         rgb_target_scale=rgb_target_scale,
                         rgb_huber_delta=rgb_huber_delta,
+                        rgb_relative_anchor=rgb_relative_anchor,
+                        rgb_relative_floor=rgb_relative_floor,
                     )
+                    if radiance is not None:
+                        device_step_options["adam_epsilon"] = radiance["adam_epsilon"]
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
                         "alpha_loss_weight": active_alpha_loss_weight,
@@ -1501,6 +1572,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         "use_normal_consistency": use_normal_consistency_gradients,
                         "use_intra_slab_depth": use_intra_slab_depth,
                     })
+                    if mls_enabled:
+                        device_step_options.update(mls_step_options(config, global_iteration, mls_topology_changed))
                     # RGB backward records density statistics in the generating
                     # tangent frame before regularizers and Adam change geometry.
                     density_before = (
@@ -1531,6 +1604,19 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         latest_loss_values_by_camera=latest_loss_values_by_camera,
                         expected_camera_ids=list(training_camera_ids),
                     )
+                    # Only camera terms belong in the rolling cache. Add the current
+                    # global objective once, after averaging the cached camera values.
+                    mls_values = []
+                    if mls_file is not None:
+                        if "mls_weight" in device_step_options:
+                            mls = adjoint_images["mls"]
+                            mls_topology_changed = False
+                            print(json.dumps(dict(iteration=global_iteration, **mls), allow_nan=False), file=mls_file)
+                            averaged_loss_state["total_mls_loss_weighted"] = mls["weighted_loss"]
+                            averaged_loss_state["total_loss_value"] += mls["weighted_loss"]
+                            mls_values = [mls["loss"], mls["weighted_loss"], mls["valid"], int(mls["rebuilt"])]
+                        else:
+                            mls_values = [0.0, 0.0, 0, 0]
                     if topology_updates_enabled and transport_pruning_enabled:
                         transport_score_during_prune_window_np += surfel_scores_from_primal_transport(
                             renderer.get_primal_activity_stats(),
@@ -1589,6 +1675,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
                             prune_interval=prune_interval,
                         )
+                        if near_frustum is not None:
+                            near_frustum_indices = near_frustum.indices(positions, rotations, scales, trainable_surfel_mask)
+                            indices_to_remove_list.extend(near_frustum_indices.tolist())
 
                     if should_check_inactive_prune:
                         trainable_surfel_mask_np = (
@@ -1634,6 +1723,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         )
 
                     if indices_to_remove_list or densification_result is not None:
+                        mls_topology_changed = True
                         # A pruning check alone needs no gradient window. Read
                         # it only once removal is known, before rebuild clears it.
                         if densification_interval > 0 and not density_window_downloaded:
@@ -1689,6 +1779,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 print_status(
                                     f"[Iter {global_iteration:04d}] Pruning {indices_to_remove.size} unique surfels | "
                                     f"scale={len(scale_prune_set)}, "
+                                    f"near_frustum={len(near_frustum_indices)}, "
                                     f"opacity={len(opacity_prune_set)} (opacity < {config.min_surfel_opacity:g}), "
                                     f"inactive_transport={len(transport_prune_set)} "
                                     f"(mean camera-pass score < {inactive_transport_min_score:g})"
@@ -1756,6 +1847,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 keep_mask_np, n_new_for_topology, iteration=global_iteration,
                                 result=densification_result,
                                 prune_reasons=dict(scale=scale_prune_indices, opacity=opacity_prune_indices,
+                                                   near_frustum=near_frustum_indices,
                                                    inactive_transport=transport_prune_indices_np))
                         positions, rotations, scales, albedos, opacities, betas, powers, roughness, metalness = (
                             helpers.refetch_parameters_as_torch(renderer, device, include_material=True)
@@ -1911,6 +2003,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 rgb_asinh_scale=rgb_asinh_scale,
                                 rgb_target_scale=rgb_target_scale,
                                 rgb_huber_delta=rgb_huber_delta,
+                                rgb_relative_anchor=rgb_relative_anchor,
+                                rgb_relative_floor=rgb_relative_floor,
                                 denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                             )
 
@@ -2051,6 +2145,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             prune_scale_area_points,
                             prune_opacity_points,
                             prune_inactive_transport_points,
+                            len(near_frustum_indices),
                             iteration_time,
                             total_time,
                             grad_position_renderer_norm,
@@ -2061,7 +2156,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             grad_position_total_max,
                             grad_opacity_total_norm,
                             grad_opacity_total_max,
-                        ] + (density_diagnostics.values if density_diagnostics else [])
+                        ] + mls_values + (density_diagnostics.values if density_diagnostics else [])
                     )
                     csv_file.flush()
                     if viewer_session:
@@ -2153,6 +2248,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_asinh_scale=rgb_asinh_scale,
                     rgb_target_scale=rgb_target_scale,
                     rgb_huber_delta=rgb_huber_delta,
+                    rgb_relative_anchor=rgb_relative_anchor,
+                    rgb_relative_floor=rgb_relative_floor,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
@@ -2341,6 +2438,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
                         prune_interval=prune_interval,
                     )
+                    if near_frustum is not None:
+                        near_frustum_indices = near_frustum.indices(positions, rotations, scales, trainable_surfel_mask)
+                        indices_to_remove_list.extend(near_frustum_indices.tolist())
 
                 if should_check_inactive_prune:
                     trainable_surfel_mask_np = (
@@ -2406,6 +2506,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             print_status(
                                 f"[Iter {global_iteration:04d}] Pruning {indices_to_remove.size} unique surfels | "
                                 f"scale={len(scale_prune_set)}, "
+                                f"near_frustum={len(near_frustum_indices)}, "
                                 f"opacity={len(opacity_prune_set)} (opacity < {config.min_surfel_opacity:g}), "
                                 f"inactive_transport={len(transport_prune_set)} "
                                 f"(mean camera-pass score < {inactive_transport_min_score:g})"
@@ -2593,6 +2694,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             rgb_asinh_scale=rgb_asinh_scale,
                             rgb_target_scale=rgb_target_scale,
                             rgb_huber_delta=rgb_huber_delta,
+                            rgb_relative_anchor=rgb_relative_anchor,
+                            rgb_relative_floor=rgb_relative_floor,
                             denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                         )
 
@@ -2707,6 +2810,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         prune_scale_area_points,
                         prune_opacity_points,
                         prune_inactive_transport_points,
+                        len(near_frustum_indices),
                         iteration_time,
                         total_time,
                         grad_position_renderer_norm,
@@ -2853,6 +2957,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_relative_anchor=rgb_relative_anchor,
+            rgb_relative_floor=rgb_relative_floor,
             rgb_weights=rgb_weights.get(camera_name),
         )
         final_rgb_loss += rgb_loss_cam

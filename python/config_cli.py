@@ -207,12 +207,18 @@ def _add_optimizer_arguments(parser, config) -> None:
     )
 
 
-def _add_objective_arguments(parser) -> None:
+def _add_objective_arguments(parser, config) -> None:
     objective = parser.add_argument_group("objective and regularizers")
-    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target", "huber"),
+    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target", "huber", "relative_huber"),
                            help="Asinh compresses highlight residuals. Target weights linear residuals "
                                 "using the asinh slope at the reference. Linear uses radiance half-MSE. "
-                                "Huber caps the gradient of each linear radiance residual at rgb_huber_delta.")
+                                "Relative Huber multiplies RGB residuals by anchor / hypot(target RMS, floor) before Huber.")
+    objective.add_argument("--radiance-scaling", choices=("known_lighting", "unscaled"),
+                           help="Scale training from the calibrated area lights or keep preset units.")
+    objective.add_argument("--rgb-relative-anchor", type=float,
+                           help="Global radiance anchor before lighting scaling (relative Huber).")
+    objective.add_argument("--rgb-relative-floor", type=float,
+                           help="Smooth reference RMS floor before lighting scaling (relative Huber).")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units.")
     _add_boolean_argument(objective, "--rgb-highlight-weighting",
@@ -249,6 +255,18 @@ def _add_objective_arguments(parser) -> None:
         "alpha_loss_weight",
         "intra_slab_depth_weight",
     )
+    objective.add_argument("--mls-weight", type=float,
+                           help=f"Peak quadratic MLS weight (default {config.mls_weight}). Use 0 to disable the loss.")
+    objective.add_argument("--mls-start-iteration", type=int,
+                           help=f"Start the linear ramp after this global iteration (default {config.mls_start_iteration}).")
+    objective.add_argument("--mls-full-iteration", type=int,
+                           help=f"First full-strength global iteration (default {config.mls_full_iteration}).")
+    objective.add_argument("--mls-eta", type=float, help="Normal to height weight inside each patch (0.25).")
+    objective.add_argument("--mls-candidates", type=int, help="Nearest non-emissive centers including self (6–32).")
+    objective.add_argument("--mls-rebuild-interval", type=int, help="Maximum active steps per neighbor search (50).")
+    _add_boolean_argument(objective, "--mls-align-signs", help="Align unoriented normals subject to a sheet offset test.")
+    _add_boolean_argument(objective, "--mls-diagnostics",
+                          help="Measure unweighted MLS and RGB norms from the start iteration, even at zero weight.")
     objective.add_argument("--alpha-loss-start-iteration", type=int)
     objective.add_argument("--depth-distort-start-iteration", type=int)
     objective.add_argument("--normal-consistency-start-iteration", type=int)
@@ -439,6 +457,13 @@ def _add_pruning_arguments(parser) -> None:
         "topology_freeze_last_iterations",
     )
     _add_typed_fields(pruning, float, "inactive_transport_min_score")
+    pruning.add_argument(
+        "--prune-near-frustum", type=float, nargs="?", const=None, metavar="DEPTH",
+        help="Prune disks entering a training frustum at depths between zero and DEPTH in scene units. "
+             "Omit DEPTH to use each camera's near_clip (default). Zero disables this rule.",
+    )
+    pruning.add_argument("--no-prune-near-frustum", dest="prune_near_frustum",
+                         action="store_const", const=0.0, help=argparse.SUPPRESS)
 
 
 def _add_output_arguments(parser) -> None:
@@ -540,7 +565,7 @@ def build_parser(config: OptimizationConfig) -> argparse.ArgumentParser:
     )
     _add_inputs_arguments(parser, config)
     _add_optimizer_arguments(parser, config)
-    _add_objective_arguments(parser)
+    _add_objective_arguments(parser, config)
     _add_renderer_arguments(parser, config)
     _add_sampling_arguments(parser)
     _add_densification_arguments(parser)

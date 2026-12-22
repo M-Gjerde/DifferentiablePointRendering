@@ -445,7 +445,7 @@ namespace viewer {
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
-        enum { DefaultObjective, Linear, Asinh, Target, Huber };
+        enum { DefaultObjective, Linear, Asinh, Target, Huber, RelativeHuber };
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
@@ -453,7 +453,7 @@ namespace viewer {
         int forwardBounces = 0, adjointBounces = -1; // Inherit Python. Adjoint 0 selects full PRB.
         int forwardSamples = 0, adjointSamples = 0; // Each zero independently inherits Python.
         int objective = DefaultObjective;
-        std::array<char, 24> huberDelta{}; // Empty inherits the configured threshold.
+        std::array<char, 24> huberDelta{}, relativeAnchor{}, relativeFloor{}; // Empty inherits the configured threshold.
         int denoise = DefaultSwitch, denoiseAdjointSource = DefaultSwitch;
         int snapshots = DefaultSnapshots, linearExr = DefaultSwitch;
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
@@ -480,10 +480,14 @@ namespace viewer {
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
             if (objective != DefaultObjective) {
-                constexpr std::array objectives{"", "linear", "asinh", "target", "huber"};
+                constexpr std::array objectives{"", "linear", "asinh", "target", "huber", "relative_huber"};
                 args.insert(args.end(), {"--rgb-objective", objectives.at(objective)});
-                if (objective == Huber && huberDelta[0])
+                if ((objective == Huber || objective == RelativeHuber) && huberDelta[0])
                     args.insert(args.end(), {"--rgb-huber-delta", huberDelta.data()});
+                if (objective == RelativeHuber && relativeAnchor[0])
+                    args.insert(args.end(), {"--rgb-relative-anchor", relativeAnchor.data()});
+                if (objective == RelativeHuber && relativeFloor[0])
+                    args.insert(args.end(), {"--rgb-relative-floor", relativeFloor.data()});
             }
             if (denoise != DefaultSwitch)
                 args.push_back(denoise == On ? "--denoise-forward" : "--no-denoise-forward");
@@ -575,15 +579,27 @@ namespace viewer {
                     return false;
                 });
             }
-            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0Huber\0",
+            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0Huber\0Relative Huber\0",
                     "Target weighting uses fixed HDR weights from the original reference.\n"
                     "Asinh compresses the prediction and reference before taking their difference.\n"
-                    "Huber limits each channel's gradient on large radiance errors.");
-            if (objective == Huber) {
+                    "Huber limits each channel's gradient on large radiance errors.\n"
+                    "Relative Huber scales the RGB residual by anchor / hypot(target RMS, floor) before clipping.");
+            if (objective == Huber || objective == RelativeHuber) {
                 ui::property("Huber delta", [&] {
-                    return ImGui::InputTextWithHint("##delta", "From config (default 5)",
+                    return ImGui::InputTextWithHint("##delta", "From config (default 0.1)",
                         huberDelta.data(), huberDelta.size(), ImGuiInputTextFlags_CharsScientific);
                 });
+            }
+            if (objective == RelativeHuber) {
+                ui::property("Radiance anchor", [&] {
+                    return ImGui::InputTextWithHint("##anchor", "From config (default 0.1)",
+                        relativeAnchor.data(), relativeAnchor.size(), ImGuiInputTextFlags_CharsScientific);
+                });
+                ui::property("Relative floor", [&] {
+                    return ImGui::InputTextWithHint("##floor", "From config (default 0.02)",
+                        relativeFloor.data(), relativeFloor.size(), ImGuiInputTextFlags_CharsScientific);
+                });
+                ImGui::TextWrapped("Known lighting scales delta, anchor and floor together. Enter base values.");
             }
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
                     "Use the OIDN prediction to report the forward RGB loss. The adjoint source is independent.");
@@ -658,6 +674,7 @@ namespace viewer {
             if (objective == "target") label = oidn ? "OIDN weighted half-MSE" :
                 legacy ? "Filtered weighted half-MSE" : "Weighted half-MSE";
             if (objective == "huber") label = oidn ? "OIDN Huber" : "Huber";
+            if (objective == "relative_huber") label = oidn ? "OIDN relative Huber" : "Relative Huber";
         }
         struct FolderHistory {
             std::filesystem::path directory;
@@ -1959,12 +1976,14 @@ namespace viewer {
             ImGui::SetNextItemWidth(100);ImGui::InputInt("Window (iterations)",&metricWindow);metricWindow=std::max(1,metricWindow);
             ImGui::SameLine();ImGui::Checkbox("Log vertical scale",&logMetrics);
             refreshControlMetrics();
-            static const TrainingMetrics::Series regularizerSeries{
+            TrainingMetrics::Series regularizerSeries{
                 {"loss_normal_consistency_weighted_mean","Normal (left)"},
                 {"loss_depth_distortion_weighted_mean","Depth (right)"},
                 {"loss_alpha_weighted_mean","Alpha (right)"},
                 {"loss_intra_slab_depth_weighted_mean","Slab (right)"}
             };
+            if (lossHistory.columns.contains("loss_mls_weighted"))
+                regularizerSeries.emplace_back("loss_mls_weighted", "MLS (right)");
             double regularizerTotal=0.;
             for(const auto& term:regularizerSeries) regularizerTotal+=lossHistory.latest(term.first);
             static const TrainingMetrics::Series geometrySeries{{"cd","Chamfer"},{"accuracy","Accuracy"},{"completion","Completion"}};
@@ -2005,6 +2024,14 @@ namespace viewer {
                 else ImGui::TextWrapped("GT Chamfer, accuracy and completion appear after mesh checkpoint evaluation. Configure mesh_extraction_interval in config.py to control evaluation cadence.");
                 drawControlPicker();
                 ImGui::EndTable();
+            }
+            if (lossHistory.columns.contains("loss_mls_raw") && ImGui::TreeNode("Quadratic MLS")) {
+                lossHistory.plot("Recorded quadratic MLS loss",
+                    {{"loss_mls_raw","Raw (left)"},{"loss_mls_weighted","Weighted (right)"}},
+                    rollingMetrics,metricWindow,logMetrics,120,true);
+                lossHistory.plot("Valid quadratic fits",{{"mls_valid","Anchors"}},
+                    rollingMetrics,metricWindow,false,100,false,true);
+                ImGui::TreePop();
             }
             if(ImGui::TreeNodeEx("Geometry / density / runtime",ImGuiTreeNodeFlags_DefaultOpen)) {
                 if(ImGui::BeginTable("PopulationPanels",3,ImGuiTableFlags_SizingStretchSame)) {

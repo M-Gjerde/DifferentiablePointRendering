@@ -11,7 +11,7 @@ namespace viewer {
         VisibleNormal, MeanDepth, MeanDepthNormal, SurfaceOverlap,
         TransportScore, PositionPrimitiveScore,
         TargetLoss, DepthDistortion, IntraSlabDepth, IntraSlabRayDepth, TerminalTransmittance,
-        SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth,
+        SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth, QuadraticMls,
     };
 
     [[nodiscard]] constexpr bool isDepthOrNormalView(ViewImageMode mode) {
@@ -54,6 +54,7 @@ namespace viewer {
         {ViewImageMode::PrimitiveAge, "Primitive age"},
         {ViewImageMode::DensificationOrigin, "Densification split origin"},
         {ViewImageMode::FrontDepth, "Front depth (35% / 65%)", nullptr, "Depth comparison"},
+        {ViewImageMode::QuadraticMls, "Quadratic MLS loss", nullptr, "Local surface fit"},
     });
 
     [[nodiscard]] constexpr std::size_t viewImageModeIndex(ViewImageMode mode) {

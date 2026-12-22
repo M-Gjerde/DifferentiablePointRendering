@@ -669,6 +669,15 @@ def reuse_voxel_size(args, mesh_path: Path) -> float:
     return float(data.get("tsdf", data)["voxel_size"])
 
 
+def prepare_export_mesh(mesh, cluster_count: int, min_triangles: int):
+    """Preserve every raw face unless component filtering was explicitly selected."""
+    if cluster_count or min_triangles:
+        return post_process_mesh(mesh, cluster_to_keep=cluster_count,
+                                 min_cluster_triangles=min_triangles)
+    mesh.compute_vertex_normals()
+    return mesh
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="PALE TSDF extraction with depth-driven scale selection for objects and scenes")
@@ -878,8 +887,7 @@ if __name__ == "__main__":
             raise RuntimeError(f'Could not save {mesh_path}')
         print(f"mesh saved at {mesh_path}")
 
-        mesh_post = post_process_mesh(mesh, cluster_to_keep=args.num_cluster,
-                                      min_cluster_triangles=args.min_cluster_triangles)
+        mesh_post = prepare_export_mesh(mesh, args.num_cluster, args.min_cluster_triangles)
 
         normal_info = {"source": "mesh_faces"}
         if args.learned_normals:

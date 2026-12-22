@@ -10,6 +10,14 @@ import yaml
 RUN_CONFIG_FILENAME = "run_config.yaml"
 
 
+def saved_near_frustum_threshold(settings: dict) -> float | None:
+    """Keep pruning disabled for runs that predate the switch. New runs store an explicit null or depth."""
+    value = settings.get("prune_near_frustum", 0.0)
+    if isinstance(value, bool):
+        return None if value else 0.0
+    return value
+
+
 def write_run_config(run_dir: Path, config: dict) -> Path:
     path = run_dir / RUN_CONFIG_FILENAME
     temp_path = None

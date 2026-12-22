@@ -15,6 +15,7 @@
 #include "Renderer/Kernels/CameraCoverage.h"
 #include "Renderer/Kernels/BvhRefitKernels.h"
 #include "Renderer/Kernels/DensificationKernels.h"
+#include "Renderer/Kernels/MlsKernels.h"
 #include "Renderer/OptimizationConstraints.h"
 #include "Core/ScopedTimer.h"
 
@@ -310,6 +311,8 @@ class PythonRenderer
         float rgbAsinhScale = 0.0f;
         float rgbTargetScale = 0.0f;
         float rgbHuberDelta = 0.0f;
+        float rgbRelativeAnchor = 0.0f;
+        float rgbRelativeFloor = 0.0f;
         bool denoiseForward = false;
         bool denoiseAdjointSource = false;
         float alphaLossWeight = 0.0f;
@@ -336,6 +339,7 @@ class PythonRenderer
 
     struct DeviceTrainingStepOptions
     {
+        Pale::Mls::Options mls{};
         float minimumRoughness = Pale::kMinimumGgxRoughness;
         std::string optimizer = "adam";
         bool skipZeroGradientSurfels = false;
@@ -695,6 +699,7 @@ public:
             freeTrainingTargets(queue);
             freeSurfaceRegularizerScratch(queue);
             freeDeviceTrainingState(queue);
+            mlsWorkspace.release(queue);
             queue.wait();
             Pale::freeSensorsForScene(queue, sensorsForward);
             Pale::SceneUpload::freeBuffers(sceneGpu, queue);
@@ -1553,8 +1558,12 @@ public:
                                   const py::dict& optionsDictionary = py::dict())
     {
         auto queue = deviceSelector->getQueue();
-        const auto options = parseDeviceTrainingStepOptions(optionsDictionary);
+        const auto options = parseDeviceTrainingStepOptions(optionsDictionary, true);
+        if (get_b(optionsDictionary, "mls_topology_changed", false)) mlsWorkspace.invalidate();
+        Pale::Mls::Stats mlsStats{};
         const auto rgbOptions = parseRgbLossOptions(optionsDictionary);
+        if (options.mls.diagnostics && rgbOptions.alphaLossWeight > 0.f && !rgbOptions.alphaLossOpacityOnly)
+            throw std::invalid_argument("MLS RGB calibration requires alpha geometry gradients disabled");
         const auto regularizers = parseSurfaceRegularizerOptions(optionsDictionary);
         const bool returnGradientStats = get_b(optionsDictionary, "return_gradient_stats", false);
         setSurfaceRegularizerSettings(regularizers);
@@ -1589,6 +1598,8 @@ public:
                     batch.sensors, depthDistortionGradients, normalConsistencyGradients,
                     intraSlabDepthGradients, batch.debugImages.data(), false);
             ensureDeviceTrainingState(gradients.numPoints, queue);
+            if (options.mls.active())
+                Pale::Mls::enqueue(queue, mlsWorkspace, sceneGpu, gradients, options.cameraBatchScale, options.mls);
             // Adam may execute even if a later allocation, refit or readback throws.
             // A conservative dirty flag keeps subsequent host synchronization safe.
             devicePointParametersDirty = true;
@@ -1597,6 +1608,11 @@ public:
                 regularizers.normal && regularizers.normalWeight != 0.0f ? &normalConsistencyGradients : nullptr,
                 regularizers.intra && regularizers.intraWeight != 0.0f ? &intraSlabDepthGradients : nullptr, options);
             launchPointBvhRefitKernel(queue);
+            if (options.mls.active()) {
+                Pale::ScopedTimer timer("MLS: readback");
+                auto copy = queue.memcpy(&mlsStats, mlsWorkspace.buffers.stats, sizeof(mlsStats));
+                if (Pale::ScopedTimerDetail::isProfilingEnabled()) copy.wait_and_throw();
+            }
             Pale::ScopedTimer readback("Training: loss readback");
             if (hasRegularizers) enqueueSurfaceRegularizerLogging(queue, logging);
             for (std::size_t i = 0; i < batch.sensors.size(); ++i)
@@ -1605,6 +1621,7 @@ public:
         }
         catch (...)
         {
+            mlsWorkspace.invalidate();
             // Host logging vectors and scene state must outlive pending copies.
             queue.wait();
             throw;
@@ -1626,6 +1643,10 @@ public:
             result["regularizer_loss_state"] = makeSurfaceRegularizerLossValues(batch.sensors, regularizers, logging);
         result["point_count"] = static_cast<std::uint64_t>(gradients.numPoints);
         result["optimizer_step"] = static_cast<std::uint64_t>(deviceTrainingState.step);
+        if (options.mls.active()) {
+            mlsWorkspace.age = mlsStats.rebuilt ? 1u : mlsWorkspace.age + 1u;
+            result["mls"] = mlsLog(mlsStats, options.mls);
+        }
         // No finite cotangent is discarded based on its magnitude.
         result["cotangent_culling_discarded_mass"] = 0.0f;
         if (returnGradientStats) result["gradient_stats"] = makeGradientStatsDictionary(gradients);
@@ -3376,6 +3397,7 @@ public:
 
     void apply_point_optimization(const py::dict& parameterDictionary)
     {
+        mlsWorkspace.invalidate();
         if (!parameterDictionary.contains("position")) return;
         syncPointParametersFromGpuIfDirty();
         if (!parameterDictionary.contains("rotation")) throw std::runtime_error(
@@ -3550,6 +3572,7 @@ public:
 
     void rebuildSceneAcceleration(bool reloadGeometryFromAssets)
     {
+        mlsWorkspace.invalidate();
         syncPointParametersFromGpuIfDirty();
         freePointBvhRefitPlan(deviceSelector->getQueue());
         const std::size_t previousDeviceOptimizerPointCount = deviceTrainingState.pointCount;
@@ -4406,7 +4429,35 @@ private:
         return selectedBatch;
     }
 
-    DeviceTrainingStepOptions parseDeviceTrainingStepOptions(const py::dict& optionsDictionary) const
+    static py::dict mlsLog(const Pale::Mls::Stats& stats, const Pale::Mls::Options& options)
+    {
+        using namespace Pale::Mls;
+        py::dict result;
+        result["weight"] = options.weight;
+        result["loss"] = stats.loss;
+        result["weighted_loss"] = options.weight * stats.loss;
+        result["rebuilt"] = stats.rebuilt != 0;
+        result["valid"] = stats.counts[Valid];
+        result["emitters"] = stats.counts[Emitter];
+        result["invalid_geometry"] = stats.counts[InvalidGeometry];
+        result["sparse"] = stats.counts[Sparse];
+        result["low_support"] = stats.counts[LowSupport];
+        result["collinear"] = stats.counts[Collinear];
+        result["ill_conditioned"] = stats.counts[IllConditioned];
+        result["radius_log2_histogram"] = std::vector<unsigned>(std::begin(stats.radius), std::end(stats.radius));
+        result["support_histogram"] = std::vector<unsigned>(std::begin(stats.support), std::end(stats.support));
+        if (options.diagnostics) {
+            result["active"] = stats.active;
+            result["rgb_position_norm"] = std::sqrt(stats.rgbPosition2);
+            result["rgb_rotation_norm"] = std::sqrt(stats.rgbRotation2);
+            result["mls_position_norm"] = std::sqrt(stats.mlsPosition2);
+            result["mls_rotation_norm"] = std::sqrt(stats.mlsRotation2);
+        }
+        return result;
+    }
+
+    DeviceTrainingStepOptions parseDeviceTrainingStepOptions(const py::dict& optionsDictionary,
+                                                             bool fused = false) const
     {
         DeviceTrainingStepOptions options;
         options.optimizer = get_s(optionsDictionary, "optimizer", options.optimizer);
@@ -4415,6 +4466,29 @@ private:
             throw std::runtime_error(
                 "render_rgb_training_step: expected optimizer to be 'adam' or 'sgd', got '" +
                 options.optimizer + "'");
+        }
+        auto& mls = options.mls;
+        mls.weight = get_f(optionsDictionary, "mls_weight", 0.f);
+        mls.diagnostics = get_b(optionsDictionary, "mls_diagnostics", false);
+        if (!std::isfinite(mls.weight) || mls.weight < 0.f)
+            throw std::invalid_argument("mls_weight must be finite and nonnegative");
+        if (mls.active()) {
+            if (!fused || options.optimizer != "adam")
+                throw std::invalid_argument("Quadratic MLS requires render_training_step with Adam");
+            if (sceneGpu.soleCloudInstance == UINT32_MAX || buildProducts.pointCloudRanges.size() != 1 ||
+                buildProducts.pointCloudRanges.front().firstPoint != 0u ||
+                buildProducts.pointCloudRanges.front().pointCount != sceneGpu.pointCount ||
+                !sceneGpu.pointPermutation || !sceneGpu.blasNodes || !sceneGpu.blasRanges)
+                throw std::invalid_argument("Quadratic MLS requires one point cloud instance in optimizer row order");
+            const int k = get_i(optionsDictionary, "mls_candidates", mls.candidates);
+            const int interval = get_i(optionsDictionary, "mls_rebuild_interval", mls.interval);
+            mls.eta = get_f(optionsDictionary, "mls_eta", mls.eta);
+            mls.alignSigns = get_b(optionsDictionary, "mls_align_signs", false);
+            if (k < 6 || k > int(Pale::Mls::maxCandidates) || interval < 1 ||
+                !std::isfinite(mls.eta) || mls.eta <= 0.f)
+                throw std::invalid_argument("MLS requires 6-32 candidates, a positive interval and finite positive eta");
+            mls.candidates = k;
+            mls.interval = interval;
         }
         options.skipZeroGradientSurfels = get_b(optionsDictionary, "skip_zero_gradient_surfels",
                                                 options.skipZeroGradientSurfels);
@@ -4479,6 +4553,15 @@ private:
         if (!std::isfinite(options.rgbHuberDelta) || options.rgbHuberDelta < 0.0f ||
             (options.rgbHuberDelta > 0.0f && (options.rgbAsinhScale > 0.0f || options.rgbTargetScale > 0.0f)))
             throw std::invalid_argument("rgb_huber_delta must be finite, nonnegative and exclusive with other RGB scales");
+        options.rgbRelativeAnchor = get_f(optionsDictionary, "rgb_relative_anchor", 0.0f);
+        options.rgbRelativeFloor = get_f(optionsDictionary, "rgb_relative_floor", 0.0f);
+        if (options.rgbRelativeAnchor != 0.f || options.rgbRelativeFloor != 0.f) {
+            if (!(options.rgbHuberDelta > 0.f && options.rgbRelativeAnchor > 0.f &&
+                  options.rgbRelativeFloor > 0.f && std::isfinite(options.rgbRelativeAnchor) &&
+                  std::isfinite(options.rgbRelativeFloor) &&
+                  std::isfinite(options.rgbRelativeAnchor / options.rgbRelativeFloor)))
+                throw std::invalid_argument("Relative Huber requires positive finite delta, anchor and floor");
+        }
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
@@ -4713,6 +4796,7 @@ private:
 
     void freeDeviceTrainingState(sycl::queue queue)
     {
+        mlsWorkspace.invalidate();
         auto releasePointer = [&queue](auto*& pointer)
         {
             if (pointer)
@@ -4868,6 +4952,7 @@ private:
         }
         deviceTrainingState.useLogScale = options.useLogScale;
         const bool useAdam = options.optimizer == "adam";
+        if (!options.mls.active()) mlsWorkspace.invalidate();
         const std::uint32_t adamStep = ++deviceTrainingState.step;
         const float biasCorrection1 =
             useAdam ? 1.0f - std::pow(options.beta1, static_cast<float>(adamStep)) : 1.0f;
@@ -4880,6 +4965,9 @@ private:
         sycl::event updateEvent = queue.parallel_for<class DeviceTrainingStepKernelTag>(
             sycl::range<1>(sceneGpu.pointCount),
             [points = sceneGpu.points,
+                mlsWeight = options.mls.weight,
+                mlsPosition = mlsWorkspace.buffers.position,
+                mlsRotation = mlsWorkspace.buffers.rotation,
                 gradPosition = pointGradients.gradPosition,
                 gradRotation = pointGradients.gradRotation,
                 gradScale = pointGradients.gradScale,
@@ -5071,16 +5159,21 @@ private:
                     return gradient;
                 };
 
-                const Pale::float3 positionGradient = sumFloat3Gradient(
+                Pale::float3 positionGradient = sumFloat3Gradient(
                     depthGradPosition,
                     normalGradPosition,
                     intraSlabGradPosition,
-                    gradPosition[primitiveIndex]);
-                const Pale::float3 rotationGradient = sumFloat3Gradient(
+                    gradPosition[primitiveIndex]) * cameraBatchScale;
+                Pale::float3 rotationGradient = sumFloat3Gradient(
                     depthGradRotation,
                     normalGradRotation,
                     intraSlabGradRotation,
-                    gradRotation[primitiveIndex]);
+                    gradRotation[primitiveIndex]) * cameraBatchScale;
+                // The global mean is independent of camera count and path length.
+                if (mlsWeight > 0.f) {
+                    positionGradient += mlsPosition[primitiveIndex] * mlsWeight;
+                    rotationGradient += mlsRotation[primitiveIndex] * mlsWeight;
+                }
                 const Pale::float2 baseScaleGradient = gradScale[primitiveIndex];
                 float scaleGradientX = baseScaleGradient.x();
                 float scaleGradientY = baseScaleGradient.y();
@@ -5150,15 +5243,15 @@ private:
                     };
                     auto hasVectorGradient = [&](const Pale::float3& gradientValue) -> bool
                     {
-                        return hasGradientComponent(gradientValue.x() * cameraBatchScale) ||
-                            hasGradientComponent(gradientValue.y() * cameraBatchScale) ||
-                            hasGradientComponent(gradientValue.z() * cameraBatchScale);
+                        return hasGradientComponent(gradientValue.x()) ||
+                            hasGradientComponent(gradientValue.y()) ||
+                            hasGradientComponent(gradientValue.z());
                     };
                     // Use exactly the same cleaned scale gradients as the optimizer.
                     const bool hasPositionGradient = lrPosition != 0.0f && hasVectorGradient(positionGradient);
                     const bool hasRotationGradient = lrRotation != 0.0f && hasVectorGradient(rotationGradient);
                     const bool hasScaleGradient = lrScale != 0.0f && (optimizerScaleGradientX != 0.0f || optimizerScaleGradientY != 0.0f);
-                    const bool hasAlbedoGradient = lrAlbedo != 0.0f && hasVectorGradient(albedoGradient);
+                    const bool hasAlbedoGradient = lrAlbedo != 0.0f && hasVectorGradient(albedoGradient * cameraBatchScale);
                     const bool hasOpacityGradient = lrOpacity != 0.0f && hasGradientComponent(
                         optimizerOpacityGradient);
                     const bool hasBetaGradient = lrBeta != 0.0f &&
@@ -5173,17 +5266,17 @@ private:
                 }
 
                 const float positionUpdateX = adamUpdate(
-                    cleanGradient(positionGradient.x() * cameraBatchScale),
+                    cleanGradient(positionGradient.x()),
                     positionM[primitiveIndex].x(),
                     positionV[primitiveIndex].x(),
                     lrPosition);
                 const float positionUpdateY = adamUpdate(
-                    cleanGradient(positionGradient.y() * cameraBatchScale),
+                    cleanGradient(positionGradient.y()),
                     positionM[primitiveIndex].y(),
                     positionV[primitiveIndex].y(),
                     lrPosition);
                 const float positionUpdateZ = adamUpdate(
-                    cleanGradient(positionGradient.z() * cameraBatchScale),
+                    cleanGradient(positionGradient.z()),
                     positionM[primitiveIndex].z(),
                     positionV[primitiveIndex].z(),
                     lrPosition);
@@ -5196,17 +5289,17 @@ private:
                                                 20.0f);
 
                 float rotationDeltaX = -adamUpdate(
-                    cleanGradient(rotationGradient.x() * cameraBatchScale),
+                    cleanGradient(rotationGradient.x()),
                     rotationM[primitiveIndex].x(),
                     rotationV[primitiveIndex].x(),
                     lrRotation);
                 float rotationDeltaY = -adamUpdate(
-                    cleanGradient(rotationGradient.y() * cameraBatchScale),
+                    cleanGradient(rotationGradient.y()),
                     rotationM[primitiveIndex].y(),
                     rotationV[primitiveIndex].y(),
                     lrRotation);
                 float rotationDeltaZ = -adamUpdate(
-                    cleanGradient(rotationGradient.z() * cameraBatchScale),
+                    cleanGradient(rotationGradient.z()),
                     rotationM[primitiveIndex].z(),
                     rotationV[primitiveIndex].z(),
                     lrRotation);
@@ -6059,6 +6152,7 @@ private:
                 invElementCount, relativeDensification = options.relativeDensification,
                 floorSquared, rgbAsinhScale = options.rgbAsinhScale,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
+                anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
                 writeAdjoints](sycl::id<1> pixelId)
             {
                 const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
@@ -6072,11 +6166,19 @@ private:
                 const auto reference = targetRgba[pixelIndex];
                 const float rgbNormalization = (rgbWeights ? rgbWeights[pixelIndex] : 1.f) * invElementCount;
 
+                // One reference-only multiplier for all channels. Scale the residual before
+                // clipping, then multiply by the same factor in the camera pullback.
+                float relativeWeight = 1.f;
+                if (anchor > 0.f) {
+                    const float rms = sycl::hypot(sycl::hypot(reference.x(), reference.y()), reference.z())
+                                      * 0.57735026919f;
+                    relativeWeight = anchor / sycl::hypot(rms, relativeFloor);
+                }
                 auto weight = [rgbTargetScale](float value) {
                     return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
                 };
-                auto residual = [rgbAsinhScale, weight](float prediction, float reference) {
-                    if (rgbAsinhScale == 0.0f) return weight(reference) * (prediction - reference);
+                auto residual = [rgbAsinhScale, weight, relativeWeight](float prediction, float reference) {
+                    if (rgbAsinhScale == 0.0f) return relativeWeight * weight(reference) * (prediction - reference);
                     return rgbAsinhScale * (sycl::asinh(prediction / rgbAsinhScale) -
                                             sycl::asinh(reference / rgbAsinhScale));
                 };
@@ -6139,7 +6241,7 @@ private:
                 auto source = [&](float value, float target, float forwardResidual) {
                     const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
                     if (rgbHuberDelta > 0.0f)
-                        return sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * rgbNormalization;
+                        return relativeWeight * sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * rgbNormalization;
                     return diff * pullback(value, target) * rgbNormalization;
                 };
                 framebuffer[pixelIndex] = Pale::float4{
@@ -6181,6 +6283,7 @@ private:
     SurfaceRegularizerScratch surfaceRegularizerScratch{};
     Pale::DensificationAccumulator densificationAccumulator{};
     DeviceAdamState deviceTrainingState{};
+    Pale::Mls::Workspace mlsWorkspace{};
     bool devicePointParametersDirty{false};
     bool parallelBvhRefit{true};
     bool pointBvhRefitPlanReady{false};
@@ -6218,11 +6321,13 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
+    m.attr("SUPPORTS_QUADRATIC_MLS") = true;
     m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
     m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;
+    m.attr("SUPPORTS_RELATIVE_HUBER_RGB") = true;
     m.attr("SUPPORTS_RGB_PIXEL_WEIGHTS") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;

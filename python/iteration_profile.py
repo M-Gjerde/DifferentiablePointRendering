@@ -22,6 +22,7 @@ def stage_times(timers, step_ms):
         "BVH refit": ms["Device optimizer: point BVH refit"],
         "Readback": ms["Training: loss readback"],
     }
+    stages.update({name: duration for name, duration in ms.items() if name.startswith("MLS: ")})
     # Older profiles and the direct integrator may omit these child timers.
     for parent, label, timer in (
         ("Other forward work", "Coverage and gather", "Forward paths: coverage and gather"),

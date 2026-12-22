@@ -10,7 +10,7 @@ namespace viewer {
         std::array<char,2048> outputRoot{};
         bool texturedGltf=false,includeLights=true,includeCameras=false;
         int textureSize=1024,uvPartitions=30,uvThreads=8;
-        int meshResolution=2048,components=0,minTriangles=50;
+        int meshResolution=2048,components=0,minTriangles=0;
         float voxelSize=-1,sdfTrunc=-1,depthTrunc=-1,metersPerUnit=1;
         int depthKind=0, normalKind=0;
         std::string message,log,selectableLog;

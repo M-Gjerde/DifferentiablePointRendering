@@ -8,6 +8,8 @@ from typing import get_args, get_origin, get_type_hints
 
 import yaml
 
+from run_config import saved_near_frustum_threshold
+
 
 def _saved_run_preset(document):
     settings = document["optimization_config"]
@@ -16,6 +18,9 @@ def _saved_run_preset(document):
         raise ValueError("optimization_config and renderer_config must be mappings")
     settings = settings.copy()
     renderer = renderer.copy()
+    # Saved runs from before quadratic MLS used no patch regularizer.
+    settings.setdefault("mls_weight", 0.0)
+    settings.setdefault("radiance_scaling", "unscaled")
 
     # Older snapshots also store the resolved min_surfel_area. Reuse that area for fixed runs.
     settings.pop("min_surfel_scale_fraction", None)
@@ -71,8 +76,11 @@ def load_yaml_overrides(path, config, parser):
             document = yaml.safe_load(source)
         if not isinstance(document, dict):
             raise ValueError("expected a mapping of optimization settings")
-        if "optimization_config" in document and "renderer_config" in document:
+        saved = "optimization_config" in document and "renderer_config" in document
+        if saved:
             document = _saved_run_preset(document)
+        if saved or "prune_near_frustum" in document:
+            document["prune_near_frustum"] = saved_near_frustum_threshold(document)
         renderer = document.pop("renderer_settings", {})
         if not isinstance(renderer, dict):
             raise ValueError("renderer_settings must be a mapping")

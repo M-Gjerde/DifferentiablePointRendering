@@ -317,7 +317,13 @@ are omitted from the rate chart.
   **Asinh** compresses high radiances before taking the difference.
   **Target-weighted** uses fixed weights from the original reference.
   **Huber** uses half-squared error up to **Huber delta** and grows linearly beyond it.
-  Set the positive threshold in linear radiance units with `--rgb-huber-delta` (default 5).
+  Set the positive threshold in linear radiance units with --rgb-huber-delta (default 0.1).
+  **Relative Huber** is the GGX default. For each pixel multiply the residual by
+  $w=a/\sqrt{(T_R^2+T_G^2+T_B^2)/3+f^2}$ before applying Huber.
+  **Radiance anchor** $a$ defaults to 0.1 and **Relative floor** $f$ to 0.02.
+  Known lighting scales both and the Huber threshold once. Enter values in base units.
+  Use --rgb-relative-anchor and --rgb-relative-floor for CLI overrides.
+  Existing highlight weights multiply the resulting loss. Relative densification is unchanged.
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported
@@ -829,9 +835,9 @@ the mean ray-depth alternative is a diagnostic preview only.
 
 ### Diagnostic shortcuts
 
-The viewport and **View → Display** list the same 19 surfel views. Press
+The viewport and **View → Display** list the same 20 surfel views. Press
 **1–9** to select the corresponding view or **0** for view **10**.
-Use **+** and **-** to cycle through all 19 in order.
+Use **+** and **-** to cycle through all 20 in order.
 
 | Section | Views in order |
 |---|---|
@@ -841,8 +847,9 @@ Use **+** and **-** to cycle through all 19 in order.
 | Losses | **11** Target RGB loss · **12** Depth distortion · **13** Intra-slab depth (plane distance) · **14** Intra-slab depth (mean ray depth) · **15** Terminal transmittance loss |
 | Surfel properties | **16** Surfel density · **17** Primitive age · **18** Densification split origin |
 | Depth comparison | **19** Front depth (35% / 65%) |
+| Local surface fit | **20** Quadratic MLS loss |
 
-Press **-** from Primal Render to inspect **Front depth (35% / 65%)**.
+Press **-** twice from Primal Render to inspect **Front depth (35% / 65%)**.
 It shows the camera depth where accumulated opacity first reaches 35%.
 Rays below 65% total opacity are black, including rays cut short by the hit
 budget. The median slider, last-hit retention and slab fitting have no effect
@@ -862,6 +869,32 @@ Shortcuts remain active while rendering or orbiting. Rapid selections are
 processed in order and the latest choice takes effect at the renderer handoff;
 the viewport mode dropdown immediately reflects that choice. Numeric text fields
 retain keyboard input while being edited.
+
+### Quadratic MLS loss
+
+Open a surfel PLY and choose **View → Display → 20 Quadratic MLS loss**,
+or press **-** once from Primal Render. Hover over the frontmost surfel to
+inspect its local loss, effective support and fit radius, or the reason the
+patch was skipped. Gray marks an unavailable fit, white marks an emitter
+and black means there was no surfel hit. A valid zero uses the low end
+of the colormap. The color limit stays fixed as you move the camera.
+
+The map uses the optimizer's quadratic fit and the normalized sum of squared
+height and tangent residuals at each anchor, before multiplying by the
+training coefficient. High values indicate local disagreement with a quadratic.
+Real edges can produce high loss. A smooth dent can have low loss.
+
+The viewer builds fresh neighborhoods within each point cloud in local
+coordinates. Instances of the same cloud share scores. It caches the fits
+until the cloud or fit settings change. **Preview fit settings** starts at
+32 candidates, tangent weight 0.25 and sign alignment off. Changes affect
+only the viewer. The two displayed means use valid anchors, with either
+equal weights or weights proportional to the fit radius.
+
+For a saved run, **Run monitor → Metrics → Quadratic MLS** plots the raw
+and weighted losses and the number of valid fits from `metrics.csv`.
+Recorded values may differ from a fresh fit because training reuses candidate
+lists and logs before updating the surfels. Standalone PLYs have no loss history.
 
 ### Comparing intra-slab losses
 
@@ -1254,6 +1287,7 @@ For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
 target and $N$ is the pixel count. Target weighting multiplies this by
 $s^2/(s^2+T^2)$ per channel. Asinh uses the transformed residual and the
 derivative of the transform at $P$. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
+Relative Huber uses $w\,\mathrm{clip}(w(P-T),-\delta,\delta)/(3N)$.
 Relative densification weights follow $P$.
 
 PRB measures and replays independent paths with this source held fixed.

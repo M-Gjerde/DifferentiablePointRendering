@@ -112,10 +112,22 @@ def trace_lineage(run, stable_id, through_iteration=None):
                         event['before_'+key] = np.asarray(decision[key][source]).tolist()
                 if decision['threshold'].size:
                     event['threshold'] = float(decision['threshold'])
+            prefix = 'child_' if len(child) else 'source_after_'
+            row = k
+            if not len(child) and 'source_after_index' in data:
+                # All clones and splits have children, but only splits move
+                # retained sources. Those updates have their own row indices.
+                updates = np.flatnonzero(data['source_after_index'] == source)
+                if len(updates) > 1:
+                    raise RuntimeError(f'{path}: duplicate update for source row {source}')
+                row = int(updates[0]) if len(updates) else None
             for key in ('position', 'scale', 'opacity'):
-                prefix = 'child_' if len(child) else 'source_after_'
-                if prefix+key in data:
-                    event['after_'+key] = np.asarray(data[prefix+key][k]).tolist()
+                if row is not None and prefix+key in data:
+                    event['after_'+key] = np.asarray(data[prefix+key][row]).tolist()
+                elif not len(child) and 'before_'+key in event:
+                    # A clone leaves its source unchanged, including in an
+                    # all-clone event with no source_after arrays at all.
+                    event['after_'+key] = event['before_'+key]
             events.append(event)
             current = event['parent_id']
     return dict(final_id=int(stable_id), initial_id=current, splits=list(reversed(events)))

@@ -61,6 +61,7 @@
 #include "Core/ScopedTimer.h"
 #include "Core/DeviceAllocation.h"
 #include "SurfelDensity.h"
+#include "QuadraticMlsView.h"
 #include "TerminalTransmittance.h"
 #include "SurfaceOverlap.h"
 #include "Renderer/SurfaceOverlapScene.h"
@@ -270,6 +271,7 @@ namespace {
         bool surfaceOverlapValid = false;
         std::vector<float> surfaceOverlap;
         std::vector<float> targetLoss;
+        std::shared_ptr<const viewer::QuadraticMlsView> quadraticMls;
         bool positionPrimitiveIndicesValid = false;
         bool densificationOriginValid = false;
         bool primitiveAgeValid = false;
@@ -315,6 +317,7 @@ namespace {
             surfaceOverlapValid = false;
             surfaceOverlap.clear();
             targetLoss.clear();
+            quadraticMls.reset();
             positionPrimitiveIndicesValid = false;
             densificationOriginValid = false;
             primitiveAgeValid = false;
@@ -3160,6 +3163,10 @@ int main(int argc, char** argv) {
         int densityGridSize = 64;
         float densityColorMaximum = 100.0f;
         bool densityLogScale = true;
+        Pale::Mls::Options mlsPreviewOptions;
+        std::shared_ptr<const viewer::QuadraticMlsView> mlsCache;
+        float mlsColorMaximum = 0.05f;
+        bool mlsLogColors = false;
         viewer::SurfaceOverlapSettings surfaceOverlapSettings;
         std::vector<viewer::SurfaceOverlapView> surfaceOverlapViews;
         bool surfaceOverlapScoresValid = false;
@@ -3667,6 +3674,8 @@ int main(int argc, char** argv) {
             targetLossDirty = true;
             surfaceOverlapScoresValid = false;
             debugDisplayBuffers.surfaceOverlapValid = false;
+            debugDisplayBuffers.quadraticMls.reset();
+            if (!transformOnly) mlsCache.reset();
             if (!transformOnly) {
                 buildProducts = prepared ? std::move(*prepared) : Pale::SceneBuild::build(scene, assetAccessor, buildOptions);
                 renderBuildProducts = std::make_shared<Pale::SceneBuild::BuildProducts>(buildProducts);
@@ -4869,6 +4878,9 @@ int main(int argc, char** argv) {
                         return viewerAdjointImageValid && viewerAdjointImage.size() == pixelCount;
                     case ViewImageMode::TransportScore:
                     case ViewImageMode::TargetLoss: ready = debugDisplayBuffers.positionPrimitiveIndicesValid; break;
+                    case ViewImageMode::QuadraticMls:
+                        ready = debugDisplayBuffers.positionPrimitiveIndicesValid && debugDisplayBuffers.quadraticMls;
+                        break;
                     case ViewImageMode::SurfaceOverlap: ready = debugDisplayBuffers.surfaceOverlapValid; break;
                     case ViewImageMode::TerminalTransmittance: ready = debugDisplayBuffers.terminalTransmittanceValid; break;
                     case ViewImageMode::SurfelDensity: ready = debugDisplayBuffers.surfelDensityValid; break;
@@ -5045,6 +5057,14 @@ int main(int argc, char** argv) {
                     return viewerAdjointImageValid && viewerAdjointImage.size() == pixelCount;
                 case ViewImageMode::TransportScore:
                     ensurePositionPrimitiveIndices();
+                    return true;
+                case ViewImageMode::QuadraticMls:
+                    ensurePositionPrimitiveIndices();
+                    if (!mlsCache) {
+                        mlsCache = std::make_shared<viewer::QuadraticMlsView>(
+                            viewer::evaluateQuadraticMls(buildProducts, mlsPreviewOptions));
+                    }
+                    debugDisplayBuffers.quadraticMls = mlsCache;
                     return true;
                 case ViewImageMode::TargetLoss: {
                     ensurePositionPrimitiveIndices();
@@ -5416,6 +5436,27 @@ int main(int argc, char** argv) {
                             pixels[4*p] = affected ? 255 : 45;
                             pixels[4*p+1] = affected ? 45 : 150;
                             pixels[4*p+2] = affected ? 140 : 100;
+                        }
+                        break;
+                    }
+                    case ViewImageMode::QuadraticMls: {
+                        const auto& indices = debugDisplayBuffers.positionPrimitiveIndices;
+                        const auto& fit = *debugDisplayBuffers.quadraticMls;
+                        pixels.assign(indices.size() * 4u, 0u);
+                        for (std::size_t p = 0; p < indices.size(); ++p) {
+                            pixels[4*p+3] = 255;
+                            const auto* row = fit.at(indices[p]);
+                            if (!row) continue;
+                            if (row->status != Pale::Mls::Valid) {
+                                const uint8_t gray = row->status == Pale::Mls::Emitter ? 255u : 128u;
+                                pixels[4*p] = pixels[4*p+1] = pixels[4*p+2] = gray;
+                                continue;
+                            }
+                            const auto color = scalarColor(
+                                viewer::mlsColorLevel(row->loss, mlsColorMaximum, mlsLogColors), scalarColorMap);
+                            pixels[4*p] = channelToByte(color.r);
+                            pixels[4*p+1] = channelToByte(color.g);
+                            pixels[4*p+2] = channelToByte(color.b);
                         }
                         break;
                     }
@@ -9248,6 +9289,7 @@ int main(int argc, char** argv) {
                         viewImageMode == ViewImageMode::PositionPrimitiveScore ||
                         viewImageMode == ViewImageMode::TerminalTransmittance ||
                         viewImageMode == ViewImageMode::SurfelDensity ||
+                        viewImageMode == ViewImageMode::QuadraticMls ||
                         viewImageMode == ViewImageMode::SurfaceOverlap ||
                         viewImageMode == ViewImageMode::TargetLoss) {
                         int scalarColorMapIndex = static_cast<int>(scalarColorMap);
@@ -9259,6 +9301,57 @@ int main(int argc, char** argv) {
                                 IM_ARRAYSIZE(scalarColorMaps))) {
                             scalarColorMap = static_cast<ScalarColorMap>(scalarColorMapIndex);
                             updateDisplayTexture();
+                        }
+                    }
+                    if (viewImageMode == ViewImageMode::QuadraticMls) {
+                        ImGui::TextWrapped("Raw quadratic loss at the frontmost surfel. Hover for the fit and support.");
+                        const auto& fit = debugDisplayBuffers.quadraticMls;
+                        if (fit) {
+                            const auto valid = fit->counts[Pale::Mls::Valid];
+                            ImGui::Text("Valid fits   %zu / %zu", valid, fit->anchors.size() - fit->counts[Pale::Mls::Emitter]);
+                            if (valid) {
+                                ImGui::Text("Mean %.6g    Peak %.6g", fit->mean, fit->peak);
+                                ImGui::Text("Radius-weighted mean %.6g", fit->radiusWeightedMean);
+                            } else ImGui::TextDisabled("No valid local fits");
+                            if (ImGui::TreeNode("Skipped patches")) {
+                                for (unsigned i = Pale::Mls::Emitter; i < Pale::Mls::StatusCount; ++i)
+                                    ImGui::Text("%s   %zu", viewer::mlsStatus(static_cast<Pale::Mls::Status>(i)), fit->counts[i]);
+                                ImGui::TreePop();
+                            }
+                        }
+                        bool recolor = ImGui::DragFloat("Loss color maximum", &mlsColorMaximum,
+                            0.0001f, 1.e-9f, 10.f, "%.6g", ImGuiSliderFlags_AlwaysClamp);
+                        if (fit && fit->peak > 0.f && ImGui::Button("Fit colors to peak")) {
+                            mlsColorMaximum = fit->peak;
+                            recolor = true;
+                        }
+                        recolor |= ImGui::Checkbox("Logarithmic colors", &mlsLogColors);
+                        if (recolor) updateDisplayTexture();
+                        const auto start = ImGui::GetCursorScreenPos();
+                        const float width = std::max(ImGui::GetContentRegionAvail().x, 1.f);
+                        for (int i = 0; i < 64; ++i) {
+                            const auto rgb = scalarColor(i / 63.f, scalarColorMap);
+                            ImGui::GetWindowDrawList()->AddRectFilled(
+                                {start.x + i * width / 64.f, start.y}, {start.x + (i+1) * width / 64.f, start.y + 8.f},
+                                ImGui::GetColorU32(ImVec4(rgb.r, rgb.g, rgb.b, 1.f)));
+                        }
+                        ImGui::Dummy({width, 8.f});
+                        ImGui::Text("0  to  %.6g", mlsColorMaximum);
+                        ImGui::TextWrapped("Gray means no fit. White marks emitters. Black means no surfel.");
+                        if (ImGui::TreeNode("Preview fit settings")) {
+                            int candidates = static_cast<int>(mlsPreviewOptions.candidates);
+                            bool refit = ImGui::SliderInt("Candidates", &candidates, 6, 32, "%d", ImGuiSliderFlags_AlwaysClamp);
+                            mlsPreviewOptions.candidates = static_cast<unsigned>(candidates);
+                            refit |= ImGui::DragFloat("Tangent weight", &mlsPreviewOptions.eta,
+                                0.001f, 1.e-6f, 100.f, "%.6g", ImGuiSliderFlags_AlwaysClamp);
+                            refit |= ImGui::Checkbox("Align normal signs", &mlsPreviewOptions.alignSigns);
+                            if (refit) {
+                                mlsCache.reset();
+                                debugDisplayBuffers.quadraticMls.reset();
+                                renderRequested = true;
+                            }
+                            ImGui::TextWrapped("Fresh neighbors in each cloud. Changes affect only this preview.");
+                            ImGui::TreePop();
                         }
                     }
                     if (viewImageMode == ViewImageMode::SurfaceOverlap) {
@@ -10208,6 +10301,24 @@ int main(int argc, char** argv) {
                 const bool imageHovered = ImGui::IsItemHovered() && !toolsHovered;
                 auto* overlay=ImGui::GetWindowDrawList();
                 const bool overlayMatchesScene=displayedOverlayPointCloud==currentPointCloudPath&&displayedOverlayScene==currentScenePath;
+                if (imageHovered && overlayMatchesScene && displayedRevision == sceneRevision &&
+                    viewImageMode == ViewImageMode::QuadraticMls && debugDisplayBuffers.quadraticMls &&
+                    imageSize.x > 0 && imageSize.y > 0) {
+                    const auto mouse = ImGui::GetMousePos();
+                    const int x = int((mouse.x - imageMin.x) * displayedRenderWidth / imageSize.x);
+                    const int y = int((mouse.y - imageMin.y) * displayedRenderHeight / imageSize.y);
+                    const auto& indices = debugDisplayBuffers.positionPrimitiveIndices;
+                    if (x >= 0 && y >= 0 && x < int(displayedRenderWidth) && y < int(displayedRenderHeight) &&
+                        indices.size() == std::size_t(displayedRenderWidth) * displayedRenderHeight) {
+                        const auto id = indices[std::size_t(y)*displayedRenderWidth + x];
+                        if (const auto* row = debugDisplayBuffers.quadraticMls->at(id)) {
+                            if (row->status == Pale::Mls::Valid)
+                                ImGui::SetTooltip("Surfel %u\nQuadratic MLS loss %.7g\nEffective support %.2f\nRadius %.6g",
+                                    id, row->loss, row->support, row->radius);
+                            else ImGui::SetTooltip("Surfel %u\n%s", id, viewer::mlsStatus(row->status));
+                        }
+                    }
+                }
                 if (gltf.mesh && overlayMatchesScene && displayedRevision == sceneRevision)
                     drawMeshOutline(imageMin, imageSize, sceneSelectionKind, selectedTreeEntity);
                 const int viewportSurfel = selectedViewportSurfel();

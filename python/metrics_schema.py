@@ -34,6 +34,7 @@ METRICS_COLUMNS = (
     "prune_scale_area_points",
     "prune_opacity_points",
     "prune_inactive_transport_points",
+    "prune_near_frustum_points",
     "iteration_time_sec",
     "total_time_sec",
     "grad_position_renderer_norm",

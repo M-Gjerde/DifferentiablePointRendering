@@ -185,27 +185,33 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
-The [GGX preset](config/ggx_default.yaml) starts from the dataset's surfels.
+The current [GGX preset](config/ggx_default.yaml) and Python defaults enable
+[quadratic MLS](docs/quadratic_mls.md) after step 7,000 and reach full weight
+at step 20,000. Pass `--mls-weight 0` to run a comparison without MLS,
+including when using a historical flat YAML preset.
+
+The GGX preset at `eef029186` is the accepted
+[four-object baseline](config/reference/ggx_robust_20261217.yaml)
+(17 December 2026). It starts from the dataset's surfels.
 It uses a scene-scaled position rate of `0.00018`, a rotation rate of `0.0075`
 and PGSR normal consistency at `0.001` from step 2,000. The first
 densification check falls at step 401 with the 200-step interval. The gradient
-cutoff for cloning and splitting stays at `0.00035` throughout
-[delayed refinement](#delayed-densification-refinement).
-To test a different constant cutoff, change both `densification_grad_abs_min`
-and `densification_grad_abs_min_final`.
+cutoff for cloning and splitting rises from `0.00030` to `0.000315` between
+steps 10,000 and 20,000. [Delayed refinement](#delayed-densification-refinement)
+schedules the size limits separately. The second-view clone ratio is `0.40`.
 
-The preset uses 12 forward and 12 adjoint samples. GGX shading blends
-normals within each slab by opacity. Densification scores footprint changes
-at fixed outgoing radiance. The optimizer still uses the full shading
-gradients. Use `--no-ggx-slab-shading-normal` for per-surfel shading and
-`--no-densification-fixed-radiance` for the original densification score.
+The preset uses eight forward and eight adjoint samples, per-surfel shading
+normals and a highlight bound fraction of `0.0175` with a `0.03` weight floor.
+Fixed-radiance densification is off. To test blended shading, enable
+`--ggx-slab-shading-normal`. With blending active, `--densification-fixed-radiance`
+scores footprint changes at fixed outgoing radiance.
 The [bounded highlight preset](config/ggx_bounded_highlights.yaml)
 assumes a black background and known receiver bounds. The shared preset
 needs neither assumption.
 
 To test grazing-angle grouping with the GGX preset, add
 `--local-layer-depth-mode normal_distance --local-layer-min-view-cosine 0.25`.
-The first hit's geometric normal defines the slab before GGX blends its members.
+The first hit's geometric normal defines the slab.
 For tolerance `h`, the ray interval extends
 `h / max(abs(dot(n_anchor, ray_direction)), local_layer_min_view_cosine)`
 past that hit. At 60° it spans `2h`. A floor of `0.25` caps it at `4h`,
@@ -461,8 +467,9 @@ blocker's effective opacity. Thus ten fully effective hits score 10, while one
 hundred hits of weight 0.1 also score approximately 10. This score does not
 depend on BSDF brightness or gradient magnitude and does not change opacity.
 
-`--prune-interval` (default `100`) schedules transport, area, and opacity pruning
-together; `0` disables all pruning. Transport scores are normalized to one camera
+`--prune-interval` (default `100`) schedules transport, area, opacity and any
+enabled near-frustum pruning together. Zero disables all pruning.
+Transport scores are normalized to one camera
 pass by multiplying accumulated support by the number of training views and
 dividing by each surfel's observed camera-sample count. Thus changing the interval
 does not multiply the threshold's effective scale.
@@ -475,6 +482,24 @@ The existing pruning start and topology freeze still apply.
 When pruning and densification coincide, all scheduled removals are excluded from
 densification selection. Children are created only from surviving parents and
 begin accumulating transport support for the next pruning interval.
+
+Near-frustum pruning removes a trainable surfel when any part of its elliptical
+disk enters a training camera's field of view at `0 < z < threshold`. Depth
+`z` is measured along the optical axis in scene units. A disk that only touches
+the boundary survives. Test cameras and fixed emitters are excluded.
+
+| YAML | CLI | Depth threshold |
+|---|---|---|
+| `prune_near_frustum: null` or omitted | `--prune-near-frustum` or omitted | Each training camera's XML `near_clip` (default). Skip cameras with missing or zero near distance. |
+| `prune_near_frustum: 0.1` | `--prune-near-frustum 0.1` | Override all training cameras with 0.1 scene units, including cameras without a near plane. |
+| `prune_near_frustum: 0` | `--prune-near-frustum 0` | Disable this rule only. |
+
+Use a finite, nonnegative depth that describes known free space. Pruning deletes
+geometry globally and leaves the renderer's clipping planes unchanged. Check
+`prune_near_frustum_points` in `metrics.csv` for the count at each step.
+Older presets and runs with `true` use the camera planes and `false` disables
+the rule. Saved runs that predate this setting keep it disabled.
+
 `renderer.get_primal_activity_stats()` returns per-render
 `camera_surface_score` and `shadow_occluder_score` arrays alongside the raw hit
 counts. Rebuild `pale` when updating Python training code to use these scores.

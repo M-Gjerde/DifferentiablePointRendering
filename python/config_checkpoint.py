@@ -10,7 +10,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from config import NATIVE_RENDERER_FIELDS, REGULARIZER_FIELDS, RENDERER_FIELDS, OptimizationConfig
-from run_config import load_run_config
+from run_config import load_run_config, saved_near_frustum_threshold
 from terminal_output import print_status
 
 
@@ -29,6 +29,8 @@ _CHECKPOINT_DEFAULTS = {
     "densification_split_method": "beta_footprint", "densification_fixed_radiance": False,
     "alpha_loss_black_background": False,
     "rgb_highlight_use_initialization_bounds": False,
+    "radiance_scaling": "unscaled",
+    "mls_weight": 0.0,
 }
 
 
@@ -60,6 +62,8 @@ def _checkpoint_config_value(run_config: dict, key: str):
     renderer = run_config["renderer_settings"]
     training = run_config.get("optimization_config") or {}
     requested = run_config.get("renderer_config") or training.get("renderer_settings") or {}
+    if key == "prune_near_frustum":
+        return saved_near_frustum_threshold(run_config if key in run_config else training)
     value = run_config.get(key, training.get(key))
     if key in RENDERER_FIELDS:
         if key == "adjoint_bounces" and renderer.get("integrator", "direct") == "direct":
@@ -186,7 +190,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         target = config.renderer_settings if field_name in RENDERER_FIELDS else config
         if field_name == "densification_seed" and value is None:
             config.densification_seed = None  # Legacy runs used the ambient Torch generator.
-        if field_name == "adjoint_bounces" and value is None:
+        if field_name in ("adjoint_bounces", "prune_near_frustum") and value is None:
             setattr(target, field_name, None)
         elif value is not None:
             if field_name in ("ground_truth", "mesh_tsdf_settings"):

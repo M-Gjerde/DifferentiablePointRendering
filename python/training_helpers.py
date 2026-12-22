@@ -1083,6 +1083,8 @@ def compute_snapshot_adjoint_images(
         denoise_adjoint_source: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
+        rgb_relative_anchor: float = 0.0,
+        rgb_relative_floor: float = 0.0,
         rgb_weights: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
@@ -1097,6 +1099,8 @@ def compute_snapshot_adjoint_images(
             current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_adjoint_source=denoise_adjoint_source,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_relative_anchor=rgb_relative_anchor,
+            rgb_relative_floor=rgb_relative_floor,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
 
@@ -1208,6 +1212,8 @@ def compute_initial_losses_and_save_outputs(
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
+        rgb_relative_anchor: float = 0.0,
+        rgb_relative_floor: float = 0.0,
         rgb_weights: dict[str, np.ndarray] | None = None,
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
@@ -1258,6 +1264,8 @@ def compute_initial_losses_and_save_outputs(
             rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
+            rgb_relative_anchor=rgb_relative_anchor,
+            rgb_relative_floor=rgb_relative_floor,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
         initial_rgb_loss += rgb_loss_value
@@ -1661,7 +1669,7 @@ def maybe_make_densification_result(
     clone_max_scale = cloning_max_scale_for_config(config, densification_scene_extent)
     prune_after = config.prune_after if config.prune_after >= 0 else config.prune_interval
     if scheduled_prune_indices is not None:
-        # Use the complete decision (area, opacity, and transport) made on the
+        # Use the complete decision (area, opacity, transport and camera clearance) made on the
         # original population. Do not mutate the mask used for optimization.
         trainable_surfel_mask = trainable_surfel_mask.detach().clone()
         trainable_surfel_mask[torch.as_tensor(
