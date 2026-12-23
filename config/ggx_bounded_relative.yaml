@@ -53,18 +53,18 @@ lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.001
+normal_consistency_weight: 0.002
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.004
 depth_distort_start_iteration: 3000
 depth_distort_world_space: true
 depth_distort_squared: false
-alpha_loss_weight: 0.001
+alpha_loss_weight: 0.1
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
-use_opacity_masks: false  # Set true to supervise opacity from opacity_masks/<camera>.alpha.npz.
+use_opacity_masks: true  # Set true to supervise opacity from opacity_masks/<camera>.alpha.npz.
 alpha_loss_black_background: false  # Dark pixels can belong to the scene.
 intra_slab_depth_weight: 0.0
 
@@ -110,8 +110,8 @@ densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
 # One constant gradient cutoff for both cloning and splitting, independent of radius.
-densification_grad_abs_min: 0.00030
-densification_grad_abs_min_final: 0.0005
+densification_grad_abs_min: 0.00025
+densification_grad_abs_min_final: 0.00040
 densification_grad_abs_min_decay_start_iteration: 7000
 densification_grad_abs_min_decay_end_iteration: 15000
 
