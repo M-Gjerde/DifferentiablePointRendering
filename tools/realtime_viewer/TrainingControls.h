@@ -3,6 +3,7 @@
 #include "ResponsiveWork.h"
 #include "AdjointQuality.h"
 #include "OptimizationSnapshots.h"
+#include "MeshPaths.h"
 #include "DatasetLibrary.h"
 #include "DatasetBrowser.h"
 #include "WorkspaceUi.h"
@@ -634,10 +635,17 @@ namespace viewer {
         std::optional<std::filesystem::path> initializedPointCloudRequest;
         bool loadingInitializer=false;
         int iterations = 30000, snapshotInterval = 100;
-        float liveInterval = 10.0f;
+        float liveInterval = 3.0f;
         bool useWorkingSnapshot = false;
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
+        std::filesystem::path requestedFinalMesh;
+        std::filesystem::path latestMesh;
+        struct MeshToggle {
+            std::filesystem::path run;
+            bool show;
+        };
+        std::optional<MeshToggle> requestedMeshToggle;
         DensificationControls densification;
         TrainingTraversal traversal;
         ReconstructionLighting lighting;
@@ -746,10 +754,26 @@ namespace viewer {
             }
         }
         void drawControlPicker() {
-            if(ImGui::SmallButton("Select control run"))openReconstructionBrowser(ReconstructionPurpose::Control);
-            if(!controlDirectory.empty()) {
+            const auto nextButton = [](const char* label) {
                 ImGui::SameLine();
-                if(ImGui::SmallButton("Clear##control")) {
+                if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(label, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x)
+                    ImGui::NewLine();
+                return ImGui::SmallButton(label);
+            };
+            if(ImGui::SmallButton("Select control run"))openReconstructionBrowser(ReconstructionPurpose::Control);
+            const auto& run = folderHistory.directory.empty() ? runDirectory() : folderHistory.directory;
+            ImGui::BeginDisabled(run.empty());
+            if (nextButton("Open last mesh folder")) {
+                const auto folder = latestMeshExtractionFolder(run);
+                if (folder.empty()) controlError = "No mesh extraction folder found in " + run.string();
+                else if (!ui::openFolderInShell(folder)) controlError = "Could not open " + folder.string();
+                else controlError.clear();
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Open the latest mesh extraction folder for the displayed run, including failed attempts.");
+            if(!controlDirectory.empty()) {
+                if(nextButton("Clear##control")) {
                     try {rememberControl({});}catch(const std::exception& ex) {controlError=ex.what();}
                 }
                 ImGui::TextWrapped("Control: %s",controlDirectory.filename().string().c_str());
@@ -1046,6 +1070,62 @@ namespace viewer {
         [[nodiscard]] const std::filesystem::path& runDirectory() const {
             return openedReconstruction?openedReconstruction->entry.directory:process.runDirectory;
         }
+        [[nodiscard]] bool canToggleLatestMesh(bool inspecting) const {
+            return hasCurrentRun() && !openingSaved() &&
+                (inspecting || (process.active() && !latestMesh.empty() && latestMesh.parent_path() == runDirectory()));
+        }
+        void drawLatestMeshButton(bool inspecting, float width = 0.f) {
+            if (!canToggleLatestMesh(inspecting)) return;
+            if (ImGui::Button(inspecting ? "Back to surfels" : "Load latest mesh", ImVec2(width, 0)))
+                requestedMeshToggle = MeshToggle{runIdentity(), !inspecting};
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", inspecting ? "Return to the previous training view" :
+                    "Inspect the last completed mesh in Clay shading. Training continues in the background.");
+        }
+        std::optional<bool> takeMeshToggle(bool inspecting) {
+            if (!requestedMeshToggle) return {};
+            const auto& request = *requestedMeshToggle;
+            if (request.show == inspecting || request.run != runIdentity() || !canToggleLatestMesh(inspecting)) {
+                requestedMeshToggle.reset();
+                return {};
+            }
+            // A source change resets the generation until its point cloud is
+            // loaded. Attach to that cloud, not the outgoing scene.
+            if (request.show && !loadedGeneration && !viewingEditableScene()) return {};
+            const bool show = request.show;
+            requestedMeshToggle.reset();
+            if (show && !hasMeshData(latestMesh)) return {};
+            return show;
+        }
+        [[nodiscard]] std::filesystem::path finalMeshRun(const OptimizationFolderAnchor& folder) const {
+            if (openingSaved() || initializingDataset() || process.active()) return {};
+            if (view == TrainingView::SceneFiles && folder.active()) return folder.runDirectory();
+            if (!hasCurrentRun()) return {};
+            // A short preset can finish and export well before the library's
+            // 30k continuation threshold. Wait for the worker to finish writing.
+            if (!openedReconstruction && (process.exitCode != 0 || (state() != "completed" && state() != "stopped")))
+                return {};
+            return runDirectory();
+        }
+        bool drawFinalMeshButton(const OptimizationFolderAnchor& folder, float width = 0.f) {
+            const auto run = finalMeshRun(folder);
+            if (run.empty()) return false;
+            const auto file = finalReconstructionMesh(run);
+            ImGui::BeginDisabled(file.empty());
+            if (ImGui::Button("Load final mesh", ImVec2(width, 0))) requestedFinalMesh = file;
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (file.empty()) ImGui::SetTooltip("No final mesh found in %s", (run / "mesh").c_str());
+                else ImGui::SetTooltip("Open in Mesh View with Clay shading\n%s", file.c_str());
+            }
+            return true;
+        }
+        std::filesystem::path takeFinalMeshRequest(const OptimizationFolderAnchor& folder) {
+            // The preview worker may have been busy when the button was clicked.
+            auto file = std::exchange(requestedFinalMesh, {});
+            if (!file.empty() && meshRunDirectory(file) != finalMeshRun(folder)) return {};
+            return file;
+        }
         [[nodiscard]] const YAML::Node& recordedConfig() const {
             return openedReconstruction ? openedReconstruction->config : runConfig;
         }
@@ -1217,6 +1297,7 @@ namespace viewer {
             if(openedReconstruction)return;
             if (!process.launched() || (!failed && now - lastPoll < std::chrono::milliseconds(250))) return;
             lastPoll = now;
+            if (process.active()) latestMesh = latestTrainingMesh(runDirectory());
             if (const auto next = readJson(process.directory / "status.json"); next.IsMap()) {
                 status = next;
                 updateAppliedParameters(next["parameters"]);
@@ -1431,6 +1512,8 @@ namespace viewer {
             else addNewRunArguments(args,cwd,workspace);
             if (!continuing || !usingBasis()) traversal.appendArguments(args, continuing);
             process.launch(expandedPath(output.data(), cwd), cwd, args);
+            latestMesh.clear();
+            requestedMeshToggle.reset();
             failureNotice.clear();revealFailure=false;
             openedReconstruction.reset();
             basisSelected = false;
@@ -1569,7 +1652,8 @@ namespace viewer {
             return selected;
         }
         // Returns true when the user requests a launch; ownership changes live in main.cpp.
-        bool drawSetup(bool hasWorkspace, bool previewBusy=false, const OptimizationFolderAnchor& folder = {}) {
+        bool drawSetup(bool hasWorkspace, bool previewBusy=false, const OptimizationFolderAnchor& folder = {},
+                       bool inspectingMesh = false) {
             bool start = false;
             drawConfigPicker();
             drawBasisActions(false, folder);
@@ -1678,6 +1762,8 @@ namespace viewer {
             if(process.active()||openingSaved())ImGui::EndDisabled();
             if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",process.active()?
                 "Stop the current reconstruction before opening a saved run.":"Restore a saved scene, loss history and GT metrics from an output folder.");
+            drawLatestMeshButton(inspectingMesh, -1.f);
+            drawFinalMeshButton(folder, -1.f);
             const bool canOpenOutput=hasCurrentRun();
             ImGui::BeginDisabled(!canOpenOutput);
             if(ImGui::Button("Open output folder",ImVec2(-1,0)))openRunOutputFolder();
@@ -1687,7 +1773,7 @@ namespace viewer {
             if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
             return start;
         }
-        void drawProgress(bool& visible, const OptimizationFolderAnchor& folder = {}) {
+        void drawProgress(bool& visible, const OptimizationFolderAnchor& folder = {}, bool inspectingMesh = false) {
             if (revealFailure || requestedMonitorTab >= 0) {
                 visible = true;
                 ImGui::SetNextWindowCollapsed(false);
@@ -1748,10 +1834,13 @@ namespace viewer {
                         ImGui::TableNextColumn();
                         ImGui::TextColored(process.active()?ui::green:ui::muted,"%s",progressState().c_str());
                         if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",runDirectory().string().c_str(),openedReconstruction?"Saved output opened for inspection.":"Closing this viewer stops its reconstruction.");
-                        if(disabled)ImGui::BeginDisabled();
-                        if(ImGui::Button(state()=="paused"?"Continue":"Pause"))send(state()=="paused"?"resume":"pause");
-                        if(disabled)ImGui::EndDisabled();
-                        if(process.active()) {ImGui::SameLine();drawStopButton(ImVec2(0,0));}
+                        if (!drawFinalMeshButton(folder)) {
+                            ImGui::BeginDisabled(disabled);
+                            if(ImGui::Button(state()=="paused"?"Continue":"Pause"))send(state()=="paused"?"resume":"pause");
+                            ImGui::EndDisabled();
+                            if(process.active()) {ImGui::SameLine();drawStopButton(ImVec2(0,0));}
+                        }
+                        drawLatestMeshButton(inspectingMesh);
                         if(pending())ImGui::TextDisabled("Waiting for iteration boundary");
                         else if(!openedReconstruction&&process.exitCode) {
                             if(stopRequested)ImGui::TextDisabled("Stopped by user");

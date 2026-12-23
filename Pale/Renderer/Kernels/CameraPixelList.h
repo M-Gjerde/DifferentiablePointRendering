@@ -2,6 +2,22 @@
 #include "Renderer/RenderPackage.h"
 
 namespace Pale {
+    // Trace an 8x4 neighborhood together so adjacent threads visit similar
+    // BVH nodes and slabs. Keep the raster index for all buffers and RNG keys.
+    inline uint32_t cameraPixelIndex(uint32_t lane, uint32_t width, uint32_t height) {
+        const uint32_t row = (lane / width) & ~3u;
+        if (row + 3u >= height) return lane;
+        const uint32_t offset = lane - row * width;
+        const uint32_t full = width & ~7u;
+        // Put the partial right tile at the end of each four-row strip.
+        if (full < width && offset >= full * 4u) {
+            const uint32_t tail = offset - full * 4u;
+            const uint32_t columns = width - full;
+            return (row + tail / columns) * width + full + tail % columns;
+        }
+        return (row + (offset / 8u) % 4u) * width + (offset / 32u) * 8u + offset % 8u;
+    }
+
     // The primary record offsets and pixel scan share a device allocation.
     struct CameraPixelList {
         static constexpr uint32_t groupSize = 128;

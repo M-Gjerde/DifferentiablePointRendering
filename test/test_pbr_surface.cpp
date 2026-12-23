@@ -104,6 +104,14 @@ namespace {
         const auto lit = meshDiagnostic(s, {0,0,1}, bary, pbr::Display::Solid, camera);
         expect(lit.x(), solidMeshShading({0,0,1}).x());
         expect(lit.x(), lit.y());
+        const auto clay = meshDiagnostic(s, {0,0,1}, bary, pbr::Display::Clay, camera);
+        if (!(clay.x() > clay.y() && clay.y() > clay.z() && clay.z() > 0.f &&
+              clayMeshShading({0,1,0}).x() > clay.x() && clay.x() > clayMeshShading({0,-1,0}).x()))
+            throw std::runtime_error("Expected warm clay with a soft overhead key");
+        MeshSurface plain;
+        plain.normal = s.normal;
+        if (!(meshDiagnostic(plain, {0,0,1}, bary, pbr::Display::Clay, camera) == clay))
+            throw std::runtime_error("Clay should ignore material and emission");
         expect(meshVertexNormal(scene, instance, triangle, bary, {0,0,-1}).z(), -1.f);
         if (!(solidMeshShading({0,1,0}).x() > lit.x() && lit.x() > solidMeshShading({0,-1,0}).x()))
             throw std::runtime_error("Expected directional studio lighting");

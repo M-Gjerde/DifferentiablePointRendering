@@ -2,8 +2,11 @@
 
 #include "OptimizationSnapshots.h"
 #include <cctype>
+#include <charconv>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 namespace viewer {
     inline std::string sceneExtension(const std::filesystem::path& path) {
@@ -41,6 +44,56 @@ namespace viewer {
         for (const auto& candidate : {directory / "reconstruction.glb", directory / "mesh/reconstruction.glb",
                                       directory / "reconstruction.gltf", directory / "mesh/reconstruction.gltf"})
             if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+        return {};
+    }
+
+    inline bool hasMeshData(const std::filesystem::path& file) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(file, ec) && std::filesystem::file_size(file, ec) > 0 && !ec;
+    }
+
+    // The trainer atomically replaces this copy after a periodic extraction
+    // succeeds. The newest iter_* directory can still be in progress.
+    inline std::filesystem::path latestTrainingMesh(const std::filesystem::path& run) {
+        if (run.empty()) return {};
+        const auto file = run / "fuse_post.ply";
+        return hasMeshData(file) ? file : std::filesystem::path{};
+    }
+
+    // A failed or in-progress extraction can leave an empty folder.
+    inline std::filesystem::path latestMeshExtractionFolder(const std::filesystem::path& run) {
+        if (run.empty()) return {};
+        std::filesystem::path latest;
+        std::pair<std::filesystem::file_time_type, uint64_t> newest;
+        const auto consider = [&](const std::filesystem::path& folder, uint64_t iteration) {
+            const auto key = std::pair{lastWriteTimeOrMin(folder), iteration};
+            if (latest.empty() || key > newest) {
+                latest = folder;
+                newest = key;
+            }
+        };
+        std::error_code ec;
+        constexpr std::string_view prefix = "iter_";
+        for (std::filesystem::directory_iterator it(run / "mesh_checkpoints", ec), end; it != end; it.increment(ec)) {
+            const auto name = it->path().filename().string();
+            if (!name.starts_with(prefix) || !it->is_directory(ec)) continue;
+            uint64_t iteration;
+            const auto last = name.data() + name.size();
+            const auto parsed = std::from_chars(name.data() + prefix.size(), last, iteration);
+            if (parsed.ec == std::errc{} && parsed.ptr == last) consider(it->path(), iteration);
+        }
+        // On filesystems with coarse timestamps the final export wins a tie.
+        if (std::filesystem::is_directory(run / "mesh", ec)) consider(run / "mesh", UINT64_MAX);
+        return latest;
+    }
+
+    // Only the mesh/ directory holds the trainer's final extraction.
+    inline std::filesystem::path finalReconstructionMesh(const std::filesystem::path& run) {
+        if (run.empty()) return {};
+        for (const auto* name : {"reconstruction.glb", "reconstruction.gltf", "fuse_post.ply"}) {
+            const auto file = run / "mesh" / name;
+            if (hasMeshData(file)) return file;
+        }
         return {};
     }
 

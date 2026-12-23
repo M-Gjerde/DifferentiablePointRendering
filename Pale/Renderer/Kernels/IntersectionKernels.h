@@ -3,6 +3,7 @@
 
 #include <sycl/sycl.hpp>
 #include <limits>
+#include <type_traits>
 
 #include <Renderer/GPUDataStructures.h>
 #include "KernelHelpers.h"
@@ -245,14 +246,21 @@ namespace Pale {
         const Ray &ray, const float3 &inverseDirection, float limit,
         bool profile, uint64_t &tests, uint64_t &hits) {
         const auto child = [&](uint32_t slot) {
-            float entry = std::numeric_limits<float>::infinity();
             const bool valid = pointQbvhChildValid(node, slot);
-            // Empty slots have initialized bounds. Testing all slots before masking
-            // lets the device load each four-wide row of the packed node together.
-            const bool hit = slabIntersectAABB(
-                ray, float3{node.minX[slot], node.minY[slot], node.minZ[slot]},
-                float3{node.maxX[slot], node.maxY[slot], node.maxZ[slot]},
-                inverseDirection, limit, entry) && valid;
+            // Test the three slab conditions together. All four slots, including
+            // empty ones, have initialized bounds. Only the mask excludes them.
+            const auto o = ray.origin;
+            const auto inv = inverseDirection;
+            const float x0 = (node.minX[slot] - o.x()) * inv.x();
+            const float x1 = (node.maxX[slot] - o.x()) * inv.x();
+            const float y0 = (node.minY[slot] - o.y()) * inv.y();
+            const float y1 = (node.maxY[slot] - o.y()) * inv.y();
+            const float z0 = (node.minZ[slot] - o.z()) * inv.z();
+            const float z1 = (node.maxZ[slot] - o.z()) * inv.z();
+            const float lo = sycl::fmax(sycl::fmax(sycl::fmin(x0, x1), sycl::fmin(y0, y1)), sycl::fmin(z0, z1));
+            const float hi = sycl::fmin(sycl::fmin(sycl::fmax(x0, x1), sycl::fmax(y0, y1)), sycl::fmax(z0, z1));
+            const float entry = sycl::fmax(lo, sycl::fmax(ray.minimumT, RayEpsilon));
+            const bool hit = valid & (lo <= hi) & (hi > ray.minimumT) & (lo <= limit);
             if (profile) {
                 tests += valid;
                 hits += hit;
@@ -700,14 +708,20 @@ namespace Pale {
         return true;
     }
 
+    // A forward connection to a mesh lamp consumes just depth and
+    // effective opacity. Replay also needs the full geometric hit.
+    struct TransmissionHit {
+        float tWorld, alpha;
+    };
+
     // Keep BVH traversal and the large hit buffers out of each inlined
     // continuation, particularly in the combined shadow and replay kernels.
     // When slots is supplied, hits[slots[i]] is the i-th nearest hit.
     // Otherwise the hit records themselves are returned in depth order.
-    template <bool countQueries = true>
+    template <bool countQueries = true, class Record = LocalSurfelLayerHit>
     [[gnu::noinline]] SYCL_EXTERNAL static uint32_t collectBLASPointCloudLocalLayer(
         const Ray& rayWorld, const Ray& rayObject, uint32_t blasRangeIndex, const Transform& transform, float tMinWorld,
-        float tMaxWorld, LocalSurfelLayerHit* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene,
+        float tMaxWorld, Record* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene,
         uint32_t core = 0, float lookaheadDepth = 0.f, uint32_t* slots = nullptr) {
         tMinWorld = sycl::fmax(tMinWorld, rayWorld.minimumT);
         if (maxLocalHitCount == 0u) {
@@ -737,6 +751,16 @@ namespace Pale {
         uint64_t profileProfileTests = 0u;
         uint64_t profileAcceptedHits = 0u;
 
+        const auto makeHit = [&](const SurfelTraversalData& surfel, float t, float alpha, float3 position, float2 uv) {
+            const auto id = surfel.primitiveIndex;
+            if constexpr (std::is_same_v<Record, TransmissionHit>) {
+                return TransmissionHit{t, sycl::clamp(scene.points[id].opacity * alpha, 0.f, 1.f)};
+            } else {
+                const bool facing = surfel.isEmissive() && emitterFacesRay(scene.points[id], transform, rayWorld);
+                return LocalSurfelLayerHit{t, id, alpha, position, uv, facing};
+            }
+        };
+
         BLASRange qbvhRange{};
         if (tryGetPointQbvhRange(scene, blasRangeIndex, qbvhRange)) {
             const PackedPointQBVHNode *qbvhNodes = scene.pointQbvhNodes + qbvhRange.firstNode;
@@ -756,25 +780,22 @@ namespace Pale {
                 for (uint32_t primitiveOffset = 0u; primitiveOffset < traversalCount; ++primitiveOffset) {
                     const uint32_t traversalIndex = firstTraversalIndex + primitiveOffset;
                     const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                    const uint32_t primitiveIndex = surfel.primitiveIndex;
-                    if (profileEnabled) ++profilePrimitiveTests;
-
-
-                    float tHitObject = 0.0f;
-                    if (profileEnabled) ++profilePlaneTests;
-                    if (!intersectSurfel(rayObject, surfel, RayEpsilon, objectTMaxLimit, tHitObject,
-                                         RayEpsilon)) {
-                        continue;
+                    if (profileEnabled) {
+                        ++profilePrimitiveTests;
+                        ++profilePlaneTests;
                     }
-
+                    // A warp can reject some disks on depth and others on
+                    // radius. Share one branch before the transform and pow.
+                    const float denom = dot(surfel.normal(), rayObject.direction);
+                    const bool parallel = sycl::fabs(denom) <= RayEpsilon;
+                    const float tHitObject = dot(surfel.normal(), surfel.position() - rayObject.origin) /
+                                             (parallel ? 1.f : denom);
                     const float3 hitPositionObject = rayObject.origin + tHitObject * rayObject.direction;
                     const float2 uv = phiInverse(hitPositionObject, surfel);
-                    // Preserve opacityBeta's exact support predicate before paying for a
-                    // world transform. Its accepted-hit opacity calculation stays unchanged.
                     const float radiusSquared = uv[0] * uv[0] + uv[1] * uv[1];
-                    if (radiusSquared > 1.0f) {
+                    if (parallel | (tHitObject <= RayEpsilon) |
+                        (tHitObject >= objectTMaxLimit) | (radiusSquared > 1.0f))
                         continue;
-                    }
                     const float3 hitPositionW = toWorldPoint(hitPositionObject, transform);
                     const float tHitWorld = dot(hitPositionW - rayWorld.origin, rayWorld.direction);
                     if (tHitWorld < tMinWorld || tHitWorld > tMaxWorld) {
@@ -815,8 +836,7 @@ namespace Pale {
                         }
                         order[j] = insert;
                     }
-                    const bool facing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
-                    localHits[slot] = {tHitWorld, primitiveIndex, alphaGeom, hitPositionW, uv, facing};
+                    localHits[slot] = makeHit(surfel, tHitWorld, alphaGeom, hitPositionW, uv);
 
                     if (localHitCount == maxLocalHitCount)
                         objectTMaxLimit = sycl::fmin(objectTMaxLimit, order[localHitCount - 1].depth * objectTPerWorldT);
@@ -833,17 +853,22 @@ namespace Pale {
 
             PointQBVHTraversalStack<64> traversalStack;
             PointQBVHTraversalEntry next{0u, 0u, 0.0f};
-            while (true) {
-                if (next.tEntry <= objectTMaxLimit) {
-                    if (next.childCount > 0u) {
-                        processQbvhLeaf(next.childIndex, next.childCount);
-                    } else {
+            // Descend to the next surviving leaf before running the plane
+            // tests. Neighboring rays can take different numbers of internal
+            // nodes but rejoin at the leaf loop. The per-ray order is unchanged.
+            for (;;) {
+                while (!next.childCount || next.tEntry > objectTMaxLimit) {
+                    if (next.tEntry <= objectTMaxLimit) {
                         next = visitPointQbvhNode(traversalStack, qbvhNodes[next.childIndex], rayObject,
                                                   inverseDirectionObject, objectTMaxLimit, profileEnabled,
                                                   profileNodeTests, profileNodeHits);
                         if (next.childIndex != UINT32_MAX) continue;
                     }
+                    if (traversalStack.empty()) break;
+                    next = traversalStack.pop();
                 }
+                if (next.childIndex == UINT32_MAX || next.tEntry > objectTMaxLimit) break;
+                processQbvhLeaf(next.childIndex, next.childCount);
                 if (traversalStack.empty()) break;
                 next = traversalStack.pop();
             }
@@ -885,7 +910,6 @@ namespace Pale {
                 for (uint32_t primitiveOffset = 0u; primitiveOffset < traversalCount; ++primitiveOffset) {
                     const uint32_t traversalIndex = firstTraversalIndex + primitiveOffset;
                     const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                    const uint32_t primitiveIndex = surfel.primitiveIndex;
                     if (profileEnabled) ++profilePrimitiveTests;
 
 
@@ -916,19 +940,9 @@ namespace Pale {
                         continue;
                     }
 
-                    LocalSurfelLayerHit candidateHit{};
-                    candidateHit.tWorld = tHitWorld;
-                    candidateHit.primitiveIndex = primitiveIndex;
-                    candidateHit.alphaGeom = alphaGeom;
-                    candidateHit.setPosition(hitPositionW);
-                    candidateHit.setUV(uv);
-                    candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                     if (profileEnabled) ++profileAcceptedHits;
-                    insertLocalSurfelLayerHit(
-                        localHits,
-                        localHitCount,
-                        maxLocalHitCount,
-                        candidateHit);
+                    insertLocalSurfelLayerHit(localHits, localHitCount, maxLocalHitCount,
+                                              makeHit(surfel, tHitWorld, alphaGeom, hitPositionW, uv));
 
                     if (localHitCount == maxLocalHitCount) {
                         const float farthestBufferedTWorld =
@@ -1047,7 +1061,6 @@ namespace Pale {
             for (uint32_t primitiveOffset = 0u; primitiveOffset < node.triCount; ++primitiveOffset) {
                 const uint32_t traversalIndex = node.leftFirst + primitiveOffset;
                 const SurfelTraversalData &surfel = scene.pointTraversalData[traversalIndex];
-                const uint32_t primitiveIndex = surfel.primitiveIndex;
                 if (profileEnabled) ++profilePrimitiveTests;
                 // Preserve your current FirstHit behavior.
                 float tHitObject = 0.0f;
@@ -1077,19 +1090,9 @@ namespace Pale {
                 if (!opacityBeta(uv, surfel, &alphaGeom) || alphaGeom <= 0.0f) {
                     continue;
                 }
-                LocalSurfelLayerHit candidateHit{};
-                candidateHit.tWorld = tHitWorld;
-                candidateHit.primitiveIndex = primitiveIndex;
-                candidateHit.alphaGeom = alphaGeom;
-                candidateHit.setPosition(hitPositionW);
-                candidateHit.setUV(uv);
-                candidateHit.emitterFrontFacing = surfel.isEmissive() && emitterFacesRay(scene.points[primitiveIndex], transform, rayWorld);
                 if (profileEnabled) ++profileAcceptedHits;
-                insertLocalSurfelLayerHit(
-                    localHits,
-                    localHitCount,
-                    maxLocalHitCount,
-                    candidateHit);
+                insertLocalSurfelLayerHit(localHits, localHitCount, maxLocalHitCount,
+                                          makeHit(surfel, tHitWorld, alphaGeom, hitPositionW, uv));
 
                 if (localHitCount == maxLocalHitCount) {
                     const float farthestBufferedTWorld =
@@ -1182,16 +1185,37 @@ namespace Pale {
         return kSlabQuadrature16[node];
     }
 
-    SYCL_EXTERNAL inline float evaluateSlabQuadratureProduct(
-        const float *alpha, uint32_t count, uint32_t node, float *inverseFactors) {
-        const auto point = slabQuadraturePoint(count, node);
-        float product = point.weight;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const float factor = 1.0f - point.z * alpha[i];
-            inverseFactors[i] = 1.0f / factor;
-            product *= factor;
+    // All supported rules use a multiple of four abscissae. Interleave
+    // products across four nodes while keeping the original accumulation
+    // order within each product and each weight.
+    SYCL_EXTERNAL inline void accumulateSlabWeights(const float* alpha, uint32_t count, float* raw,
+                                                    float* products = nullptr) {
+        for (uint32_t i = 0; i < count; ++i) raw[i] = 0.f;
+        for (uint32_t first = 0; first < slabQuadratureCount(count); first += 4) {
+            float p[4], z[4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                const auto q = slabQuadraturePoint(count, first + j);
+                p[j] = q.weight;
+                z[j] = q.z;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto a = alpha[i];
+#pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) p[j] *= 1.f - z[j] * a;
+            }
+            if (products) {
+#pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) products[first + j] = p[j];
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto a = alpha[i];
+                auto w = raw[i];
+#pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) w += a * p[j] * (1.f / (1.f - z[j] * a));
+                raw[i] = w;
+            }
         }
-        return product;
     }
 
     SYCL_EXTERNAL inline float computeSlabOpacity(const float *alpha, uint32_t count) {
@@ -1212,14 +1236,7 @@ namespace Pale {
             weights[0] = alpha[0];
             return;
         }
-        for (uint32_t i = 0u; i < count; ++i) weights[i] = 0.0f;
-        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
-            float inverseFactors[kMaxLocalSurfelHits];
-            const float product = evaluateSlabQuadratureProduct(alpha, count, node, inverseFactors);
-            for (uint32_t i = 0u; i < count; ++i) {
-                weights[i] += alpha[i] * product * inverseFactors[i];
-            }
-        }
+        accumulateSlabWeights(alpha, count, weights);
         float weightSum = 0.0f;
         for (uint32_t i = 0u; i < count; ++i) weightSum += weights[i];
         if (weightSum > 0.0f) {

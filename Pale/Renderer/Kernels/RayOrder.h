@@ -36,9 +36,17 @@ namespace Pale {
     inline uint32_t shadowCell(const GPUSceneBuffers& scene, const float3& p) {
         if (scene.soleCloudInstance == kInvalidIndex || !scene.blasNodes) return 0u;
         const auto v = cloudCoordinates(scene, p);
+        // A few isolated surfels can stretch the cloud bounds. Reserve
+        // finer cells for the center and group the tails at each end.
+        // Morton order keeps neighboring, sparsely populated cells together.
         auto quantize = [](float t) {
-            return uint32_t(sycl::fmin(31.f, sycl::fmax(0.f, 32.f * t)));
+            return uint32_t(sycl::fmin(31.f, sycl::fmax(0.f, 16.f + 76.f * (t - .5f))));
         };
-        return (quantize(v.x()) << 10) | (quantize(v.y()) << 5) | quantize(v.z());
+        auto spread = [](uint32_t x) {
+            x = (x | (x << 8u)) & 0x100fu;
+            x = (x | (x << 4u)) & 0x10c3u;
+            return (x | (x << 2u)) & 0x1249u;
+        };
+        return spread(quantize(v.x())) | (spread(quantize(v.y())) << 1) | (spread(quantize(v.z())) << 2);
     }
 } // namespace Pale

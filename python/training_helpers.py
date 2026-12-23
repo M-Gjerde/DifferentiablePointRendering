@@ -924,9 +924,8 @@ def save_manual_snapshot(
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     renders_dir = renders_output_dir(output_dir)
-    final_images = renderer.render_forward()
-
     for camera_name in camera_ids:
+        final_images = renderer.render_forward(camera_name)
         save_rgb_snapshots(
             renders_dir, "final", camera_name, final_images, (target_images or {}).get(camera_name),
             save_rgb=save_rgb, save_rgb_denoised=save_rgb_denoised, save_linear_raw=True,
@@ -1184,9 +1183,18 @@ def create_torch_parameters_from_initial(
     return positions, rotations, scales, albedos, opacities, betas, powers
 
 
+def current_alpha_loss(renderer: pale.Renderer, camera_name: str, weight: float, absolute: bool) -> float:
+    """Read coverage while this camera's raw framebuffer is still current."""
+    if weight <= 0:
+        return 0.0
+    result = renderer.evaluate_loss_from_current_forward(
+        [camera_name], {"alpha_loss_weight": weight, "alpha_loss_absolute": bool(absolute)})
+    return result["alpha_loss_values"][camera_name]
+
+
 def compute_initial_losses_and_save_outputs(
         output_dir: Path,
-        initial_images: dict[str, dict],
+        renderer: pale.Renderer,
         target_images: dict[str, np.ndarray],
         all_camera_ids: list[str],
         positions: torch.Tensor,
@@ -1203,7 +1211,8 @@ def compute_initial_losses_and_save_outputs(
         use_normal_consistency: bool,
         use_intra_slab_depth: bool,
         save_linear_raw: bool = False,
-        alpha_loss_weighted: float = 0.0,
+        alpha_loss_weight: float = 0.0,
+        alpha_loss_absolute: bool = True,
         *,
         normal_consistency_mode: str = "pgsr",
         save_rgb: bool = True,
@@ -1238,12 +1247,14 @@ def compute_initial_losses_and_save_outputs(
     print_status(f"Initial parameters written to PLY: {initial_points_path}")
 
     initial_rgb_loss = 0.0
+    alpha_loss_weighted = 0.0
     initial_depth_distortion_loss_raw = 0.0
     initial_normal_loss_raw = 0.0
     initial_intra_slab_depth_loss_raw = 0.0
 
     renders_dir = renders_output_dir(output_dir)
     for camera_name in all_camera_ids:
+        initial_images = renderer.render_forward(camera_name)
         img_linear_np = render.get_forward_linear_rgb(initial_images, camera_name)
         denoised_rgb = pale.denoise_training_rgb(img_linear_np) if denoise_forward and camera_name in target_images else None
         (renders_dir / camera_name).mkdir(parents=True, exist_ok=True)
@@ -1257,6 +1268,7 @@ def compute_initial_losses_and_save_outputs(
             print_status(f"Warning: no target image found for camera '{camera_name}', skipping target save and loss.")
             continue
 
+        alpha_loss_weighted += current_alpha_loss(renderer, camera_name, alpha_loss_weight, alpha_loss_absolute)
         tgt_np = target_images[camera_name]
         rgb_loss_value = losses.compute_l2_loss(
             denoised_rgb if denoised_rgb is not None else img_linear_np,

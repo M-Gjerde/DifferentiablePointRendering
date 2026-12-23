@@ -84,10 +84,13 @@ the surfel camera and removes the cube and any preview lights. A standalone
 glTF without a companion point cloud opens an empty, editable workspace
 when you switch to Surfel Primitives.
 
-In **Mesh View**, choose **Solid** in the shading dropdown for a neutral studio
-light that follows the camera. **Rendered** uses the scene lights and materials.
-Solid and both normal views skip progressive lighting samples. The viewer
-remembers the last mesh shading choice when you switch to surfels and back.
+In **Mesh View**, choose **Clay** in the shading dropdown or right-click a
+mesh and choose **Clay shading**. Warm matte lighting follows the camera and
+screen-space ambient occlusion darkens creases so you can inspect the geometry
+without its textures. **Solid** uses neutral studio lighting. **Rendered**
+uses the scene lights and materials. Clay, Solid and both normal views skip
+progressive lighting samples. The viewer remembers the last mesh shading
+choice when you switch to surfels and back.
 
 Click a mesh in the viewport or Scene Tree to outline its visible silhouette
 in yellow. In **Selection**, drag the X, Y and Z fields for location, rotation
@@ -381,6 +384,12 @@ The viewport's scene-source dropdown offers these modes:
   the displayed surfels while navigating. Check it again to load the latest
   live preview. Click **Update to latest** to load and hold the latest saved
   checkpoint. Training and checkpointing continue while the view is held.
+- Once a mesh extraction finishes during training, **Load latest mesh** appears
+  in the viewport toolbar, **Run monitor → Progress** and **Training setup**.
+  It opens the latest completed mesh in **Clay** and keeps it fixed as training
+  continues. Click **Back to surfels** in the same spot to resume live updates
+  or return to the frozen preview or checkpoint you were inspecting. Open the
+  mesh again to pick up a newer extraction.
 - **Save checkpoint** in **Progress** saves the current training point cloud.
   Turn on **Include mesh + GLB** to also extract the mesh and bake a textured
   GLB. The option starts off. GGX exports include base color, roughness, and
@@ -434,6 +443,9 @@ left (normal) and right (depth) Y-axes. Alpha/slab losses have their own plot un
 CSV fields are available below. GT Chamfer distance, accuracy and completion
 appear after mesh evaluations, at the cadence set by `mesh_extraction_interval`
 in `config.py`; these describe the evaluated mesh, not every live update.
+Beside **Select control run**, **Open last mesh folder** opens the most recently
+modified checkpoint or final mesh folder for the displayed run. You can inspect
+`extraction.log` there even if extraction failed.
 Hover any metrics plot to inspect the nearest recorded iteration and each
 curve's original value, including values on separate Y axes or a logarithmic
 scale. A vertical guide and point markers identify the inspected samples.
@@ -494,9 +506,14 @@ settings. Export freezes its inputs and leaves the viewport on its point cloud.
 **Open output folder** opens the export's `mesh/` directory in the system file
 manager once that directory exists.
 Choose **View extracted mesh** after a textured export to inspect the result.
-The optimizer's existing final PLY and textured GLB export remains controlled by
-`config.py`; completion does not open a mesh in the viewport. See
-[mesh export details](../../docs/viewer_mesh_export.md).
+
+When a reconstruction finishes, click **Load final mesh** in **Run monitor →
+Progress** or **Training setup**. The viewer keeps your camera and opens the
+mesh in **Clay**. Switch to **Surfel primitives** to compare the final point
+cloud from the same angle. The button loads `mesh/reconstruction.glb` or
+`mesh/reconstruction.gltf` and falls back to `mesh/fuse_post.ply` if the
+textured export is missing. It stays disabled when there is no final export.
+See [mesh extraction settings](../../python/MESH_EXTRACTION.md).
 
 Startup logs identify the window backend. Shutdown logs distinguish Escape from
 a window-system close request; the latter can also indicate a lost display

@@ -440,6 +440,8 @@ def load_renderer(run_dir: Path, points_path: Path, *, median_depth_retain_last_
     renderer_settings["median_depth_retain_last_hit"] = median_depth_retain_last_hit
     renderer_settings["surface_depth_use_slab_consensus"] = resolve_extraction_consensus(
         run_config, surface_depth_use_slab_consensus)
+    if getattr(pale, "SUPPORTS_SINGLE_CAMERA_BUFFERS", False):
+        renderer_settings["single_camera_buffers"] = True
     pointcloud_path = path_relative_to_assets(points_path, assets_root)
 
     return pale.Renderer(
@@ -532,11 +534,21 @@ class PaleExtractor:
 
     def reconstruction(self) -> None:
         options = {}
+        # TSDF needs color and the selected depth. The front-depth policy
+        # additionally estimates its grid from median depth.
+        fields = {"image", self.depth_key}
         if self.depth_provenance:
             options["depth_provenance"] = True
+            fields.add("median_primitive_index")
         if self.depth_key == "front_depth":
             options["front_depth"] = True
-        self.forward_out = self.renderer.render_forward(**options)
+            fields.add("median_depth")
+        self.forward_out = {}
+        for name in self.camera_names:
+            if len(self.cameras) > 1:
+                options["camera_name"] = name
+            frame = self.renderer.render_forward(**options)[name]
+            self.forward_out[name] = {key: frame[key] for key in fields}
 
     def depth_frames(self, depth_key: str | None = None) -> list[DepthFrame]:
         if self.forward_out is None:

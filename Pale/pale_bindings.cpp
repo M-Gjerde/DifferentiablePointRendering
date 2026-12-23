@@ -407,6 +407,7 @@ public:
                 return options.attr("pop")(key).cast<T>();
             };
             level = read("logging", level);
+            singleCameraBuffers = read("single_camera_buffers", false);
             previewRayDepth = read("preview_intra_slab_ray_depth", false);
             if (options.contains("emitter_response_matrix")) {
                 auto matrix = read("emitter_response_matrix", Pale::spectrum::Response{});
@@ -586,14 +587,26 @@ public:
             buildOptions.bvhMaxLeafPoints = 2;
         buildProducts = Pale::SceneBuild::build(scene, assetAccessor, buildOptions);
         sceneGpu = Pale::SceneUpload::allocateAndUpload(buildProducts, deviceSelector->getQueue());
-        sensorsForward = Pale::makeSensorsForScene(deviceSelector->getQueue(), buildProducts, true, false, false);
+        // A training step completes before the next view starts. Allocate one
+        // film large enough for any view, including its lazy adjoints. Keep the
+        // original camera list for targets, sampling and per-camera statistics.
+        const auto& cameras = buildProducts.cameras();
+        Pale::SceneBuild::BuildProducts film;
+        if (singleCameraBuffers && !cameras.empty()) {
+            film.cameraGPUs.push_back(*std::max_element(cameras.begin(), cameras.end(), [](const auto& a, const auto& b) {
+                return size_t(a.width) * a.height < size_t(b.width) * b.height;
+            }));
+        }
+        const auto& films = singleCameraBuffers ? film : buildProducts;
+        sensorBuffers = Pale::makeSensorsForScene(deviceSelector->getQueue(), films, true, false, false);
+        if (sensorBuffers.size() != films.cameraCount()) throw std::bad_alloc();
         // Optional forward-only diagnostic; training losses and adjoints remain unchanged.
         if (previewRayDepth)
         {
             auto queue = deviceSelector->getQueue();
             try
             {
-                for (auto& sensor : sensorsForward)
+                for (auto& sensor : sensorBuffers)
                 {
                     const size_t pixelCount = static_cast<size_t>(sensor.width) * sensor.height;
                     if (previewRayDepth)
@@ -608,7 +621,7 @@ public:
             catch (...)
             {
                 queue.wait();
-                for (auto& sensor : sensorsForward)
+                for (auto& sensor : sensorBuffers)
                 {
                     if (sensor.intraSlabRayDepthBuffer) sycl::free(sensor.intraSlabRayDepthBuffer, queue);
                     sensor.intraSlabRayDepthBuffer = nullptr;
@@ -616,10 +629,7 @@ public:
                 throw;
             }
         }
-        //Pale::float4 color = {0.025, 0.075, 0.165, 1.0f};
-        //Pale::setBackgroundColor(deviceSelector->getQueue(), sensorsForward, color);
-
-        debugImages.resize(sensorsForward.size());
+        debugImages.resize(cameras.size());
         // Backward buffers are allocated on first use, including after a topology change.
         if (primalActivityTrackingEnabled)
         {
@@ -650,9 +660,9 @@ public:
         Pale::Log::PA_INFO("  Point-hit batch size      : {}", m_settings.rendererDebugPointHitBatchSize);
         Pale::Log::PA_INFO("  Point-hit lookahead       : {}", m_settings.rendererDebugPointHitBatchLookahead);
         Pale::Log::PA_INFO("=== Sensors (Forward) ===");
-        for (size_t i = 0; i < sensorsForward.size(); ++i)
+        for (size_t i = 0; i < cameras.size(); ++i)
         {
-            const auto& s = sensorsForward[i];
+            const auto s = cameraSensor(i);
 
             Pale::Log::PA_INFO("  --- Sensor {} ---", i);
             Pale::Log::PA_INFO("      Name                : {}", s.name);
@@ -701,7 +711,7 @@ public:
             freeDeviceTrainingState(queue);
             mlsWorkspace.release(queue);
             queue.wait();
-            Pale::freeSensorsForScene(queue, sensorsForward);
+            Pale::freeSensorsForScene(queue, sensorBuffers);
             Pale::SceneUpload::freeBuffers(sceneGpu, queue);
         }
 
@@ -914,7 +924,7 @@ public:
         addGradients("normal_consistency", normalConsistencyGradients);
         addGradients("intra_slab_depth", intraSlabDepthGradients);
         size_t sensorBytes = 0u;
-        for (const auto& sensor : sensorsForward)
+        for (const auto& sensor : sensorBuffers)
         {
             const size_t pixelCount = static_cast<size_t>(sensor.width) * sensor.height;
             sensorBytes += pixelCount * (
@@ -927,6 +937,7 @@ public:
         py::dict result;
         result["gradient_bytes"] = std::move(gradientBytes);
         result["sensor_adjoint_bytes"] = sensorBytes;
+        result["sensor_buffer_count"] = sensorBuffers.size();
         size_t debugBytes = 0u;
         for (const auto& debug : debugImages)
         {
@@ -941,7 +952,7 @@ public:
         py::gil_scoped_release release;
         auto queue = deviceSelector->getQueue();
         if (depthProvenance) {
-            for (auto& sensor : sensorsForward) {
+            for (auto& sensor : sensorBuffers) {
                 const size_t count = static_cast<size_t>(sensor.width) * sensor.height;
                 if (!sensor.medianPrimitiveIndexBuffer) {
                     sensor.medianPrimitiveIndexBuffer = sycl::malloc_device<uint32_t>(count, queue);
@@ -953,14 +964,12 @@ public:
             queue.wait();
         }
 
-        std::vector<Pale::SensorGPU> selectedSensors =
-            selectSensorsByName(cameraName.empty()
-                                    ? std::optional<std::string>{}
-                                    : std::optional<std::string>{cameraName});
+        auto selectedSensors = selectSensorsByName(cameraName);
+        selectCameraBuffers(selectedSensors);
 
         for (auto& sensor : selectedSensors) {
             sensor.frontDepthBuffer = frontDepth
-                ? Pale::ensureFrontDepthBuffer(queue, sensorsForward.at(sensor.cameraSlotIndex)) : nullptr;
+                ? Pale::ensureFrontDepthBuffer(queue, bufferOwner(sensor.cameraSlotIndex)) : nullptr;
         }
         pathTracer->renderForward(selectedSensors);
 
@@ -1181,7 +1190,7 @@ public:
     {
         auto syclQueue = deviceSelector->getQueue();
 
-        for (const auto& sensor : sensorsForward)
+        for (const auto& sensor : buildProducts.cameras())
         {
             const std::string cameraName(sensor.name, strnlen(sensor.name, sizeof(sensor.name)));
             if (!targetImagesDictionary.contains(py::str(cameraName)))
@@ -1274,7 +1283,7 @@ public:
                                                 const py::dict& optionsDictionary = py::dict())
     {
         auto queue = deviceSelector->getQueue();
-        auto batch = selectTrainingBatch(cameraNamesList, "evaluate_loss_from_current_forward");
+        auto batch = selectTrainingBatch(cameraNamesList, "evaluate_loss_from_current_forward", true);
         const auto options = parseRgbLossOptions(optionsDictionary);
         std::vector<std::array<float, 3>> components(batch.sensors.size());
         try {
@@ -1447,7 +1456,7 @@ public:
         ensureDebugImages();
 
         SelectedTrainingBatch selectedBatch =
-            selectTrainingBatch(cameraNamesList, "render_rgb_backward_from_current_forward");
+            selectTrainingBatch(cameraNamesList, "render_rgb_backward_from_current_forward", true);
         const RgbLossOptions rgbLossOptions = parseRgbLossOptions(optionsDictionary);
         const bool returnGradientStats =
             get_b(optionsDictionary, "return_gradient_stats", false);
@@ -1571,6 +1580,10 @@ public:
         ensureSurfaceGradientBuffers();
         ensureDebugImages();
         auto batch = selectTrainingBatch(cameraNamesList, "render_training_step");
+        // This step returns scalar losses. Only the intra-slab objective or
+        // an explicit ray-depth diagnostic needs the extra plane fit.
+        for (auto& sensor : batch.sensors)
+            sensor.computeIntraSlabDepth = regularizers.intra || sensor.intraSlabRayDepthBuffer != nullptr;
         const bool hasRegularizers = regularizers.depth || regularizers.normal || regularizers.intra;
         if (hasRegularizers) ensureSensorAdjoints(batch.sensors);
         SurfaceRegularizerHostValues logging;
@@ -1784,7 +1797,7 @@ public:
         ensureSurfaceGradientBuffers();
         ensureDebugImages();
         SelectedTrainingBatch selectedBatch =
-            selectTrainingBatch(cameraNamesList, "render_surface_regularizers_backward_from_current_adjoint");
+            selectTrainingBatch(cameraNamesList, "render_surface_regularizers_backward_from_current_adjoint", true);
         ensureSensorAdjoints(selectedBatch.sensors);
 
         {
@@ -1836,9 +1849,9 @@ public:
 
         // 1. WITH GIL: read Python dict, convert to RGBA buffers
         // ------------------------------------------------------------
-        for (std::size_t sensorIndex = 0; sensorIndex < sensorsForward.size(); ++sensorIndex)
+        for (std::size_t sensorIndex = 0; sensorIndex < buildProducts.cameraCount(); ++sensorIndex)
         {
-            const auto& sensor = sensorsForward[sensorIndex];
+            const auto sensor = cameraSensor(sensorIndex);
 
             if (!sensor.camera.useForAdjointPass)
             {
@@ -1924,6 +1937,7 @@ public:
         // ------------------------------------------------------------
         py::gil_scoped_release release;
 
+        selectCameraBuffers(availableAdjointSensors);
         // 2a. Upload RGBA targets per sensor
         for (auto& sensor : availableAdjointSensors)
         {
@@ -2527,8 +2541,8 @@ public:
         std::vector<Pale::SensorGPU> selectedCameras;
         std::vector<Pale::DebugImages> selectedDebugImages;
 
-        selectedCameras.reserve(sensorsForward.size());
-        selectedDebugImages.reserve(sensorsForward.size());
+        selectedCameras.reserve(selectedCameraNames.size());
+        selectedDebugImages.reserve(selectedCameraNames.size());
 
         std::unordered_map<std::string, std::vector<float>> depthAdjointPerCamera;
         std::unordered_map<std::string, std::vector<float>> visibleNormalAdjointPerCamera;
@@ -2622,9 +2636,9 @@ public:
             return rgba;
         };
 
-        for (std::size_t sensorIndex = 0; sensorIndex < sensorsForward.size(); ++sensorIndex)
+        for (std::size_t sensorIndex = 0; sensorIndex < buildProducts.cameraCount(); ++sensorIndex)
         {
-            const auto& sensor = sensorsForward[sensorIndex];
+            const auto sensor = cameraSensor(sensorIndex);
             const std::string cameraName(sensor.name, strnlen(sensor.name, sizeof(sensor.name)));
 
             if (!sensor.camera.useForAdjointPass)
@@ -2702,6 +2716,7 @@ public:
             return py::dict{};
         }
 
+        selectCameraBuffers(selectedCameras, true);
         ensureSensorAdjoints(selectedCameras);
 
         py::gil_scoped_release release;
@@ -3601,7 +3616,7 @@ public:
             deviceSelector->getQueue(), primalActivityStats);
         Pale::freeDebugImagesForScene(deviceSelector->getQueue(), debugImages.data(), debugImages.size());
         debugImages.clear();
-        debugImages.resize(sensorsForward.size());
+        debugImages.resize(buildProducts.cameraCount());
         // Backward buffers are allocated on first use, including after a topology change.
         if (primalActivityTrackingEnabled)
         {
@@ -4011,15 +4026,15 @@ public:
         }
         py::dict maps;
         if (emitters.empty()) return maps;
-        for (const auto& sensor : sensorsForward) {
-            if (!sensor.camera.useForAdjointPass) continue;
+        for (const auto& sensor : buildProducts.cameras()) {
+            if (!sensor.useForAdjointPass) continue;
             py::array_t<double> image({sensor.height, sensor.width});
             auto bounds = image.mutable_unchecked<2>();
             {
                 py::gil_scoped_release release;
                 for (uint32_t y = 0; y < sensor.height; ++y) {
                     for (uint32_t x = 0; x < sensor.width; ++x) {
-                        const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(sensor.camera, x, y, 0.f, 0.f);
+                        const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(sensor, x, y, 0.f, 0.f);
                         const glm::dvec3 origin = Pale::sycl2glm(ray.origin);
                         const auto direction = glm::normalize(glm::dvec3(Pale::sycl2glm(ray.direction)));
                         const auto receivers = diffuseReceiverInterval(origin, direction, receiverBounds);
@@ -4191,32 +4206,50 @@ public:
         rebuildSceneAcceleration(true);
     }
 
-    std::vector<Pale::SensorGPU> selectSensorsByName(const std::optional<std::string>& cameraName) const
+    Pale::SensorGPU& bufferOwner(size_t slot)
     {
-        if (!cameraName.has_value() || cameraName->empty())
-        {
-            return sensorsForward;
+        return sensorBuffers.at(singleCameraBuffers ? 0 : slot);
+    }
+
+    // Only the owner holds allocations. A submitted copy uses the requested
+    // dimensions and scene slot even when the backing film belongs to another view.
+    Pale::SensorGPU cameraSensor(size_t slot)
+    {
+        auto sensor = bufferOwner(slot);
+        if (singleCameraBuffers) {
+            const auto& camera = buildProducts.cameras().at(slot);
+            sensor.camera = camera;
+            sensor.width = camera.width;
+            sensor.height = camera.height;
+            sensor.cameraSlotIndex = static_cast<uint32_t>(slot);
+            std::memcpy(sensor.name, camera.name, sizeof(sensor.name));
         }
+        return sensor;
+    }
 
-        std::vector<Pale::SensorGPU> selectedSensors;
+    void selectCameraBuffers(const std::vector<Pale::SensorGPU>& sensors, bool requireCurrent = false)
+    {
+        if (!singleCameraBuffers || sensors.empty()) return;
+        if (sensors.size() != 1)
+            throw std::invalid_argument("single_camera_buffers requires one camera per call");
+        const auto slot = sensors.front().cameraSlotIndex;
+        if (requireCurrent && currentCameraSlot != slot)
+            throw std::runtime_error("The current framebuffer belongs to a different camera. Render this camera first.");
+        currentCameraSlot = slot;
+    }
 
-        for (const Pale::SensorGPU& sensor : sensorsForward)
-        {
-            const std::string sensorName(sensor.name, strnlen(sensor.name, sizeof(sensor.name)));
-
-            if (sensorName == cameraName.value())
-            {
-                selectedSensors.push_back(sensor);
-                break;
-            }
+    std::vector<Pale::SensorGPU> selectSensorsByName(const std::string& cameraName)
+    {
+        const auto& cameras = buildProducts.cameras();
+        if (cameraName.empty()) {
+            if (singleCameraBuffers && cameras.size() > 1)
+                throw std::invalid_argument("single_camera_buffers requires a camera name");
+            return sensorBuffers;
         }
-
-        if (selectedSensors.empty())
-        {
-            throw std::runtime_error("Camera not found: " + cameraName.value());
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            if (cameraName == cameras[i].name) return {cameraSensor(i)};
         }
-
-        return selectedSensors;
+        throw std::runtime_error("Camera not found: " + cameraName);
     }
 
     void set_point_scale(float newScale, float axis, int index)
@@ -4373,14 +4406,13 @@ private:
         auto queue = deviceSelector->getQueue();
         for (auto& selected : selectedSensors)
         {
-            auto& owner = sensorsForward.at(selected.cameraSlotIndex);
-            Pale::ensureSensorAdjointBuffers(queue, owner);
-            selected = owner;
+            Pale::ensureSensorAdjointBuffers(queue, bufferOwner(selected.cameraSlotIndex));
+            selected = cameraSensor(selected.cameraSlotIndex);
         }
     }
 
     SelectedTrainingBatch selectTrainingBatch(const py::list& cameraNamesList,
-                                              const char* callerName)
+                                              const char* callerName, bool requireCurrent = false)
     {
         SelectedTrainingBatch selectedBatch;
         selectedBatch.sensors.reserve(py::len(cameraNamesList));
@@ -4392,11 +4424,9 @@ private:
             const std::string cameraName = py::cast<std::string>(cameraNameObject);
             bool foundSensor = false;
 
-            for (std::size_t sensorIndex = 0; sensorIndex < sensorsForward.size(); ++sensorIndex)
+            for (std::size_t sensorIndex = 0; sensorIndex < buildProducts.cameraCount(); ++sensorIndex)
             {
-                const Pale::SensorGPU& sensor = sensorsForward[sensorIndex];
-                const std::string sensorName(sensor.name, strnlen(sensor.name, sizeof(sensor.name)));
-                if (sensorName != cameraName)
+                if (cameraName != buildProducts.cameras()[sensorIndex].name)
                 {
                     continue;
                 }
@@ -4408,7 +4438,7 @@ private:
                         std::string(callerName) + ": no uploaded target image for camera '" + cameraName + "'");
                 }
 
-                selectedBatch.sensors.push_back(sensor);
+                selectedBatch.sensors.push_back(cameraSensor(sensorIndex));
                 selectedBatch.debugImages.push_back(debugImages[sensorIndex]);
                 selectedBatch.targets.push_back(&targetIt->second);
                 foundSensor = true;
@@ -4426,6 +4456,7 @@ private:
             throw std::runtime_error(std::string(callerName) + ": camera list is empty");
         }
 
+        selectCameraBuffers(selectedBatch.sensors, requireCurrent);
         return selectedBatch;
     }
 
@@ -5757,7 +5788,7 @@ private:
                         sycl::memory_order::relaxed,
                         sycl::memory_scope::device,
                         sycl::access::address_space::global_space>(*depthDistortionSum);
-                    depthAtomic.fetch_add(depthValue);
+                    if (depthValue != 0.f) depthAtomic.fetch_add(depthValue);
                 }
 
 
@@ -6112,10 +6143,11 @@ private:
 
         // Selected batches copy SensorGPU by value: allocate on the owner so
         // the buffer survives subsequent batches and is freed with that sensor.
-        auto& owner = sensorsForward.at(sensor.cameraSlotIndex);
+        auto& owner = bufferOwner(sensor.cameraSlotIndex);
         if (writeAdjoints && options.relativeDensification && !owner.relativeDensificationWeightBuffer && pixelCount > 0u)
         {
-            owner.relativeDensificationWeightBuffer = sycl::malloc_device<float>(pixelCount, queue);
+            const size_t capacity = size_t(owner.width) * owner.height;
+            owner.relativeDensificationWeightBuffer = sycl::malloc_device<float>(capacity, queue);
             if (!owner.relativeDensificationWeightBuffer) throw std::bad_alloc();
         }
         sensor.relativeDensificationWeightBuffer = owner.relativeDensificationWeightBuffer;
@@ -6139,13 +6171,11 @@ private:
         }
         queue.fill(target.loss, 0.0f, 3u);
 
-        queue.parallel_for<class RgbLossAdjointKernelTag>(
-            sycl::range<1>(pixelCount),
+        const auto evaluatePixel =
             [framebuffer = sensor.framebuffer, denoisedRgb,
                 denoiseForward = options.denoiseForward, denoiseSource = options.denoiseAdjointSource,
                 densificationWeights = sensor.relativeDensificationWeightBuffer,
                 targetRgba = target.rgba, rgbWeights = target.rgbWeights,
-                lossOut = target.loss,
                 camera = sensor.camera, coverageSettings, coverageScene, primaryHits,
                 alphaLossWeight = options.alphaLossWeight,
                 alphaLossAbsolute = options.alphaLossAbsolute,
@@ -6153,9 +6183,8 @@ private:
                 floorSquared, rgbAsinhScale = options.rgbAsinhScale,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
                 anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
-                writeAdjoints](sycl::id<1> pixelId)
+                writeAdjoints](std::uint32_t pixelIndex)
             {
-                const std::uint32_t pixelIndex = static_cast<std::uint32_t>(pixelId[0]);
                 const auto raw = framebuffer[pixelIndex];
                 auto denoised = raw;
                 if (denoisedRgb) {
@@ -6197,19 +6226,10 @@ private:
                 const float rgbContribution =
                     (channelLoss(diffR) + channelLoss(diffG) + channelLoss(diffB)) * rgbNormalization;
 
-                auto lossAtomic = sycl::atomic_ref<
-                    float,
-                    sycl::memory_order::relaxed,
-                    sycl::memory_scope::device,
-                    sycl::access::address_space::global_space>(lossOut[0]);
-                lossAtomic.fetch_add(rgbContribution);
                 const float rawR = raw.x() - reference.x();
                 const float rawG = raw.y() - reference.y();
                 const float rawB = raw.z() - reference.z();
-                auto linearL2Atomic = sycl::atomic_ref<
-                    float, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                    sycl::access::address_space::global_space>(lossOut[2]);
-                linearL2Atomic.fetch_add(0.5f * (rawR*rawR + rawG*rawG + rawB*rawB) * invElementCount);
+                Pale::float3 loss{rgbContribution, 0.f, 0.5f * (rawR*rawR + rawG*rawG + rawB*rawB) * invElementCount};
 
                 float barAlpha = 0.0f;
                 if (alphaLossWeight > 0.0f) {
@@ -6224,15 +6244,13 @@ private:
                             ? (diffAlpha > 0.0f ? 1.0f : (diffAlpha < 0.0f ? -1.0f : 0.0f))
                             : diffAlpha;
                         barAlpha = alphaLossWeight * alphaDerivative * (3.0f * invElementCount);
-                        auto alphaAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
-                            sycl::memory_scope::device, sycl::access::address_space::global_space>(lossOut[1]);
-                        alphaAtomic.fetch_add(alphaLossAbsolute
+                        loss.y() = alphaLossAbsolute
                             ? alphaLossWeight * sycl::fabs(diffAlpha) * (3.0f * invElementCount)
-                            : 0.5f * diffAlpha * barAlpha);
+                            : 0.5f * diffAlpha * barAlpha;
                     }
                 }
 
-                if (!writeAdjoints) return;
+                if (!writeAdjoints) return loss;
                 const auto prediction = denoiseSource ? denoised : raw;
                 if (densificationWeights)
                     densificationWeights[pixelIndex] = relativeDensification
@@ -6250,6 +6268,28 @@ private:
                     source(prediction.z(), reference.z(), diffB),
                     barAlpha
                 };
+                return loss;
+            };
+
+        // Reduce the three image-wide scalars locally before contending for
+        // the same addresses. Padding lanes participate with zero contribution.
+        constexpr size_t threads = 128;
+        const size_t padded = (size_t(pixelCount) + threads - 1) / threads * threads;
+        queue.parallel_for<class RgbLossAdjointKernelTag>(
+            sycl::nd_range<1>{{padded}, {threads}},
+            [evaluatePixel, pixelCount, lossOut = target.loss](sycl::nd_item<1> item) {
+                const auto i = item.get_global_linear_id();
+                const auto loss = i < pixelCount ? evaluatePixel(i) : Pale::float3{};
+                const auto group = item.get_sub_group();
+                const auto add = [&](unsigned channel, float value) {
+                    const float sum = sycl::reduce_over_group(group, value, sycl::plus<float>());
+                    if (group.leader() && sum != 0.f)
+                        sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                            sycl::access::address_space::global_space>(lossOut[channel]).fetch_add(sum);
+                };
+                add(0, loss.x());
+                add(1, loss.y());
+                add(2, loss.z());
             });
     }
 
@@ -6259,7 +6299,9 @@ private:
     Pale::PathTracerSettings m_settings{};
     Pale::NormalConsistencyMode defaultNormalConsistencyMode = Pale::NormalConsistencyMode::Pgsr;
 
-    std::vector<Pale::SensorGPU> sensorsForward{};
+    std::vector<Pale::SensorGPU> sensorBuffers{};
+    bool singleCameraBuffers{false};
+    std::optional<uint32_t> currentCameraSlot;
     std::unique_ptr<Pale::PathTracer> pathTracer{};
     std::vector<Pale::DebugImages> debugImages;
 
@@ -6324,6 +6366,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_QUADRATIC_MLS") = true;
     m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
     m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
+    m.attr("SUPPORTS_SINGLE_CAMERA_BUFFERS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;

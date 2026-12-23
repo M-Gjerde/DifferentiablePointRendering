@@ -250,10 +250,11 @@ class OptimizationConfig:
     normal_consistency_start_iteration: int = 2_000
     # Differentiates opacity and footprint geometry; zero disables this term.
     alpha_loss_weight: float = 0.0
-    alpha_loss_start_iteration: int = 0  # Global iteration at which alpha loss becomes active.
+    alpha_loss_start_iteration: int = 1000  # Global iteration at which alpha loss becomes active.
     alpha_loss_absolute: bool = True  # False selects half squared error.
     alpha_loss_opacity_only: bool = True  # Detach position, rotation, scales, and beta for alpha loss.
     alpha_loss_black_background: bool = False  # Infer zero target coverage for black RGB pixels.
+    use_opacity_masks: bool = False  # Read explicit training coverage from dataset_path/opacity_masks.
     intra_slab_depth_weight: float = 0.0
 
     # Pruning and topology maintenance
@@ -433,6 +434,13 @@ class OptimizationConfig:
             raise ValueError("--topology-freeze-last-iterations must be non-negative")
         if not math.isfinite(self.alpha_loss_weight) or self.alpha_loss_weight < 0:
             raise ValueError("--alpha-loss-weight must be finite and nonnegative")
+        if self.use_opacity_masks:
+            if not self.alpha_loss_opacity_only:
+                raise ValueError("--use-opacity-masks requires --alpha-loss-opacity-only")
+            if self.alpha_loss_black_background:
+                raise ValueError("Explicit opacity masks cannot be combined with --alpha-loss-black-background")
+            if self.alpha_loss_weight == 0:
+                raise ValueError("--use-opacity-masks requires a positive --alpha-loss-weight")
         if not math.isfinite(self.mls_weight) or self.mls_weight < 0:
             raise ValueError("--mls-weight must be finite and nonnegative")
         if not math.isfinite(self.mls_eta) or self.mls_eta <= 0:

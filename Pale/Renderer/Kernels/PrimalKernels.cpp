@@ -432,8 +432,8 @@ namespace Pale {
             }
 
             auto &rendering = pixel.rendering;
-            const bool solid = inputs.settings.meshDisplay == pbr::Display::Solid;
-            if ((solid || (inputs.sensor.meshInstanceIndexBuffer && pixel.meshInstance == kInvalidIndex)) &&
+            const bool studio = pbr::usesStudioShading(inputs.settings.meshDisplay);
+            if ((studio || (inputs.sensor.meshInstanceIndexBuffer && pixel.meshInstance == kInvalidIndex)) &&
                 rendering.transmittance > 0.f && localLayer.opacity > 0.f) {
                 // Only emitters survive the mesh-view point filter. Choose the
                 // dominant member of an overlapping layer before tracing past it.
@@ -447,15 +447,15 @@ namespace Pale {
                     }
                 }
                 if (pixel.meshInstance == kInvalidIndex) pixel.meshInstance = bestId;
-                if (best > 0.f && solid)
+                if (best > 0.f && studio)
                     rendering.radiance += rendering.transmittance * localLayer.opacity * float3{1.f, .78f, .34f};
             }
             recordCameraSlabActivity(
                 inputs.primalActivityStats, localLayer, inputs.scene.pointCount, rendering.transmittance);
 
             PointCloudLocalLayerConsensus slabConsensus{};
-            const bool computeSlabDepthDiagnostics =
-                    inputs.settings.computeSurfaceDiagnostics && localLayer.hitCount > 1u;
+            const bool computeSlabDepthDiagnostics = inputs.settings.computeSurfaceDiagnostics &&
+                    inputs.sensor.computeIntraSlabDepth && localLayer.hitCount > 1u;
             const Transform* chartTransform = &inputs.scene.transforms[inputs.scene.instances[instanceIndex].transformIndex];
             if (computeSlabDepthDiagnostics) {
                 slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
@@ -634,7 +634,7 @@ namespace Pale {
             const bool textured = meshPbrIndex(scene, instance.materialIndex) != kInvalidIndex;
             MeshSurface surface;
             const auto mode = settings.meshDisplay;
-            const bool vertexOnly = mode == pbr::Display::Solid || mode == pbr::Display::GeometricNormal ||
+            const bool vertexOnly = pbr::usesStudioShading(mode) || mode == pbr::Display::GeometricNormal ||
                                     (!textured && mode == pbr::Display::Normal);
             if (vertexOnly) {
                 surface.normal = meshVertexNormal(scene, instance, scene.triangles[hit.primitiveIndex],
@@ -753,11 +753,13 @@ namespace Pale {
                                      sycl::access::address_space::global_space>
                         cursor(*CameraPixelList(cache, pixels).count);
                     constexpr auto stride = PrimaryHitRecord::recordsPerActiveRay;
-                    const auto begin = cursor.fetch_add(stride);
-                    if (begin + stride <= pixels * PrimaryHitRecord::recordsPerPixel) {
-                        write = begin;
-                        end = begin + stride;
-                        cache.instances[inputs.pixelIndex] = begin;
+                    // Count rays, not records. A large raster can exhaust the
+                    // arena without wrapping the cursor into a live prefix.
+                    const auto slot = cursor.fetch_add(1u);
+                    if (slot < cache.recordCapacity / stride) {
+                        write = slot * stride;
+                        end = write + stride;
+                        cache.instances[inputs.pixelIndex] = write;
                     } else {
                         cache.instances[inputs.pixelIndex] = PrimaryHitRecord::resumeTraversal;
                     }
@@ -979,8 +981,9 @@ namespace Pale {
         const CameraGatherArguments* args;
 
         void operator()(sycl::id<1> tid) const {
+            const auto pixel = cameraPixelIndex(tid[0], args->sensor.width, args->sensor.height);
             renderCameraGatherPixel<SharedLighting, ProfileCounters, CoverageOnly, BatchedTraversal>(
-                args->scene, args->settings, args->sensor, args->activity, static_cast<uint32_t>(tid[0]), args->cache);
+                args->scene, args->settings, args->sensor, args->activity, pixel, args->cache);
         }
     };
 
@@ -1232,6 +1235,45 @@ namespace Pale {
         timer.stop();
     }
 
+    // Screen-space ambient occlusion for Clay only. The diagnostic gather
+    // already provides world positions and normals, including for ortho views.
+    static void shadeClayCreases(sycl::queue& queue, const SensorGPU& sensor) {
+        const int width = sensor.width, height = sensor.height;
+        const float radius = sycl::fmax(4.f, .035f * std::min(width, height));
+        queue.parallel_for(sycl::range<1>(size_t(width) * height), [=](sycl::id<1> id) {
+            const int i = int(id[0]);
+            const auto center = sensor.medianWorldPositionBuffer[i];
+            if (center.w() == 0.f) return;
+            const float3 p{center.v};
+            const float3 n = mesh_surface::unit(float3{sensor.visibleNormalBuffer[i].v}, float3{0.f});
+            const float range = 2.f * radius * forward_path::meshPixelFootprint(sensor.camera, p);
+            if (!(range > 0.f)) return;
+            const float invRange2 = 1.f / (range * range);
+            const int x = i % width, y = i / width;
+            // A fixed golden-angle spiral keeps the preview stable. Reject
+            // background and fade out distant surfaces across silhouettes.
+            constexpr int samples = 32;
+            float occlusion = 0.f;
+            float2 dir{1.f, 0.f};
+            for (int j = 0; j < samples; ++j) {
+                const float r = 1.f + (radius - 1.f) * j / (samples - 1);
+                const int u = x + int(sycl::round(dir.x() * r));
+                const int v = y + int(sycl::round(dir.y() * r));
+                dir = float2{-.737369f * dir.x() - .67549f * dir.y(), .67549f * dir.x() - .737369f * dir.y()};
+                if (u < 0 || u >= width || v < 0 || v >= height) continue;
+                const auto neighbor = sensor.medianWorldPositionBuffer[v * width + u];
+                if (neighbor.w() == 0.f) continue;
+                const float3 d = float3{neighbor.v} - p;
+                const float d2 = dot(d, d);
+                if (d2 > 0.f && d2 * invRange2 < 1.f)
+                    occlusion += sycl::fmax(0.f, dot(n, d) * sycl::rsqrt(d2) - .06f) * (1.f - d2 * invRange2);
+            }
+            const float visibility = sycl::fmax(.18f, 1.f - 2.8f * occlusion / samples);
+            auto& color = sensor.framebuffer[i];
+            color = float4{float3{color.v} * visibility, color.w()};
+        });
+    }
+
     void launchCameraGatherKernel(RenderPackage &pkg, uint32_t cameraIndex, bool pathCoverage) {
         const auto &settings = pkg.settings;
         const auto& sensor = pkg.sensors[cameraIndex];
@@ -1253,6 +1295,8 @@ namespace Pale {
                                            pkg.cameraArguments);
         }
 
+        if (settings.meshDisplay == pbr::Display::Clay && settings.computeSurfaceDiagnostics)
+            shadeClayCreases(pkg.queue, sensor);
         if (settings.computeDepthNormalDiagnostics || settings.normalConsistencyWeight != 0.0f) {
             ScopedTimer timer("Forward camera: normals from depth", spdlog::level::debug);
             sycl::event event = submitCameraNormalsFromDepth(

@@ -15,6 +15,7 @@ namespace Pale {
         float4 *framebuffer = nullptr; // RAW framebuffer
         bool alphaAdjointEnabled = false; // framebuffer.w is a camera-coverage cotangent during backward.
         bool alphaLossOpacityOnly = false; // Detach footprint/intersection geometry for the alpha term only.
+        bool computeIntraSlabDepth = true; // Fused training can omit unused per-layer diagnostics.
         // Frozen per-pixel multiplier for auxiliary densification, independent
         // of framebuffer alpha/adjoints. Allocated lazily by the owning sensor.
         float *relativeDensificationWeightBuffer = nullptr;
@@ -133,6 +134,7 @@ namespace Pale {
         PrimaryHitRecord* records = nullptr;
         const uint32_t* activePixelIds = nullptr;
         uint32_t activePixelCount = 0;
+        uint32_t recordCapacity = 0;
     };
 
     // Uploaded once per camera. The gather and path kernels share these

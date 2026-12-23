@@ -582,8 +582,9 @@ namespace Pale {
         return opacityBeta(uv[0], uv[1], surfel, outOpacity);
     }
 
-    SYCL_EXTERNAL inline void insertLocalSurfelLayerHit(LocalSurfelLayerHit *hits, uint32_t &hitCount,
-                                                        uint32_t hitCapacity, const LocalSurfelLayerHit &candidateHit) {
+    template <class Hit>
+    SYCL_EXTERNAL inline void insertLocalSurfelLayerHit(Hit* hits, uint32_t& hitCount,
+                                                        uint32_t hitCapacity, const Hit& candidateHit) {
         if (hitCapacity == 0u) {
             return;
         }

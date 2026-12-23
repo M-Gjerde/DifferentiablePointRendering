@@ -8,7 +8,8 @@ namespace Pale::replay {
         uint32_t member;
         float probability, weight;
     };
-    inline Choice sampleLayer(const PointCloudLocalLayer& layer, rng::Xorshift128& rng, bool terminal) {
+    template <class Layer>
+    inline Choice sampleLayer(const Layer& layer, rng::Xorshift128& rng, bool terminal) {
         float u = rng.nextFloat();
         if (terminal) {
             bool emits = false;
@@ -66,6 +67,12 @@ namespace Pale::replay {
             const auto force = toWorldForce * (ru * p.tanU + rv * p.tanV);
             return Footprint{ru, rv, cross(ray.direction, cross(force, v.normal)) / cosine};
         };
+        // All draws here share a pixel, surfel, chart and densification weight.
+        // Sum geometry locally before the atomics. Keep the original record
+        // counts even when nonzero translations cancel, and separate ray ends.
+        float3 centers{}, rotations{}, signals{};
+        float2 scales{};
+        uint32_t geometryCount = 0, signalCount = 0, nonzeroPositions = 0;
         for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
             float a = compositing[j];
             if (shaded & (1u << j))
@@ -81,12 +88,21 @@ namespace Pale::replay {
                 const auto center = -(toCenterForce * free);
                 const auto rotation = computeLocalRotationGradientFromTangentGradients(
                     p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
-                sink.geometry(v.primitive, center, rotation, {-ru * u, -rv * w}, v.transform);
+                centers += center;
+                rotations += rotation;
+                scales += float2{-ru * u, -rv * w};
+                ++geometryCount;
+                nonzeroPositions += center != float3{};
                 ends[j] += (depth / draws[j].distance) * free;
             }
-            if (score != 0.f)
-                sink.cameraFootprintSignal(v, score == a ? -free : -footprint(score).free);
+            if (score != 0.f) {
+                signals += score == a ? -free : -footprint(score).free;
+                ++signalCount;
+            }
         }
+        if (geometryCount)
+            sink.geometrySum(v.primitive, centers, rotations, scales, v.transform, geometryCount, nonzeroPositions);
+        if (signalCount) sink.cameraFootprintSignal(v, signals, signalCount);
     }
 
     inline void groupedCameraAdjoint(const GradientSink& sink, const PathTracerSettings& settings,

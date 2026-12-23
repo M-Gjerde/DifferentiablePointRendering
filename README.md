@@ -4,6 +4,8 @@ This project is a **SYCL 2020 compliant** physically based differentiable render
 
 The [PBdR development context](README_PBDR_CONTEXT.md) describes the renderer and training code, benchmark conventions, and measured behavior of sparse surfel reconstruction.
 
+Before starting a reconstruction trial, read the [GGX trial context](README_PBDR_CONTEXT.md#ggx-trial-context) for the Gnome results, radiance scaling tests and mesh scoring protocol.
+
 The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
 Open **File → Example scenes** to explore the [path tracing examples](Assets/PathTracing/README.md).
 
@@ -432,6 +434,21 @@ Final mesh extraction also creates `mesh/reconstruction.glb` with a UV texture
 baked directly from reconstructed surfel albedo, emissive area meshes, and
 cameras when requested. Pressing **S** during training also exports a GLB for that snapshot.
 See the [mesh extraction guide](python/MESH_EXTRACTION.md) for export options.
+
+### GPU memory for high-resolution training
+
+With `one_camera_per_iteration: true`, the trainer reuses one set of image and
+adjoint buffers sized for the largest view. It uploads the targets and optional
+highlight weights once and keeps them on the GPU. For 60 views at 1600 × 1600,
+the float32 RGBA targets and weights occupy about 2.86 GiB. Switching views
+preserves each camera's pose, resolution and densification statistics.
+
+Initial and final evaluation, snapshots and mesh extraction process one view
+at a time. Training with `--no-one-camera-per-iteration` still allocates a
+separate set of buffers per camera. Rebuild the `pale` module used by the
+trainer to enable reuse. Direct Python callers can pass
+`{"single_camera_buffers": True}` in the renderer settings, render by camera
+name and evaluate the current view before rendering another.
 
 ### Inspect raw linear predictions
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from zipfile import BadZipFile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -23,27 +24,42 @@ def highlight_receiver_bounds(dataset_path: Path) -> list[list[float]]:
     return bounds.tolist()
 
 
+def _read_opacity_mask(path: Path, shape: tuple[int, int]) -> np.ndarray:
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            coverage = archive["coverage"]
+    except (OSError, EOFError, KeyError, ValueError, TypeError, BadZipFile) as exc:
+        raise ValueError(f"Cannot load opacity mask {path}: {exc}") from exc
+    if coverage.shape != shape:
+        raise ValueError(f"Opacity mask {path} has shape {coverage.shape}, expected {shape}")
+    if coverage.dtype.kind not in "buif" or not (coverage.min() >= 0 and coverage.max() <= 1):
+        raise ValueError(f"Opacity mask {path} must have finite coverage in [0, 1]")
+    return coverage
+
+
 def camera_loss_targets(
-    targets: dict[str, np.ndarray], *, black_background: bool,
+    targets: dict[str, np.ndarray], *, black_background: bool, opacity_mask_dir: Path | None = None,
 ) -> dict[str, np.ndarray]:
     """Prepare native loss targets without changing RGB previews or residuals.
 
-    The renderer interprets three-channel targets as fully opaque. For captures
-    with a black backdrop, supply a coverage channel explicitly. An existing
-    alpha channel always takes precedence over inference.
+    Explicit training masks supply fractional coverage independent of RGB.
+    Otherwise preserve existing alpha or infer it for a known black backdrop.
     """
-    if not black_background:
+    if opacity_mask_dir is None and not black_background:
         return targets
     result = {}
     for camera, image in targets.items():
         if image.ndim != 3 or image.shape[-1] not in (3, 4):
             raise ValueError(f"Expected HxWx3 or HxWx4 targets for '{camera}'")
-        if image.shape[-1] == 4:
+        if opacity_mask_dir is None and image.shape[-1] == 4:
             result[camera] = image
             continue
         rgba = np.empty((*image.shape[:2], 4), dtype=np.float32)
-        rgba[..., :3] = image
-        rgba[..., 3] = np.any(image > 0, axis=-1)
+        rgba[..., :3] = image[..., :3]
+        if opacity_mask_dir is not None:
+            rgba[..., 3] = _read_opacity_mask(opacity_mask_dir / f"{camera}.alpha.npz", image.shape[:2])
+        else:
+            rgba[..., 3] = np.any(image > 0, axis=-1)
         result[camera] = rgba
     return result
 

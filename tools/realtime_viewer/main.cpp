@@ -1959,16 +1959,17 @@ namespace {
         std::filesystem::path xml, cloud;
     };
 
-    OpenedScene openGltf(Pale::AssetManager& assets, const std::filesystem::path& input,
-                        std::filesystem::path xml = {}, std::filesystem::path cloud = {}) {
-        const auto file = viewer::gltfPath(input);
+    OpenedScene openMesh(Pale::AssetManager& assets, const std::filesystem::path& input,
+                         std::filesystem::path xml = {}, std::filesystem::path cloud = {}, bool finalMesh = false) {
+        const auto file = finalMesh ? input : viewer::gltfPath(input);
         if (file.empty()) throw std::runtime_error("No unique glTF scene at " + input.string() +
                                                    ". Choose a .glb or .gltf file directly.");
         auto view = viewer::GltfView::read(std::filesystem::absolute(file).lexically_normal());
-        const bool explicitXml = !xml.empty(), explicitCloud = !cloud.empty();
-        if (view.model.paleExport && (!explicitXml || !explicitCloud)) {
+        const bool explicitXml = !finalMesh && !xml.empty(), explicitCloud = !cloud.empty();
+        if ((finalMesh || view.model.paleExport) && (!explicitXml || !explicitCloud)) {
             const auto companions = viewer::meshCompanions(view.path);
-            if (!explicitXml) xml = companions.xml;
+            // Prefer a saved run's own copy, even if the original dataset has moved.
+            if (!explicitXml && !companions.xml.empty()) xml = companions.xml;
             if (!explicitCloud) cloud = companions.cloud;
         }
         auto scene = std::make_shared<Pale::Scene>();
@@ -1999,7 +2000,8 @@ namespace {
                 cloud.clear();
             }
         }
-        view.attach(scene, access, false);
+        if (finalMesh) view.channel = Pale::pbr::Display::Clay;
+        view.attach(scene, access, /*comparing=*/finalMesh);
         return {std::move(view), std::move(scene), xml, cloud};
     }
 
@@ -2148,9 +2150,9 @@ namespace {
 
     std::vector<float> renderDisplayFrame(Pale::PathTracer& tracer, sycl::queue queue,
                                           Pale::SensorGPU& sensor, int grid) {
-        // Match the Solid viewport's center ray. Even a single renderForward
+        // Match the studio views' center ray. Even a single renderForward
         // call would compile the full direct-lighting kernel for the orbit.
-        if (tracer.getSettings().meshDisplay == Pale::pbr::Display::Solid) {
+        if (Pale::pbr::usesStudioShading(tracer.getSettings().meshDisplay)) {
             tracer.renderCameraDiagnostics(sensor);
             return Pale::downloadSensorRGBARAW(queue, sensor);
         }
@@ -2949,7 +2951,7 @@ int main(int argc, char** argv) {
         viewer::GltfView gltf;
         viewer::GltfToolbar busyGltf;
         if (!args.gltf.empty()) {
-            auto opened = openGltf(assetManager, args.gltf, args.explicitScene ? args.scenePath : std::filesystem::path{},
+            auto opened = openMesh(assetManager, args.gltf, args.explicitScene ? args.scenePath : std::filesystem::path{},
                                    args.explicitCloud ? startupPointCloudPath : std::filesystem::path{});
             gltf = std::move(opened.view);
             scene = std::move(opened.scene);
@@ -3159,6 +3161,8 @@ int main(int argc, char** argv) {
         bool showViewportGrid = preset["show_grid"].as<bool>(true);
         ImVec4 viewportBackgroundColor = kBlenderViewportBackground;
         ViewImageMode viewImageMode = ViewImageMode::Rendered;
+        ViewImageMode viewBeforeTrainingMesh = ViewImageMode::Rendered;
+        bool sharedHeightBeforeTrainingMesh = false;
         ScalarColorMap scalarColorMap = ScalarColorMap::Viridis;
         int densityGridSize = 64;
         float densityColorMaximum = 100.0f;
@@ -5858,7 +5862,7 @@ int main(int argc, char** argv) {
             return camera;
         };
         const auto makeDisplayTransform = [&] {
-            if (settings.meshDisplay == Pale::pbr::Display::Solid) return viewer::DisplayTransform{};
+            if (Pale::pbr::usesStudioShading(settings.meshDisplay)) return viewer::DisplayTransform{};
             return viewer::DisplayTransform{exposure, gamma, useSrgbEncoding, useBlenderAgx ? blenderAgx : nullptr};
         };
         const auto setupRenderSensor = [&queue](Pale::SensorGPU& target, bool& allocated, bool& dirty,
@@ -6000,12 +6004,12 @@ int main(int argc, char** argv) {
             const bool hasPrimitives = sceneGpu.pointCount != 0u || sceneGpu.triangleCount != 0u;
             const bool readGroundDepth = viewImageMode == ViewImageMode::Rendered;
             const auto meshMode = activeTracerSettings.meshDisplay;
-            const bool solid = meshMode == Pale::pbr::Display::Solid;
-            const bool meshDiagnostic = solid || meshMode == Pale::pbr::Display::Normal ||
+            const bool studio = Pale::pbr::usesStudioShading(meshMode);
+            const bool meshDiagnostic = studio || meshMode == Pale::pbr::Display::Normal ||
                                         meshMode == Pale::pbr::Display::GeometricNormal;
             const bool cameraOnly = viewer::isDepthOrNormalView(viewImageMode) || meshDiagnostic;
             displayedPathGeneration = 0;
-            previewStage = solid ? "Shading mesh" : cameraOnly ? "Computing depth and normals" : "Rendering forward pass";
+            previewStage = studio ? "Shading mesh" : cameraOnly ? "Computing depth and normals" : "Rendering forward pass";
             if (cameraOnly) {
                 // Settling the camera restores the full layer limit, but needs no lighting samples.
                 if (hasPrimitives) tracer.renderCameraDiagnostics(renderSensors.front());
@@ -6445,7 +6449,8 @@ int main(int argc, char** argv) {
             return viewer::GltfToolbar{available, gltf.mesh, firstPointCloudHandle(scene, true).has_value(),
                 settings.meshDisplay, gltf.model.instances.empty() ? buildProducts.triangles.size() : gltf.triangles,
                 gltf.temporaryStudio ? "Studio" : gltf.lightSource.empty() ? "Scene" : gltf.lightSource,
-                gltf.defaultCube ? "Default cube" : gltf.path.empty() ? "Scene mesh" : gltf.path.filename().string()};
+                gltf.defaultCube ? "Default cube" : gltf.path.empty() ? "Scene mesh" : gltf.path.filename().string(),
+                bool(gltf.beforeTrainingMesh)};
         };
         const auto drawViewportStatus=[&](bool busy) {
             if (viewer::drawPreviewControls(autoRender)) {
@@ -6466,6 +6471,7 @@ int main(int argc, char** argv) {
             const auto ui = busy ? busyGltf : gltfToolbar();
             if (ui.mesh) ImGui::TextDisabled("%zu triangles  ·  %s  ·  %s",
                 ui.triangles, ui.channel == Pale::pbr::Display::Solid ? "Solid shading" :
+                    ui.channel == Pale::pbr::Display::Clay ? "Clay shading" :
                     (ui.lightSource + " lighting").c_str(), ui.filename.c_str());
             else ImGui::TextDisabled("%s  ·  %u surfels  ·  %s",
                 training.sceneStatus(),
@@ -6538,22 +6544,33 @@ int main(int argc, char** argv) {
                     requestedIteration = pendingTrainingPreview->iteration;
                 }
                 const bool iterationLoading = requestedIteration && *requestedIteration != training.viewedIteration;
-                std::string iterationLabel="Iteration "+std::to_string(training.viewedIteration);
+                std::string iterationLabel = ui.trainingMesh ? "Mesh checkpoint" : "Iteration " + std::to_string(training.viewedIteration);
                 const std::string loadingLabel = iterationLoading
                     ? "→ " + std::to_string(*requestedIteration) + " (loading)" : "";
                 if (!trainingActive && iterationLoading) iterationLabel += " " + loadingLabel;
                 ImGui::SameLine();ImGui::TextColored(kUiAccent,"%s",iterationLabel.c_str());
                 if(ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
-                    ImGui::Text("Displayed surfel iteration: %llu",static_cast<unsigned long long>(training.viewedIteration));
+                    ImGui::Text("Surfel iteration: %llu",static_cast<unsigned long long>(training.viewedIteration));
                     if(iterationLoading)
                         ImGui::Text("Loading checkpoint: %llu",static_cast<unsigned long long>(*requestedIteration));
                     if(training.hasCurrentRun())ImGui::Text("Run iteration: %llu",static_cast<unsigned long long>(training.integer("iteration")));
                     ImGui::TextUnformatted(modelReadOnly()?"Read-only inspection":source);
                     ImGui::EndTooltip();
                 }
-                if (trainingActive) {
+                if (training.canToggleLatestMesh(ui.trainingMesh)) {
                     ImGui::SameLine();
+                    const float width = ImGui::CalcTextSize("Load latest mesh").x + 2.f * ImGui::GetStyle().FramePadding.x;
+                    if (ImGui::GetContentRegionAvail().x < width) ImGui::NewLine();
+                    training.drawLatestMeshButton(ui.trainingMesh, width);
+                }
+                if (trainingActive && !ui.trainingMesh) {
+                    ImGui::SameLine();
+                    const auto& style = ImGui::GetStyle();
+                    const float followWidth = ImGui::GetFrameHeight() + ImGui::CalcTextSize("Follow live").x +
+                        style.ItemInnerSpacing.x + style.ItemSpacing.x + ImGui::CalcTextSize("Update to latest").x +
+                        2.f * style.FramePadding.x;
+                    if (ImGui::GetContentRegionAvail().x < followWidth) ImGui::NewLine();
                     bool followLive = selectedView == viewer::TrainingView::Live;
                     const bool waitingForPreview = followLive && !canFreezeTrainingPreview();
                     if (waitingForPreview) ImGui::BeginDisabled();
@@ -8046,8 +8063,8 @@ int main(int argc, char** argv) {
             ImGui::SliderInt("Duration", &orbitVideoSettings.seconds, 1, 60, "%d s", clamp);
             ImGui::Combo("Resolution", &orbitVideoSettings.resolution, "854 × 480\0" "1280 × 720\0"
                 "1920 × 1080\0" "3840 × 2160\0");
-            if (settings.meshDisplay == Pale::pbr::Display::Solid) {
-                ImGui::TextDisabled("Solid uses the viewport's studio shading.");
+            if (Pale::pbr::usesStudioShading(settings.meshDisplay)) {
+                ImGui::TextDisabled("Uses the viewport's studio shading.");
             } else if (Pale::usesForwardPaths(settings.integratorKind) && !settings.sharedHeightEnabled) {
                 ImGui::Combo("Quality preset", &orbitVideoSettings.qualityChoice, [](void*, int i) {
                     return i == 0 ? "Use viewport settings" : viewer::kRenderQualityPresets[i - 1].label;
@@ -8228,7 +8245,8 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else {
-                    try { launch = training.drawSetup(hasWorkspace, busy, optimizationFolderAnchor); }
+                    try { launch = training.drawSetup(hasWorkspace, busy, optimizationFolderAnchor,
+                        busy ? busyGltf.trainingMesh : bool(gltf.beforeTrainingMesh)); }
                     catch (const std::exception& error) { training.message = error.what(); }
                 }
             });
@@ -8436,7 +8454,7 @@ int main(int argc, char** argv) {
             drawViewportActivity(viewportCanvas);
             drawViewportStatus(true);
             ImGui::End();
-            training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
+            training.drawProgress(showTrainingProgress, optimizationFolderAnchor, busyGltf.trainingMesh);
             viewerConsole->draw(showConsole);
             training.drawReconstructionBrowser();
             if(drawProfilingWindow(training,showProfilingWindow,busyTimerProfilingEnabled,busyGpuCounterProfilingEnabled,
@@ -8848,13 +8866,20 @@ int main(int argc, char** argv) {
                         requestedMesh = true;
                     } else requestedGltf = file;
                 }
+                const auto finalMesh = training.takeFinalMeshRequest(optimizationFolderAnchor);
+                const bool loadFinal = !droppedRun && requestedGltf.empty() && !finalMesh.empty();
+                if (loadFinal) requestedGltf = finalMesh;
+                const auto toggle = training.takeMeshToggle(bool(gltf.beforeTrainingMesh));
+                const bool loadLatest = toggle.value_or(false) && !droppedRun && requestedGltf.empty() && !requestedMesh;
+                if (!requestedMesh) requestedMesh = toggle;
                 if (droppedRun || !requestedGltf.empty() || requestedMesh.has_value()) {
                     finishWalkNavigation(false);
                     const auto file = std::exchange(requestedGltf, {});
-                    // Explicit opens reload geometry, textures and companions from disk.
-                    // Only a representation switch reuses the active scene.
+                    // A final mesh replaces the live packet or inspected checkpoint
+                    // with the saved pair, but retains the run and viewport camera.
                     const bool changingScene = droppedRun || !file.empty();
                     const bool showMesh = !droppedRun && (!file.empty() || requestedMesh.value_or(true));
+                    const bool backToSurfels = !changingScene && !showMesh && gltf.beforeTrainingMesh;
                     requestedMesh.reset();
                     if (changingScene && workspaceEdited && !preserveWorkingSnapshot()) {
                         meshStatus = training.message;
@@ -8862,17 +8887,22 @@ int main(int argc, char** argv) {
                     }
                     const auto next = std::make_shared<OpenedScene>();
                     const auto products = std::make_shared<Pale::SceneBuild::BuildProducts>();
-                    if (!changingScene && showMesh && gltf.path.empty() && !viewer::reconstructionFile(discoveredMesh))
+                    if (!changingScene && !loadLatest && showMesh && gltf.path.empty() && !viewer::reconstructionFile(discoveredMesh))
                         discoveredMesh = viewer::pairedMesh(currentPointCloudPath);
-                    const auto source = file.empty() ? discoveredMesh : file;
-                    if (!changingScene) {
+                    const auto source = loadLatest ? training.latestMesh : file.empty() ? discoveredMesh : file;
+                    std::optional<TrainingPreview> finalPreview;
+                    if (loadFinal && training.hasCurrentRun()) {
+                        const auto step = training.integer("iteration");
+                        finalPreview = TrainingPreview{training.runIdentity(), step, step + 1};
+                        if (training.status["scene"].IsScalar()) next->xml = training.status["scene"].as<std::string>();
+                    } else if (!changingScene) {
                         next->scene = scene;
                         next->view = gltf;
                     }
                     const auto options = buildOptions;
                     const bool previousMesh = gltf.mesh;
-                    const bool attaching = !changingScene && showMesh && gltf.path.empty() && !source.empty();
-                    startPreviewJob([&, next, products, source, options, droppedRun, changingScene, attaching, showMesh, previousMesh] {
+                    const bool attaching = !changingScene && !loadLatest && showMesh && gltf.path.empty() && !source.empty();
+                    startPreviewJob([&, next, products, source, options, droppedRun, changingScene, loadFinal, loadLatest, attaching, showMesh, previousMesh] {
                         try {
                             if (droppedRun) {
                                 // Leave the GLB unopened until the first switch to Mesh View.
@@ -8882,7 +8912,8 @@ int main(int argc, char** argv) {
                                 if (next->scene->getAllEntitiesWith<Pale::AreaLightComponent>().empty() &&
                                     !viewer::GltfView::hasSurfelLights(next->scene, assetAccessor))
                                     next->view.addStudio(next->scene);
-                            } else if (changingScene) *next = openGltf(assetManager, source);
+                            } else if (changingScene) *next = openMesh(assetManager, source, next->xml, {}, loadFinal);
+                            else if (loadLatest) next->view.inspectTrainingMesh(next->scene, source);
                             else if (attaching) {
                                 next->view = viewer::GltfView::read(source);
                                 next->view.attach(next->scene, assetAccessor, true);
@@ -8905,14 +8936,23 @@ int main(int argc, char** argv) {
                             if (attaching && !next->view.path.empty()) {
                                 next->view.detach(next->scene);
                                 if (gltf.lightSource == "Studio") next->view.addStudio(next->scene);
+                            } else if (!changingScene && next->view.beforeTrainingMesh != gltf.beforeTrainingMesh) {
+                                next->view.select(next->scene, false);
+                                auto original = gltf;
+                                original.mesh = false;
+                                original.select(next->scene, previousMesh);
                             } else if (!changingScene) next->view.select(next->scene, previousMesh);
                             throw;
                         }
-                    }, [&, next, products, changingScene, droppedRun] {
+                    }, [&, next, products, changingScene, droppedRun, loadFinal, finalPreview, loadLatest, backToSurfels] {
+                        if (finalPreview && finalPreview->run != training.runIdentity()) return;
                         const auto previousOrbit = orbit;
                         scene = std::move(next->scene);
                         gltf = std::move(next->view);
-                        if (changingScene || !gltf.path.empty())
+                        if (loadLatest) {
+                            viewBeforeTrainingMesh = viewImageMode;
+                            sharedHeightBeforeTrainingMesh = settings.sharedHeightEnabled;
+                        } else if (changingScene || !gltf.path.empty())
                             discoveredMesh = droppedRun ? droppedRun->mesh : gltf.path;
                         if (!changingScene && !next->cloud.empty()) {
                             currentPointCloudPath = next->cloud;
@@ -8920,21 +8960,30 @@ int main(int argc, char** argv) {
                             workingSourceScene = surfelScenePath();
                         }
                         if (changingScene) {
-                            cameraBeforeCube.reset();
                             currentPointCloudPath = next->cloud;
                             currentScenePath = next->xml.empty() ? gltf.path : next->xml;
                             if (!currentPointCloudPath.empty()) plyBrowserDirectory = currentPointCloudPath.parent_path();
                             copyPathToBuffer(currentPointCloudPath, pointCloudPathBuffer);
                             currentRuntimeMeshPath.clear();
-                            training.view = viewer::TrainingView::SceneFiles;
-                            training.loadedGeneration = training.viewedIteration = 0;
                             training.checkpointNavigation.reset();
                             training.checkpointSelection.reset();
                             viewportCheckpointShortcut.reset();
-                            pendingTrainingPreview.reset();
                             displayedTrainingPreview.reset();
-                            loadedTrainingSceneRun.clear();
+                            pendingTrainingPreview = finalPreview;
                             loadedLivePacket.reset();
+                            addedCameras.clear();
+                            removedSensors.clear();
+                            removedShapes.clear();
+                            environmentPath.fill(0);
+                        }
+                        if (finalPreview) {
+                            training.view = viewer::TrainingView::Saved;
+                            loadedTrainingSceneRun = finalPreview->run;
+                            training.loadedGeneration = finalPreview->generation;
+                        } else if (changingScene && !loadFinal) {
+                            training.view = viewer::TrainingView::SceneFiles;
+                            training.loadedGeneration = training.viewedIteration = 0;
+                            loadedTrainingSceneRun.clear();
                             workingDirectory.clear();
                             workingSourceScene = currentScenePath;
                             workingIteration = 0;
@@ -8952,30 +9001,31 @@ int main(int argc, char** argv) {
                                 training.requestedMonitorTab = 1;
                                 showTrainingProgress = true;
                             }
-                            addedCameras.clear();
-                            removedSensors.clear();
-                            removedShapes.clear();
                             if (currentPointCloudPath.empty()) settings = makeDefaultSettings();
                             else if (!latestOptimizationMode) loadPointCloudShading(currentPointCloudPath);
-                            environmentPath.fill(0);
                             selectedSceneCameraIndex = selectedLightIndex = 0;
                             cameraImageView.reset();
                         }
-                        settings.sharedHeightEnabled = false;
+                        settings.sharedHeightEnabled = backToSurfels && sharedHeightBeforeTrainingMesh;
                         settings.meshDisplay = gltf.mesh ? gltf.channel : Pale::pbr::Display::Rendered;
                         runAdjointEveryRender = runAdjointNextRender = false;
-                        setViewImageMode(ViewImageMode::Rendered);
+                        setViewImageMode(backToSurfels ? viewBeforeTrainingMesh : ViewImageMode::Rendered);
+                        if (backToSurfels) lastTrainingViewPoll = {};
                         selectedSurfelEditorIndex = selectedSurfelGroup = -1;
                         selectedTreeEntity.clear();
                         sceneSelectionKind = viewer::SceneItemKind::Geometry;
                         openSurfelControls = openLightControls = false;
                         queuedScenePick.reset();
                         rebuildSceneGpu(products.get());
-                        if (changingScene) {
+                        // A saved run may still be waiting for its first preview.
+                        const bool firstFrame = finalPreview && framedTrainingRun != finalPreview->run;
+                        if ((changingScene && !loadFinal) || firstFrame) {
+                            cameraBeforeCube.reset();
                             orbit = buildProducts.cameraGPUs.empty() ? fittedMeshOrbit(bounds, renderWidth, renderHeight)
                                                                   : makeInitialOrbitCamera(buildProducts, bounds);
                             initialOrbit = orbit;
-                            cameraSource = buildProducts.cameraGPUs.empty() ? CameraSource::Viewport : CameraSource::SceneXml;
+                            cameraSource = firstFrame || buildProducts.cameraGPUs.empty() ? CameraSource::Viewport : CameraSource::SceneXml;
+                            if (firstFrame) framedTrainingRun = finalPreview->run;
                         } else {
                             orbit = previousOrbit;
                             updateCubeCamera();
@@ -8995,7 +9045,9 @@ int main(int argc, char** argv) {
                         }
                         cameraDirty = tracerDirty = renderRequested = true;
                         previewRecovery.manualRetry();
-                    }, droppedRun ? "Opening beta surfels" : changingScene ? "Opening glTF scene" : "Switching geometry");
+                    }, droppedRun ? "Opening beta surfels" : loadFinal ? "Loading final mesh" :
+                        loadLatest ? "Loading latest mesh" :
+                        changingScene ? "Opening glTF scene" : "Switching geometry");
                     if (previewWork.busy()) continue;
                 }
             }
@@ -10595,7 +10647,7 @@ int main(int argc, char** argv) {
                 else if (!sceneEditActive && (!transformOnly || !previewWork.busy()))
                     rebuildSceneGpu();
             }
-            training.drawProgress(showTrainingProgress, optimizationFolderAnchor);
+            training.drawProgress(showTrainingProgress, optimizationFolderAnchor, bool(gltf.beforeTrainingMesh));
             viewerConsole->draw(showConsole);
             training.drawReconstructionBrowser();
             drawSurfelChecks();

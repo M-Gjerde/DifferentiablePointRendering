@@ -255,11 +255,21 @@ namespace Pale {
         return float3{value, value, value * 1.025f};
     }
 
+    // Warm matte clay. A broad overhead key and soft fill reveal changes in
+    // orientation without highlights from the reconstructed material.
+    inline float3 clayMeshShading(float3 n) {
+        const float key = sycl::fmax(0.f, .14f + .86f * dot(n, float3{.36f, .8f, .48f}));
+        const float fill = sycl::fmax(0.f, dot(n, float3{-.8f, .15f, .58f}));
+        const float light = .23f + .085f * n.y() + .62f * key + .12f * fill;
+        return float3{.87f, .415f, .235f} * light;
+    }
+
     inline float3 meshDiagnostic(const MeshSurface& s, float3 geometricNormal, float2 bary, pbr::Display mode,
                                  const CameraGPU& camera = {}) {
         using enum pbr::Display;
         switch (mode) {
             case Solid: return solidMeshShading(linearPart(camera.view) * s.normal);
+            case Clay: return clayMeshShading(linearPart(camera.view) * s.normal);
             case BaseColor: return s.baseColor;
             case Roughness: return float3{s.roughness};
             case Metallic: return float3{s.metallic};

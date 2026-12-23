@@ -13,7 +13,7 @@ namespace Pale::forward_path {
     // The first two words remain the ping-pong ray counters. Reuse the
     // remaining workspace at each depth, after the preceding trace finishes.
     struct SecondaryOrder {
-        static constexpr uint32_t bins = 512u * 64u;
+        static constexpr uint32_t bins = 4096u * 64u;
         static constexpr uint32_t threshold = 65536u;
 
         static size_t storage(uint32_t capacity) {
@@ -30,7 +30,11 @@ namespace Pale::forward_path {
             const auto o = scene.soleCloudInstance != kInvalidIndex && scene.blasNodes
                 ? cloudCoordinates(scene, ray.origin)
                 : (ray.origin - root.aabbMin) / (root.aabbMax - root.aabbMin);
-            const uint32_t position = (cell(o.x()) << 6) | (cell(o.y()) << 3) | cell(o.z());
+            // Use more of the spatial bins for the dense center of the cloud.
+            auto locate = [](float v) {
+                return uint32_t(sycl::fmin(15.f, sycl::fmax(0.f, 8.f + 36.f * (v - .5f))));
+            };
+            const uint32_t position = (locate(o.x()) << 8) | (locate(o.y()) << 4) | locate(o.z());
             // Octahedral projection. Morton order keeps adjacent direction
             // cells together when one cell contains less than a subgroup.
             const auto d = ray.direction;
@@ -143,9 +147,16 @@ namespace Pale::forward_path {
             AreaLightSample light{};
             light.positionW = draw.lightPosition.value();
             light.meshTriangleIndex = draw.triangle;
-            const auto connection = connectLight<false, shadowBatch>(
-                scene, arguments->settings, {draw.origin.value(), draw.direction.value()}, lamp, light,
-                [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
+            const Ray ray{draw.origin.value(), draw.direction.value()};
+            Connection connection;
+            if (shadowBatch && scene.lights[lamp].lightType == LightType::Mesh) {
+                connection = meshConnection<false>(scene, arguments->settings, ray, lamp,
+                    dot(light.positionW - ray.origin, ray.direction), draw.triangle, nullptr);
+            } else {
+                connection = connectLight<false, shadowBatch>(
+                    scene, arguments->settings, ray, lamp, light,
+                    [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
+            }
             const auto direct = draw.bsdfRadiance.value() *
                 (connection.weight() * draw.absoluteCosine * draw.emitterCosine / draw.denominator * draw.misWeight);
             samples[slot] += draw.throughput.value() * direct;
@@ -374,7 +385,7 @@ namespace Pale {
             settings.pathSamples < 2 ||
             (!scene.triangleCount && scene.soleCloudInstance != kInvalidIndex &&
              rendererDebugPointHitBatchSize(settings) > 1) ||
-            !pixels || pixels > 262144)
+            !pixels || pixels > UINT32_MAX)
             return {};
         if (pixels > w.primaryCapacity) {
             pkg.queue.wait_and_throw();
@@ -382,36 +393,37 @@ namespace Pale {
             if (w.primaryHits.instances) sycl::free(w.primaryHits.instances, pkg.queue);
             w.primaryHits = {};
             w.primaryCapacity = 0;
-            const size_t recordCount = pixels * PrimaryHitRecord::recordsPerPixel;
-            PrimaryHitRecord* records = nullptr;
-            uint32_t* instances = nullptr;
-            try {
-                records = sycl::malloc_device<PrimaryHitRecord>(recordCount, pkg.queue);
-                if (!records) return {};
-                instances = sycl::malloc_device<uint32_t>(CameraPixelList::storage(pixels), pkg.queue);
-            } catch (const sycl::exception& e) {
-                if (records) sycl::free(records, pkg.queue);
-                if (e.code() != sycl::errc::memory_allocation) throw;
-                return {};
-            } catch (const std::bad_alloc&) {
-                if (records) sycl::free(records, pkg.queue);
-                return {};
-            } catch (...) {
-                if (records) sycl::free(records, pkg.queue);
-                throw;
+            // Compaction and staged replay need only the pixel list. Bound
+            // prefix storage independently of film size and keep the list
+            // usable even when no records fit. Overflow rays retrace normally.
+            const auto allocate = [&]<class T>(size_t n) -> T* {
+                try {
+                    return sycl::malloc_device<T>(n, pkg.queue);
+                } catch (const sycl::exception& e) {
+                    if (e.code() != sycl::errc::memory_allocation) throw;
+                } catch (const std::bad_alloc&) {}
+                return nullptr;
+            };
+            auto& cache = w.primaryHits;
+            cache.instances = allocate.template operator()<uint32_t>(CameraPixelList::storage(pixels));
+            if (!cache.instances) return {};
+            constexpr size_t maxRecords = 24u * 1024u * 1024u; // 1,152 MiB, 524,288 ray prefixes
+            for (size_t n = std::min(maxRecords, pixels * PrimaryHitRecord::recordsPerPixel);
+                 n >= PrimaryHitRecord::recordsPerActiveRay; n /= 2) {
+                cache.records = allocate.template operator()<PrimaryHitRecord>(n);
+                if (cache.records) {
+                    cache.recordCapacity = static_cast<uint32_t>(n);
+                    break;
+                }
+                if (n <= 1024u * 1024u) break;
             }
-            if (!instances) {
-                sycl::free(records, pkg.queue);
-                return {};
-            }
-            w.primaryHits = {instances, records};
             w.primaryCapacity = static_cast<uint32_t>(pixels);
         }
         return w.primaryHits;
     }
 
     // A center-camera geometric miss has zero path radiance at every sample.
-    // Keep pixel IDs in raster order and restore the gathered alpha on these misses.
+    // Keep IDs in gather order and restore the gathered alpha on these misses.
     static uint32_t compactCameraPixels(sycl::queue& queue, const SensorGPU& sensor,
                                         const PrimaryHitCache primary, const uint32_t pixels) {
         const CameraPixelList list(primary, pixels);
@@ -419,11 +431,12 @@ namespace Pale {
         const size_t groups = CameraPixelList::groups(pixels);
         queue.parallel_for<class RankCameraPixels>(sycl::nd_range<1>{{groups * groupSize}, {groupSize}},
             [=](sycl::nd_item<1> item) {
-                const uint32_t i = item.get_global_linear_id();
-                const uint32_t present = i < pixels && primary.instances[i] != kInvalidIndex;
+                const uint32_t lane = item.get_global_linear_id();
+                const uint32_t i = cameraPixelIndex(lane, sensor.width, sensor.height);
+                const uint32_t present = lane < pixels && primary.instances[i] != kInvalidIndex;
                 const uint32_t rank = sycl::exclusive_scan_over_group(item.get_group(), present, sycl::plus<uint32_t>{});
-                if (i < pixels) {
-                    list.localRanks[i] = present ? rank : kInvalidIndex;
+                if (lane < pixels) {
+                    list.localRanks[lane] = present ? rank : kInvalidIndex;
                     if (!present) sensor.framebuffer[i] = float4{0.f, 0.f, 0.f, sensor.framebuffer[i].w()};
                 }
                 if (item.get_local_linear_id() + 1 == groupSize)
@@ -442,7 +455,8 @@ namespace Pale {
         auto copied = queue.memcpy(&count, list.count, sizeof(count));
         queue.parallel_for<class ScatterCameraPixels>(sycl::range<1>(pixels), [=](sycl::id<1> id) {
             const uint32_t i = id[0], rank = list.localRanks[i];
-            if (rank != kInvalidIndex) list.pixels[list.offsets[i / groupSize] + rank] = i;
+            if (rank != kInvalidIndex)
+                list.pixels[list.offsets[i / groupSize] + rank] = cameraPixelIndex(i, sensor.width, sensor.height);
         });
         copied.wait_and_throw();
         return count;
@@ -465,9 +479,13 @@ namespace Pale {
         for (const auto& sensor : pkg.sensors) {
             const uint32_t pixels=sensor.width*sensor.height;
             if (!pixels) continue;
-            // A full 500x500 training camera fits in one wavefront. Each
-            // sample keeps its pixel, RNG key and accumulation order.
-            const uint32_t limit = hybrid ? 131072u : w.wavefrontLimit;
+            // A wide wave fits eight samples for up to 440 Ki active pixels.
+            // Keep the smaller workspace for low-resolution and hybrid paths.
+            constexpr uint32_t standardWave = 1u << 20;
+            const bool wide = pixels >= standardWave && settings.pathSamples >= 8 && scene.triangleCount &&
+                              settings.integratorKind == IntegratorKind::pathTracing && !settings.sharedHeightEnabled;
+            const uint32_t preferred = hybrid ? 131072u : (wide ? 8u * 440u * 1024u : standardWave);
+            const uint32_t limit = std::min(preferred, w.wavefrontLimit);
             const uint32_t capacity = static_cast<uint32_t>(
                 std::min<uint64_t>(limit, uint64_t(pixels) * settings.pathSamples));
             if (capacity > w.capacity || (!hybrid && !w.counts)) {
@@ -495,19 +513,17 @@ namespace Pale {
                         throw;
                     }
                 };
-                try {
-                    allocate(capacity);
-                    w.wavefrontLimit = wavefrontLimit;
-                } catch (const sycl::exception& error) {
-                    if (error.code() != sycl::errc::memory_allocation || capacity <= 262144u)
-                        throw;
-                    allocate(262144u);
-                    w.wavefrontLimit = w.capacity;
-                } catch (const std::bad_alloc&) {
-                    if (capacity <= 262144u)
-                        throw;
-                    allocate(262144u);
-                    w.wavefrontLimit = w.capacity;
+                for (uint32_t n = capacity;; n = n > standardWave ? standardWave : 262144u) {
+                    try {
+                        allocate(n);
+                        w.wavefrontLimit = n == capacity ? wavefrontLimit : n;
+                        break;
+                    } catch (const sycl::exception& error) {
+                        if (error.code() != sycl::errc::memory_allocation || n <= 262144u)
+                            throw;
+                    } catch (const std::bad_alloc&) {
+                        if (n <= 262144u) throw;
+                    }
                 }
             }
         }
@@ -595,7 +611,7 @@ namespace Pale {
                             // Exclude the texture and environment branches from the
                             // common training kernel only when the scene cannot use them.
                             auto trace = [&]<bool countQueries, bool noPbr = false, bool deferShadows = false,
-                                             bool secondaryBatch = false>() {
+                                             bool secondaryBatch = false, bool unguidedGgx = false>() {
                                 constexpr uint32_t group = 64;
                                 const uint32_t padded = (count + group - 1) / group * group;
                                 queue.parallel_for(sycl::nd_range<1>{{padded}, {group}}, [=](sycl::nd_item<1> it) {
@@ -604,6 +620,14 @@ namespace Pale {
                                     uint32_t survives = 0;
                                     if (slot < counts[d%2]) {
                                         auto scene = arguments->scene;
+                                        auto transport = settings;
+                                        if constexpr (unguidedGgx) {
+                                            transport.ggxSlabShadingNormal = false;
+                                            transport.surfelBrdfKind = SurfelBrdfKind::Ggx;
+                                            transport.integratorKind = IntegratorKind::pathTracing;
+                                            transport.pathLightSamples = 1u;
+                                            transport.stableGgx = true;
+                                        }
                                         if constexpr (noPbr) {
                                             scene.pbrMaterials = nullptr;
                                             scene.pbrLightCount = 0;
@@ -611,7 +635,10 @@ namespace Pale {
                                             scene.hasBlend = false;
                                         }
                                         const auto& primary = arguments->cache;
-                                        ray = in[order ? order[slot] : slot];
+                                        // Trace a pixel's primary draws together. The original slot
+                                        // still selects the RNG key and the final reduction order.
+                                        const uint32_t firstSlot = d ? slot : (slot % batch) * tile + slot / batch;
+                                        ray = in[order ? order[slot] : firstSlot];
                                         const uint32_t local = first + ray.sampleSlot % tile;
                                         const uint32_t pixel = primary.activePixelIds ? primary.activePixelIds[local] : local;
                                         const uint32_t sample =
@@ -621,12 +648,13 @@ namespace Pale {
                                         auto color = samples[ray.sampleSlot];
                                         forward_path::Hit hit;
                                         float3 slabNormal{};
-                                        auto* shading = settings.ggxSlabShadingNormal && d < settings.pathBounces
+                                        auto* shading = transport.ggxSlabShadingNormal && d < settings.pathBounces
                                             ? &slabNormal : nullptr;
-                                        if (forward_path::intersect<countQueries, secondaryBatch>(scene, settings, ray.ray, rng, hit,
+                                        if (forward_path::intersect<countQueries, secondaryBatch>(scene, transport, ray.ray, rng, hit,
                                                 d == 0 ? primary : PrimaryHitCache{}, pixel, d == settings.pathBounces, shading))
                                             survives = forward_path::bounce<countQueries, deferShadows>(
-                                                scene, settings, guide, camera, hit, d, ray, color, rng, shadows, shading);
+                                                scene, transport, unguidedGgx ? PlanarLightGuide{} : guide,
+                                                camera, hit, d, ray, color, rng, shadows, shading);
                                         else
                                             color += forward_path::environmentMiss(scene, settings, ray, d);
                                         samples[ray.sampleSlot] = color;
@@ -654,9 +682,18 @@ namespace Pale {
                                 // the next bounce can add to their original sample.
                                 queue.fill(shadows.counts, 0u, shadows.bins + 1u);
                                 queue.fill(shadows.keys, kInvalidIndex, count);
-                                const bool batched = scene.soleCloudInstance != kInvalidIndex &&
-                                                     rendererDebugPointHitBatchSize(settings) > 1;
-                                if (batched && d)
+                                const bool batched = forward_path::canBatchTransport(scene, settings);
+                                // An empty guide cannot generate a reflected-light proposal.
+                                // Make that known at compile time in the common GGX path so
+                                // every ray avoids carrying the guide and its sampling code.
+                                if (batched && !guide.count && settings.surfelBrdfKind == SurfelBrdfKind::Ggx &&
+                                    settings.integratorKind == IntegratorKind::pathTracing &&
+                                    !settings.ggxSlabShadingNormal && settings.stableGgx) {
+                                    if (d)
+                                        trace.template operator()<false, true, true, true, true>();
+                                    else
+                                        trace.template operator()<false, true, true, false, true>();
+                                } else if (batched && d)
                                     trace.template operator()<false, true, true, true>();
                                 else
                                     trace.template operator()<false, true, true>();

@@ -14,6 +14,7 @@ namespace viewer {
         Pale::pbr::Display channel{};
         std::size_t triangles{};
         std::string lightSource, filename;
+        bool trainingMesh{};
     };
 
     inline ImU32 modeColor(bool mesh) {
@@ -70,7 +71,8 @@ namespace viewer {
         if (ui.mesh) {
             using enum Pale::pbr::Display;
             static constexpr struct { Pale::pbr::Display mode; const char* name; } channels[] = {
-                {Rendered, "Rendered"}, {Solid, "Solid"}, {BaseColor, "Base color"}, {Roughness, "Roughness"},
+                {Rendered, "Rendered"}, {Solid, "Solid"}, {Clay, "Clay"},
+                {BaseColor, "Base color"}, {Roughness, "Roughness"},
                 {Metallic, "Metallic"}, {Normal, "Shading normals"}, {GeometricNormal, "Geometric normals"},
                 {UV, "UV coordinates"}, {Emission, "Emission"}, {Occlusion, "Occlusion"}, {Wireframe, "Wireframe"}};
             const auto selected = requestedMap.value_or(ui.channel);
@@ -82,6 +84,8 @@ namespace viewer {
                     if (ImGui::Selectable(entry.name, selected == entry.mode)) requestedMap = entry.mode;
                     if (entry.mode == Solid && ImGui::IsItemHovered())
                         ImGui::SetTooltip("Neutral studio lighting that follows the camera");
+                    if (entry.mode == Clay && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Matte clay with soft lighting and shaded creases for inspecting geometry");
                 }
                 ImGui::EndCombo();
             }
@@ -118,6 +122,7 @@ namespace viewer {
         ImGui::Separator();
         using enum Pale::pbr::Display;
         if (ImGui::MenuItem("Solid shading", nullptr, requestedMap.value_or(channel) == Solid)) requestedMap = Solid;
+        if (ImGui::MenuItem("Clay shading", nullptr, requestedMap.value_or(channel) == Clay)) requestedMap = Clay;
         if (ImGui::MenuItem("Rendered shading", nullptr, requestedMap.value_or(channel) == Rendered)) requestedMap = Rendered;
         return action;
     }

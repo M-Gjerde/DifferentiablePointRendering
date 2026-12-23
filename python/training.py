@@ -268,7 +268,6 @@ class IterationGradientResult:
     intra_slab_depth_gradients: dict[str, np.ndarray]
     surface_regularizer_gradients: dict[str, np.ndarray]
     total_gradients: dict[str, np.ndarray]
-    adjoint_images: dict[str, Any]
     photo_gradient_surfel_stats: dict[str, Any]
 
 
@@ -739,7 +738,6 @@ def compute_iteration_gradients(
         intra_slab_depth_gradients=intra_slab_depth_gradients,
         surface_regularizer_gradients=surface_regularizer_gradients,
         total_gradients=total_gradients,
-        adjoint_images=adjoint_images,
         photo_gradient_surfel_stats=photo_gradient_surfel_stats,
     )
 
@@ -939,6 +937,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         f"alpha_weight={config.alpha_loss_weight:.3e}, "
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
         f"alpha_black_background={config.alpha_loss_black_background}, "
+        f"use_opacity_masks={config.use_opacity_masks}, "
         f"depth_distortion={use_depth_distortion} "
         f"base_weight={depth_distortion_base_weight:.3e} "
         f"start_iter={depth_distortion_start_iteration}, "
@@ -961,6 +960,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         )
     upload_targets = losses.camera_loss_targets(
         target_images, black_background=config.alpha_loss_black_background,
+        opacity_mask_dir=Path(config.dataset_path) / "opacity_masks" if config.use_opacity_masks else None,
     )
     if rgb_weights:
         renderer.upload_training_targets(upload_targets, rgb_weights=rgb_weights)
@@ -1049,10 +1049,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     )
 
     if viewer_session:
-        viewer_session.set_activity("Rendering initial camera images")
-    initial_images = renderer.render_forward()
-    if viewer_session:
-        viewer_session.set_activity("Evaluating initial losses and saving images")
+        viewer_session.set_activity("Rendering and evaluating initial camera images")
     initial_depth_distortion_weight = helpers.scheduled_regularizer_weight(
         depth_distortion_base_weight,
         iteration=resume_iteration_offset,
@@ -1065,19 +1062,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         start_iteration=normal_consistency_start_iteration,
     )
 
-    initial_alpha_loss = 0.0
     initial_alpha_loss_weight = helpers.scheduled_regularizer_weight(
         config.alpha_loss_weight,
         iteration=resume_iteration_offset,
         start_iteration=config.alpha_loss_start_iteration,
     )
-    if initial_alpha_loss_weight > 0:
-        image_losses = renderer.evaluate_loss_from_current_forward(
-            list(training_camera_ids), {"alpha_loss_weight": initial_alpha_loss_weight,
-                                        "alpha_loss_absolute": bool(config.alpha_loss_absolute)})
-        initial_alpha_loss = sum(image_losses["alpha_loss_values"].values())
     initial_loss_tuple = helpers.compute_initial_losses_and_save_outputs(
-        output_dir=config.output_dir, initial_images=initial_images, target_images=target_images,
+        output_dir=config.output_dir, renderer=renderer, target_images=target_images,
         all_camera_ids=all_camera_ids, positions=positions, rotations=rotations,
         scales=scales, albedos=albedos, opacities=opacities, betas=betas, powers=powers,
         depth_distortion_weight=initial_depth_distortion_weight,
@@ -1090,7 +1081,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         save_rgb=config.save_snapshot_rgb,
         save_rgb_denoised=config.save_snapshot_rgb_denoised,
         save_linear_raw=config.save_snapshot_linear_raw,
-        alpha_loss_weighted=initial_alpha_loss,
+        alpha_loss_weight=initial_alpha_loss_weight,
+        alpha_loss_absolute=config.alpha_loss_absolute,
         rgb_weights=rgb_weights,
         rgb_asinh_scale=rgb_asinh_scale,
         rgb_target_scale=rgb_target_scale,
@@ -1103,8 +1095,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         roughness=roughness,
         metalness=metalness,
     )
-
-    del initial_images
 
     helpers.print_loss_summary("Initial", *initial_loss_tuple)
     if viewer_session:
@@ -1343,6 +1333,40 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
     pre_topology_mesh_points_path: Path | None = None
     final_mesh_future: Future[Path | None] | None = None
+
+    def save_image_snapshots_if_due(step: int, first_iteration: bool, forward_out=None) -> None:
+        if not save_iteration_images or not helpers.should_save_image_snapshot(
+            iteration=step, save_interval=config.save_interval, final_iteration=final_global_iteration,
+            next_densification_iteration=next_densification_iteration, first_iteration=first_iteration,
+        ):
+            return
+        # The host fallback may already have the complete batch. Otherwise
+        # finish each view (including its optional backward pass) before reuse.
+        reuse_forward = forward_out is not None and not config.one_camera_per_iteration and not config.save_snapshot_grad
+        for camera_name in all_camera_ids:
+            images = forward_out if reuse_forward else renderer.render_forward(camera_name)
+            adjoints = {}
+            if config.save_snapshot_grad:
+                adjoints = helpers.compute_snapshot_adjoint_images(
+                    renderer=renderer, forward_out=images, target_images=target_images,
+                    rgb_weights=rgb_weights, camera_ids=[camera_name],
+                    rgb_asinh_scale=rgb_asinh_scale, rgb_target_scale=rgb_target_scale,
+                    rgb_huber_delta=rgb_huber_delta, rgb_relative_anchor=rgb_relative_anchor,
+                    rgb_relative_floor=rgb_relative_floor,
+                    denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
+                )
+            helpers.save_iteration_outputs(
+                output_dir=config.output_dir, iteration=step, save_interval=config.save_interval,
+                final_iteration=final_global_iteration, all_camera_ids=[camera_name],
+                forward_out=images, adjoint_images=adjoints, renderer_settings=renderer_settings,
+                save_rgb=config.save_snapshot_rgb, save_rgb_denoised=config.save_snapshot_rgb_denoised,
+                target_images=target_images, save_linear_raw=config.save_snapshot_linear_raw,
+                save_median_depth=config.save_snapshot_median_depth,
+                save_depth_distortion=config.save_snapshot_depth_distortion,
+                save_visible_normal=config.save_snapshot_visible_normal,
+                save_normal_from_depth=config.save_snapshot_normal_from_depth,
+                save_grad=config.save_snapshot_grad, force=True,
+            )
 
     def launch_meshes_before_topology_update(
             global_iteration: int,
@@ -1980,55 +2004,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     grad_opacity_total_norm = 0.0
                     grad_opacity_total_max = 0.0
 
-                    save_interval = int(config.save_interval)
-                    is_first_iteration = iteration == 1
-                    should_save_iteration_outputs = save_iteration_images and helpers.should_save_image_snapshot(
-                        iteration=global_iteration,
-                        save_interval=save_interval,
-                        final_iteration=final_global_iteration,
-                        next_densification_iteration=next_densification_iteration,
-                        first_iteration=is_first_iteration,
-                    )
-
-                    if should_save_iteration_outputs:
-                        save_forward_out = renderer.render_forward()
-                        snapshot_adjoint_images = adjoint_images
-                        if config.save_snapshot_grad:
-                            snapshot_adjoint_images = helpers.compute_snapshot_adjoint_images(
-                                renderer=renderer,
-                                forward_out=save_forward_out,
-                                target_images=target_images,
-                                rgb_weights=rgb_weights,
-                                camera_ids=training_camera_ids,
-                                rgb_asinh_scale=rgb_asinh_scale,
-                                rgb_target_scale=rgb_target_scale,
-                                rgb_huber_delta=rgb_huber_delta,
-                                rgb_relative_anchor=rgb_relative_anchor,
-                                rgb_relative_floor=rgb_relative_floor,
-                                denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
-                            )
-
-                        helpers.save_iteration_outputs(
-                            output_dir=config.output_dir,
-                            iteration=global_iteration,
-                            save_interval=config.save_interval,
-                            final_iteration=final_global_iteration,
-                            all_camera_ids=all_camera_ids,
-                            forward_out=save_forward_out,
-                            adjoint_images=snapshot_adjoint_images,
-                            renderer_settings=renderer_settings,
-                            save_rgb=config.save_snapshot_rgb,
-                            save_rgb_denoised=config.save_snapshot_rgb_denoised,
-                            target_images=target_images,
-                            save_linear_raw=config.save_snapshot_linear_raw,
-                            save_median_depth=config.save_snapshot_median_depth,
-                            save_depth_distortion=config.save_snapshot_depth_distortion,
-                            save_visible_normal=config.save_snapshot_visible_normal,
-                            save_normal_from_depth=config.save_snapshot_normal_from_depth,
-                            save_grad=config.save_snapshot_grad,
-                            force=True,
-                        )
-                        del save_forward_out, snapshot_adjoint_images
+                    save_image_snapshots_if_due(global_iteration, iteration == 1)
                     if should_save_point_cloud:
                         renderer.sync_point_parameters_from_gpu()
                         positions, rotations, scales, albedos, opacities, betas, powers, roughness, metalness = (
@@ -2270,7 +2246,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 intra_slab_depth_gradients = iteration_gradients.intra_slab_depth_gradients
                 surface_regularizer_gradients = iteration_gradients.surface_regularizer_gradients
                 total_gradients = iteration_gradients.total_gradients
-                adjoint_images = iteration_gradients.adjoint_images
                 photo_gradient_surfel_stats = iteration_gradients.photo_gradient_surfel_stats
 
                 if topology_updates_enabled and transport_pruning_enabled:
@@ -2667,59 +2642,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         stop_after_iteration=topology_stop_after_iteration,
                     )
 
-                save_interval = int(config.save_interval)
-                is_first_iteration = iteration == 1
-                should_save_iteration_outputs = save_iteration_images and helpers.should_save_image_snapshot(
-                    iteration=global_iteration,
-                    save_interval=save_interval,
-                    final_iteration=final_global_iteration,
-                    next_densification_iteration=next_densification_iteration,
-                    first_iteration=is_first_iteration,
-                )
-
-                if should_save_iteration_outputs:
-                    if forward_out is None or config.one_camera_per_iteration or config.save_snapshot_grad:
-                        save_forward_out = renderer.render_forward()
-                    else:
-                        save_forward_out = forward_out
-
-                    snapshot_adjoint_images = adjoint_images
-                    if config.save_snapshot_grad:
-                        snapshot_adjoint_images = helpers.compute_snapshot_adjoint_images(
-                            renderer=renderer,
-                            forward_out=save_forward_out,
-                            target_images=target_images,
-                            rgb_weights=rgb_weights,
-                            camera_ids=training_camera_ids,
-                            rgb_asinh_scale=rgb_asinh_scale,
-                            rgb_target_scale=rgb_target_scale,
-                            rgb_huber_delta=rgb_huber_delta,
-                            rgb_relative_anchor=rgb_relative_anchor,
-                            rgb_relative_floor=rgb_relative_floor,
-                            denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
-                        )
-
-                    helpers.save_iteration_outputs(
-                        output_dir=config.output_dir,
-                        iteration=global_iteration,
-                        save_interval=config.save_interval,
-                        final_iteration=final_global_iteration,
-                        all_camera_ids=all_camera_ids,
-                        forward_out=save_forward_out,
-                        adjoint_images=snapshot_adjoint_images,
-                        renderer_settings=renderer_settings,
-                        save_rgb=config.save_snapshot_rgb,
-                        save_rgb_denoised=config.save_snapshot_rgb_denoised,
-                        target_images=target_images,
-                        save_linear_raw=config.save_snapshot_linear_raw,
-                        save_median_depth=config.save_snapshot_median_depth,
-                        save_depth_distortion=config.save_snapshot_depth_distortion,
-                        save_visible_normal=config.save_snapshot_visible_normal,
-                        save_normal_from_depth=config.save_snapshot_normal_from_depth,
-                        save_grad=config.save_snapshot_grad,
-                        force=True,
-                    )
-                    del save_forward_out, snapshot_adjoint_images
+                save_image_snapshots_if_due(global_iteration, iteration == 1, forward_out)
 
                 if should_save_point_cloud:
                     saved_points_path = helpers.save_iteration_point_cloud_snapshot(
@@ -2912,8 +2835,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         trainable_surfel_mask = helpers.make_trainable_surfel_mask_from_powers(powers)
     else:
         render.apply_point_parameters(renderer, positions, rotations, scales, albedos, opacities, betas, powers)
-    final_images = renderer.render_forward()
-
     final_rgb_loss = 0.0
     final_depth_distortion_loss_raw = 0.0
     final_depth_distortion_loss_weighted = 0.0
@@ -2927,12 +2848,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         iteration=final_global_iteration,
         start_iteration=config.alpha_loss_start_iteration,
     )
-    if final_alpha_loss_weight > 0:
-        image_losses = renderer.evaluate_loss_from_current_forward(
-            list(training_camera_ids), {"alpha_loss_weight": final_alpha_loss_weight,
-                                        "alpha_loss_absolute": bool(config.alpha_loss_absolute)})
-        final_alpha_loss = sum(image_losses["alpha_loss_values"].values())
-    final_total_loss = final_alpha_loss
+    final_total_loss = 0.0
 
     final_depth_distortion_weight = helpers.scheduled_regularizer_weight(
         depth_distortion_base_weight,
@@ -2948,6 +2864,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
     renders_dir = helpers.renders_output_dir(config.output_dir)
     for camera_name in training_camera_ids:
+        final_images = renderer.render_forward(camera_name)
+        final_alpha_loss += helpers.current_alpha_loss(
+            renderer, camera_name, final_alpha_loss_weight, config.alpha_loss_absolute)
         img_linear_np = render.get_forward_linear_rgb(final_images, camera_name)
         tgt_np = target_images[camera_name]
         denoised_rgb = pale.denoise_training_rgb(img_linear_np) if renderer_settings.denoise_forward else None
@@ -3020,6 +2939,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             final_intra_slab_depth_loss_weighted += intra_slab_depth_cam_weighted
             final_total_loss += intra_slab_depth_cam_weighted
 
+    final_total_loss += final_alpha_loss
     helpers.print_loss_summary("Initial", *initial_loss_tuple)
     helpers.print_loss_summary(
         "Final",

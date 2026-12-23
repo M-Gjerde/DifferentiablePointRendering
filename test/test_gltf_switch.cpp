@@ -265,6 +265,15 @@ namespace {
             const auto solid = render(queue, gpu, mesh.cameraGPUs.at(0), pbr::Display::Solid, &map);
             CHECK(map.pick(.45f, .5f) == 0 && map.pick(.05f, .05f) == UINT32_MAX);
             CHECK(solid[5045].x() > 0.f && solid[5045].w() == 1.f);
+            auto clayMap = map;
+            const auto clay = render(queue, gpu, mesh.cameraGPUs.at(0), pbr::Display::Clay, &clayMap);
+            CHECK(clayMap.instances == map.instances);
+            for (size_t i = 0; i < clay.size(); ++i) {
+                CHECK(clay[i].w() == solid[i].w());
+                if (solid[i].w() > 0.f)
+                    CHECK(clay[i].x() > clay[i].y() && clay[i].y() > clay[i].z() && clay[i].z() > 0.f);
+                else CHECK(clay[i].x() == 0.f && clay[i].y() == 0.f && clay[i].z() == 0.f);
+            }
             // The fast path must move both the ray hits and the pick IDs without
             // rebuilding or re-uploading the bottom-level geometry.
             for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each()) {
@@ -303,6 +312,24 @@ namespace {
             CHECK(transform.getTransform() == pose.getTransform());
         view.detach(scene);
         CHECK(!view.mesh && scene->getAllEntitiesWith<MeshComponent>().empty());
+
+        // A geometry-only final PLY must switch like an exported GLB.
+        auto fold = viewer::GltfView::read(fs::path(__FILE__).parent_path() / "fixtures/crease.ply");
+        fold.attach(scene, assets, true);
+        CHECK(fold.paired && fold.mesh && fold.triangles == 4);
+        if (device) {
+            sycl::queue queue{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
+            const auto folded = SceneBuild::build(scene, assets, {});
+            auto gpu = SceneUpload::allocateAndUpload(folded, queue);
+            const auto clay = render(queue, gpu, folded.cameraGPUs.at(0), pbr::Display::Clay);
+            SceneUpload::freeBuffers(gpu, queue);
+            // Same normal across the right plate. Only the crease should darken.
+            const auto red = [&](int x) { return clay[50 * camera.width + x].x(); };
+            CHECK(red(51) > 0.f && red(51) < .99f * red(60));
+            CHECK(std::abs(red(60) - red(70)) < 1e-4f);
+        }
+        fold.detach(scene);
+        CHECK(scene->getAllEntitiesWith<MeshComponent>().empty());
         scene->createEntity("Existing PLY").addComponent<MeshComponent>();
         view.showLocalMesh(scene, assets);
         CHECK(view.mesh && !view.defaultCube && view.model.instances.empty());
@@ -328,6 +355,21 @@ namespace {
         CHECK(local.triangles.size() == 12 && local.points.size() == 1 && local.pbrLights.empty());
         preview.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Replaced a hidden cloud"); });
         CHECK(SceneBuild::build(scene, assets, {}).points.size() == 2);
+        const auto previousCube = preview.model.instances.at(0).primitive;
+        const auto checkpoint = fs::path(__FILE__).parent_path() / "fixtures/crease.ply";
+        std::shared_ptr<const pbr::Primitive> lastMesh;
+        for (int i = 0; i < 2; ++i) {
+            preview.inspectTrainingMesh(scene, checkpoint);
+            CHECK(preview.beforeTrainingMesh && preview.mesh && preview.paired && preview.channel == pbr::Display::Clay);
+            CHECK(preview.model.instances.at(0).primitive != lastMesh);
+            lastMesh = preview.model.instances.at(0).primitive;
+            const auto inspecting = SceneBuild::build(scene, assets, {});
+            CHECK(inspecting.triangles.size() == 4 && inspecting.points.size() == 1);
+            preview.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Lost training cloud"); });
+            const auto back = SceneBuild::build(scene, assets, {});
+            CHECK(!preview.mesh && !preview.beforeTrainingMesh && preview.model.instances.at(0).primitive == previousCube);
+            CHECK(back.points.size() == 2 && back.triangles.empty());
+        }
         viewer::GltfView view;
         auto triangle = std::make_shared<pbr::Primitive>();
         triangle->positions = {{0,0,0}, {1,0,0}, {0,1,0}};

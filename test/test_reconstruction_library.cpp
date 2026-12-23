@@ -105,6 +105,112 @@ namespace {
         std::filesystem::create_directories(path.parent_path());std::ofstream(path)<<"ply\nformat ascii 1.0\nelement vertex 0\nend_header\n";
     }
 
+    void testMeshButtons(const std::filesystem::path& root) {
+        viewer::TrainingControls controls(root);
+        assert(controls.finalMeshRun({}).empty());
+        controls.process.launch(root / "short runs", root,
+            {"/bin/sh", "-c", "while [ ! -e mesh-test-done ]; do sleep 0.02; done", "training"});
+        const auto run = controls.runDirectory();
+        controls.view = viewer::TrainingView::Live;
+        controls.loadedGeneration = 7;
+        controls.status["state"] = "running";
+        assert(controls.finalMeshRun({}).empty());
+        bool inspecting = false;
+        enum class Button { Latest, Final, Folder };
+        auto button = Button::Latest;
+        auto& io = ImGui::GetIO();
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({0, 0});
+            ImGui::SetNextWindowSize({320, 100});
+            ImGui::Begin("Training mesh");
+            if (button == Button::Folder) controls.drawControlPicker();
+            else if (button == Button::Final) assert(controls.drawFinalMeshButton({}));
+            else controls.drawLatestMeshButton(inspecting);
+            const auto position = ImGui::GetItemRectMin();
+            ImGui::End();
+            ImGui::Render();
+            return position;
+        };
+        const auto click = [&] {
+            const auto pos = frame();
+            io.AddMousePosEvent(pos.x + 10, pos.y + 8);
+            frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+        };
+        point(run / "mesh_checkpoints/iter_00100/reconstruction.glb");
+        controls.poll();
+        assert(!controls.canToggleLatestMesh(false));
+        point(run / "fuse_post.ply");
+        controls.lastPoll = {};
+        controls.poll();
+        assert(controls.canToggleLatestMesh(false) && controls.latestMesh == run / "fuse_post.ply");
+        click();
+        assert(controls.takeMeshToggle(false) == true && !controls.takeMeshToggle(false));
+        inspecting = true;
+        click();
+        assert(controls.takeMeshToggle(true) == false);
+        assert(controls.view == viewer::TrainingView::Live && controls.loadedGeneration == 7);
+        assert(controls.process.active() && controls.process.commandSequence == 0);
+        controls.view = viewer::TrainingView::Frozen;
+        inspecting = false;
+        click();
+        controls.loadedGeneration = 0;
+        assert(!controls.takeMeshToggle(false));
+        controls.loadedGeneration = 8;
+        assert(controls.takeMeshToggle(false) == true);
+        click();
+        const auto session = controls.process.directory;
+        controls.process.directory = root / "other session";
+        assert(!controls.takeMeshToggle(false));
+        controls.process.directory = session;
+        inspecting = true;
+        controls.status["state"] = "finalizing";
+        point(root / "mesh-test-done");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (controls.process.active() && std::chrono::steady_clock::now() < deadline)
+            controls.process.poll();
+        assert(controls.process.exitCode == 0 && controls.finalMeshRun({}).empty());
+        assert(!controls.canToggleLatestMesh(false) && controls.canToggleLatestMesh(true));
+        click();
+        assert(controls.takeMeshToggle(true) == false && controls.view == viewer::TrainingView::Frozen);
+        controls.status["state"] = "completed";
+        controls.status["iteration"] = 153;
+        assert(controls.finalMeshRun({}) == run);
+        button = Button::Final;
+        click();
+        assert(controls.takeFinalMeshRequest({}).empty());
+        const auto file = run / "mesh/reconstruction.glb";
+        point(file);
+        click();
+        assert(controls.takeFinalMeshRequest({}) == file && controls.takeFinalMeshRequest({}).empty());
+        controls.view = viewer::TrainingView::History;
+        click();
+        controls.view = viewer::TrainingView::SceneFiles;
+        viewer::OptimizationFolderAnchor other;
+        other.set(root / "different run");
+        assert(controls.takeFinalMeshRequest(other).empty());
+
+        // Metrics follows a dropped folder even when the previous run still has a mesh.
+        static std::filesystem::path opened;
+        auto& open = ImGui::GetPlatformIO().Platform_OpenInShellFn;
+        const auto originalOpen = open;
+        open = [](ImGuiContext*, const char* path) { opened = path; return true; };
+        button = Button::Folder;
+        const auto failed = other.runDirectory() / "mesh_checkpoints/iter_00200";
+        std::filesystem::create_directories(failed);
+        std::ofstream(failed / "extraction.log") << "Extraction failed\n";
+        controls.folderHistory.update(other.runDirectory());
+        click();
+        assert(opened == failed);
+        controls.folderHistory.update({});
+        controls.view = viewer::TrainingView::Live;
+        click();
+        assert(opened == run / "mesh");
+        open = originalOpen;
+    }
+
     void testBasisLaunch(viewer::TrainingControls& controls, const std::filesystem::path& root) {
         // Simulate a stopped process whose final status is ahead of its last saved PLY.
         const auto run = controls.process.runDirectory;
@@ -274,6 +380,7 @@ int main(int argc,char** argv) {
     assert(controls.metrics.iterations.size()==1&&!controls.hasRun()&&controls.viewedIteration==77);
     controls.openPreparedReconstruction();
     assert(controls.hasRun()&&!controls.process.launched()&&!controls.process.active());
+    assert(controls.finalMeshRun({}) == a);
     assert(controls.state()=="saved"&&controls.view==viewer::TrainingView::Saved);
     assert(!controls.editingSnapshot() && std::string_view(controls.sceneStatus())=="Read-only saved reconstruction");
     controls.view=viewer::TrainingView::Snapshot;
@@ -331,6 +438,7 @@ int main(int argc,char** argv) {
     io.DisplaySize=ImVec2(1280,900);io.DeltaTime=1.f/60;io.IniFilename=nullptr;
     io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.ConfigInputTrickleEventQueue=false;
     unsigned char* pixels;int width,height;io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+    testMeshButtons(root);
     bool visible=true;
     for(int tab=0;tab<4;++tab) {
         controls.requestedMonitorTab=tab;

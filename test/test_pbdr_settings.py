@@ -681,6 +681,70 @@ def write_scene(root, old_ply=False, second_receiver=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_single_camera_buffers_reuse_storage_but_preserve_camera_slots(self):
+        import pale
+        import xml.etree.ElementTree as ET
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            write_scene(root, second_receiver=True)
+            scene = ET.fromstring(SCENE)
+            other = ET.fromstring(SCENE).find("sensor")
+            other.set("id", "wide")
+            other.find("film/integer[@name='width']").set("value", "11")
+            other.find("transform/lookat").set("origin", "0.5,0,2")
+            scene.append(other)
+            ET.ElementTree(scene).write(root / "scene.xml")
+            settings = dict(integrator="path_tracing", logging=5, path_samples=2, adjoint_spp=2,
+                            path_bounces=2, path_light_samples=1, emitter_samples=1,
+                            adjoint_shadow_footprint_samples=0, renderer_seed=137)
+            full = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            shared = pale.Renderer(tmp, "scene.xml", "points.ply", settings | {"single_camera_buffers": True})
+            try:
+                frames = full.render_forward(front_depth=True, depth_provenance=True)
+                names = full.get_camera_names()
+                self.assertEqual(shared.get_training_camera_names(), names)
+                self.assertEqual(full.get_backward_allocation_stats()["sensor_buffer_count"], 2)
+                self.assertEqual(shared.get_backward_allocation_stats()["sensor_buffer_count"], 1)
+                targets = {name: np.full_like(frame["raw"], .1 + .2 * names.index(name))
+                           for name, frame in frames.items()}
+                full.upload_training_targets(targets)
+                shared.upload_training_targets(targets)
+                options = dict(alpha_loss_weight=.2, use_normal_consistency=True,
+                               normal_consistency_weight=.01, densification_relative_error=True,
+                               accumulate_densification_stats=True, track_densification_cameras=True,
+                               densification_image_space=True)
+                expected = full.evaluate_loss_from_current_forward(names, options)
+                for name in ("camera", "wide", "camera"):
+                    frame = shared.render_forward(name, front_depth=True, depth_provenance=True)[name]
+                    for key in frames[name]:
+                        np.testing.assert_array_equal(frame[key], frames[name][key], err_msg=key)
+                    actual = shared.evaluate_loss_from_current_forward([name], options)
+                    for key in expected:
+                        self.assertAlmostEqual(actual[key][name], expected[key][name], places=6)
+                with self.assertRaisesRegex(RuntimeError, "different camera"):
+                    shared.evaluate_loss_from_current_forward(["wide"])
+                with self.assertRaisesRegex(ValueError, "camera name"):
+                    shared.render_forward()
+                with self.assertRaisesRegex(ValueError, "one camera"):
+                    shared.render_training_step(names, options)
+                # Allocate lazy buffers on the smaller view first, then reuse
+                # them for a larger film and again after a BVH rebuild.
+                for name in ("camera", "wide", "camera"):
+                    if name == "wide":
+                        full.rebuild_bvh()
+                        shared.rebuild_bvh()
+                    a = full.render_training_step([name], options)
+                    b = shared.render_training_step([name], options)
+                    self.assertAlmostEqual(a["loss_values"][name], b["loss_values"][name], places=6)
+                    self.assertAlmostEqual(a["regularizer_loss_state"]["total_normal_loss_weighted"],
+                                           b["regularizer_loss_state"]["total_normal_loss_weighted"], places=6)
+                    np.testing.assert_allclose(full.get_densification_camera_sums(),
+                                               shared.get_densification_camera_sums(), rtol=2e-5, atol=1e-7)
+                    self.assertEqual(shared.get_backward_allocation_stats()["sensor_adjoint_bytes"], 44 * 11 * 5)
+            finally:
+                del shared, full
+
     def test_parallel_slab_keeps_normal_gap_across_views(self):
         import pale
 

@@ -18,6 +18,29 @@ namespace Pale::replay {
         unsigned limit() const { return overflow ? capacity + overflowCapacity : capacity; }
         ShadowOperand& at(unsigned i) { return i < capacity ? members[i] : overflow[(i - capacity) * size_t(stride)]; }
 
+        void appendTransmission(const GPUSceneBuffers& scene, const LocalSurfelLayerHit* hits, const uint32_t* slots,
+                                uint32_t size, uint32_t instance, float weight) {
+            if (count + size > limit()) {
+                count = limit() + 1u;
+                return;
+            }
+            const auto factor = [&](uint32_t j) {
+                const auto& h = hits[slots[j]];
+                return 1.f - sycl::clamp(scene.points[h.primitiveIndex].opacity * h.alphaGeom, 0.f, 1.f);
+            };
+            // Differentiate the product excluding i. Reusing the prefix
+            // keeps the original multiplication order even at zero opacity
+            // or when one of the transmission factors vanishes.
+            float prefix = -1.f;
+            for (uint32_t i = 0; i < size; ++i) {
+                const auto& h = hits[slots[i]];
+                auto derivative = prefix;
+                for (uint32_t j = i + 1; j < size; ++j) derivative *= factor(j);
+                at(count++) = {instance, h.primitiveIndex, 0u, h.px, h.py, h.pz, h.u, h.v, h.alphaGeom, weight, derivative};
+                prefix *= factor(i);
+            }
+        }
+
         void append(const PointCloudLocalLayer& layer, uint32_t instance, uint32_t selected, float weight) {
             if (count + layer.hitCount > limit()) {
                 count = limit() + 1u;
@@ -93,12 +116,21 @@ namespace Pale::replay {
         ShadowPullbackCache cached;
         cached.overflow = sink.shadowOverflow;
         cached.stride = sink.shadowStride;
-        const auto connection = forward_path::connectLight<false, shadowBatch>(
-            sink.scene, settings, shadowRay, lightIndex, light,
-            [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
-                if (differentiate)
-                    cached.append(layer, instance, member, w);
-            });
+        forward_path::Connection connection;
+        if (shadowBatch && !pointLight) {
+            connection = forward_path::meshConnection<true>(
+                sink.scene, settings, shadowRay, lightIndex, dot(light.positionW - shadowRay.origin, shadowRay.direction),
+                light.meshTriangleIndex,
+                [&](const LocalSurfelLayerHit* hits, const uint32_t* slots, uint32_t size, uint32_t instance, float w) {
+                    if (differentiate) cached.appendTransmission(sink.scene, hits, slots, size, instance, w);
+                });
+        } else {
+            connection = forward_path::connectLight<false, shadowBatch>(
+                sink.scene, settings, shadowRay, lightIndex, light,
+                [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                    if (differentiate) cached.append(layer, instance, member, w);
+                });
+        }
         if (!connection.connected)
             return {};
         auto bsdf = forward_path::evaluate(m, wi, guide);

@@ -191,48 +191,48 @@ namespace Pale::replay {
         return CameraResult::Miss;
     }
 
-    inline bool selectHit(const GradientSink& sink, const PathTracerSettings& settings, rng::Xorshift128& rng,
-                          Step& s, bool primaryGather, SampledFootprint* footprint = nullptr) {
+    template <bool staged = false>
+    inline bool selectHit(const GradientSink& sink, const PathTracerSettings& settings, rng::Xorshift128& rng, Step& s,
+                          bool primaryGather, SampledFootprint* footprint = nullptr) {
         if (s.ray.cameraRay && sink.primaryHits.instances && !primaryGather && !footprint && !s.terminal) {
             const auto result = selectCameraPrefix(sink, settings, rng, s);
             if (result != CameraResult::Continue) return result == CameraResult::Hit;
         }
-        return fp::walkLayers<false>(
-            sink.scene, settings, s.ray,
-            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
-                const auto c = sampleLayer(layer, rng, s.terminal);
-                const float ratio = c.weight / c.probability;
-                if (s.selectedProbability >= 0.f) {
-                    if (layer.hitCount == 1u && c.member == 0u) {
+        const auto layerVisit = [&]<class Layer>(const Layer& layer, uint32_t instance) {
+            const auto c = sampleLayer(layer, rng, s.terminal);
+            const float ratio = c.weight / c.probability;
+            if (s.selectedProbability >= 0.f) {
+                if (layer.hitCount == 1u && c.member == 0u) {
+                    s.selectedProbability = c.probability;
+                    s.selectedRatio = ratio;
+                } else if (s.slot && layer.hitCount &&
+                           s.nullCount + layer.hitCount <= VertexSlot::capacity + (c.member != kInvalidIndex)) {
+                    uint32_t write = s.nullCount;
+                    for (uint32_t j = 0; j < layer.hitCount; ++j) {
+                        if (j == c.member) continue;
+                        const auto& h = layer.hits[j];
+                        const auto x = h.position();
+                        s.slot->hits[write++] = {h.primitiveIndex, x.x(),       x.y(),         x.z(), h.uv().x(),
+                                                 h.uv().y(),       h.alphaGeom, c.probability, ratio};
+                    }
+                    if (c.member != kInvalidIndex) {
+                        s.selectedCount = layer.hitCount;
+                        s.selectedMember = c.member;
                         s.selectedProbability = c.probability;
                         s.selectedRatio = ratio;
-                    } else if (s.slot && layer.hitCount &&
-                               s.nullCount + layer.hitCount <= VertexSlot::capacity + (c.member != kInvalidIndex)) {
-                        uint32_t write = s.nullCount;
-                        for (uint32_t j = 0; j < layer.hitCount; ++j) {
-                            if (j == c.member) continue;
-                            const auto& h = layer.hits[j];
-                            const auto x = h.position();
-                            s.slot->hits[write++] = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv().x(), h.uv().y(),
-                                                    h.alphaGeom, c.probability, ratio};
-                        }
-                        if (c.member != kInvalidIndex) {
-                            s.selectedCount = layer.hitCount;
-                            s.selectedMember = c.member;
-                            s.selectedProbability = c.probability;
-                            s.selectedRatio = ratio;
-                        } else {
-                            // Two stored null members can be two singleton layers
-                            // or one pair. In the latter each slope includes its neighbor.
-                            s.pairedNull = layer.hitCount == 2;
-                            s.nullCount = write;
-                        }
                     } else {
-                        // An incomplete cache always replays the entire segment.
-                        s.selectedProbability = -1.f;
+                        // Two stored null members can be two singleton layers
+                        // or one pair. In the latter each slope includes its neighbor.
+                        s.pairedNull = layer.hitCount == 2;
+                        s.nullCount = write;
                     }
+                } else {
+                    // An incomplete cache always replays the entire segment.
+                    s.selectedProbability = -1.f;
                 }
-                s.segment.multiply(ratio);
+            }
+            s.segment.multiply(ratio);
+            if constexpr (std::is_same_v<Layer, PointCloudLocalLayer>) {
                 if (footprint && footprint->instance == instance) {
                     const float slope = slidingMemberDerivative(layer, c.member, footprint->hit.primitiveIndex);
                     if (slope != 0.f) {
@@ -240,11 +240,12 @@ namespace Pale::replay {
                         footprint->derivativeOverPdf = slope / c.probability;
                     }
                 }
-                if (c.member == kInvalidIndex)
-                    return false;
-                s.hit = surfelVertex(sink.scene, layer.hits[c.member], instance);
-                if (settings.ggxSlabShadingNormal && !s.terminal)
-                    s.slabSum = fp::slabNormalSum(sink.scene, layer, instance, s.hit.primitive, -s.ray.direction);
+            }
+            if (c.member == kInvalidIndex) return false;
+            s.hit = surfelVertex(sink.scene, layer.hits[c.member], instance);
+            if (settings.ggxSlabShadingNormal && !s.terminal)
+                s.slabSum = fp::slabNormalSum(sink.scene, layer, instance, s.hit.primitive, -s.ray.direction);
+            if constexpr (std::is_same_v<Layer, PointCloudLocalLayer>) {
                 // A zero null-event weight still has an opacity derivative. The
                 // light behind it is the suffix multiplying that derivative.
                 s.gatherVisible = primaryGather;
@@ -258,21 +259,29 @@ namespace Pale::replay {
                         s.gatherShadowNormal = layer.referenceNormalW;
                     }
                 }
-                return true;
-            },
-            [&](const WorldHit& world) {
-                s.gatherVisible = primaryGather;
-                s.gatherPosition = world.hitPositionW;
-                s.cameraEmission = s.gatherVisible && (sink.scene.instances[world.instanceIndex].twoSided ||
-                                                       dot(world.geometricNormalW, -s.ray.direction) > 0.f);
-                s.hit.mesh = true;
-                s.hit.position = world.hitPositionW;
-                s.hit.normal = world.geometricNormalW;
-                s.hit.primitive = world.primitiveIndex;
-                s.hit.instance = world.instanceIndex;
-            },
-            footprint ? &footprint->hit : nullptr, footprint ? footprint->instance : kInvalidIndex,
-            s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{}, sink.pixel, s.terminal && !footprint);
+            }
+            return true;
+        };
+        const auto meshVisit = [&](const WorldHit& world) {
+            s.gatherVisible = primaryGather;
+            s.gatherPosition = world.hitPositionW;
+            s.cameraEmission = s.gatherVisible && (sink.scene.instances[world.instanceIndex].twoSided ||
+                                                   dot(world.geometricNormalW, -s.ray.direction) > 0.f);
+            s.hit.mesh = true;
+            s.hit.position = world.hitPositionW;
+            s.hit.normal = world.geometricNormalW;
+            s.hit.primitive = world.primitiveIndex;
+            s.hit.instance = world.instanceIndex;
+        };
+        if constexpr (staged) {
+            if (!s.ray.cameraRay && !footprint && fp::canBatchTransport(sink.scene, settings))
+                return fp::walkLayers<false, false, true>(sink.scene, settings, s.ray, layerVisit, meshVisit, nullptr,
+                                                          kInvalidIndex, {}, sink.pixel, s.terminal);
+        }
+        return fp::walkLayers<false>(
+            sink.scene, settings, s.ray, layerVisit, meshVisit, footprint ? &footprint->hit : nullptr,
+            footprint ? footprint->instance : kInvalidIndex, s.ray.cameraRay ? sink.primaryHits : PrimaryHitCache{},
+            sink.pixel, s.terminal && !footprint);
     }
 
     // A selected member in a multi-member slab uses the same canonical quadrature
@@ -541,7 +550,7 @@ namespace Pale::replay {
         rng::Xorshift128 rng(traversalSeed(settings.seed, sink.pixel, depth, sample));
         const bool primaryGather = directOnly ||
             (!skipPrimaryGather && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing);
-        if (!selectHit(sink, settings, rng, s, primaryGather, footprint))
+        if (!selectHit<deferShadow>(sink, settings, rng, s, primaryGather, footprint))
             return false;
         s.normalSign = dot(s.hit.normal, -s.ray.direction) >= 0.f ? 1.f : -1.f;
         if (settings.includesScatteringOrder(depth) && (path.includeHitEmission || (s.gatherVisible && s.cameraEmission))) {
@@ -1144,10 +1153,10 @@ namespace Pale {
     }
 
     static void submitGroupedCameraAdjoints(sycl::queue& queue, const ReplayLaunchArguments* args,
-                    uint32_t activePixels, const replay::CameraAdjointDraw* draws) {
+                    uint32_t firstPixel, uint32_t activePixels, const replay::CameraAdjointDraw* draws) {
         const AdjointKernelDispatch dispatch("Group camera footprint adjoints");
         const auto event = queue.parallel_for<class GroupCameraFootprintAdjoints>(sycl::range<1>(activePixels), [=](sycl::id<1> id) {
-            const uint32_t local = id[0], pixel = replayPixel(args, local);
+            const uint32_t local = id[0], pixel = replayPixel(args, firstPixel + local);
             const auto& sensor = args->sensor;
             const auto& settings = args->settings;
             const replay::GradientSink sink{args->scene, args->gradients, sensor, args->debug, pixel,
@@ -1177,11 +1186,18 @@ namespace Pale {
     // The light sampler and continuation share the original stream. Recording draws the
     // light immediately, then evaluates visibility after the independent scatter choices.
     static void submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
-                                    uint32_t activePixels, size_t first, size_t count,
+                                    uint32_t firstPixel, uint32_t activePixels, size_t first, size_t count,
                                     uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
                                     replay::CameraAdjointDraw* draws, bool shadowBatch) {
         const auto bins = cellsPerLamp * lightCount;
         queue.fill(tape.bucketCounts, 0u, bins + 1u);
+        // Keep all eight draws from nearby pixels in the same replay batch.
+        // The tape is lane-local. Camera draws, pixel IDs and random keys
+        // remain sample-major, including in the partial final batch.
+        const auto pathSlot = [=](size_t lane) {
+            const size_t k = first + lane;
+            return args->settings.adjointSamplesPerPixel == 8 ? (k % 8) * activePixels + k / 8 : k;
+        };
         const auto makeSink = [=](uint32_t pixel, replay::CameraAdjointDraw* draw) {
             const auto& settings = args->settings;
             return replay::GradientSink{
@@ -1201,14 +1217,14 @@ namespace Pale {
             const AdjointKernelDispatch dispatch(record ? "Short-path replay · Record paths" :
                                                            "Short-path replay · Differentiate recorded paths");
             const auto event = queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-                const size_t lane = id[0], slot = first + lane;
+                const size_t lane = id[0], slot = pathSlot(lane);
                 auto* draw = draws ? draws + slot : nullptr;
                 if constexpr (record) {
                     tape.counts[lane] = 0;
                     if (draw)
                         draw->distance = 0.f;
                 }
-                const uint32_t pixel = replayPixel(args, slot % activePixels);
+                const uint32_t pixel = replayPixel(args, firstPixel + slot % activePixels);
                 const auto& sensor = args->sensor;
                 const auto adjoint = float3(sensor.framebuffer[pixel]) / float(args->settings.adjointSamplesPerPixel);
                 if (adjoint == float3{})
@@ -1246,7 +1262,7 @@ namespace Pale {
                     size_t task = tape.order[offset];
                     const uint32_t depth = uint32_t(task / tape.stride);
                     const size_t lane = task % tape.stride;
-                    const auto pixel = replayPixel(args, (first + lane) % activePixels);
+                    const auto pixel = replayPixel(args, firstPixel + pathSlot(lane) % activePixels);
                     auto sink = makeSink(pixel, nullptr);
                     sink.shadowOverflow = tape.spill + id[0];
                     sink.shadowStride = uint32_t(shadowStride);
@@ -1327,8 +1343,8 @@ namespace Pale {
                 } else if (!tape.counts[lane]) {
                     return;
                 }
-                const size_t slot = first + lane;
-                const uint32_t pixel = replayPixel(args, slot % activePixels);
+                const size_t slot = pathSlot(lane);
+                const uint32_t pixel = replayPixel(args, firstPixel + slot % activePixels);
                 const auto& sensor = args->sensor;
                 const float3 adjoint = float3(sensor.framebuffer[pixel]) / float(args->settings.adjointSamplesPerPixel);
                 if (adjoint == float3{})
@@ -1343,8 +1359,8 @@ namespace Pale {
         reverseVertices.template operator()<false>();
         const AdjointKernelDispatch reconnectDispatch("Short-path replay · Reconnect vertices");
         const auto reconnectEvent = queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-            const size_t slot = first + id[0];
-            const uint32_t pixel = replayPixel(args, slot % activePixels);
+            const size_t slot = pathSlot(id[0]);
+            const uint32_t pixel = replayPixel(args, firstPixel + slot % activePixels);
             if (!tape.counts[id[0]])
                 return;
             replay::reconnectRecordedVertices(makeSink(pixel, draws + slot), args->settings, tape, id[0]);
@@ -1419,15 +1435,19 @@ namespace Pale {
         replay::CameraAdjointDraw* cameraDraws = nullptr;
         const bool shortReplay = cached && specialize && !rims && activePixels && pkg.replayWorkspace;
         const bool bucketLights = settings.pathLightSamples == 1 && scene.lightCount > 0 && scene.lightCount <= 16;
-        // Bound per-pixel draw storage just as for the primary hit cache.
-        // Fall back to the original path kernel if the workspace is unavailable.
+        // Keep all samples of a pixel together. At 8 spp a full tile uses
+        // three 655,360-path batches, then the grouped pullback frees the
+        // draw buffer for the next tile on the in-order queue.
         const bool groupCamera = shortReplay && settings.adjointSamplesPerPixel <= replay::cameraGroupSamples &&
-                                 (activeIds || (bucketLights && pixels <= 262144));
-        const size_t slots = size_t(activePixels) * settings.adjointSamplesPerPixel;
+                                 (activeIds || bucketLights);
+        constexpr uint32_t pathBatch = 655360u;
+        const uint32_t tilePixels = groupCamera
+            ? std::min(activePixels, 3u * pathBatch / replay::cameraGroupSamples) : activePixels;
+        const size_t slots = size_t(tilePixels) * settings.adjointSamplesPerPixel;
         replay::PathTape tape{};
         if (shortReplay && bucketLights && (activeIds || groupCamera)) {
             // On dense views, a large tile amortizes launches and fills each emitter queue.
-            tape.stride = std::min(size_t{655360}, slots);
+            tape.stride = std::min(size_t{pathBatch}, slots);
             auto describe = [&](ReplayArena& arena) {
                 const size_t n = tape.stride * (1u + settings.pathBounces);
                 cameraDraws = groupCamera ? arena.take<replay::CameraAdjointDraw>(slots) : nullptr;
@@ -1466,18 +1486,18 @@ namespace Pale {
             cameraDraws = static_cast<replay::CameraAdjointDraw*>(
                 pkg.replayWorkspace->acquire(pkg.queue, slots * sizeof(replay::CameraAdjointDraw)));
         auto launch = [&]<bool shortPath, bool pathWithoutRims, bool directOnly = false,
-                          bool withRims = !pathWithoutRims, bool skipPrimaryGather = pathWithoutRims>() {
-            const uint32_t dispatchPixels = pathWithoutRims ? activePixels : pixels;
+                          bool withRims = !pathWithoutRims, bool skipPrimaryGather = pathWithoutRims>(
+                              uint32_t firstPixel = 0u, uint32_t tile = 0u) {
+            const uint32_t dispatchPixels = tile ? tile : (pathWithoutRims ? activePixels : pixels);
             const size_t total = size_t(dispatchPixels) * settings.adjointSamplesPerPixel;
             if (!total) return;
             if constexpr (shortPath && pathWithoutRims) {
                 if (tape.words) {
                     for (size_t first = 0; first < total; first += tape.stride) {
-                        submitShadowBuckets(pkg.queue, arguments, activePixels, first,
+                        submitShadowBuckets(pkg.queue, arguments, firstPixel, dispatchPixels, first,
                                             std::min(total - first, tape.stride), scene.lightCount,
                                             settings.pathBounces, tape, cameraDraws,
-                                            scene.soleCloudInstance != kInvalidIndex && !scene.hasBlend &&
-                                                rendererDebugPointHitBatchSize(settings) > 1);
+                                            forward_path::canBatchTransport(scene, settings));
                     }
                     return;
                 }
@@ -1504,7 +1524,7 @@ namespace Pale {
                     const auto& debug = arguments->debug;
                     const auto primary = arguments->primary;
                     const size_t slot = first + lane;
-                    const uint32_t localPixel = slot % dispatchPixels;
+                    const uint32_t localPixel = firstPixel + slot % dispatchPixels;
                     const uint32_t pixel = pathWithoutRims && activeIds ? activeIds[localPixel] : localPixel;
                     const uint32_t sample = settings.pathSampleOffset + uint32_t(slot / dispatchPixels);
                     auto* cameraDraw = shortPath && pathWithoutRims && cameraDraws ? cameraDraws + slot : nullptr;
@@ -1548,7 +1568,15 @@ namespace Pale {
         } else if (cached) {
             if (rims) launch.template operator()<true, false>();
             else if (!specialize) launch.template operator()<true, false, false, false>();
-            if (specialize) launch.template operator()<true, true>();
+            if (specialize) {
+                for (uint32_t first = 0; first < activePixels;) {
+                    const auto tile = std::min(tilePixels, activePixels - first);
+                    launch.template operator()<true, true>(first, tile);
+                    if (cameraDraws)
+                        submitGroupedCameraAdjoints(pkg.queue, arguments, first, tile, cameraDraws);
+                    first += tile;
+                }
+            }
         } else if (settings.integratorKind == IntegratorKind::pathTracing && !rims) {
             launch.template operator()<false, true>();
         } else if (!rims) {
@@ -1556,7 +1584,5 @@ namespace Pale {
         } else {
             launch.template operator()<false, false>();
         }
-        if (cameraDraws)
-            submitGroupedCameraAdjoints(pkg.queue, arguments, activePixels, cameraDraws);
     }
 } // namespace Pale

@@ -38,7 +38,7 @@ namespace Pale::replay {
             return debugGradientSelects(firstDebug, lastDebug, id);
         }
 
-        void cloneSignal(uint32_t id, float3 worldGradient, float2 imageGradient = {}) const {
+        void cloneSignal(uint32_t id, float3 worldGradient, float2 imageGradient = {}, uint32_t count = 1u) const {
             if (!gradients.cloneSignal || cameraSlot >= gradients.cameraSlotCount ||
                 scene.points[id].isEmissive())
                 return;
@@ -54,30 +54,34 @@ namespace Pale::replay {
                 atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].y(),
                                weight * imageGradient.y());
             }
-            atomicAddUint32(gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot], 1u);
+            atomicAddUint32(gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot], count);
         }
-        void cameraFootprintSignal(const Vertex& v, float3 translation) const {
+        void cameraFootprintSignal(const Vertex& v, float3 translation, uint32_t count = 1u) const {
             if (sensor.relativeDensification && sensor.densificationFullPosition) return;
             const auto image = sensor.densificationImageSpace
                 ? footprintTranslationGradientNdc(translation, v.position, sensor.camera) : float2{};
-            cloneSignal(v.primitive, translation, image);
+            cloneSignal(v.primitive, translation, image, count);
         }
         void geometry(uint32_t id, float3 position, float3 rotation, float2 scale,
                       uint32_t transform = kInvalidIndex) const {
+            geometrySum(id, position, rotation, scale, transform, 1u, position != float3{});
+        }
+        void geometrySum(uint32_t id, float3 position, float3 rotation, float2 scale,
+                         uint32_t transform, uint32_t count, uint32_t nonzeroPositions) const {
             atomicAddFloat3(gradients.gradPosition[id], position);
             atomicAddFloat3(gradients.gradRotation[id], rotation);
             atomicAddFloat2(gradients.gradScale[id], scale);
             if (gradients.gradPositionPerPrimitivePerCamera && cameraSlot < gradients.cameraSlotCount) {
                 const size_t slot = id * gradients.cameraSlotCount + cameraSlot;
                 atomicAddFloat3(gradients.gradPositionPerPrimitivePerCamera[slot], position);
-                atomicAddUint32(gradients.gradPositionRecordCountPerPrimitivePerCamera[slot], 1u);
+                atomicAddUint32(gradients.gradPositionRecordCountPerPrimitivePerCamera[slot], count);
             }
-            if (sensor.relativeDensification && sensor.densificationFullPosition && position != float3{}) {
+            if (sensor.relativeDensification && sensor.densificationFullPosition && nonzeroPositions) {
                 const auto world =
                     transform == kInvalidIndex
                         ? position
                         : transpose(linearPart(scene.transforms[transform].worldToObject)) * position;
-                cloneSignal(id, world);
+                cloneSignal(id, world, {}, nonzeroPositions);
             }
             if (debug.framebufferPosX && selected(id)) {
                 atomicAddFloat(debug.framebufferPosX[pixel], position.x());

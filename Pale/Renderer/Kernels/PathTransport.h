@@ -48,9 +48,23 @@ namespace Pale::forward_path {
         return dot(n, wo) >= 0.f ? n : -n;
     }
 
+    // Secondary transport reads a contiguous subrange of the sorted slot
+    // list. Its lifetime ends before the next batch reuses the candidates.
+    struct SecondaryLayer {
+        struct Members {
+            const LocalSurfelLayerHit* data;
+            const uint32_t* slots;
+            const LocalSurfelLayerHit& operator[](uint32_t i) const { return data[slots[i]]; }
+        } hits;
+        uint32_t hitCount = 0;
+        float alphaEff[kMaxLocalSurfelHits], weight[kMaxLocalSurfelHits];
+        float transmission = 1.f, opacity = 0.f, furthestT = 0.f;
+    };
+
     // Keep the length for the normalization pullback. Zero selects the ordinary
     // geometric normal (and its ordinary derivative) in both passes.
-    inline float3 slabNormalSum(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
+    template <class Layer>
+    inline float3 slabNormalSum(const GPUSceneBuffers& scene, const Layer& layer,
                                 uint32_t instance, uint32_t primitive, float3 wo) {
         if (layer.hitCount < 2 || scene.points[primitive].isEmissive()) return {};
         const auto& transform = scene.transforms[scene.instances[instance].transformIndex];
@@ -62,18 +76,23 @@ namespace Pale::forward_path {
         return dot(sum, sum) > 1.e-16f ? sum : float3{};
     }
 
-    inline float3 slabShadingNormal(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
+    template <class Layer>
+    inline float3 slabShadingNormal(const GPUSceneBuffers& scene, const Layer& layer,
                                     const Hit& hit, float3 wo) {
         const auto sum = slabNormalSum(scene, layer, hit.instance, hit.primitive, wo);
         if (sum != float3{}) return normalize(sum);
         return dot(hit.normal, wo) >= 0.f ? hit.normal : -hit.normal;
     }
 
-    inline bool selectMember(const GPUSceneBuffers& scene, const PointCloudLocalLayer& layer,
+    template <class Layer>
+    inline bool selectMember(const GPUSceneBuffers& scene, Layer& layer,
                              uint32_t instanceId, rng::Xorshift128& rng, Hit& hit) {
         float u = rng.nextFloat();
         if (u >= layer.opacity || !layer.hitCount)
             return false;
+        // The forward draw only needs member weights on a non-null event.
+        if constexpr (std::is_same_v<Layer, SecondaryLayer>)
+            computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
         uint32_t member = 0;
         while (member + 1 < layer.hitCount && u >= layer.weight[member]) {
             u -= layer.weight[member];
@@ -83,14 +102,24 @@ namespace Pale::forward_path {
         return true;
     }
 
+    // Queue specialization for the symmetric, unrestricted slab walk.
+    // These kernels only receive secondary rays without forced endpoints.
+    inline bool canBatchTransport(const GPUSceneBuffers& scene, const PathTracerSettings& settings) {
+        return scene.soleCloudInstance != kInvalidIndex && !scene.hasBlend &&
+               rendererDebugPointHitBatchSize(settings) > 1 &&
+               settings.rendererDebugLocalLayerDepth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
+               rendererDebugLocalLayerNormalCosineThreshold(settings) <= -1.f;
+    }
+
     // Each cached camera slab retains all members and weights, including
     // zero-weight derivatives. Resume at the original depth and visit count.
     template <bool countQueries = true, bool shadowBatch = false, bool secondaryBatch = false,
-              class VisitLayer, class VisitMesh>
+              bool deferWeights = false, class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
                            uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
                            bool onlyEmission = false, bool computeWeights = true, uint32_t targetTriangle = kInvalidIndex) {
+        static_assert(!deferWeights || secondaryBatch);
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -122,11 +151,13 @@ namespace Pale::forward_path {
             const auto& transform = scene.transforms[instance.transformIndex];
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
-            const bool symmetricLookahead = !known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth && capacity > batch;
+            constexpr bool queued = shadowBatch || secondaryBatch;
+            const bool symmetricLookahead = (queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth)) &&
+                                            capacity > batch;
             const bool bounded = symmetricLookahead && computeWeights;
             const bool reuse = symmetricLookahead && !computeWeights;
-            const bool contiguous = !known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth && cosine <= -1.f &&
-                                    !ray.cameraRay;
+            const bool contiguous = queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
+                                               cosine <= -1.f && !ray.cameraRay);
             uint32_t visits = 0;
             while (visits < layers) {
                 uint32_t slots[kMaxPointHitBatchWithLookahead];
@@ -144,7 +175,7 @@ namespace Pale::forward_path {
                 };
                 // Replacing a rounded geometric hit with a known sampled endpoint can
                 // move its depth past a neighbor. Keep the original visit order in that case.
-                const bool hasKnownEndpoint = known && knownInstance == instanceId && known->tWorld < end;
+                const bool hasKnownEndpoint = !queued && known && knownInstance == instanceId && known->tWorld < end;
                 if (hasKnownEndpoint)
                     includeMaterialHit(hits, count, capacity, *known, ray);
                 if (!count)
@@ -157,8 +188,9 @@ namespace Pale::forward_path {
                     if (i >= batch && (!reuse || (count == capacity &&
                         at(i).tWorld + eps >= at(count - 1).tWorld)))
                         break;
-                    PointCloudLocalLayer layer;
+                    std::conditional_t<secondaryBatch, SecondaryLayer, PointCloudLocalLayer> layer;
                     if (contiguous) {
+                        if constexpr (secondaryBatch) layer.hits = {hits, slots + i};
                         // For an unrestricted symmetric slab the members are exactly
                         // a contiguous prefix. Secondary and shadow rays need no
                         // reference normal, depth fit or per-member light offsets.
@@ -167,16 +199,16 @@ namespace Pale::forward_path {
                         for (auto k = i; k < stop && at(k).tWorld <= endT; ++k) {
                             const auto& hit = at(k);
                             const auto a = sycl::clamp(scene.points[hit.primitiveIndex].opacity * hit.alphaGeom, 0.f, 1.f);
-                            layer.hits[k - i] = hit;
+                            if constexpr (!secondaryBatch) layer.hits[k - i] = hit;
                             layer.alphaEff[k - i] = a;
                             layer.opacity += layer.transmission * a;
                             layer.transmission *= 1.f - a;
                             layer.furthestT = hit.tWorld;
                             ++layer.hitCount;
                         }
-                        if (computeWeights)
+                        if (!deferWeights && computeWeights)
                             computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
-                    } else {
+                    } else if constexpr (!secondaryBatch) {
                         layer = buildPointCloudLocalLayerFromHits(
                             ray, hits[i], hits + i, count - i, scene, eps, members, cosine, depth, &transform,
                             !hasKnownEndpoint, computeWeights);
@@ -296,6 +328,69 @@ namespace Pale::forward_path {
         float weight() const { return connected ? value() : 0.f; }
     };
 
+    // The queued, unrestricted symmetric walk to an opaque mesh lamp
+    // needs transmission only. Read the sorted permutation directly. Replay
+    // receives the same members and layer weight for its visibility pullback.
+    template <bool record, class Visit>
+    inline Connection meshConnection(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
+                                     uint32_t light, float distance, uint32_t target, Visit visit) {
+        Connection result;
+        WorldHit mesh{};
+        intersectTransportMeshes<false>(ray, &mesh, scene);
+        if (!mesh.hit || mesh.primitiveIndex != target || !scene.instances[mesh.instanceIndex].lightCount ||
+            scene.instances[mesh.instanceIndex].firstLight != light)
+            return result;
+        const auto id = scene.soleCloudInstance;
+        const auto& instance = scene.instances[id];
+        const auto& transform = scene.transforms[instance.transformIndex];
+        const auto batch = rendererDebugPointHitBatchSize(settings);
+        const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
+        const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
+        const auto members = rendererDebugMaxLocalSurfelHits(settings);
+        const auto limit = rendererDebugMaxSplatEventsPerRay(settings);
+        uint32_t visits = 0;
+        while (visits < limit) {
+            uint32_t slots[kMaxPointHitBatchWithLookahead];
+            using Record = std::conditional_t<record, LocalSurfelLayerHit, TransmissionHit>;
+            Record hits[kMaxPointHitBatchWithLookahead];
+            const auto count = collectBLASPointCloudLocalLayer<false>(ray, toObjectSpace(ray, transform),
+                                                                      instance.blasRangeIndex, transform, RayEpsilon,
+                                                                      mesh.t, hits, capacity, scene, 0u, 0.f, slots);
+            const auto at = [&](uint32_t j) -> const Record& { return hits[slots[j]]; };
+            uint32_t i = 0;
+            float last = 0.f;
+            while (i < count && visits < limit) {
+                // Members beyond the batch can start another complete slab
+                // unless the far edge can hide more hits at the same depth.
+                if (i >= batch &&
+                    (capacity <= batch || (count == capacity && at(i).tWorld + eps >= at(count - 1).tWorld)))
+                    break;
+                const auto t = at(i).tWorld;
+                if (t > distance + RayEpsilon) return result;
+                const auto stop = sycl::min(count, i + members);
+                float weight = 1.f;
+                const auto begin = i;
+                do {
+                    const auto& h = at(i++);
+                    if constexpr (record)
+                        weight *= 1.f - sycl::clamp(scene.points[h.primitiveIndex].opacity * h.alphaGeom, 0.f, 1.f);
+                    else
+                        weight *= 1.f - h.alpha;
+                    last = h.tWorld;
+                } while (i < stop && at(i).tWorld <= t + eps);
+                result.hasLayers = true;
+                result.multiply(weight);
+                if constexpr (record) visit(hits, slots + begin, i - begin, id, weight);
+                ++visits;
+                while (i < count && at(i).tWorld <= last + RayEpsilon) ++i;
+            }
+            if (i == count && count < capacity) break;
+            advanceRayPast(ray, last, RayEpsilon);
+        }
+        result.connected = visits < limit;
+        return result;
+    }
+
     template <bool countQueries = true, bool shadowBatch = false, class Visit>
     inline Connection connectLight(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                                    uint32_t index, const AreaLightSample& light, Visit visit,
@@ -385,9 +480,9 @@ namespace Pale::forward_path {
                 index += 1 + header.count;
             }
         }
-        return walkLayers<countQueries, false, secondaryBatch>(
+        return walkLayers<countQueries, false, secondaryBatch, secondaryBatch>(
             scene, settings, ray,
-            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+            [&](auto& layer, uint32_t instance) {
                 if (!selectMember(scene, layer, instance, rng, hit)) return false;
                 if (slabNormal) *slabNormal = slabShadingNormal(scene, layer, hit, -ray.direction);
                 return true;

@@ -32,11 +32,30 @@ namespace viewer {
         std::string lightSource;
         std::shared_ptr<Pale::pbr::Environment> environment;
         float environmentStrength = 1.f;
+        std::shared_ptr<const GltfView> beforeTrainingMesh;
 
         static GltfView read(const std::filesystem::path& file) {
             GltfView result;
             result.path = file;
-            result.model = Pale::pbr::loadScene(file);
+            if (isPlyPath(file)) {
+                // A completed extraction can lack a texture bake. Use the same
+                // removable receiver geometry as a GLB so surfel view stays clean.
+                Pale::AssimpMeshLoader loader;
+                auto mesh = loader.load({}, {.type = Pale::AssetType::Mesh, .path = file});
+                if (!mesh) throw std::runtime_error("Could not read mesh " + file.string());
+                for (auto& part : mesh->submeshes) {
+                    if (part.indices.empty()) continue;
+                    auto shape = std::make_shared<Pale::pbr::Primitive>();
+                    shape->positions = std::move(part.positions);
+                    shape->normals = std::move(part.normals);
+                    shape->indices = std::move(part.indices);
+                    shape->vertices.resize(shape->positions.size());
+                    shape->material = std::make_shared<Pale::pbr::MaterialAsset>();
+                    shape->material->data.metallic = 0.f;
+                    result.model.instances.push_back({mesh->name, glm::mat4(1.f), shape});
+                }
+                if (result.model.instances.empty()) throw std::runtime_error("No triangles in " + file.string());
+            } else result.model = Pale::pbr::loadScene(file);
             for (const auto& message : result.model.warnings) Pale::Log::PA_WARN("glTF: {}", message);
             result.describeModel();
             return result;
@@ -112,6 +131,20 @@ namespace viewer {
             select(scene, true);
         }
 
+        // The published PLY can change under the same filename. Read it afresh
+        // before touching the scene and keep the original rig and cloud in place.
+        void inspectTrainingMesh(const std::shared_ptr<Pale::Scene>& scene, const std::filesystem::path& file) {
+            auto preview = read(file);
+            preview.channel = Pale::pbr::Display::Clay;
+            preview.paired = !scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty();
+            preview.emitters = emitters;
+            preview.lightSource = lightSource.empty() ? "Reconstruction" : lightSource;
+            select(scene, false);
+            preview.beforeTrainingMesh = std::make_shared<GltfView>(std::move(*this));
+            *this = std::move(preview);
+            select(scene, true);
+        }
+
         void showSurfels(const std::shared_ptr<Pale::Scene>& scene, auto createEmptyCloud) {
             // A paired cloud is still in the scene while its receivers are hidden.
             if (scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty()) {
@@ -119,6 +152,7 @@ namespace viewer {
                 scene->createEntity("RealtimePointCloud").addComponent<Pale::PointCloudComponent>().pointCloudID = handle;
             }
             select(scene, false);
+            if (auto prior = beforeTrainingMesh) *this = *prior;
         }
 
         // Only PALE exports may implicitly pull in a neighboring reconstruction.

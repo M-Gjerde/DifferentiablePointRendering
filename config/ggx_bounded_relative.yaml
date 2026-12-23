@@ -1,5 +1,5 @@
 # GGX bounded relative · Gnome
-# Use -s to override the dataset. RGB, cameras and fixed lighting only.
+# Use -s to override the dataset. RGB, cameras and fixed lighting by default.
 # Keep the original initialization and all triangles. Reference scoring runs separately.
 dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/stanford-orb/output/gnome
 
@@ -11,7 +11,7 @@ camera_sampling_seed: 0
 scale_single_camera_gradients: false
 target_color_space: linear
 # Use fixed radiance units for the relative objective.
-radiance_scaling: unscaled
+radiance_scaling: known_lighting
 rgb_objective: relative_huber
 rgb_asinh_scale: 5  # Inactive with the Huber objective.
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
@@ -20,7 +20,7 @@ rgb_huber_delta: 0.08
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
 rgb_highlight_weighting: true
-rgb_highlight_bound_fraction: 0.0175
+rgb_highlight_bound_fraction: 0.07
 rgb_highlight_use_initialization_bounds: false  # A room can extend beyond the initial points.
 rgb_highlight_floor: 0.03
 
@@ -38,7 +38,7 @@ learning_rate_albedo: 0.0007
 learning_rate_opacity: 0.004
 learning_rate_beta: 0.0005
 learning_rate_roughness: 0.002
-learning_rate_metalness: 0.001
+learning_rate_metalness: 0.002
 learning_rate_emission: 0
 optimize_emitter_geometry: false
 use_global_lr_decay: false
@@ -53,22 +53,23 @@ lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.00035
+normal_consistency_weight: 0.001
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.017
-depth_distort_start_iteration: 6000
+depth_distort_weight: 0.004
+depth_distort_start_iteration: 3000
 depth_distort_world_space: true
 depth_distort_squared: false
 alpha_loss_weight: 0.001
-alpha_loss_start_iteration: 0
+alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true
+use_opacity_masks: false  # Set true to supervise opacity from opacity_masks/<camera>.alpha.npz.
 alpha_loss_black_background: false  # Dark pixels can belong to the scene.
 intra_slab_depth_weight: 0.0
 
 # Global quadratic patch regularizer. Set mls_weight to 0 to disable it.
-mls_weight: 0.00065
+mls_weight: 0.005
 mls_start_iteration: 7000
 mls_full_iteration: 20000
 mls_eta: 0.5
@@ -79,7 +80,7 @@ mls_diagnostics: false
 
 # Pruning
 min_surfel_opacity: 0.3
-topology_freeze_last_iterations: 0
+topology_freeze_last_iterations: 6000
 prune_interval: 100
 prune_after: 400
 inactive_transport_min_score: 5  # Delayed refinement schedules positive scores. Zero disables transport pruning.
@@ -110,7 +111,7 @@ densification_max_new_fraction: 1
 densification_diagnostics: true
 # One constant gradient cutoff for both cloning and splitting, independent of radius.
 densification_grad_abs_min: 0.00030
-densification_grad_abs_min_final: 0.00075
+densification_grad_abs_min_final: 0.0005
 densification_grad_abs_min_decay_start_iteration: 7000
 densification_grad_abs_min_decay_end_iteration: 15000
 
@@ -127,8 +128,8 @@ log_interval: 100
 save_interval: 0
 enable_metrics: false
 enable_image_preview: false
-auto_dataset_ground_truth: false
-mesh_extraction_interval: 5000
+auto_dataset_ground_truth: true  # Score exported meshes against dataset gt.ply when available.
+mesh_extraction_interval: 2000
 mesh_extraction_depth_key: front_depth
 mesh_extraction_use_slab_consensus: null
 mesh_extraction_median_depth_retain_last_hit: false

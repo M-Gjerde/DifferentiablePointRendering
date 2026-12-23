@@ -36,11 +36,14 @@ def main(config: OptimizationConfig | None = None) -> None:
             session.configure(config)
             session.set_activity("Initializing the training renderer")
 
+        settings = renderer_settings.as_dict(config)
+        if config.one_camera_per_iteration and getattr(pale, "SUPPORTS_SINGLE_CAMERA_BUFFERS", False):
+            settings["single_camera_buffers"] = True
         renderer = pale.Renderer(
             str(config.assets_root),
             config.scene_xml,
             config.pointcloud_ply,
-            renderer_settings.as_dict(config),
+            settings,
         )
 
         camera_ids = get_training_camera_names(renderer)

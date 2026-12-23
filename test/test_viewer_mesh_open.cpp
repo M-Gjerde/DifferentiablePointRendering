@@ -25,6 +25,30 @@ namespace {
         return file;
     }
 
+    void testMeshExtractionFolders(const fs::path& run) {
+        assert(viewer::latestMeshExtractionFolder({}).empty());
+        const auto checkpoints = run / "mesh_checkpoints";
+        fs::create_directories(checkpoints / "iter_12345_backup");
+        touch(checkpoints / "iter_12345");
+        assert(viewer::latestMeshExtractionFolder(run).empty());
+
+        const auto previous = checkpoints / "iter_99999";
+        const auto failed = checkpoints / "iter_100000";
+        touch(previous / "fuse_post.ply");
+        fs::create_directory(failed);
+        const auto stamp = fs::file_time_type::clock::now();
+        fs::last_write_time(previous, stamp);
+        fs::last_write_time(failed, stamp);
+        assert(viewer::latestMeshExtractionFolder(run) == failed);
+
+        const auto final = run / "mesh";
+        fs::create_directory(final);
+        fs::last_write_time(final, stamp + std::chrono::seconds(1));
+        assert(viewer::latestMeshExtractionFolder(run) == final);
+        fs::last_write_time(failed, stamp + std::chrono::seconds(2));
+        assert(viewer::latestMeshExtractionFolder(run) == failed);
+    }
+
     void testPaths(const fs::path& root) {
         const char* files[] = {"map.png", "fuse_post.ply", "other.gltf", "Horse.GLB"};
         assert(viewer::droppedScene(1, files).empty());
@@ -41,7 +65,23 @@ namespace {
         touch(root / "second.gltf");
         assert(viewer::gltfPath(root).empty());
 
+        touch(root / ".fuse_post.ply.tmp");
+        touch(root / "mesh_checkpoints/iter_00042/reconstruction.glb");
+        touch(root / "mesh_checkpoints/iter_00042/fuse_post.ply");
+        assert(viewer::latestTrainingMesh(root).empty());
+        std::ofstream(root / "fuse_post.ply");
+        assert(viewer::latestTrainingMesh(root).empty());
+        const auto published = touch(root / "fuse_post.ply");
+        assert(viewer::latestTrainingMesh(root) == published);
+        assert(viewer::finalReconstructionMesh(root).empty());
+        const auto ply = touch(root / "mesh/fuse_post.ply");
+        assert(viewer::finalReconstructionMesh(root) == ply);
+        const auto gltf = touch(root / "mesh/reconstruction.gltf");
+        std::ofstream(root / "mesh/reconstruction.glb"); // Empty GLB left by a failed bake.
+        assert(viewer::finalReconstructionMesh(root) == gltf);
         const auto model = touch(root / "mesh/reconstruction.glb");
+        assert(viewer::finalReconstructionMesh(root) == model);
+        assert(viewer::latestTrainingMesh(root) == published);
         assert(viewer::gltfPath(root) == model);
         assert(viewer::gltfPath(model.parent_path()) == model);
         assert(viewer::gltfPath(model) == model);
@@ -57,7 +97,7 @@ namespace {
         assert(viewer::meshCompanions(model).cloud == final);
         assert(viewer::pairedMesh(final) == model);
 
-        const auto checkpoint = touch(root / "mesh_checkpoints/iter_00042/reconstruction.glb");
+        const auto checkpoint = root / "mesh_checkpoints/iter_00042/reconstruction.glb";
         assert(viewer::meshCompanions(checkpoint).xml == xml);
         assert(viewer::meshCompanions(checkpoint).cloud.empty());
         const auto input = touch(root / "mesh_inputs/iter_00042_before_topology_update.ply");
@@ -137,6 +177,7 @@ esac
 
 int main() {
     Scratch scratch;
+    testMeshExtractionFolders(scratch.root / "training run");
     testPaths(scratch.root);
     testPicker(scratch.root);
 }

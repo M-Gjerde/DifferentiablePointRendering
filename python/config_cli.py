@@ -243,6 +243,10 @@ def _add_objective_arguments(parser, config) -> None:
         help="Apply camera alpha loss only to stored opacity; detach all footprint geometry and beta for this loss.",
     )
     _add_boolean_argument(
+        objective, "--use-opacity-masks",
+        help="Use opacity_masks/<camera>.alpha.npz from the dataset as opacity-only training targets.",
+    )
+    _add_boolean_argument(
         objective, "--alpha-loss-black-background",
         help="Treat pixels with no positive linear RGB channel as transparent for the alpha loss. "
              "Use only for images captured against black. The default assumes opaque RGB targets.",

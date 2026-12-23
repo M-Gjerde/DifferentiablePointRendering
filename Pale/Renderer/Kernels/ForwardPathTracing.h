@@ -42,7 +42,7 @@ namespace Pale {
         PrimaryHitCache primaryHits{};
         uint32_t primaryCapacity = 0;
         // Remember a successful smaller allocation on devices with less memory.
-        uint32_t wavefrontLimit = 1048576u;
+        uint32_t wavefrontLimit = UINT32_MAX;
     };
     void launchPathReplayCamera(RenderPackage& pkg, uint32_t cameraIndex, const PlanarLightGuide& guide,
                                 ReplayLaunchArguments* arguments);

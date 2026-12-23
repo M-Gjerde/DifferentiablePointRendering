@@ -6,7 +6,11 @@
 // All texture indices are local to the source texture library until scene build.
 namespace Pale::pbr {
     enum class Alpha : uint32_t { Opaque, Mask, Blend };
-    enum class Display : uint32_t { Rendered, BaseColor, Roughness, Metallic, Normal, GeometricNormal, UV, Emission, Occlusion, Wireframe, Solid };
+    enum class Display : uint32_t { Rendered, BaseColor, Roughness, Metallic, Normal, GeometricNormal, UV, Emission, Occlusion, Wireframe, Solid, Clay };
+
+    constexpr bool usesStudioShading(Display mode) {
+        return mode == Display::Solid || mode == Display::Clay;
+    }
 
     struct Vertex {
         float uv[2]{};

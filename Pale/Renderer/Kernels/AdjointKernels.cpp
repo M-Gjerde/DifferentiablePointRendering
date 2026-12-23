@@ -6,6 +6,7 @@
 #include "AdjointGradientKernels.h"
 #include "Core/ScopedTimer.h"
 #include "CameraCoverage.h"
+#include "CameraPixelList.h"
 #include "SelectedLayerDepth.h"
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "spdlog/fmt/bundled/base.h"
@@ -590,7 +591,7 @@ namespace Pale {
                 constexpr float kAlphaEpsilon = 1.0e-8f;
 
 
-                const uint32_t pixelIndex = static_cast<uint32_t>(tid[0]);
+                const uint32_t pixelIndex = cameraPixelIndex(tid[0], imageWidth, imageHeight);
                 const uint32_t pixelX = pixelIndex % imageWidth;
                 const uint32_t pixelY = pixelIndex / imageWidth;
                 const float depthDistortionAdjoint = sensor.depthDistortionAdjointBuffer[pixelIndex];

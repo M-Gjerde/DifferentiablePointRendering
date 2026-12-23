@@ -138,7 +138,9 @@ int main() {
     ui.mesh = ui.paired = true;
     choose(200, 1);
     assert(channel == Pale::pbr::Display::Solid);
-    choose(200, 3);
+    choose(200, 2);
+    assert(channel == Pale::pbr::Display::Clay && !requested.has_value());
+    choose(200, 4);
     assert(channel == Pale::pbr::Display::Roughness && !requested.has_value());
     choose(30, 0);
     assert(requested == false);
@@ -184,6 +186,8 @@ int main() {
     assert(action == viewer::MeshAction::Deselect);
     context(4);
     assert(channel == Pale::pbr::Display::Solid && picks == 1);
+    context(5);
+    assert(channel == Pale::pbr::Display::Clay && picks == 1);
     ui.mesh = ui.available = false;
     choose(30, 1);
     assert(requested == true); // No exported mesh, open the default cube.

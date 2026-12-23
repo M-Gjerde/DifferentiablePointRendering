@@ -129,15 +129,7 @@ namespace Pale {
             result.layerOpacity = alpha[0];
             return result;
         }
-        for (uint32_t i = 0; i < count; ++i) result.rawWeights[i] = 0.f;
-        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
-            float inverseFactors[kMaxLocalSurfelHits];
-            result.weightedProducts[node] = evaluateSlabQuadratureProduct(alpha, count, node, inverseFactors);
-            for (uint32_t i = 0u; i < count; ++i) {
-                result.rawWeights[i] += alpha[i] * result.weightedProducts[node] *
-                                        inverseFactors[i];
-            }
-        }
+        accumulateSlabWeights(alpha, count, result.rawWeights, result.weightedProducts);
         for (uint32_t i = 0u; i < count; ++i) {
             result.rawWeightSum += result.rawWeights[i];
         }
@@ -159,15 +151,23 @@ namespace Pale {
             return;
         }
         for (uint32_t i = 0u; i < count; ++i) derivatives[i] = 0.0f;
-        for (uint32_t node = 0u; node < slabQuadratureCount(count); ++node) {
-            const float product = normalization.weightedProducts[node];
-            const float z = slabQuadraturePoint(count, node).z;
-            const float inverseParameterFactor = 1.f / (1.f - z * alpha[parameterIndex]);
-            const float crossDerivative = -z * inverseParameterFactor;
-            for (uint32_t i = 0u; i < count; ++i) {
-                const float inverseFactor = 1.f / (1.f - z * alpha[i]);
-                derivatives[i] += product * inverseFactor *
-                    (i == parameterIndex ? 1.0f : alpha[i] * crossDerivative);
+        for (uint32_t first = 0; first < slabQuadratureCount(count); first += 4) {
+            float p[4], z[4], cross[4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                p[j] = normalization.weightedProducts[first + j];
+                z[j] = slabQuadraturePoint(count, first + j).z;
+                cross[j] = -z[j] * (1.f / (1.f - z[j] * alpha[parameterIndex]));
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto a = alpha[i];
+                auto d = derivatives[i];
+#pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) {
+                    const float inverseFactor = 1.f / (1.f - z[j] * a);
+                    d += p[j] * inverseFactor * (i == parameterIndex ? 1.f : a * cross[j]);
+                }
+                derivatives[i] = d;
             }
         }
         // At the all-transparent limit the Jacobian is the identity. There
