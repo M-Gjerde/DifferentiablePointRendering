@@ -66,11 +66,14 @@ int main(int argc,char** argv) {
             const float decay=std::exp(-i/600.f);
             for(const auto& key:{"loss_total_mean","loss_rgb_mean","loss_rgb_l2_mean"})training.metrics.columns[key].push_back(.15f*decay+.002f);
             training.metrics.columns["loss_normal_consistency_weighted_mean"].push_back(.003f*decay);
-            training.metrics.columns["loss_depth_distortion_weighted_mean"].push_back(.006f*decay);
-            training.metrics.columns["loss_alpha_weighted_mean"].push_back(.001f*decay);
+            training.metrics.columns["loss_depth_distortion_weighted_mean"].push_back(.006f*std::exp(-i/950.f));
+            training.metrics.columns["loss_mls_weighted"].push_back(.00001f*std::exp(-i/1300.f));
+            training.metrics.columns["loss_alpha_weighted_mean"].push_back(.1f*decay);
             training.metrics.columns["loss_intra_slab_depth_weighted_mean"].push_back(.002f*decay);
             training.metrics.columns["num_points"].push_back(4000+i*7);
-            training.metrics.columns["iteration_time_sec"].push_back(.12f+.01f*std::sin(i*.2f));
+            const float seconds = .12f+.01f*std::sin(i*.02f);
+            training.metrics.columns["iteration_time_sec"].push_back(seconds);
+            training.metrics.columns["iterations_per_second"].push_back(viewer::TrainingMetrics::iterationsPerSecond(seconds));
             training.metrics.columns["prune_scale_area_points"].push_back(i%120==0?43:0);
             training.metrics.columns["prune_opacity_points"].push_back(i%80==0?16:0);
             training.metrics.columns["prune_inactive_transport_points"].push_back(i%160==0?27:0);

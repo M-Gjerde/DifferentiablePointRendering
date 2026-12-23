@@ -2065,16 +2065,8 @@ namespace viewer {
             ImGui::SetNextItemWidth(100);ImGui::InputInt("Window (iterations)",&metricWindow);metricWindow=std::max(1,metricWindow);
             ImGui::SameLine();ImGui::Checkbox("Log vertical scale",&logMetrics);
             refreshControlMetrics();
-            TrainingMetrics::Series regularizerSeries{
-                {"loss_normal_consistency_weighted_mean","Normal (left)"},
-                {"loss_depth_distortion_weighted_mean","Depth (right)"},
-                {"loss_alpha_weighted_mean","Alpha (right)"},
-                {"loss_intra_slab_depth_weighted_mean","Slab (right)"}
-            };
-            if (lossHistory.columns.contains("loss_mls_weighted"))
-                regularizerSeries.emplace_back("loss_mls_weighted", "MLS (right)");
-            double regularizerTotal=0.;
-            for(const auto& term:regularizerSeries) regularizerTotal+=lossHistory.latest(term.first);
+            const auto& regularizerSeries = TrainingMetrics::depthNormalSeries;
+            const auto regularizerTotal = lossHistory.latestRegularizerTotal();
             static const TrainingMetrics::Series geometrySeries{{"cd","Chamfer"},{"accuracy","Accuracy"},{"completion","Completion"}};
             static const auto comparisonSeries=[] {
                 auto series=geometrySeries;
@@ -2086,7 +2078,7 @@ namespace viewer {
             const auto& distanceSeries=combined?comparisonSeries:geometrySeries;
             const bool showDistances=combined.has_value()||!geometryHistory.iterations.empty();
             constexpr const char* imageTitle="Image loss / objective";
-            constexpr const char* regularizerTitle="Weighted regularizers";
+            constexpr const char* regularizerTitle="Weighted depth and normal losses";
             constexpr const char* distanceTitle="Ground truth distances";
             const int count=ImGui::GetContentRegionAvail().x>900?3:2;
             if(ImGui::BeginTable("MetricPanels",count,ImGuiTableFlags_SizingStretchSame)) {
@@ -2125,8 +2117,19 @@ namespace viewer {
             if(ImGui::TreeNodeEx("Geometry / density / runtime",ImGuiTreeNodeFlags_DefaultOpen)) {
                 if(ImGui::BeginTable("PopulationPanels",3,ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextColumn();lossHistory.plot("Primitive population",{{"num_points","Surfels"},{"densification_clone_points_active","Clones"},{"densification_split_points_active","Splits"}},rollingMetrics,metricWindow,false,120,false,true);
-                    ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
+                    ImGui::TableNextColumn();
+                    const auto& alphaSeries = lossHistory.alphaRegularizers();
+                    const bool withMls = alphaSeries.size() == 2;
+                    lossHistory.plot(withMls ? "Weighted MLS and alpha losses" : "Weighted alpha loss",
+                                     alphaSeries,rollingMetrics,metricWindow,logMetrics,120,withMls);
                     ImGui::TableNextColumn();lossHistory.plotIterationRate(recentRate,rollingMetrics,metricWindow);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
+                    if (lossHistory.columns.contains("loss_intra_slab_depth_weighted_mean")) {
+                        ImGui::TableNextColumn();
+                        lossHistory.plot("Weighted intra-slab depth loss",TrainingMetrics::slabSeries,
+                                         rollingMetrics,metricWindow,logMetrics);
+                    }
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();

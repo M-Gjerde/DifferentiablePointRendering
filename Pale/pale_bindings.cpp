@@ -5813,27 +5813,17 @@ private:
 
                 if (useNormalConsistency)
                 {
-                    const auto visible = visibleNormalBuffer[pixelIndex];
-                    const auto depth = normalFromDepthBuffer[pixelIndex];
-                    float loss;
+                    const auto sample = Pale::normalConsistencySample(normalMode, normalRotation,
+                        visibleNormalBuffer[pixelIndex], normalFromDepthBuffer[pixelIndex]);
+                    if (!sample.included) return;
                     if (normalMode == Pale::NormalConsistencyMode::TwoDgs) {
-                        const float opacity = Pale::twoDgsNormalTargetOpacity(visible, depth);
-                        if (opacity == 0.0f) return;
-                        loss = 1.0f - opacity * Pale::dot(
-                            Pale::float3{visible.x(), visible.y(), visible.z()},
-                            Pale::float3{depth.x(), depth.y(), depth.z()});
                         auto countAtomic = sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
                             sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencyValidCount);
                         countAtomic.fetch_add(1u);
-                    } else {
-                        float targetOpacity;
-                        const auto residual = Pale::cameraNormalResidual(normalRotation, visible, depth, targetOpacity);
-                        loss = Pale::sum(sycl::fabs(residual.v));
-                        if (!(loss > 0.0f)) return;
-                    }
+                    } else if (!(sample.loss > 0.0f)) return;
                     auto normalAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
                         sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencySum);
-                    normalAtomic.fetch_add(loss);
+                    normalAtomic.fetch_add(sample.loss);
                 }
             });
     }

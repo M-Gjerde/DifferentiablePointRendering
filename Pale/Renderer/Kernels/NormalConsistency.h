@@ -43,6 +43,27 @@ inline float3 cameraNormalResidual(const float3x3& rotation, const float4& visib
     return rotation * (normal - target);
 }
 
+// The raw per-pixel term and its membership in the camera mean. A perfect
+// match counts in either mode, even though its contribution is zero.
+struct NormalConsistencySample {
+    float loss;
+    bool included;
+};
+
+inline NormalConsistencySample normalConsistencySample(NormalConsistencyMode mode, const float3x3& rotation,
+                                                       const float4& visible, const float4& depth)
+{
+    if (mode == NormalConsistencyMode::TwoDgs) {
+        const float opacity = twoDgsNormalTargetOpacity(visible, depth);
+        if (opacity == 0.0f) return {0.f, false};
+        return {1.0f - opacity * dot(float3{visible.x(), visible.y(), visible.z()},
+                                     float3{depth.x(), depth.y(), depth.z()}), true};
+    }
+    float targetOpacity;
+    const auto residual = cameraNormalResidual(rotation, visible, depth, targetOpacity);
+    return {sum(sycl::fabs(residual.v)), true};
+}
+
 inline void normalConsistencyAdjoints(const float3x3& rotation, const float4& visible,
                                      const float4& depth, float scale, float4& visibleSeed, float4& depthSeed)
 {

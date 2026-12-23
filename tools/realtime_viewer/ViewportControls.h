@@ -11,7 +11,7 @@ namespace viewer {
         VisibleNormal, MeanDepth, MeanDepthNormal, SurfaceOverlap,
         TransportScore, PositionPrimitiveScore,
         TargetLoss, DepthDistortion, IntraSlabDepth, IntraSlabRayDepth, TerminalTransmittance,
-        SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth, QuadraticMls,
+        SurfelDensity, PrimitiveAge, DensificationOrigin, FrontDepth, QuadraticMls, NormalLoss,
     };
 
     [[nodiscard]] constexpr bool isDepthOrNormalView(ViewImageMode mode) {
@@ -19,7 +19,7 @@ namespace viewer {
                mode == ViewImageMode::FrontDepth || mode == ViewImageMode::VisibleNormal ||
                mode == ViewImageMode::MedianDepthNormal || mode == ViewImageMode::MeanDepthNormal ||
                mode == ViewImageMode::DepthDistortion || mode == ViewImageMode::IntraSlabDepth ||
-               mode == ViewImageMode::IntraSlabRayDepth;
+               mode == ViewImageMode::IntraSlabRayDepth || mode == ViewImageMode::NormalLoss;
     }
 
     struct ViewImageOption {
@@ -49,6 +49,7 @@ namespace viewer {
         {ViewImageMode::IntraSlabDepth, "Intra-slab depth (plane distance)", "Intra-slab plane distance"},
         {ViewImageMode::IntraSlabRayDepth, "Intra-slab depth (mean ray depth)", "Intra-slab ray depth"},
         {ViewImageMode::TerminalTransmittance, "Terminal transmittance loss"},
+        {ViewImageMode::NormalLoss, "Normal consistency loss", "Normal loss"},
 
         {ViewImageMode::SurfelDensity, "Surfel density (projected centers)", "Surfel density", "Surfel properties"},
         {ViewImageMode::PrimitiveAge, "Primitive age"},

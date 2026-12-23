@@ -7,8 +7,9 @@
 
 namespace {
     constexpr auto modes = viewer::kViewImageModes.size();
-    static_assert(modes == 20);
-    static_assert(viewer::kViewImageModes[18].mode == viewer::ViewImageMode::FrontDepth);
+    static_assert(modes == 21);
+    static_assert(viewer::kViewImageModes[15].mode == viewer::ViewImageMode::NormalLoss);
+    static_assert(viewer::kViewImageModes[19].mode == viewer::ViewImageMode::FrontDepth);
     static_assert(viewer::kViewImageModes.back().mode == viewer::ViewImageMode::QuadraticMls);
     static_assert(viewer::kViewImageModes[0].mode == viewer::ViewImageMode::Rendered);
     static_assert(viewer::kViewImageModes[1].mode == viewer::ViewImageMode::MedianDepth);
@@ -25,6 +26,7 @@ namespace {
     static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::VisibleNormal));
     static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MedianDepthNormal));
     static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::MeanDepthNormal));
+    static_assert(viewer::isDepthOrNormalView(viewer::ViewImageMode::NormalLoss));
     void tap(ImGuiKey key) {
         auto& io=ImGui::GetIO();
         io.AddKeyEvent(key,true);io.AddKeyEvent(key,false);

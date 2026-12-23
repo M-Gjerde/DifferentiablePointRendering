@@ -37,6 +37,31 @@ namespace viewer {
     public:
         using Series = std::vector<std::pair<const char*,const char*>>;
 
+        inline static const Series depthNormalSeries{
+            {"loss_depth_distortion_weighted_mean", "Depth (left)"},
+            {"loss_normal_consistency_weighted_mean", "Normal (right)"}};
+        inline static const Series mlsAlphaSeries{
+            {"loss_mls_weighted", "MLS (left)"},
+            {"loss_alpha_weighted_mean", "Alpha (right)"}};
+        inline static const Series slabSeries{{"loss_intra_slab_depth_weighted_mean", "Slab"}};
+
+        [[nodiscard]] const Series& alphaRegularizers() const {
+            static const Series alphaOnly{{"loss_alpha_weighted_mean", "Alpha"}};
+            return columns.contains("loss_mls_weighted") ? mlsAlphaSeries : alphaOnly;
+        }
+
+        [[nodiscard]] double latestRegularizerTotal() const {
+            double total = 0.;
+            bool recorded = false;
+            for (const auto* group : {&depthNormalSeries, &alphaRegularizers(), &slabSeries})
+                for (const auto& term : *group) {
+                    if (!columns.contains(term.first)) continue;
+                    recorded = true;
+                    total += latest(term.first);
+                }
+            return recorded ? total : std::numeric_limits<double>::quiet_NaN();
+        }
+
         static float iterationsPerSecond(float seconds) {
             if (seconds > 0.f && std::isfinite(seconds)) {
                 const float rate = 1.f / seconds;
