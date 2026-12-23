@@ -34,6 +34,49 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_explicit_opacity_masks_only_set_coverage(self):
+        from losses import camera_loss_targets
+
+        rgb = np.array([[[0, 0, 0], [1, 2, 3], [0, 0, 0]]], dtype=np.float32)
+        images = {"camera": rgb}
+        with TemporaryDirectory() as tmp:
+            masks = Path(tmp)
+            path = masks / "camera.alpha.npz"
+            def pack():
+                return camera_loss_targets(images, black_background=False, opacity_mask_dir=masks)["camera"]
+
+            for bad in (None, [[0]], [[0, 1, np.nan]], [[0, 1, 2]], [[-1, 1, 0]]):
+                if bad is not None:
+                    np.savez(path, coverage=bad)
+                with self.assertRaisesRegex(ValueError, "camera.alpha.npz"):
+                    pack()
+            np.savez(path, coverage=[[1, 0, .25]])
+            packed = pack()
+            np.testing.assert_array_equal(packed[..., :3], rgb)
+            np.testing.assert_array_equal(packed[..., 3], [[1, 0, .25]])
+            self.assertTrue(packed.flags.c_contiguous)
+            self.assertEqual(packed.dtype, np.float32)
+            self.assertIs(camera_loss_targets(images, black_background=False), images)
+
+    def test_opacity_masks_opt_in_and_checkpoint(self):
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative.yaml"
+        args = ["--config", str(preset)]
+        self.assertFalse(parse(*args).use_opacity_masks)
+        cfg = parse(*args, "--use-opacity-masks")
+        self.assertTrue(cfg.use_opacity_masks)
+        self.assertTrue(cfg.alpha_loss_opacity_only)
+        for conflict in (["--no-alpha-loss-opacity-only"], ["--alpha-loss-black-background"],
+                         ["--alpha-loss-weight", "0"]):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                parse(*args, "--use-opacity-masks", *conflict)
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            self.assertTrue(parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).use_opacity_masks)
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
+            self.assertTrue(parse(*resume).use_opacity_masks)
+            self.assertFalse(parse(*resume, "--no-use-opacity-masks").use_opacity_masks)
+
     def test_highlight_receiver_bounds_are_opt_in_and_checked(self):
         from losses import highlight_receiver_bounds
 

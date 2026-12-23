@@ -437,10 +437,13 @@ axis and total loss on the right.
 **Metrics** retains the full history, with an optional rolling iteration window.
 Loss, distance, and gradient plots use a linear vertical scale by default. Enable
 **Log vertical scale** to switch them to a logarithmic scale.
-Weighted normal and depth regularizers share a separate plot with independent
-left (normal) and right (depth) Y-axes. Alpha/slab losses have their own plot under
-**Other regularizers / raw terms / gradients**. Population, pruning, runtime, gradients and all recorded latest
-CSV fields are available below. GT Chamfer distance, accuracy and completion
+The first weighted loss plot shows depth on the left axis and normal consistency
+on the right. Under **Geometry / density / runtime**, the plot beside
+**Primitive population** shows MLS on the left axis and alpha on the right.
+Runs without MLS show alpha alone. Each axis scales independently.
+**Cumulative pruning** sits below **Primitive population**, alongside the
+weighted intra-slab depth loss when recorded.
+GT Chamfer distance, accuracy and completion
 appear after mesh evaluations, at the cadence set by `mesh_extraction_interval`
 in `config.py`; these describe the evaluated mesh, not every live update.
 Beside **Select control run**, **Open last mesh folder** opens the most recently
@@ -852,19 +855,19 @@ the mean ray-depth alternative is a diagnostic preview only.
 
 ### Diagnostic shortcuts
 
-The viewport and **View → Display** list the same 20 surfel views. Press
+The viewport and **View → Display** list the same 21 surfel views. Press
 **1–9** to select the corresponding view or **0** for view **10**.
-Use **+** and **-** to cycle through all 20 in order.
+Use **+** and **-** to cycle through all 21 in order.
 
 | Section | Views in order |
 |---|---|
 | At the top | **1** Primal Render · **2** Median depth · **3** Median depth normal · **4** Adjoint transport (signed) |
 | Geometry | **5** Surface normals · **6** Mean depth · **7** Mean depth normal · **8** Surface overlap |
 | Surfel scores | **9** Transport contribution score · **10** Position primitive score |
-| Losses | **11** Target RGB loss · **12** Depth distortion · **13** Intra-slab depth (plane distance) · **14** Intra-slab depth (mean ray depth) · **15** Terminal transmittance loss |
-| Surfel properties | **16** Surfel density · **17** Primitive age · **18** Densification split origin |
-| Depth comparison | **19** Front depth (35% / 65%) |
-| Local surface fit | **20** Quadratic MLS loss |
+| Losses | **11** Target RGB loss · **12** Depth distortion · **13** Intra-slab depth (plane distance) · **14** Intra-slab depth (mean ray depth) · **15** Terminal transmittance loss · **16** Normal consistency loss |
+| Surfel properties | **17** Surfel density · **18** Primitive age · **19** Densification split origin |
+| Depth comparison | **20** Front depth (35% / 65%) |
+| Local surface fit | **21** Quadratic MLS loss |
 
 Press **-** twice from Primal Render to inspect **Front depth (35% / 65%)**.
 It shows the camera depth where accumulated opacity first reaches 35%.
@@ -887,9 +890,28 @@ processed in order and the latest choice takes effect at the renderer handoff;
 the viewport mode dropdown immediately reflects that choice. Numeric text fields
 retain keyboard input while being edited.
 
+### Normal consistency loss
+
+Choose **Losses → 16 Normal consistency loss** in the surfel viewport.
+Hover to read the raw loss at a pixel. **Display → View options** shows the
+current camera's mean, peak and number of pixels in the mean. The color
+maximum stays fixed as you move the camera. Lower it to reveal small errors.
+Black pixels have zero loss or were excluded from the mean.
+
+The preview uses the saved run's normal consistency mode and depth source
+when available. You can switch between median and mean depth and compare
+the two formulas without changing training. The preview omits the training
+weight and schedule.
+
+- **PGSR** averages the camera-space L1 difference between the visible normal
+  and the opacity-scaled depth normal across all pixels. Missing depth normals
+  give a zero target, so silhouettes can show loss.
+- **2DGS** averages `1 − opacity × dot(visible normal, depth normal)` over
+  pixels with both normals. Hovering over an excluded pixel identifies it.
+
 ### Quadratic MLS loss
 
-Open a surfel PLY and choose **View → Display → 20 Quadratic MLS loss**,
+Open a surfel PLY and choose **View → Display → 21 Quadratic MLS loss**,
 or press **-** once from Primal Render. Hover over the frontmost surfel to
 inspect its local loss, effective support and fit radius, or the reason the
 patch was skipped. Gray marks an unavailable fit, white marks an emitter

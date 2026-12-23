@@ -61,6 +61,7 @@
 #include "Core/ScopedTimer.h"
 #include "Core/DeviceAllocation.h"
 #include "SurfelDensity.h"
+#include "NormalLossView.h"
 #include "QuadraticMlsView.h"
 #include "TerminalTransmittance.h"
 #include "SurfaceOverlap.h"
@@ -281,6 +282,7 @@ namespace {
         std::vector<float> frontDepth;
         std::vector<float> visibleNormal;
         std::vector<float> depthNormal;
+        std::optional<viewer::NormalLossView> normalLoss;
         std::vector<float> depthDistortion;
         std::vector<float> intraSlabDepth;
         std::vector<float> intraSlabRayDepth;
@@ -327,6 +329,7 @@ namespace {
             frontDepth.clear();
             visibleNormal.clear();
             depthNormal.clear();
+            normalLoss.reset();
             depthDistortion.clear();
             intraSlabDepth.clear();
             intraSlabRayDepth.clear();
@@ -2459,7 +2462,7 @@ namespace {
     }
 
     Pale::PathTracerSettings makeViewerDebugSettings(
-        Pale::PathTracerSettings settings, ViewImageMode mode, bool mesh) {
+        Pale::PathTracerSettings settings, ViewImageMode mode, bool mesh, bool normalLossUseMeanDepth = false) {
         if (settings.sharedHeightEnabled || settings.meshDisplay != Pale::pbr::Display::Rendered) {
             settings.integratorKind = Pale::IntegratorKind::direct;
         }
@@ -2470,9 +2473,11 @@ namespace {
             viewer::isDepthOrNormalView(mode) || settings.computeVisiblePrimitiveDiagnostics;
         settings.computeDepthNormalDiagnostics =
             mode == ViewImageMode::MedianDepthNormal ||
-            mode == ViewImageMode::MeanDepthNormal;
+            mode == ViewImageMode::MeanDepthNormal ||
+            mode == ViewImageMode::NormalLoss;
         if (settings.computeDepthNormalDiagnostics) {
-            settings.normalFromDepthUseMeanDepth = mode == ViewImageMode::MeanDepthNormal;
+            settings.normalFromDepthUseMeanDepth = mode == ViewImageMode::MeanDepthNormal ||
+                (mode == ViewImageMode::NormalLoss && normalLossUseMeanDepth);
         }
         return settings;
     }
@@ -3072,13 +3077,25 @@ int main(int argc, char** argv) {
         }
 
         Pale::PathTracerSettings settings = makeDefaultSettings();
+        auto normalLossMode = Pale::NormalConsistencyMode::Pgsr;
+        bool normalLossUseMeanDepth = false;
+        float normalLossColorMaximum = 0.1f;
+        const auto applyRunPreviewSettings = [&](const YAML::Node& config) {
+            applyReconstructionLighting(settings, config);
+            normalLossMode = viewer::reconstructionRendererSetting(config, "normal_consistency_mode")
+                .as<std::string>("pgsr") == "2dgs" ? Pale::NormalConsistencyMode::TwoDgs : Pale::NormalConsistencyMode::Pgsr;
+            normalLossUseMeanDepth =
+                viewer::reconstructionRendererSetting(config, "normal_from_depth_use_mean_depth").as<bool>(false);
+            settings.medianDepthThreshold =
+                viewer::reconstructionRendererSetting(config, "median_depth_threshold").as<float>(0.5f);
+        };
         const auto loadPointCloudShading = [&](const std::filesystem::path& cloud) {
             const auto directory = viewer::reconstructionDirectory(std::filesystem::absolute(cloud).parent_path());
             const auto config = viewer::readJson(viewer::findRunConfig(directory));
             settings.emitterResponse = Pale::spectrum::relativeResponse();
             settings.surfelBrdfKind = Pale::SurfelBrdfKind::Ggx;
             if (config.IsMap()) {
-                applyReconstructionLighting(settings, config);
+                applyRunPreviewSettings(config);
             }
         };
         if (!startupPointCloudPath.empty()) loadPointCloudShading(startupPointCloudPath);
@@ -4296,7 +4313,7 @@ int main(int argc, char** argv) {
             const auto& savedRun = training.recordedConfig();
             if (previewSettingsRun != training.runIdentity() && savedRun.IsMap()) {
                 settings = Pale::PathTracerSettings{};
-                applyReconstructionLighting(settings, savedRun);
+                applyRunPreviewSettings(savedRun);
                 const int maxDepth = Pale::usesForwardPaths(settings.integratorKind) ? int(settings.pathBounces) : 1;
                 viewerAdjointSamplesPerPixel = std::clamp(
                     viewer::reconstructionRendererSetting(savedRun, "adjoint_spp").as<int>(1), 1, 256);
@@ -4354,7 +4371,7 @@ int main(int argc, char** argv) {
                     if (!*loaded) throw std::runtime_error("Scene update failed: " + pointCloudStatus);
                     // Returning from an editable cloud can re-enter the same training run.
                     if (loadedTrainingSceneRun != run && training.recordedConfig().IsMap()) {
-                        applyReconstructionLighting(settings, training.recordedConfig());
+                        applyRunPreviewSettings(training.recordedConfig());
                     }
                     loadedTrainingSceneRun = run;
                     training.loadedGeneration = generation;
@@ -4894,6 +4911,7 @@ int main(int argc, char** argv) {
                     case ViewImageMode::VisibleNormal: ready = debugDisplayBuffers.visibleNormalValid; break;
                     case ViewImageMode::MedianDepthNormal:
                     case ViewImageMode::MeanDepthNormal: ready = debugDisplayBuffers.depthNormalValid; break;
+                    case ViewImageMode::NormalLoss: ready = debugDisplayBuffers.normalLoss.has_value(); break;
                     case ViewImageMode::DepthDistortion: ready = debugDisplayBuffers.depthDistortionValid; break;
                     case ViewImageMode::IntraSlabDepth:
                     case ViewImageMode::IntraSlabRayDepth: ready = debugDisplayBuffers.intraSlabDepthValid; break;
@@ -5239,6 +5257,13 @@ int main(int argc, char** argv) {
                         debugDisplayBuffers.depthNormalValid = true;
                     }
                     return true;
+                case ViewImageMode::NormalLoss:
+                    if (!debugDisplayBuffers.normalLoss) {
+                        // Shared height skips the depth-normal pass.
+                        debugDisplayBuffers.normalLoss = settings.sharedHeightEnabled
+                            ? viewer::NormalLossView{} : viewer::evaluateNormalLoss(queue, sensor, normalLossMode);
+                    }
+                    return true;
                 case ViewImageMode::DepthDistortion:
                     if (!debugDisplayBuffers.depthDistortionValid) {
                         debugDisplayBuffers.depthDistortion =
@@ -5561,6 +5586,11 @@ int main(int argc, char** argv) {
                             displayedRenderWidth,
                             displayedRenderHeight,
                             pixels);
+                        break;
+                    case ViewImageMode::NormalLoss:
+                        colorizeScalarBuffer(debugDisplayBuffers.normalLoss->pixels,
+                            displayedRenderWidth, displayedRenderHeight, false, false,
+                            scalarColorMap, pixels, normalLossColorMaximum);
                         break;
                     case ViewImageMode::DepthDistortion:
                         colorizeScalarBuffer(
@@ -5968,7 +5998,7 @@ int main(int argc, char** argv) {
             }
 
             Pale::PathTracerSettings activeTracerSettings =
-                makeViewerDebugSettings(settings, viewImageMode, gltf.mesh);
+                makeViewerDebugSettings(settings, viewImageMode, gltf.mesh, normalLossUseMeanDepth);
             const bool progressivePath = !interactivePreview && viewImageMode == ViewImageMode::Rendered &&
                 Pale::usesForwardPaths(activeTracerSettings.integratorKind) && !activeTracerSettings.sharedHeightEnabled;
             if (!progressivePath || !continuePathPreview) {
@@ -9291,6 +9321,30 @@ int main(int argc, char** argv) {
                         ImGui::Text("Fixed loss color range: 0 to %.3f", terminalTargetAttenuation * terminalTargetAttenuation);
                         ImGui::TextWrapped("Preview only: no opacity or training updates. Uses surfel footprints and slab compositing.");
                     }
+                    if (viewImageMode == ViewImageMode::NormalLoss) {
+                        int mode = normalLossMode == Pale::NormalConsistencyMode::TwoDgs ? 1 : 0;
+                        if (ImGui::Combo("Normal loss", &mode, "PGSR\0" "2DGS\0")) {
+                            normalLossMode = mode ? Pale::NormalConsistencyMode::TwoDgs : Pale::NormalConsistencyMode::Pgsr;
+                            renderRequested = true;
+                        }
+                        if (ImGui::Checkbox("Use mean depth", &normalLossUseMeanDepth))
+                            renderRequested = true;
+                        ImGui::TextWrapped(mode == 0
+                            ? "Camera-space L1 over all pixels. Missing depth normals use a zero target."
+                            : "Opacity-weighted dot product loss over pixels with both normals.");
+                        if (settings.sharedHeightEnabled) {
+                            ImGui::TextWrapped("Disable Shared surface experiment to preview normal loss.");
+                        } else if (const auto& loss = debugDisplayBuffers.normalLoss) {
+                            if (loss->count) {
+                                ImGui::Text("Raw mean %.6g    Peak %.6g", loss->mean, loss->peak);
+                                ImGui::Text("Pixels in mean %zu / %zu", loss->count, loss->pixels.size());
+                            } else ImGui::TextDisabled("No valid normal pairs");
+                        }
+                        if (ImGui::SliderFloat("Color maximum", &normalLossColorMaximum, 0.0001f, 4.f, "%.4f",
+                                               ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
+                            updateDisplayTexture();
+                        ImGui::TextWrapped("Black means zero or excluded. Hover for raw loss at a pixel.");
+                    }
                     if (viewImageMode == ViewImageMode::DepthDistortion) {
                         ImGui::TextWrapped("Preview uses unit loss weight. Colors rescale to each frame.");
                         int distortionDepthMode = settings.depthDistortionWorldSpace ? (settings.depthDistortionSquared ? 1 : 0) : 2;
@@ -9305,7 +9359,8 @@ int main(int argc, char** argv) {
                     if (viewImageMode == ViewImageMode::FrontDepth) {
                         ImGui::TextWrapped("Depth at 35%% accumulated opacity. Rays that do not reach 65%% are black.");
                     }
-                    if ((viewImageMode == ViewImageMode::MedianDepth || viewImageMode == ViewImageMode::MedianDepthNormal) &&
+                    if ((viewImageMode == ViewImageMode::MedianDepth || viewImageMode == ViewImageMode::MedianDepthNormal ||
+                         (viewImageMode == ViewImageMode::NormalLoss && !normalLossUseMeanDepth)) &&
                         viewer::ui::section("Median depth settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                         const ScopedSectionIndent sectionIndent;
                         if (ImGui::SliderFloat("Median depth threshold", &settings.medianDepthThreshold,
@@ -9335,6 +9390,7 @@ int main(int argc, char** argv) {
                     if (viewImageMode == ViewImageMode::MeanDepth ||
                         viewImageMode == ViewImageMode::FrontDepth ||
                         viewImageMode == ViewImageMode::MedianDepth ||
+                        viewImageMode == ViewImageMode::NormalLoss ||
                         viewImageMode == ViewImageMode::DepthDistortion ||
                         viewImageMode == ViewImageMode::IntraSlabDepth ||
                         viewImageMode == ViewImageMode::IntraSlabRayDepth ||
@@ -10354,15 +10410,23 @@ int main(int argc, char** argv) {
                 auto* overlay=ImGui::GetWindowDrawList();
                 const bool overlayMatchesScene=displayedOverlayPointCloud==currentPointCloudPath&&displayedOverlayScene==currentScenePath;
                 if (imageHovered && overlayMatchesScene && displayedRevision == sceneRevision &&
-                    viewImageMode == ViewImageMode::QuadraticMls && debugDisplayBuffers.quadraticMls &&
+                    ((viewImageMode == ViewImageMode::QuadraticMls && debugDisplayBuffers.quadraticMls) ||
+                     (viewImageMode == ViewImageMode::NormalLoss && debugDisplayBuffers.normalLoss)) &&
                     imageSize.x > 0 && imageSize.y > 0) {
                     const auto mouse = ImGui::GetMousePos();
                     const int x = int((mouse.x - imageMin.x) * displayedRenderWidth / imageSize.x);
                     const int y = int((mouse.y - imageMin.y) * displayedRenderHeight / imageSize.y);
                     const auto& indices = debugDisplayBuffers.positionPrimitiveIndices;
-                    if (x >= 0 && y >= 0 && x < int(displayedRenderWidth) && y < int(displayedRenderHeight) &&
-                        indices.size() == std::size_t(displayedRenderWidth) * displayedRenderHeight) {
-                        const auto id = indices[std::size_t(y)*displayedRenderWidth + x];
+                    const bool inside = x >= 0 && y >= 0 && x < int(displayedRenderWidth) && y < int(displayedRenderHeight);
+                    const auto pixel = std::size_t(y) * displayedRenderWidth + x;
+                    if (inside && viewImageMode == ViewImageMode::NormalLoss &&
+                        pixel < debugDisplayBuffers.normalLoss->pixels.size()) {
+                        const float loss = debugDisplayBuffers.normalLoss->pixels[pixel];
+                        if (std::isfinite(loss)) ImGui::SetTooltip("Pixel (%d, %d)\nNormal loss %.7g", x, y, loss);
+                        else ImGui::SetTooltip("Pixel (%d, %d)\nExcluded from normal loss", x, y);
+                    } else if (inside && viewImageMode == ViewImageMode::QuadraticMls &&
+                               indices.size() == std::size_t(displayedRenderWidth) * displayedRenderHeight) {
+                        const auto id = indices[pixel];
                         if (const auto* row = debugDisplayBuffers.quadraticMls->at(id)) {
                             if (row->status == Pale::Mls::Valid)
                                 ImGui::SetTooltip("Surfel %u\nQuadratic MLS loss %.7g\nEffective support %.2f\nRadius %.6g",
