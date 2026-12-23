@@ -532,7 +532,10 @@ namespace Pale {
                         atomicAddFloat3(gradients.gradPosition[primitive], gradient.position);
                         atomicAddFloat3(gradients.gradRotation[primitive], rotation);
                         atomicAddFloat2(gradients.gradScale[primitive], float2{gradient.scaleU, gradient.scaleV});
-                        atomicAddFloat(gradients.gradBeta[primitive], gradient.beta);
+                        if (sensor.alphaLossBetaGradients)
+                            atomicAddFloat(gradients.gradBeta[primitive], gradient.beta);
+                        else
+                            gradient.beta = 0.0f; // Match the applied gradient in debug images.
                     }
                     atomicAddFloat(gradients.gradOpacity[primitive], gradient.opacity);
                     // Deliberately leave RGB-only densification statistics alone.

@@ -9,6 +9,7 @@ constexpr unsigned maxCandidates = 32;
 struct Options {
     float weight = 0.f;
     float eta = 0.25f;
+    float radiusScale = 1.f;
     unsigned candidates = maxCandidates;
     unsigned interval = 50;
     bool alignSigns = false;
@@ -31,11 +32,11 @@ struct Frame {
     }
 };
 
-inline Frame frame(const Point& p) {
+inline Frame frame(const Point& p, float radiusScale) {
     // PALE keeps orthonormal tangents and physical radii even with log-scale Adam.
     Frame f{p.position, p.tanU, p.tanV, cross(p.tanU, p.tanV), 0.f};
     if (p.isEmissive()) return f;
-    const float h = 3.f * sycl::sqrt(p.scale.x() * p.scale.y());
+    const float h = 3.f * sycl::sqrt(p.scale.x() * p.scale.y()) * radiusScale;
     if (p.scale.x() > 0.f && p.scale.y() > 0.f && h > 0.f && sycl::isfinite(h) &&
         sycl::isfinite(dot(f.p, f.p)) && sycl::fabs(dot(f.n, f.n) - 1.f) < 1.e-3f &&
         sycl::fabs(dot(f.u, f.u) - 1.f) < 1.e-3f && sycl::fabs(dot(f.v, f.v) - 1.f) < 1.e-3f)

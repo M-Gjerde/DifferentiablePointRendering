@@ -119,7 +119,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         q.memset(b.stats, 0, sizeof(Stats));
         q.parallel_for<class Prepare>(rows, [=](sycl::id<1> id) {
             const unsigned i = id[0];
-            const Frame f = frame(points[i]);
+            const Frame f = frame(points[i], options.radiusScale);
             b.frames[i] = f;
             b.position[i] = b.rotation[i] = float3{0.f};
             if (refresh) {

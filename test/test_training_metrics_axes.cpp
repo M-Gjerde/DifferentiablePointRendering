@@ -14,7 +14,9 @@ namespace {
         metrics.plot("Weighted regularizers",series,rolling,25,log,120,dual);
         const auto min=ImGui::GetItemRectMin(),max=ImGui::GetItemRectMax();
         const float margin=dual?48.f:5.f;
-        const ImU32 colors[]={ImGui::GetColorU32(viewer::ui::blue),ImGui::GetColorU32(viewer::ui::accent)};
+        const bool mls = std::string_view(series.front().first) == "loss_mls_weighted";
+        const ImU32 colors[]={ImGui::GetColorU32(mls ? ImVec4(.96f,.40f,.40f,1.f) : viewer::ui::blue),
+                             ImGui::GetColorU32(mls ? viewer::ui::green : viewer::ui::accent)};
         std::array<float,2> low{FLT_MAX,FLT_MAX},high{-FLT_MAX,-FLT_MAX};
         for(int i=first;i<draw->VtxBuffer.Size;++i) {
             const auto& vertex=draw->VtxBuffer[i];
@@ -59,6 +61,7 @@ int main() {
     assert(std::abs(metrics.latestRegularizerTotal() - 5503.000055) < 1e-8);
     metrics.columns.erase("loss_mls_weighted");
     assert(metrics.alphaRegularizers().size() == 1);
+    assert(ImGui::GetColorU32(metrics.seriesColor(metrics.alphaRegularizers(),0)) == ImGui::GetColorU32(viewer::ui::green));
     assert(std::abs(metrics.latestRegularizerTotal() - 5503.00005) < 1e-8);
     ImGui::DestroyContext();
     std::cout<<"Independent depth/normal and MLS/alpha axes preserve trace range in log and rolling views\n";

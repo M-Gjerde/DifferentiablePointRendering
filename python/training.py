@@ -466,6 +466,7 @@ def mls_step_options(config: OptimizationConfig, iteration: int, topology_change
     if not weight and not config.mls_diagnostics:
         return {}
     return dict(mls_weight=weight, mls_eta=config.mls_eta, mls_candidates=config.mls_candidates,
+                mls_radius_scale=config.mls_radius_scale,
                 mls_align_signs=config.mls_align_signs, mls_rebuild_interval=config.mls_rebuild_interval,
                 mls_diagnostics=config.mls_diagnostics, mls_topology_changed=topology_changed)
 
@@ -535,6 +536,7 @@ def make_device_training_step_options(
         "densification_radiance_floor": float(config.densification_radiance_floor),
         "alpha_loss_weight": float(config.alpha_loss_weight),
         "alpha_loss_opacity_only": bool(config.alpha_loss_opacity_only),
+        "alpha_loss_beta_gradients": bool(config.alpha_loss_beta_gradients),
         "alpha_loss_absolute": bool(config.alpha_loss_absolute),
         "densification_full_position": bool(config.densification_full_position),
         "densification_fixed_radiance": bool(config.densification_fixed_radiance),
@@ -600,6 +602,7 @@ def compute_iteration_gradients(
         densification_image_space: bool = False,
         alpha_loss_weight: float = 0.0,
         alpha_loss_opacity_only: bool = False,
+        alpha_loss_beta_gradients: bool = True,
         alpha_loss_absolute: bool = False,
         rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
@@ -632,6 +635,7 @@ def compute_iteration_gradients(
             "densification_image_space": densification_image_space,
             "alpha_loss_weight": alpha_loss_weight,
             "alpha_loss_opacity_only": alpha_loss_opacity_only,
+            "alpha_loss_beta_gradients": alpha_loss_beta_gradients,
             "alpha_loss_absolute": alpha_loss_absolute,
         },
     )
@@ -757,22 +761,29 @@ def configure_surfel_sizes(
         extent = optimizers.camera_extent_lr_scale(origins)
         if config.densification_delayed_refinement:
             schedule = helpers.DelayedRefinement.from_cameras(extent, training_cameras, final_iteration)
+            start, end = config.delayed_refinement_window(final_iteration)
             # Report sizes at the start of this segment, even when resuming in the middle.
-            config = schedule.at(config, config.resume_iteration_offset)
+            first_score, last_score = schedule.transport_limits(config)
             final = schedule.at(config, final_iteration)
+            config = schedule.at(config, config.resume_iteration_offset)
             schedule_info = {"delayed_refinement": {
                 "initial_iteration": config.resume_iteration_offset,
                 "total_iterations": final_iteration,
+                "start_iteration": start,
+                "end_iteration": end,
                 "median_focal_pixels": schedule.median_focal_pixels,
                 "start_fraction": schedule.start_fraction,
                 "end_fraction": schedule.end_fraction,
                 "final_split_radius": final.densification_scale_min,
                 "final_pruning_area": final.min_surfel_area,
                 "final_clone_max_scale": helpers.cloning_max_scale_for_config(final, extent),
+                "transport_min_score_start": first_score,
+                "transport_min_score_end": last_score,
                 "final_transport_min_score": final.inactive_transport_min_score,
             }}
             print_status(f"Delayed refinement: split radius {config.densification_scale_min:.6g} "
-                         f"to {final.densification_scale_min:.6g} over the middle third of training.")
+                         f"to {final.densification_scale_min:.6g}, transport cutoff {first_score:g} "
+                         f"to {last_score:g} over global steps {start:g}–{end:g}.")
     clone_max_scale = helpers.cloning_max_scale_for_config(config, extent)
     (config.output_dir / "densification_size_policy.json").write_text(json.dumps({
         **schedule_info,
@@ -813,10 +824,16 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         raise RuntimeError("Normalized image-space densification requires rebuilding the pale module")
     if config.densification_fixed_radiance and not getattr(pale, "SUPPORTS_FIXED_RADIANCE_DENSIFICATION", False):
         raise RuntimeError(f"Fixed-radiance densification requires rebuilding the pale module at {pale.__file__}")
+    if (config.mls_weight or config.mls_diagnostics) and config.mls_radius_scale != 1.0 and not getattr(
+            pale, "SUPPORTS_MLS_RADIUS_SCALE", False):
+        raise RuntimeError(f"Changing the MLS radius requires rebuilding the pale module at {pale.__file__}")
     if not np.isfinite(config.min_surfel_opacity) or not 0.0 <= config.min_surfel_opacity <= 1.0:
         raise ValueError(f"min_surfel_opacity must be finite and in [0, 1], got {config.min_surfel_opacity}")
     if config.topology_freeze_last_iterations < 0:
         raise ValueError("topology_freeze_last_iterations must be non-negative")
+    if (not config.alpha_loss_opacity_only and not config.alpha_loss_beta_gradients
+            and not getattr(pale, "SUPPORTS_ALPHA_LOSS_BETA_GRADIENTS", False)):
+        raise RuntimeError(f"Disabling alpha gradients for beta requires rebuilding the pale module at {pale.__file__}")
     target_images, training_camera_ids, all_camera_ids = helpers.load_target_images(
         renderer,
         Path(config.dataset_path),
@@ -938,6 +955,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         f"alpha_start_iter={config.alpha_loss_start_iteration}, "
         f"alpha_black_background={config.alpha_loss_black_background}, "
         f"use_opacity_masks={config.use_opacity_masks}, "
+        f"alpha_opacity_only={config.alpha_loss_opacity_only}, "
+        f"alpha_beta_gradients={config.alpha_loss_beta_gradients and not config.alpha_loss_opacity_only}, "
         f"depth_distortion={use_depth_distortion} "
         f"base_weight={depth_distortion_base_weight:.3e} "
         f"start_iter={depth_distortion_start_iteration}, "
@@ -948,6 +967,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     )
     if mls_enabled:
         print_status(f"Quadratic MLS weight={config.mls_weight:g}, eta={config.mls_eta:g}, "
+                     f"radius scale={config.mls_radius_scale:g}, "
                      f"ramp={config.mls_start_iteration}..{config.mls_full_iteration}, "
                      f"candidates={config.mls_candidates}, rebuild interval={config.mls_rebuild_interval}, "
                      f"align signs={config.mls_align_signs}, diagnostics={config.mls_diagnostics}")
@@ -2230,6 +2250,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
                     alpha_loss_opacity_only=bool(config.alpha_loss_opacity_only),
+                    alpha_loss_beta_gradients=bool(config.alpha_loss_beta_gradients),
                     alpha_loss_absolute=bool(config.alpha_loss_absolute),
                     densification_full_position=bool(config.densification_full_position),
                     densification_fixed_radiance=bool(config.densification_fixed_radiance),

@@ -29,6 +29,7 @@ _CHECKPOINT_DEFAULTS = {
     "densification_split_method": "beta_footprint", "densification_fixed_radiance": False,
     "alpha_loss_black_background": False,
     "use_opacity_masks": False,
+    "alpha_loss_beta_gradients": True,
     "rgb_highlight_use_initialization_bounds": False,
     "radiance_scaling": "unscaled",
     "mls_weight": 0.0,
@@ -63,6 +64,8 @@ def _checkpoint_config_value(run_config: dict, key: str):
     renderer = run_config["renderer_settings"]
     training = run_config.get("optimization_config") or {}
     requested = run_config.get("renderer_config") or training.get("renderer_settings") or {}
+    if key == "densification_delayed_refinement" and "min_surfel_scale_fraction" in training:
+        return training.get(key, False)  # Legacy snapshots stored a fixed pruning area.
     if key == "prune_near_frustum":
         return saved_near_frustum_threshold(run_config if key in run_config else training)
     value = run_config.get(key, training.get(key))

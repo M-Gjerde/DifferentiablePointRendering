@@ -37,6 +37,15 @@ namespace viewer {
     public:
         using Series = std::vector<std::pair<const char*,const char*>>;
 
+        static ImVec4 seriesColor(const Series& series, std::size_t index) {
+            if (index < series.size()) {
+                const std::string_view key = series[index].first;
+                if (key == "loss_mls_weighted") return {.96f, .40f, .40f, 1.f};
+                if (key == "loss_alpha_weighted_mean") return ui::green;
+            }
+            return plotColors_[index % std::size(plotColors_)];
+        }
+
         inline static const Series depthNormalSeries{
             {"loss_depth_distortion_weighted_mean", "Depth (left)"},
             {"loss_normal_consistency_weighted_mean", "Normal (right)"}};
@@ -269,7 +278,7 @@ namespace viewer {
                 if(!std::isfinite(value))std::snprintf(text,sizeof(text),"%s —",series[i].second);
                 else std::snprintf(text,sizeof(text),integerCounts?"%s %.0f":"%s %.4g",series[i].second,value);
                 if(i&&ImGui::GetItemRectMax().x+ImGui::GetStyle().ItemSpacing.x+ImGui::CalcTextSize(text).x<legendRight)ImGui::SameLine();
-                ImGui::TextColored(plotColors_[i%5],"%s",text);
+                ImGui::TextColored(seriesColor(series,i),"%s",text);
             }
         }
         void plot(const char* label,const Series& series,bool rolling,int window,bool logarithmic=false,float height=120,
@@ -280,7 +289,7 @@ namespace viewer {
         void drawPlotArea(const char* label,const Series& series,bool rolling,int window,bool logarithmic=false,float height=120,
                           bool independentRightAxis=false,bool integerCounts=false,bool cumulative=false) const {
             ImGui::PushID(label);
-            const auto& colors=plotColors_;
+            const auto color = [&](std::size_t i) { return ImGui::GetColorU32(seriesColor(series,i)); };
             const auto origin=ImGui::GetCursorScreenPos();const ImVec2 size(std::max(60.f,ImGui::GetContentRegionAvail().x),height);
             ImGui::InvisibleButton("##plot",size);const bool hovered=ImGui::IsItemHovered();auto* draw=ImGui::GetWindowDrawList();
             draw->AddRectFilled(origin,ImVec2(origin.x+size.x,origin.y+size.y),ImGui::GetColorU32(ui::canvas),4);
@@ -316,8 +325,8 @@ namespace viewer {
             const float left=origin.x+margin,right=origin.x+size.x-margin,top=origin.y+7,bottom=origin.y+size.y-19;
             for(int i=1;i<4;++i) {const float y=top+(bottom-top)*i/4;draw->AddLine(ImVec2(left,y),ImVec2(right,y),ImGui::GetColorU32(ui::border));}
             if(independentRightAxis) {
-                draw->AddLine(ImVec2(left,top),ImVec2(left,bottom),ImGui::GetColorU32(colors[0]));
-                draw->AddLine(ImVec2(right,top),ImVec2(right,bottom),ImGui::GetColorU32(colors[1]));
+                draw->AddLine(ImVec2(left,top),ImVec2(left,bottom),color(0));
+                draw->AddLine(ImVec2(right,top),ImVec2(right,bottom),color(1));
                 for(int tick=0;tick<=2;++tick) {
                     const float fraction=tick*.5f,y=bottom-(bottom-top)*fraction;
                     for(int axis=0;axis<2;++axis) {
@@ -327,7 +336,7 @@ namespace viewer {
                         char text[48];std::snprintf(text,sizeof(text),"%.2g",value);
                         const auto extent=ImGui::CalcTextSize(text);
                         const float x=axis==0?left-extent.x-4:right+4;
-                        draw->AddText(ImVec2(x,y-extent.y*.5f),ImGui::GetColorU32(colors[axis]),text);
+                        draw->AddText(ImVec2(x,y-extent.y*.5f),color(axis),text);
                     }
                 }
             }
@@ -348,6 +357,7 @@ namespace viewer {
                     const int x=static_cast<int>(fraction*(buckets-1));
                     minimum[x]=std::min(minimum[x],y);maximum[x]=std::max(maximum[x],y);
                 }
+                const auto traceColor = color(c);
                 std::optional<ImVec2> previous;
                 for(int x=0;x<buckets;++x)if(std::isfinite(minimum[x])) {
                     const auto point=[&](double y) {
@@ -355,8 +365,8 @@ namespace viewer {
                         return ImVec2(left+x,static_cast<float>(bottom-fraction*(bottom-top)));
                     };
                     const auto a=point(minimum[x]),b=point(maximum[x]);
-                    draw->AddLine(a,b,ImGui::GetColorU32(colors[c%5]),1.3f);
-                    if(previous)draw->AddLine(*previous,a,ImGui::GetColorU32(colors[c%5]),1.3f);else draw->AddCircleFilled(a,2,ImGui::GetColorU32(colors[c%5]));
+                    draw->AddLine(a,b,traceColor,1.3f);
+                    if(previous)draw->AddLine(*previous,a,traceColor,1.3f);else draw->AddCircleFilled(a,2,traceColor);
                     previous=b;
                 }
             }
@@ -376,11 +386,11 @@ namespace viewer {
                     for(std::size_t c=0;c<series.size();++c) {
                         const double value=sample(series[c].first,*index,cumulative);
                         if(std::isfinite(value)) {
-                            ImGui::TextColored(colors[c%5],integerCounts?"%s: %.0f":"%s: %.9g",series[c].second,value);
+                            ImGui::TextColored(seriesColor(series,c),integerCounts?"%s: %.0f":"%s: %.9g",series[c].second,value);
                             const int axis=axisForSeries(c);
                             const double y=scale(value);
                             if(std::isfinite(y))draw->AddCircleFilled(ImVec2(x,bottom-static_cast<float>(std::clamp(
-                                (y-low[axis])/(high[axis]-low[axis]),0.,1.))*(bottom-top)),3.5f,ImGui::GetColorU32(colors[c%5]));
+                                (y-low[axis])/(high[axis]-low[axis]),0.,1.))*(bottom-top)),3.5f,color(c));
                         } else ImGui::TextDisabled("%s: not recorded",series[c].second);
                     }
                     ImGui::EndTooltip();

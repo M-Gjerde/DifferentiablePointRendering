@@ -253,6 +253,7 @@ class OptimizationConfig:
     alpha_loss_start_iteration: int = 1000  # Global iteration at which alpha loss becomes active.
     alpha_loss_absolute: bool = True  # False selects half squared error.
     alpha_loss_opacity_only: bool = True  # Detach position, rotation, scales, and beta for alpha loss.
+    alpha_loss_beta_gradients: bool = True  # Ignored when alpha_loss_opacity_only is enabled.
     alpha_loss_black_background: bool = False  # Infer zero target coverage for black RGB pixels.
     use_opacity_masks: bool = False  # Read explicit training coverage from dataset_path/opacity_masks.
     intra_slab_depth_weight: float = 0.0
@@ -266,10 +267,16 @@ class OptimizationConfig:
     prune_near_frustum: float | None = None  # Axial depth in scene units. None uses each near_clip, 0 disables.
     # Mean support per camera pass over the pruning interval; 0 disables transport pruning.
     inactive_transport_min_score: float = 10.0
+    # Delayed refinement only. An automatic end follows the change in footprint area.
+    inactive_transport_min_score_start: float = 10.0
+    inactive_transport_min_score_end: float | None = None
 
     # Densification: schedule
     # Schedule split radius, pruning area, clone boundary and enabled transport pruning from the cameras.
     densification_delayed_refinement: bool = True
+    # Global steps. Omitted endpoints use one third and two thirds of the full run.
+    densification_delayed_refinement_start_iteration: int | None = None
+    densification_delayed_refinement_end_iteration: int | None = None
     densification_seed: int | None = 42  # Torch seed for placing split and clone children.
     densification_interval: int = 200
     rebuild_bvh_interval: int = 0  # Minimum steps between rebuilds at densification checks. 0 skips optional rebuilds.
@@ -367,12 +374,27 @@ class OptimizationConfig:
     mls_start_iteration: int = 7_000
     mls_full_iteration: int = 20_000
     mls_eta: float = 0.25
+    mls_radius_scale: float = 1.0
     mls_candidates: int = 32
     mls_rebuild_interval: int = 50
     mls_align_signs: bool = False
     mls_diagnostics: bool = False
 
     densification_split_method: str = "ev_split"
+
+    def delayed_refinement_window(self, total_iterations: int) -> tuple[float, float]:
+        """Resolve the global interval, including steps before a checkpoint."""
+        start = self.densification_delayed_refinement_start_iteration
+        end = self.densification_delayed_refinement_end_iteration
+        if any(v is not None and (type(v) is not int or v < 0) for v in (start, end)):
+            raise ValueError("Delayed refinement endpoints must be nonnegative integer steps")
+        if start is None:
+            start = total_iterations / 3
+        if end is None:
+            end = 2 * total_iterations / 3
+        if end <= start:
+            raise ValueError("Delayed refinement end iteration must be greater than its start iteration")
+        return start, end
 
     def supports_mls(self) -> bool:
         return self.use_device_training_step and self.optimizer_type.lower() == "adam"
@@ -430,13 +452,19 @@ class OptimizationConfig:
             raise ValueError("--densification-scale-min must be finite and non-negative")
         if not math.isfinite(self.inactive_transport_min_score) or self.inactive_transport_min_score < 0:
             raise ValueError("--inactive-transport-min-score must be finite and non-negative")
+        for name in ("inactive_transport_min_score_start", "inactive_transport_min_score_end"):
+            value = getattr(self, name)
+            if value is None and name == "inactive_transport_min_score_end":
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.densification_delayed_refinement:
+            self.delayed_refinement_window(self.resume_iteration_offset + self.iterations)
         if self.topology_freeze_last_iterations < 0:
             raise ValueError("--topology-freeze-last-iterations must be non-negative")
         if not math.isfinite(self.alpha_loss_weight) or self.alpha_loss_weight < 0:
             raise ValueError("--alpha-loss-weight must be finite and nonnegative")
         if self.use_opacity_masks:
-            if not self.alpha_loss_opacity_only:
-                raise ValueError("--use-opacity-masks requires --alpha-loss-opacity-only")
             if self.alpha_loss_black_background:
                 raise ValueError("Explicit opacity masks cannot be combined with --alpha-loss-black-background")
             if self.alpha_loss_weight == 0:
@@ -445,6 +473,8 @@ class OptimizationConfig:
             raise ValueError("--mls-weight must be finite and nonnegative")
         if not math.isfinite(self.mls_eta) or self.mls_eta <= 0:
             raise ValueError("--mls-eta must be finite and positive")
+        if not math.isfinite(self.mls_radius_scale) or self.mls_radius_scale <= 0:
+            raise ValueError("--mls-radius-scale must be finite and positive")
         if type(self.mls_candidates) is not int or not 6 <= self.mls_candidates <= 32:
             raise ValueError("--mls-candidates must be an integer in [6, 32]")
         if type(self.mls_rebuild_interval) is not int or self.mls_rebuild_interval < 1:

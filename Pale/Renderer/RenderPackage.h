@@ -15,6 +15,7 @@ namespace Pale {
         float4 *framebuffer = nullptr; // RAW framebuffer
         bool alphaAdjointEnabled = false; // framebuffer.w is a camera-coverage cotangent during backward.
         bool alphaLossOpacityOnly = false; // Detach footprint/intersection geometry for the alpha term only.
+        bool alphaLossBetaGradients = true; // Applies only when the alpha loss differentiates geometry.
         bool computeIntraSlabDepth = true; // Fused training can omit unused per-layer diagnostics.
         // Frozen per-pixel multiplier for auxiliary densification, independent
         // of framebuffer alpha/adjoints. Allocated lazily by the owning sensor.

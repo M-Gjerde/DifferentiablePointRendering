@@ -673,13 +673,35 @@ class DelayedRefinement:
     def end_fraction(self) -> float:
         return min(self.start_fraction, max(0.0005, 1.0 / self.median_focal_pixels))
 
+    def transport_limits(self, config: OptimizationConfig) -> tuple[float, float]:
+        if not config.inactive_transport_min_score:
+            return 0.0, 0.0
+        first = config.inactive_transport_min_score_start
+        last = config.inactive_transport_min_score_end
+        if last is None:
+            last = first * (self.end_fraction / self.start_fraction) ** 2
+        return first, last
+
     def at(self, config: OptimizationConfig, iteration: int) -> OptimizationConfig:
-        # Smoothstep in log radius over the middle third of the global run.
-        t = min(1.0, max(0.0, (3 * iteration - self.total_iterations) / self.total_iterations))
-        fraction = self.start_fraction * (self.end_fraction / self.start_fraction) ** (t * t * (3 - 2 * t))
+        # Smoothstep in log radius over the configured global interval.
+        start, end = config.delayed_refinement_window(self.total_iterations)
+        t = min(1.0, max(0.0, (iteration - start) / (end - start)))
+        blend = t * t * (3 - 2 * t)
+        fraction = self.start_fraction * (self.end_fraction / self.start_fraction) ** blend
         radius = self.scene_extent * fraction
-        # The support threshold scales with footprint area. Preserve explicitly disabled pruning.
-        score = 10.0 * (fraction / self.start_fraction) ** 2 if config.inactive_transport_min_score else 0.0
+        first, last = self.transport_limits(config)
+        if config.inactive_transport_min_score_end is None:
+            # Preserve the original area-scaled threshold, including its rounding.
+            score = first * (fraction / self.start_fraction) ** 2
+        elif first == last or t == 0:
+            score = first
+        elif t == 1:
+            score = last
+        elif first == 0 or last == 0:
+            # A zero endpoint has no logarithm.
+            score = first * (1 - blend) + last * blend
+        else:
+            score = math.exp((1 - blend) * math.log(first) + blend * math.log(last))
         return replace(config, min_surfel_area=math.pi * radius ** 2,
                        densification_scale_min=radius, densification_clone_scale_fraction=4 * fraction,
                        inactive_transport_min_score=score)

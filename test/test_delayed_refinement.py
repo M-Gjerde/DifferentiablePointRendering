@@ -31,7 +31,9 @@ def camera(x, fx, fy):
 class DelayedRefinementTests(unittest.TestCase):
     def test_preset_cli_and_checkpoint(self):
         args = ["--config", str(GGX)]
-        self.assertFalse(OptimizationConfig().densification_delayed_refinement)
+        defaults = OptimizationConfig()
+        self.assertTrue(defaults.densification_delayed_refinement)
+        self.assertEqual(defaults.delayed_refinement_window(15000), (5000, 10000))
         self.assertNotIn("min_surfel_scale_fraction", yaml.safe_load(GGX.read_text()))
         original = parse_args(argv=args)
         self.assertTrue(original.densification_delayed_refinement)
@@ -69,6 +71,83 @@ class DelayedRefinementTests(unittest.TestCase):
                     self.assertFalse(restored.densification_delayed_refinement)
                     self.assertEqual(restored.min_surfel_area, cfg.min_surfel_area)
                     self.assertFalse(hasattr(restored, "min_surfel_scale_fraction"))
+
+    def test_custom_window_and_checkpoint(self):
+        args = ["--densification-delayed-refinement-start-iteration", "4000",
+                "--densification-delayed-refinement-end-iteration", "12000"]
+        cfg = parse_args(argv=args + ["--iterations", "8000"])
+        schedule = DelayedRefinement.from_cameras(8., [camera(0, 1600, 1600)], 30000)
+        for step, blend in [(0, 0), (4000, 0), (6000, .15625), (8000, .5), (12000, 1), (20000, 1)]:
+            active = schedule.at(cfg, step)
+            self.assertAlmostEqual(active.densification_scale_min, .01 * .5 ** blend)
+            self.assertAlmostEqual(active.inactive_transport_min_score, 10 * .25 ** blend)
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            save_run_config(run, cfg, "test")
+            saved = ["--config", str(run / RUN_CONFIG_FILENAME)]
+            self.assertEqual(parse_args(argv=saved).delayed_refinement_window(30000), (4000, 12000))
+            changed = parse_args(argv=saved + ["--densification-delayed-refinement-start-iteration", "0"])
+            self.assertEqual(changed.delayed_refinement_window(30000), (0, 12000))
+            (run / "points_final.ply").write_text("ply\n")
+            resumed = parse_args(argv=["--checkpoint", tmp, "--iterations", "30000"])
+            self.assertEqual(resumed.resume_iteration_offset, 8000)
+            self.assertEqual(resumed.delayed_refinement_window(30000), (4000, 12000))
+            cameras = {"a": camera(-1, 1600, 1600), "b": camera(1, 1600, 1600)}
+            resumed.output_dir = run
+            with patch("extract_mesh.load_scene_xml_cameras", return_value=cameras):
+                configure_surfel_sizes(resumed, list(cameras), 30000)
+            policy = json.loads((run / "densification_size_policy.json").read_text())
+            self.assertEqual(policy["delayed_refinement"]["start_iteration"], 4000)
+            self.assertEqual(policy["delayed_refinement"]["end_iteration"], 12000)
+            self.assertAlmostEqual(policy["densification_scale_min"], 1.1 * .00125 / math.sqrt(2))
+
+    def test_refinement_endpoints(self):
+        for start, end in [(-1, 100), (0, -1), (4000, 4000), (5000, 4000), (False, 100)]:
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, "Delayed refinement"):
+                OptimizationConfig(densification_delayed_refinement_start_iteration=start,
+                                   densification_delayed_refinement_end_iteration=end).validate()
+        cfg = OptimizationConfig(densification_delayed_refinement_start_iteration=4000)
+        self.assertEqual(cfg.delayed_refinement_window(30000), (4000, 20000))
+        cfg = OptimizationConfig(densification_delayed_refinement_end_iteration=12000)
+        self.assertEqual(cfg.delayed_refinement_window(30000), (10000, 12000))
+
+    def test_transport_scores_are_independent_of_size_and_survive_resume(self):
+        schedule = DelayedRefinement.from_cameras(8., [camera(0, 1600, 1600)], 30000)
+        cfg = parse_args(argv=["--iterations", "15000", "--inactive-transport-min-score-start", "8",
+                               "--inactive-transport-min-score-end", "4"])
+        for step, expected in ((0, 8), (10000, 8), (15000, math.sqrt(32)), (20000, 4), (30000, 4)):
+            active = schedule.at(cfg, step)
+            self.assertAlmostEqual(active.inactive_transport_min_score, expected)
+            self.assertEqual(active.densification_scale_min,
+                             schedule.at(OptimizationConfig(), step).densification_scale_min)
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            save_run_config(run, cfg, "test")
+            (run / "points_final.ply").write_text("ply\n")
+            resumed = parse_args(argv=["--checkpoint", tmp, "--iterations", "30000"])
+            self.assertEqual(schedule.transport_limits(resumed), (8, 4))
+            self.assertAlmostEqual(schedule.at(resumed, resumed.resume_iteration_offset).inactive_transport_min_score,
+                                   math.sqrt(32))
+            saved = ["--config", str(run / RUN_CONFIG_FILENAME)]
+            self.assertEqual(schedule.transport_limits(parse_args(argv=saved)), (8, 4))
+            auto = parse_args(argv=saved + ["--inactive-transport-min-score-end", "auto"])
+            self.assertEqual(schedule.transport_limits(auto), (8, 2))
+
+    def test_transport_zero_and_constant_limits(self):
+        schedule = DelayedRefinement.from_cameras(8., [camera(0, 1600, 1600)], 30000)
+        for first, last in [(0., 8.), (8., 0.), (5., 5.), (0., 0.)]:
+            cfg = OptimizationConfig(inactive_transport_min_score_start=first, inactive_transport_min_score_end=last)
+            values = [schedule.at(cfg, step).inactive_transport_min_score for step in (0, 15000, 30000)]
+            self.assertEqual(values, [first, (first + last) / 2, last])
+            cfg.inactive_transport_min_score = 0.
+            self.assertEqual(schedule.transport_limits(cfg), (0., 0.))
+            self.assertEqual(schedule.at(cfg, 15000).inactive_transport_min_score, 0.)
+
+    def test_invalid_transport_limits(self):
+        for name in ("inactive_transport_min_score_start", "inactive_transport_min_score_end"):
+            for value in (-1., math.inf, math.nan):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    OptimizationConfig(**{name: value}).validate()
 
     def test_middle_third_and_pruning_decisions(self):
         config = parse_args(argv=["--config", str(GGX), "--densification-delayed-refinement"])

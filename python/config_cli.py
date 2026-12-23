@@ -243,8 +243,12 @@ def _add_objective_arguments(parser, config) -> None:
         help="Apply camera alpha loss only to stored opacity; detach all footprint geometry and beta for this loss.",
     )
     _add_boolean_argument(
+        objective, "--alpha-loss-beta-gradients",
+        help="Allow the camera alpha loss to update beta when geometry gradients are enabled.",
+    )
+    _add_boolean_argument(
         objective, "--use-opacity-masks",
-        help="Use opacity_masks/<camera>.alpha.npz from the dataset as opacity-only training targets.",
+        help="Use opacity_masks/<camera>.alpha.npz from the dataset as training coverage targets.",
     )
     _add_boolean_argument(
         objective, "--alpha-loss-black-background",
@@ -266,6 +270,8 @@ def _add_objective_arguments(parser, config) -> None:
     objective.add_argument("--mls-full-iteration", type=int,
                            help=f"First full-strength global iteration (default {config.mls_full_iteration}).")
     objective.add_argument("--mls-eta", type=float, help="Normal to height weight inside each patch (0.25).")
+    objective.add_argument("--mls-radius-scale", type=float,
+                           help="Multiply the MLS support radius 3 * sqrt(su * sv) within the candidate list (1.0).")
     objective.add_argument("--mls-candidates", type=int, help="Nearest non-emissive centers including self (6–32).")
     objective.add_argument("--mls-rebuild-interval", type=int, help="Maximum active steps per neighbor search (50).")
     _add_boolean_argument(objective, "--mls-align-signs", help="Align unoriented normals subject to a sheet offset test.")
@@ -328,7 +334,15 @@ def _add_densification_arguments(parser) -> None:
     _add_boolean_argument(
         densification_schedule, "--densification-delayed-refinement",
         help="Reduce the split radius, pruning area, clone boundary and enabled transport pruning "
-             "threshold over the middle third of training using training-camera extent and focal length.",
+             "threshold using training-camera extent and focal length.",
+    )
+    densification_schedule.add_argument(
+        "--densification-delayed-refinement-start-iteration", type=int,
+        help="Global step to begin reducing size and pruning limits (default one third of the run).",
+    )
+    densification_schedule.add_argument(
+        "--densification-delayed-refinement-end-iteration", type=int,
+        help="Global step to reach the final limits (default two thirds of the run).",
     )
     densification_schedule.add_argument("--rebuild-bvh-interval", type=int,
         help="Minimum updates between full BVH rebuilds at densification checks. 0 skips optional rebuilds.")
@@ -460,7 +474,18 @@ def _add_pruning_arguments(parser) -> None:
         "prune_after",
         "topology_freeze_last_iterations",
     )
-    _add_typed_fields(pruning, float, "inactive_transport_min_score")
+    pruning.add_argument(
+        "--inactive-transport-min-score", type=float,
+        help="Fixed transport cutoff without delayed refinement. Zero disables transport pruning in either mode.",
+    )
+    pruning.add_argument(
+        "--inactive-transport-min-score-start", type=float,
+        help="Transport cutoff at the beginning of delayed refinement (default 10).",
+    )
+    pruning.add_argument(
+        "--inactive-transport-min-score-end", type=lambda v: None if v == "auto" else float(v),
+        help="Final transport cutoff during delayed refinement. The default 'auto' scales with footprint area.",
+    )
     pruning.add_argument(
         "--prune-near-frustum", type=float, nargs="?", const=None, metavar="DEPTH",
         help="Prune disks entering a training frustum at depths between zero and DEPTH in scene units. "

@@ -59,22 +59,32 @@ class ConfigurationTests(unittest.TestCase):
             self.assertIs(camera_loss_targets(images, black_background=False), images)
 
     def test_opacity_masks_opt_in_and_checkpoint(self):
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative.yaml"
-        args = ["--config", str(preset)]
+        args = ["--alpha-loss-weight", "0.1"]
         self.assertFalse(parse(*args).use_opacity_masks)
         cfg = parse(*args, "--use-opacity-masks")
         self.assertTrue(cfg.use_opacity_masks)
         self.assertTrue(cfg.alpha_loss_opacity_only)
-        for conflict in (["--no-alpha-loss-opacity-only"], ["--alpha-loss-black-background"],
-                         ["--alpha-loss-weight", "0"]):
+        self.assertTrue(cfg.alpha_loss_beta_gradients)
+        cfg = parse(*args, "--use-opacity-masks", "--no-alpha-loss-opacity-only",
+                    "--no-alpha-loss-beta-gradients")
+        self.assertFalse(cfg.alpha_loss_opacity_only)
+        self.assertFalse(cfg.alpha_loss_beta_gradients)
+        for conflict in (["--alpha-loss-black-background"], ["--alpha-loss-weight", "0"]):
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 parse(*args, "--use-opacity-masks", *conflict)
         with TemporaryDirectory() as tmp:
             save_run_config(Path(tmp), cfg, "test")
-            self.assertTrue(parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME)).use_opacity_masks)
+            saved = parse("--config", str(Path(tmp) / RUN_CONFIG_FILENAME))
+            self.assertTrue(saved.use_opacity_masks)
+            self.assertFalse(saved.alpha_loss_opacity_only)
+            self.assertFalse(saved.alpha_loss_beta_gradients)
             (Path(tmp) / "points_final.ply").write_text("ply\n")
             resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
-            self.assertTrue(parse(*resume).use_opacity_masks)
+            resumed = parse(*resume)
+            self.assertTrue(resumed.use_opacity_masks)
+            self.assertFalse(resumed.alpha_loss_opacity_only)
+            self.assertFalse(resumed.alpha_loss_beta_gradients)
+            self.assertTrue(parse(*resume, "--alpha-loss-beta-gradients").alpha_loss_beta_gradients)
             self.assertFalse(parse(*resume, "--no-use-opacity-masks").use_opacity_masks)
 
     def test_highlight_receiver_bounds_are_opt_in_and_checked(self):

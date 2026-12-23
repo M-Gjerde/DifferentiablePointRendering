@@ -23,7 +23,9 @@ def _saved_run_preset(document):
     settings.setdefault("radiance_scaling", "unscaled")
 
     # Older snapshots also store the resolved min_surfel_area. Reuse that area for fixed runs.
-    settings.pop("min_surfel_scale_fraction", None)
+    if "min_surfel_scale_fraction" in settings:
+        settings.pop("min_surfel_scale_fraction")
+        settings.setdefault("densification_delayed_refinement", False)
 
     # Preserve explicit input overrides while letting a new dataset supply its own defaults.
     for field in ("scene_xml", "pointcloud_ply"):

@@ -74,6 +74,7 @@ mls_weight: 0.003112014732766925
 mls_start_iteration: 7000
 mls_full_iteration: 20000
 mls_eta: 0.5
+mls_radius_scale: 1.0  # Support radius = 3 * sqrt(su * sv) * scale, within the nearest candidates.
 mls_candidates: 32
 mls_rebuild_interval: 50
 mls_align_signs: true

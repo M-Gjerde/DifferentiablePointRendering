@@ -270,8 +270,13 @@ sequences can differ from earlier runs.
 
 The [GGX preset](config/ggx_default.yaml) enables delayed refinement. Other
 presets can enable it with `--densification-delayed-refinement`. Splitting,
-cloning and pruning start on their usual schedules. During the middle third
-of training, the minimum radius for split children decreases smoothly.
+cloning and pruning start on their usual schedules. By default, the minimum
+radius for split children decreases smoothly over the middle third of training.
+Set `densification_delayed_refinement_start_iteration` and
+`densification_delayed_refinement_end_iteration` to choose global steps.
+An omitted start uses `N / 3` and an omitted end uses `2 * N / 3`. The end
+must be later than the start. The relative GGX preset uses steps 4,000–12,000
+for refinement and independently ramps the gradient cutoff from 10,000–18,000.
 
 The training cameras determine the scene extent `E` (1.1 times the maximum
 distance from their mean center) and focal length `F` (the median of
@@ -281,19 +286,25 @@ the radius follows a smoothstep interpolation in log space.
 ```text
 r0 = E * 0.00125
 r1 = E * clamp(1 / F, 0.0005, 0.00125)
-t  = clamp(3 * i / N - 1, 0, 1)
+t  = clamp((i - start) / (end - start), 0, 1)
 r  = r0 * (r1 / r0) ** (t * t * (3 - 2 * t))
 ```
 
-For 30,000 steps, the radius stays at `r0` through step 10,000 and reaches
+With default timing for 30,000 steps, the radius stays at `r0` through step 10,000 and reaches
 `r1` at step 20,000. Each topology check uses the current radius.
 
 * **Pruning** removes surfels with ellipse area `π su sv <= π r²`.
 * **Cloning** applies to eligible parents with `max(su, sv) <= 4r` when enabled.
 * **Splitting** requires each proposed child axis to be at least `r`. A thin
   surfel can survive area pruning and still fail this check.
-* **Transport pruning** uses a minimum support score of `10 * (r / r0)²`.
-  Setting `inactive_transport_min_score` to zero keeps this check disabled.
+* **Transport pruning** starts at `inactive_transport_min_score_start` (default 10).
+  With `inactive_transport_min_score_end: null`, the cutoff follows
+  `start_score * (r / r0)²`. A numeric end sets an independent target for
+  the same refinement window. Positive endpoints interpolate in log space.
+  If either endpoint is zero, the same smoothstep applies in linear space.
+  Equal endpoints hold the cutoff constant. Use `--inactive-transport-min-score-end auto`
+  to restore automatic scaling from the CLI. Setting `inactive_transport_min_score`
+  to zero disables transport pruning regardless of the endpoints.
 
 The opacity cutoff, gradient schedule and switches for cloning and pruning
 remain independent. See `densification_size_policy.json` for the starting
@@ -556,11 +567,16 @@ term once, independently of adjoint sample and bounce counts.
 Set `alpha_loss_opacity_only=True` (CLI `--alpha-loss-opacity-only`) to detach
 position, rotation, both scales, and beta **for the alpha term only**. The forward
 loss and its opacity derivative stay identical. RGB and other regularizers can
-still update geometry. Setting the option false retains full footprint
-gradients; `--no-alpha-loss-opacity-only` explicitly restores them. This option
-prevents this loss from directly expanding/moving footprints to increase coverage.
-It can still strengthen incorrect surfaces, and opacity saturation may leave a
-nonzero loss where footprint weights prevent full coverage.
+still update geometry. With opacity-only supervision, opacity saturation may
+leave a nonzero loss where footprint weights prevent full coverage.
+
+Use `use_opacity_masks: true` to read training coverage from
+`opacity_masks/<camera>.alpha.npz` in the dataset. This requires a positive
+`alpha_loss_weight` and `alpha_loss_black_background: false`. To let the mask
+move, rotate and resize surfels while keeping beta driven by other losses, set
+`alpha_loss_opacity_only: false` and `alpha_loss_beta_gradients: false`
+(CLI `--no-alpha-loss-opacity-only --no-alpha-loss-beta-gradients`). The beta
+switch defaults to true and has no effect in opacity-only mode.
 
 The loss can also improve coverage by moving/expanding footprints or strengthening
 incorrect geometry. It does not identify the correct surface or require each

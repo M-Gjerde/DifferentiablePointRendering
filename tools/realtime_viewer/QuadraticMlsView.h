@@ -48,13 +48,14 @@ namespace viewer {
     QuadraticMlsView evaluateQuadraticMls(const Scene& scene, const Pale::Mls::Options& options = {}) {
         using namespace Pale::Mls;
         if (options.candidates < 6 || options.candidates > maxCandidates ||
+            !(options.radiusScale > 0.f) || !std::isfinite(options.radiusScale) ||
             !(options.eta > 0.f) || !std::isfinite(options.eta))
             throw std::invalid_argument("Invalid quadratic MLS preview settings");
         QuadraticMlsView result;
         result.anchors.resize(scene.points.size());
         std::vector<Frame> frames;
         frames.reserve(scene.points.size());
-        for (const auto& point : scene.points) frames.push_back(frame(point));
+        for (const auto& point : scene.points) frames.push_back(frame(point, options.radiusScale));
         std::vector<bool> visited(scene.pointCloudRanges.size());
         double sumRadius = 0.;
         for (const auto& instance : scene.instances) {

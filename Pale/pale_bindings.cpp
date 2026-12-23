@@ -317,6 +317,7 @@ class PythonRenderer
         bool denoiseAdjointSource = false;
         float alphaLossWeight = 0.0f;
         bool alphaLossOpacityOnly = false;
+        bool alphaLossBetaGradients = true;
         bool alphaLossAbsolute = false;
         bool relativeDensification = false;
         bool densificationFullPosition = true;
@@ -4514,6 +4515,9 @@ private:
             const int k = get_i(optionsDictionary, "mls_candidates", mls.candidates);
             const int interval = get_i(optionsDictionary, "mls_rebuild_interval", mls.interval);
             mls.eta = get_f(optionsDictionary, "mls_eta", mls.eta);
+            mls.radiusScale = get_f(optionsDictionary, "mls_radius_scale", mls.radiusScale);
+            if (!std::isfinite(mls.radiusScale) || mls.radiusScale <= 0.f)
+                throw std::invalid_argument("mls_radius_scale must be finite and positive");
             mls.alignSigns = get_b(optionsDictionary, "mls_align_signs", false);
             if (k < 6 || k > int(Pale::Mls::maxCandidates) || interval < 1 ||
                 !std::isfinite(mls.eta) || mls.eta <= 0.f)
@@ -4595,6 +4599,7 @@ private:
         }
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
+        options.alphaLossBetaGradients = get_b(optionsDictionary, "alpha_loss_beta_gradients", true);
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
         if (!std::isfinite(options.alphaLossWeight) || options.alphaLossWeight < 0.0f)
             throw std::invalid_argument("alpha_loss_weight must be finite and nonnegative");
@@ -6123,6 +6128,7 @@ private:
         const std::uint32_t pixelCount = sensor.width * sensor.height;
         sensor.alphaAdjointEnabled = options.alphaLossWeight > 0.0f;
         sensor.alphaLossOpacityOnly = options.alphaLossOpacityOnly;
+        sensor.alphaLossBetaGradients = options.alphaLossBetaGradients;
         const auto coverageSettings = pathTracer->getSettings();
         if (sensor.alphaAdjointEnabled) Pale::requireCameraCoverageSupport(coverageSettings);
         auto coverageScene = sceneGpu;
@@ -6354,8 +6360,10 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
     m.attr("SUPPORTS_QUADRATIC_MLS") = true;
+    m.attr("SUPPORTS_MLS_RADIUS_SCALE") = true;
     m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
     m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
+    m.attr("SUPPORTS_ALPHA_LOSS_BETA_GRADIENTS") = true;
     m.attr("SUPPORTS_SINGLE_CAMERA_BUFFERS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;

@@ -9450,6 +9450,10 @@ int main(int argc, char** argv) {
                             int candidates = static_cast<int>(mlsPreviewOptions.candidates);
                             bool refit = ImGui::SliderInt("Candidates", &candidates, 6, 32, "%d", ImGuiSliderFlags_AlwaysClamp);
                             mlsPreviewOptions.candidates = static_cast<unsigned>(candidates);
+                            refit |= ImGui::DragFloat("Radius scale", &mlsPreviewOptions.radiusScale,
+                                0.01f, 1.e-6f, 100.f, "%.4g", ImGuiSliderFlags_AlwaysClamp);
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("mls_radius_scale multiplies 3 * sqrt(su * sv) within the candidate list.");
                             refit |= ImGui::DragFloat("Tangent weight", &mlsPreviewOptions.eta,
                                 0.001f, 1.e-6f, 100.f, "%.6g", ImGuiSliderFlags_AlwaysClamp);
                             refit |= ImGui::Checkbox("Align normal signs", &mlsPreviewOptions.alignSigns);
