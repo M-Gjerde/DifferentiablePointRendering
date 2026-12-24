@@ -1,7 +1,5 @@
-# Gnome · masked 500 × 500 · PBdR 30k reference
-# run_1798061005467047_0 reached CD ×100 0.30909 on the original TSDF grid.
-# Use -s to override the dataset. This preset trains with RGB, masks, cameras and fixed lighting.
-# Keep the original initialization and all triangles. Reference scoring runs separately.
+# Mask-free relative Huber. Use -s to override the dataset.
+# For masked Gnome with geometric mask gradients, use ggx_bounded_relative.yaml.
 dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/stanford-orb/output/gnome
 
 # Camera sampling and photometric loss
@@ -57,14 +55,14 @@ normal_consistency_mode: pgsr
 normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.03
+depth_distort_weight: 0.04
 depth_distort_start_iteration: 2000
 depth_distort_world_space: true
 depth_distort_squared: false
 alpha_loss_weight: 0.1
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
-alpha_loss_opacity_only: false  # Allow alpha gradients for position, rotation and scales.
+alpha_loss_opacity_only: false  # RGB alone supplies no silhouette to constrain footprint growth.
 alpha_loss_beta_gradients: false  # Keep beta trainable through RGB.
 use_opacity_masks: true  # Set true to supervise opacity from opacity_masks/<camera>.alpha.npz.
 alpha_loss_black_background: false  # Dark pixels can belong to the scene.
@@ -103,7 +101,7 @@ densification_scale_min: 0.0
 densification_clone_scale_fraction: 0.004
 
 # Densification
-densification_seed: 42
+densification_seed: 666
 densification_interval: 200
 rebuild_bvh_interval: 0
 densify_after: 400
@@ -162,7 +160,7 @@ renderer_settings:
   median_depth_retain_last_hit: false
   path_samples: 8
   adjoint_spp: 8
-  renderer_seed: 137
+  renderer_seed: 131
   path_sample_offset: 0
   path_bounces: 3
   adjoint_bounces: null
