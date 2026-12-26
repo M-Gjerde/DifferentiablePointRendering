@@ -50,13 +50,13 @@ def verify(data):
     return names
 
 
-def config_for(data, out):
+def config_for(data, out, preset=PRESET):
     import config
     import io_utils
     import training
 
     assert Path(training.__file__).resolve() == REPO / "python/training.py"
-    cfg = config.parse_args(argv=["--config", str(PRESET), "-s", str(data),
+    cfg = config.parse_args(argv=["--config", str(preset), "-s", str(data),
                                   "--assets-root", str(out / "assets"), "-o", str(out / "fit")])
     io_utils.configure_paths_from_dataset_folder(cfg)
     cfg.validate()
@@ -167,14 +167,18 @@ def main():
         assert json.loads((out / "complete.json").read_text())["binary"] == binary
         save(out / "train-64.json", rgb(data, out, names))
         return
+    out.mkdir(parents=True, exist_ok=False)
+    fit_hip(data, out, names, cfg, binary, TASK)
+
+
+def fit_hip(data, out, names, cfg, binary, task):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "python", "Pale", "cmake", "CMakeLists.txt"],
                    cwd=REPO, check=True)
-    out.mkdir(parents=True, exist_ok=False)
     (out / "assets").mkdir()
     os.chdir(out / "assets")
-    info = dict(assignment=TASK["id"], commit=commit, pid=os.getpid(), binary=binary, backend="hip",
-                inputs=TASK["inputs"], settings=TASK["preset"], start=time.time())
+    info = dict(assignment=task["id"], commit=commit, pid=os.getpid(), binary=binary, backend="hip",
+                inputs=task["inputs"], settings=task["preset"], start=time.time())
     save(out / "start.json", info)
     stop = threading.Event()
     sampler = threading.Thread(target=monitor, args=(out, stop), daemon=True)

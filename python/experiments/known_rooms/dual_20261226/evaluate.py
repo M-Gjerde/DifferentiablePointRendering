@@ -36,7 +36,7 @@ def geometry(data, out):
     return result
 
 
-def rgb(data, out, names):
+def rgb(data, out, names, *, gain=1., group="train", target=None):
     import io_utils
     import pale
     from config_checkpoint import saved_renderer_settings
@@ -59,16 +59,21 @@ def rgb(data, out, names):
     renderer = pale.Renderer(str(out / "assets"), str(data / "scene.xml"), str(final), settings)
     rows = []
     for name in names:
-        ref = io_utils.load_target_image(data / "images/exposure_0ev" / (name + ".exr"), "linear", False)
+        if target is None:
+            ref = io_utils.load_target_image(data / "images/exposure_0ev" / (name + ".exr"), "linear", False)
+        else:
+            ref = target(name)
         raw = np.ascontiguousarray(renderer.render_forward(name)[name]["raw"][..., :3])
         den = pale.denoise_training_rgb(raw)
-        assert raw.shape == den.shape == ref.shape == (500, 500, 3)
+        assert raw.shape == den.shape == ref.shape
+        assert ref.shape == ((768, 768, 3) if gain == 16. else (500, 500, 3))
+        truth = np.clip(ref * gain, 0., 1.)
         row = dict(name=name)
         for label, image in (("raw", raw), ("denoised", den)):
             assert np.isfinite(image).all()
-            row[label + "_srgb_db"] = psnr(display(image), display(ref))
-            row[label + "_linear_db"] = psnr(np.clip(image, 0., 1.), np.clip(ref, 0., 1.))
+            row[label + "_srgb_db"] = psnr(display(image * gain), display(ref * gain))
+            row[label + "_linear_db"] = psnr(np.clip(image * gain, 0., 1.), truth)
         rows.append(row)
     result = {k: float(np.mean([r[k] for r in rows])) for k in rows[0] if k != "name"}
-    print("Mean training PSNR", result)
-    return dict(backend="hip", group="train", gain=1., samples=64, views=rows, settings=settings, **result)
+    print("Mean", group, "PSNR", result)
+    return dict(backend="hip", group=group, gain=gain, samples=64, views=rows, settings=settings, **result)
