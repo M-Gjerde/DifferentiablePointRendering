@@ -1,0 +1,94 @@
+{
+  "id": "20261226-amd-evaluate-selected",
+  "owner": "amd-hip",
+  "branch": "experiments/pbdr-dual-20261226",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "action": "score_only",
+  "deadline_utc": "2026-12-27T01:51:17Z",
+  "previous_handoff_commit": "c738719eff283dd42389d3390720eab3b8882662",
+  "previous_receipt_commit": "33619baa7646004c5ec5824d6cc9cf2ed01527f2",
+  "novel": {
+    "xml": "67e581a991b643767c38b33cfad48e73a8a8fa15d25e4da7935c62e515b52356",
+    "images": {
+      "Novel_000": "1649c7bb1c3820bdbca7329faff12f567bb28865517ea36f793864d5681103fe",
+      "Novel_001": "224f6c71dcb23c55764d5f0f3a44ede23c8aa98027b965eeed77f22c5736b316",
+      "Novel_002": "c143acec7ed1a3450d33b602b40473d840d365bdd85dc7aafacb6fd0d88ab16d",
+      "Novel_003": "b0f7a035605d5fd9d0d65373cadd240922753e2c59640e2b569996f6f228f694",
+      "Novel_004": "26fab4839bf9aa39955d24c00688661847e0badabe3ef74a5cd9fbbf694862db",
+      "Novel_005": "2386f25cdec2d83f26daf2c11116dd7c1ba4a688b3b890ef37955c9b75e55fcc",
+      "Novel_006": "6eb0e9c87759b5f08bf2aacb93a234309c66f616eb12b8b3d1af047fb428414a",
+      "Novel_007": "155a3f49e27bc4dec65ef265379353226906e64c65d5b5fef56ece98e859bfb3",
+      "Novel_008": "177846933c97dc068b5fc657d4fde5ad6316fbf19a7c2438ab9599d64de399b4"
+    },
+    "light_geometry": [
+      "9318d8801db1b957505b4bb2140e492f9d40ec43d7ffdfc821b25646690d81bb",
+      "c4565a7c2c778090b1ec96a7cfaca02840b2e5754f6823c9366dabca0dc7616d",
+      "821094b661aadddbf477dba69f1d3efbc3252a23290f9545386646ca6bec6b4f"
+    ],
+    "cameras": "2ad842524e3aec9604f09d21b03dab523f0709a9a05a4c7197ffc9984e93d2b1",
+    "reference_settings": {
+      "samples": 128,
+      "seed": 6192,
+      "max_bounces": 12,
+      "diffuse_bounces": 4,
+      "glossy_bounces": 4,
+      "transmission_bounces": 12,
+      "volume_bounces": 0,
+      "transparent_max_bounces": 8,
+      "sample_clamp_direct": 0.0,
+      "sample_clamp_indirect": 0.0,
+      "use_denoising": true,
+      "denoiser": "OPENIMAGEDENOISE",
+      "use_adaptive_sampling": true,
+      "pixel_filter_type": "BLACKMAN_HARRIS",
+      "filter_width": 1.5
+    }
+  },
+  "selections": {
+    "20261226-amd-nodepth1k-living": {
+      "version": "nodepth1k",
+      "group": "novel",
+      "commit": "f601004f0437e04ec7d40cd1a85d0d3bba8f71f2",
+      "receipt": "58782b530a2c1496f8aa248d500f7d4671a0464a",
+      "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+      "complete": "5c877f17d4879e99701c0df91cb4ddf1910af278de66bd6a99627c67ee527c9a",
+      "points": "4aff8d45c28b7397e1dcac2d3ba0a3a0bce70b6f56dc46b904e6b34ffb2cdb73"
+    },
+    "20261226-amd-alpha1k-living": {
+      "version": "alpha1k",
+      "group": "novel",
+      "commit": "c738719eff283dd42389d3390720eab3b8882662",
+      "receipt": "33619baa7646004c5ec5824d6cc9cf2ed01527f2",
+      "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+      "complete": "1a85443c0758a10e84b81e04e51c58191a693fac9ff448d5bcb8d33d448629cd",
+      "points": "7d9a762a5e08c9b969c3387b8f2c98fe6af76ff0c2e845501031e10bfd568a49"
+    },
+    "20261226-amd-shuffle1k-living": {
+      "version": "shuffle1k",
+      "group": "novel",
+      "commit": "b42f4303b03b587228f61882cdeed64c2ede9bae",
+      "receipt": "455660fed0f41da5ecd415df41c516a560082774",
+      "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+      "complete": "01e3f9346d985e1d46b9d3319eab5fa1849ca839e2cfe6b24a08a3d51a030911",
+      "points": "2e061aca4a23b9c3f3d13b0b33eebe5d481789a224360399780e4dd7770da097"
+    },
+    "20261226-amd-desk21-desk": {
+      "version": "desk21",
+      "group": "test",
+      "commit": "f1593b678a5dfdf6e9f29fc167670e0046cdd062",
+      "receipt": "af0d018d4d273c31999328ba2c1a879d3ce31a76",
+      "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+      "complete": "297a6e86b75a48868663b2e7a880ccaa4d5f40298c26222b23916eb9d68d91b8",
+      "points": "47fd552d4e617329391219953e2d546d36e5b34346c07e41979c13073a42c3c0"
+    },
+    "20261226-amd-roof11-roof": {
+      "version": "roof11",
+      "group": "test",
+      "commit": "b4535f5f0ae6e4026fd2dd6a730a32edbbb458b9",
+      "receipt": "aa58477bcb677b4647a231a3ef5cb38d2771959c",
+      "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+      "complete": "769111cb80c5c4b45ee031e6995b819a1822f5952af462faad3da18b83ea51d8",
+      "points": "94faa62431d8000372a63dae12a575d446d0518d23e291a46d23966a1819ff2b"
+    }
+  }
+}
