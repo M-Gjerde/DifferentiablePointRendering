@@ -1,0 +1,76 @@
+{
+  "assignment": "20261226-amd-desk21-desk",
+  "commit": "f1593b678a5dfdf6e9f29fc167670e0046cdd062",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "gpu": "AMD Radeon RX 7900 XTX gfx1100",
+  "backend": "hip",
+  "build": "Clang 22, AdaptiveCpp 25.10 SSCP HIP, ROCm 7.2, OIDN 2.5.1 HIP, Release, PALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON",
+  "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+  "inputs": "87dc606fbb0bd16283075a63484505c2016789ac938e92da775513f479b33682",
+  "settings": "e9d42eb723b666bc2bf8f2d9237ecdd644fbada93d0f9e12348af141aab63ae5",
+  "sharing": "PaleRealtimeViewer PID 25418 reported 4763201536 bytes before launch",
+  "pid": 634482,
+  "initial_points": 57136,
+  "xyz_rgb_mismatches": 0,
+  "mls": false,
+  "reference_training": false,
+  "views": 21,
+  "image_size": [
+    768,
+    768
+  ],
+  "start_utc": "2026-12-26T15:02:27.719+00:00",
+  "fit_and_extraction_seconds": 2611.0748653411865,
+  "training_elapsed_seconds": 2508.668178796999,
+  "iterations": 30000,
+  "hip_updates_per_second": {
+    "all_steps": 11.958536506962881,
+    "steady": 12.281993075126268,
+    "last_3k": 12.106244481763731
+  },
+  "steady_skip": 20,
+  "peak_bytes": {
+    "whole_card": 20682092544,
+    "trainer_kfd": 7328866304
+  },
+  "minimum_available": {
+    "disk_free_B": 79398866944,
+    "ram_available_B": 45303259136,
+    "vram_free_B": 5070934016
+  },
+  "final_points": 57136,
+  "full_mesh_triangles": 6588214,
+  "cd_x100": {
+    "accuracy": 0.30675728316131284,
+    "completion": 5.361742031089716,
+    "cd": 2.8342496571255147,
+    "samples_per_direction": 5000000,
+    "seed": 0,
+    "metric_sha256": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd"
+  },
+  "known_lights": true,
+  "fixed_topology": true,
+  "validation_views": 3,
+  "validation_psnr": {
+    "raw_srgb_db": 18.823954119806682,
+    "denoised_srgb_db": 21.819180278158097,
+    "samples": 64,
+    "gain": 16.0
+  },
+  "verified_after": "2026-12-26T16:46:20+01:00",
+  "hashes": {
+    "run_config.yaml": "2cb44324453d0cfcf3b2738393ef08c5e0ec763425e84bde51a87a56457de21d",
+    "initial_points.ply": "3e340dbdd47a4dc7497b76d3a5980f372b201b746f91dc6780a6536468487137",
+    "points_final.ply": "47fd552d4e617329391219953e2d546d36e5b34346c07e41979c13073a42c3c0",
+    "metrics.csv": "ad923f8c1e545551615396b7df83297f7a373b135955cc907bb0caf94ee53337",
+    "mesh/fuse_post.ply": "0a6261e90cdbeae988547c58853a092afda258d16e6b52d649610dd8970d0e41",
+    "mesh/extraction.json": "1064af1fb9a82cc8b915d6f3f2928100df80b69b7a1d3ffadc0a5bbbc59a6926",
+    "complete.json": "297a6e86b75a48868663b2e7a880ccaa4d5f40298c26222b23916eb9d68d91b8",
+    "cd.json": "a33bdb6c7eec663e2208b125e781d5a238b9aafec015d1fe0a98a856449d8604",
+    "validation-64.json": "aaf5267ae8cf741264860480bfc8cd52ab30b81443edbc81d6676f059fd3f5d2",
+    "data/points.ply": "9d8fe475dde731e7fa89ed3f4a8f8be0f5be881e672ff97f9cbe99d8de251e09",
+    "data/scene.xml": "86601c07441614a71692bcb7469a043ab8a6af004012e3b35edb54c5d9519839",
+    "data/emitters/fixed.ply": "4e464f3cbc0ecf9a07c2342e78c7bb339658ef8a3f1975cb84ffd31778650023",
+    "data/exposures.json": "81f465c944043e5e5cd1579b66aea2b61002e933844e248ae470b927ea0c97af"
+  }
+}
