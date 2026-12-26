@@ -1,12 +1,14 @@
 # AMD assignment for Living Room 2
 
-AMD owns **20261226-amd-growth1k-living**. This is the only new assignment. The [first run](https://github.com/M-Gjerde/DifferentiablePointRendering/blob/23ca281dc08e22bd0ac12cc115995ed57087d0b5/python/experiments/known_rooms/dual_20261226/results/20261226-amd-plain11-living.json) finished at CD ×100 17.9816 and 19.12 steady it/s. Do not repeat plain11. NVIDIA owns the independent interval11 control and AAU owns open1k. All three use a 1,000-step interval but only growth1k uses the new threshold schedule.
+AMD owns **20261226-amd-extend1k-living** only. The [last receipt](https://github.com/M-Gjerde/DifferentiablePointRendering/commit/40ffb8460dcdd243f8ad9d5348b907bd9da3ac5f) is already recorded. Do not duplicate any previous trial. NVIDIA owns interval11 and AAU owns open1k.
 
-Keep the same hardware, compiler and training conditions as plain11. Check the Git diff from the first handoff. No native or training source has changed, so reuse the exact verified HIP module if available. Its SHA-256 is `d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3`. Set B to the original build directory if reusing the module. Use a fresh output directory and report any concurrent GPU work. Densify on steps 1,001 to 11,001 at intervals of 1,000. The threshold increases from 0.00055 to 0.0014 over steps 6,000 to 11,000. Keep pruning at 100 and freeze after 12k.
+Compare against growth1k on the same RX 7900 XTX. Only the topology freeze changes. Allow nine additional growth cycles through step 21,000 with the same 1,000-step interval and threshold curve. Check whether reference coverage improves without a large cost per update.
+
+Keep the same hardware, compiler and training conditions as plain11. The native and training source is unchanged. Reuse the verified HIP module if available. Its SHA-256 is d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3. Set B to the original build directory if reusing the module. Use a fresh output directory and report any concurrent GPU work.
 
 The coordinator owns `experiments/pbdr-dual-20261226`, based on `4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1`. Check out the exact published handoff commit in a fresh worktree. Record the SHA with `git rev-parse HEAD`. Keep the main checkout unchanged.
 
-Run one full 30,000-step fit from the original 1,989 positions and colors of 2DGS job 1258592. The reference CD ×100 is 10.9497669 (10.9329642 reconstruction to reference, 10.9665696 reverse). All 84 original 500 × 500 EXRs, supplied XML and three fixed mesh lights are required. No extra seeds, stereo, planes, masks or learned emitters. MLS loss and diagnostics are off. One forward and one adjoint sample, three bounces, roulette from bounce one. Freeze topology after 12k. Only the dataset path differs from the sealed growth1k YAML. See [assignment](growth1k.json) for the source and scoring hashes.
+Run one full 30,000-step fit from the original 1,989 positions and colors of 2DGS job 1258592. The reference CD ×100 is 10.9497669 (10.9329642 reconstruction to reference, 10.9665696 reverse). All 84 original 500 × 500 EXRs, supplied XML and three fixed mesh lights are required. No extra seeds, stereo, planes, masks or learned emitters. MLS loss and diagnostics are off. Use 1 forward and 1 adjoint samples, three bounces and roulette from bounce 1. Freeze topology after step 21,000. Only the dataset path differs from the sealed extend1k YAML. See [assignment](extend1k.json) for the source and scoring hashes.
 
 ## Build and verify
 
@@ -18,7 +20,7 @@ From the clean handoff worktree root, in Bash, run
 set -euo pipefail
 export H="$PWD/python/experiments/known_rooms/dual_20261226"
 export D="$HOME/ValeDrive/phd/pbdr/datasets/blender/living_room_pbdr_2"
-export B="$PWD/build-amd-growth1k"
+export B="$PWD/build-amd-extend1k"
 export R="$PWD/python/OptimizationOutput/MLS/dual"
 export ACPP_VISIBILITY_MASK=hip OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 export OPENCV_IO_ENABLE_OPENEXR=1 OMP_WAIT_POLICY=PASSIVE
@@ -47,11 +49,11 @@ mkdir -p "$R/amd-hip"
 limit=$((1798334760 - $(date -u +%s)))
 test "$limit" -gt 5400
 timeout --kill-after=30s "$limit" python -B -u "$H/run.py" train "${args[@]}" \
-  2>&1 | tee "$R/amd-hip/growth1k-$(date -u +%Y%m%dT%H%M%SZ).log"
+  2>&1 | tee "$R/amd-hip/extend1k-$(date -u +%Y%m%dT%H%M%SZ).log"
 python -B -u "$H/run.py" geometry "${args[@]}"
 python -B -u "$H/run.py" rgb "${args[@]}"
 ```
 
-Results live in `$R/amd-hip/20261226-amd-growth1k-living/`. The CD score uses all final triangles, five million surface samples each way, seed zero, no alignment or filtering. PSNR averages the 84 full-frame sRGB scores, raw and OIDN separately at 64 samples. This is a HIP evaluation. Report training rates after 20 warmups, all-step and last 3k rates. Memory CSV samples KFD process counters and whole-card VRAM every 500 ms. Label them separately.
+Results live in `$R/amd-hip/20261226-amd-extend1k-living/`. The CD score uses all final triangles, five million surface samples each way, seed zero, no alignment or filtering. PSNR averages the 84 full-frame sRGB scores, raw and OIDN separately at 64 samples. This is a HIP evaluation. Report training rates after 20 warmups, all-step and last 3k rates. Memory CSV samples KFD process counters and whole-card VRAM every 500 ms. Label them separately.
 
-Return only a small receipt (assignment ID, commit and module hashes, GPU, sharing status, times, peak memory, final count, both CD directions, CD and raw/denoised PSNR) in `results/20261226-amd-growth1k-living.json` next to this README on `experiments/pbdr-dual-20261226-amd-results`. Preserve the previous receipt. Include this new handoff commit as an ancestor of your results update and fast-forward your results branch. Keep logs, outputs, datasets and binaries off Git. Report failures with the last completed stage and any existing paths. The original assignment stays reserved to AMD until released by the coordinator.
+Return only a small receipt (assignment ID, commit and module hashes, GPU, sharing status, times, peak memory, final count, both CD directions, CD and raw/denoised PSNR) in `results/20261226-amd-extend1k-living.json` next to this README on `experiments/pbdr-dual-20261226-amd-results`. Preserve the previous receipt. Include this new handoff commit as an ancestor of your results update and fast-forward your results branch. Keep logs, outputs, datasets and binaries off Git. Report failures with the last completed stage and any existing paths. The original assignment stays reserved to AMD until released by the coordinator.
