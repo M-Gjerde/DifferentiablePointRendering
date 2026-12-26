@@ -1,4 +1,4 @@
-"""The assigned depth1k reconstruction on AMD. Keep the dataset read-only."""
+"""The assigned nodepth1k reconstruction on AMD. Keep the dataset read-only."""
 import argparse
 import csv
 import gc
@@ -16,8 +16,8 @@ from plyfile import PlyData
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
-TASK = json.loads((HERE / "depth1k.json").read_text())
-PRESET = HERE / "depth1k.yaml"
+TASK = json.loads((HERE / "nodepth1k.json").read_text())
+PRESET = HERE / "nodepth1k.yaml"
 
 
 def digest(path):
