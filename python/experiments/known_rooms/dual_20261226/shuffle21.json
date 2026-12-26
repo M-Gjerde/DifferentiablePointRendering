@@ -1,0 +1,59 @@
+{
+  "id": "20261226-amd-shuffle21-living",
+  "owner": "amd-hip",
+  "branch": "experiments/pbdr-dual-20261226",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "results_branch": "experiments/pbdr-dual-20261226-amd-results",
+  "dataset": "blender/living_room_pbdr_2",
+  "inputs": "c2104c31974f8826265c473b73e4ce4fff6e1e9a00ae9cec5b09fad424af5bb2",
+  "preset": "e31e5478ae5d639406f120e5f5d0131a958bac7eb552ae9c38c23d88d4ec4edc",
+  "original_preset": "9654f9ab7c7346d246fb82fff0c39a49cf4d9f2dddf6410bbe22f97e30ff7435",
+  "source_bundle": "2a80354fd509f2e8838f1f1cb548ba54338cdb76b79c6a6399be76a1957bc64b",
+  "baseline_2dgs": {
+    "job": "1258592",
+    "manifest": "69d9e653dfc97a6fd54fc0bbce75da7d8cc87fd781abf844d9d6712f97a3032b",
+    "initial": "997cf0539ee84397483c335ce524be9ea96942393821e48990a8a2c24c2b44ae",
+    "colmap_seed": "8074cbdb37146831eedb390c42835ac5ab8671ad9efa56eadc21309568be653f",
+    "points": 1989,
+    "xyz_mismatches": 0,
+    "rounded_rgb_channel_mismatches": 0,
+    "matching_images": 84,
+    "maximum_pose_error": 1.7763568394002505e-15,
+    "reference": "e5ff8d0974d97c7dc89926e8d3e7d28f271698db3ca055246cf55c79843176e7",
+    "final_gaussians": 1899119,
+    "cd_x100": 10.94976689942863,
+    "accuracy_x100": 10.932964227582202,
+    "completion_x100": 10.966569571275057,
+    "metric": "e6b94cabffeefd7e74fa124f3e3073c368283d279019ece7554165956e42ebbd"
+  },
+  "known_lights": true,
+  "views": 84,
+  "iterations": 30000,
+  "mls": false,
+  "geometry": {
+    "mode": "symmetric_point_to_triangle",
+    "mesh": "mesh/fuse_post.ply",
+    "samples_each": 5000000,
+    "seed": 0,
+    "scale": 100.0,
+    "evaluator": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd",
+    "source_scoring_script": "23c8c110c17fb26eff2a64d359e829c1014d46ca0c93069a2e24f67c999fe5ab"
+  },
+  "psnr": {
+    "group": "train",
+    "display": "sRGB",
+    "samples": 64,
+    "seed": 8517,
+    "offset": 123456,
+    "bounces": 3,
+    "roulette": 3,
+    "gain": 1
+  },
+  "deadline_utc": "2026-12-27T01:51:17Z",
+  "compares_to": "20261226-amd-shuffle1k-living",
+  "previous_receipt_commit": "5c6ea42fab9aa8321a8caccea33876023574c966",
+  "previous_handoff_commit": "e456eaf23a89cb165fd0f29ce90d59ee255ee7b2",
+  "changes": {
+    "renderer_settings.path_samples": 2
+  }
+}

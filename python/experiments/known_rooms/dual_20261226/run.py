@@ -1,4 +1,4 @@
-"""The assigned slowpos1k reconstruction on AMD. Keep the dataset read-only."""
+"""The assigned shuffle21 reconstruction on AMD. Keep the dataset read-only."""
 import argparse
 import csv
 import gc
@@ -16,8 +16,8 @@ from plyfile import PlyData
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
-TASK = json.loads((HERE / "slowpos1k.json").read_text())
-PRESET = HERE / "slowpos1k.yaml"
+TASK = json.loads((HERE / "shuffle21.json").read_text())
+PRESET = HERE / "shuffle21.yaml"
 
 
 def digest(path):
