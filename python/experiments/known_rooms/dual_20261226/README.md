@@ -1,14 +1,14 @@
 # AMD assignment for Living Room 2
 
-AMD owns **20261226-amd-shuffle21-living** only. The [last receipt](https://github.com/M-Gjerde/DifferentiablePointRendering/commit/5c6ea42fab9aa8321a8caccea33876023574c966) is already recorded. Do not duplicate any previous trial. NVIDIA owns interval11 and AAU owns open1k.
+AMD owns **20261226-amd-depth1k-living** only. The [last receipt](https://github.com/M-Gjerde/DifferentiablePointRendering/commit/57127a083b2c98366526d249b72e45e6e0e2a4dc) is already recorded. Do not duplicate any previous trial. NVIDIA owns interval11 and AAU owns open1k.
 
-Compare against shuffle1k on the same RX 7900 XTX. Revert to the better position rate and keep the same shuffled cameras, 1,000-step density interval and MLS off. The only change relative to shuffle1k is two forward samples per pixel instead of one, retaining one adjoint. Measure the effect on speed, model growth and quality at 30k. Keep the earlier fits and desk21 for subsequent held-out scoring.
+Compare directly against shuffle1k on the same RX 7900 XTX. Use one forward and one adjoint sample, shuffled views, growth every 1,000 steps. Raise only depth_distort_weight from 0.004 to 0.012, between the current setting and the original relative preset. Check whether concentrating the depth along each ray improves surface accuracy and completion. Keep all earlier fits available for final evaluation.
 
 Keep the same hardware, compiler and training conditions as plain11. The native and training source is unchanged. Reuse the verified HIP module if available. Its SHA-256 is d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3. Set B to the original build directory if reusing the module. Use a fresh output directory and report any concurrent GPU work.
 
 The coordinator owns `experiments/pbdr-dual-20261226`, based on `4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1`. Check out the exact published handoff commit in a fresh worktree. Record the SHA with `git rev-parse HEAD`. Keep the main checkout unchanged.
 
-Run one full 30,000-step fit from the original 1,989 positions and colors of 2DGS job 1258592. The reference CD ×100 is 10.9497669 (10.9329642 reconstruction to reference, 10.9665696 reverse). All 84 original 500 × 500 EXRs, supplied XML and three fixed mesh lights are required. No extra seeds, stereo, planes, masks or learned emitters. MLS loss and diagnostics are off. Use 2 forward and 1 adjoint samples, three bounces and roulette from bounce 1. Freeze topology after step 12,000. Only the dataset path differs from the sealed shuffle21 YAML. See [assignment](shuffle21.json) for the source and scoring hashes.
+Run one full 30,000-step fit from the original 1,989 positions and colors of 2DGS job 1258592. The reference CD ×100 is 10.9497669 (10.9329642 reconstruction to reference, 10.9665696 reverse). All 84 original 500 × 500 EXRs, supplied XML and three fixed mesh lights are required. No extra seeds, stereo, planes, masks or learned emitters. MLS loss and diagnostics are off. Use 1 forward and 1 adjoint samples, three bounces and roulette from bounce 1. Freeze topology after step 12,000. Only the dataset path differs from the sealed depth1k YAML. See [assignment](depth1k.json) for the source and scoring hashes.
 
 ## Build and verify
 
@@ -20,7 +20,7 @@ From the clean handoff worktree root, in Bash, run
 set -euo pipefail
 export H="$PWD/python/experiments/known_rooms/dual_20261226"
 export D="$HOME/ValeDrive/phd/pbdr/datasets/blender/living_room_pbdr_2"
-export B="$PWD/build-amd-shuffle21"
+export B="$PWD/build-amd-depth1k"
 export R="$PWD/python/OptimizationOutput/MLS/dual"
 export ACPP_VISIBILITY_MASK=hip OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 export OPENCV_IO_ENABLE_OPENEXR=1 OMP_WAIT_POLICY=PASSIVE
@@ -49,11 +49,11 @@ mkdir -p "$R/amd-hip"
 limit=$((1798334760 - $(date -u +%s)))
 test "$limit" -gt 5400
 timeout --kill-after=30s "$limit" python -B -u "$H/run.py" train "${args[@]}" \
-  2>&1 | tee "$R/amd-hip/shuffle21-$(date -u +%Y%m%dT%H%M%SZ).log"
+  2>&1 | tee "$R/amd-hip/depth1k-$(date -u +%Y%m%dT%H%M%SZ).log"
 python -B -u "$H/run.py" geometry "${args[@]}"
 python -B -u "$H/run.py" rgb "${args[@]}"
 ```
 
-Results live in `$R/amd-hip/20261226-amd-shuffle21-living/`. The CD score uses all final triangles, five million surface samples each way, seed zero, no alignment or filtering. PSNR averages the 84 full-frame sRGB scores, raw and OIDN separately at 64 samples. This is a HIP evaluation. Report training rates after 20 warmups, all-step and last 3k rates. Memory CSV samples KFD process counters and whole-card VRAM every 500 ms. Label them separately.
+Results live in `$R/amd-hip/20261226-amd-depth1k-living/`. The CD score uses all final triangles, five million surface samples each way, seed zero, no alignment or filtering. PSNR averages the 84 full-frame sRGB scores, raw and OIDN separately at 64 samples. This is a HIP evaluation. Report training rates after 20 warmups, all-step and last 3k rates. Memory CSV samples KFD process counters and whole-card VRAM every 500 ms. Label them separately.
 
-Return only a small receipt (assignment ID, commit and module hashes, GPU, sharing status, times, peak memory, final count, both CD directions, CD and raw/denoised PSNR) in `results/20261226-amd-shuffle21-living.json` next to this README on `experiments/pbdr-dual-20261226-amd-results`. Preserve the previous receipt. Include this new handoff commit as an ancestor of your results update and fast-forward your results branch. Keep logs, outputs, datasets and binaries off Git. Report failures with the last completed stage and any existing paths. The original assignment stays reserved to AMD until released by the coordinator.
+Return only a small receipt (assignment ID, commit and module hashes, GPU, sharing status, times, peak memory, final count, both CD directions, CD and raw/denoised PSNR) in `results/20261226-amd-depth1k-living.json` next to this README on `experiments/pbdr-dual-20261226-amd-results`. Preserve the previous receipt. Include this new handoff commit as an ancestor of your results update and fast-forward your results branch. Keep logs, outputs, datasets and binaries off Git. Report failures with the last completed stage and any existing paths. The original assignment stays reserved to AMD until released by the coordinator.
