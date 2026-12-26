@@ -1,0 +1,59 @@
+{
+  "id": "20261226-amd-extend1k-living",
+  "owner": "amd-hip",
+  "branch": "experiments/pbdr-dual-20261226",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "results_branch": "experiments/pbdr-dual-20261226-amd-results",
+  "dataset": "blender/living_room_pbdr_2",
+  "inputs": "c2104c31974f8826265c473b73e4ce4fff6e1e9a00ae9cec5b09fad424af5bb2",
+  "preset": "a4435af0c30da068da3ab1b0813a336532a56c6dc8f942177817105bb7cc45ef",
+  "original_preset": "537824e39146aaca36f0a28fbf8391c8b2a2b9d1f9fe98cc9ca17aaa8dd4ffee",
+  "source_bundle": "45f0fd15dba96bf9a6690318565217a186879d3775842da57c408f63861a993e",
+  "baseline_2dgs": {
+    "job": "1258592",
+    "manifest": "69d9e653dfc97a6fd54fc0bbce75da7d8cc87fd781abf844d9d6712f97a3032b",
+    "initial": "997cf0539ee84397483c335ce524be9ea96942393821e48990a8a2c24c2b44ae",
+    "colmap_seed": "8074cbdb37146831eedb390c42835ac5ab8671ad9efa56eadc21309568be653f",
+    "points": 1989,
+    "xyz_mismatches": 0,
+    "rounded_rgb_channel_mismatches": 0,
+    "matching_images": 84,
+    "maximum_pose_error": 1.7763568394002505e-15,
+    "reference": "e5ff8d0974d97c7dc89926e8d3e7d28f271698db3ca055246cf55c79843176e7",
+    "final_gaussians": 1899119,
+    "cd_x100": 10.94976689942863,
+    "accuracy_x100": 10.932964227582202,
+    "completion_x100": 10.966569571275057,
+    "metric": "e6b94cabffeefd7e74fa124f3e3073c368283d279019ece7554165956e42ebbd"
+  },
+  "known_lights": true,
+  "views": 84,
+  "iterations": 30000,
+  "mls": false,
+  "geometry": {
+    "mode": "symmetric_point_to_triangle",
+    "mesh": "mesh/fuse_post.ply",
+    "samples_each": 5000000,
+    "seed": 0,
+    "scale": 100.0,
+    "evaluator": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd",
+    "source_scoring_script": "23c8c110c17fb26eff2a64d359e829c1014d46ca0c93069a2e24f67c999fe5ab"
+  },
+  "psnr": {
+    "group": "train",
+    "display": "sRGB",
+    "samples": 64,
+    "seed": 8517,
+    "offset": 123456,
+    "bounces": 3,
+    "roulette": 3,
+    "gain": 1
+  },
+  "deadline_utc": "2026-12-27T01:51:17Z",
+  "compares_to": "20261226-amd-growth1k-living",
+  "previous_receipt_commit": "40ffb8460dcdd243f8ad9d5348b907bd9da3ac5f",
+  "previous_handoff_commit": "0ef588a64caa778578817e2a7a96ef1f41df09a5",
+  "changes": {
+    "topology_freeze_last_iterations": 9000
+  }
+}
