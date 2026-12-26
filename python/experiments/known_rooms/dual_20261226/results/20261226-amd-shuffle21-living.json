@@ -1,0 +1,165 @@
+{
+  "assignment": "20261226-amd-shuffle21-living",
+  "commit": "c2f14c92d80e97e90045fe5d29fa1841bff410ca",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "gpu": "AMD Radeon RX 7900 XTX gfx1100",
+  "backend": "hip",
+  "build": "Clang 22, AdaptiveCpp 25.10 SSCP HIP, ROCm 7.2, OIDN 2.5.1 HIP, Release, PALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON",
+  "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+  "inputs": "c2104c31974f8826265c473b73e4ce4fff6e1e9a00ae9cec5b09fad424af5bb2",
+  "settings": "e31e5478ae5d639406f120e5f5d0131a958bac7eb552ae9c38c23d88d4ec4edc",
+  "sharing": "PaleRealtimeViewer PID 25418 reported 4763201536 bytes before launch",
+  "pid": 1188007,
+  "initial_points": 1989,
+  "xyz_rgb_mismatches": 0,
+  "mls": false,
+  "reference_training": false,
+  "views": 84,
+  "image_size": [
+    500,
+    500
+  ],
+  "start_utc": "2026-12-26T18:01:59.864+00:00",
+  "fit_and_extraction_seconds": 1943.7914605140686,
+  "training_elapsed_seconds": 1790.8962024889988,
+  "iterations": 30000,
+  "hip_updates_per_second": {
+    "all_steps": 16.751389588244038,
+    "steady": 17.361225023530185,
+    "last_3k": 15.19204175245674
+  },
+  "steady_skip": 20,
+  "peak_bytes": {
+    "whole_card": 14538383360,
+    "trainer_kfd": 6472155136
+  },
+  "minimum_available": {
+    "disk_free_B": 64315363328,
+    "ram_available_B": 39224733696,
+    "vram_free_B": 11214643200
+  },
+  "final_points": 41951,
+  "full_mesh_triangles": 21398107,
+  "cd_x100": {
+    "accuracy": 14.369862383602394,
+    "completion": 18.32497234214545,
+    "cd": 16.347417362873923,
+    "samples_per_direction": 5000000,
+    "seed": 0,
+    "metric_sha256": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd"
+  },
+  "baseline_2dgs_cd_x100": 10.94976689942863,
+  "delta_cd_x100": 5.397650463445293,
+  "train_psnr": {
+    "raw_srgb_db": 20.25016393565515,
+    "denoised_srgb_db": 24.23318433306844,
+    "samples": 64,
+    "gain": 1.0
+  },
+  "verified_after": "2026-12-26T19:35:44+01:00",
+  "hashes": {
+    "run_config.yaml": "c3988e2fe18a05464b44a7baca7d13329dad35899d6bb4b56c01793b748a0d96",
+    "initial_points.ply": "bb15d575febf785db4c82b143bc4482f76b5276a23f5de783b9f92214200209f",
+    "points_final.ply": "43d161b73d79bcc7500a554dd038bb6e2806b305c8a55a9ba9479c4176fcf43f",
+    "metrics.csv": "922ee3b2acb4ce37c0c0a42514a467926cc0a26e6ce5399a7308accdd008294e",
+    "mesh/fuse_post.ply": "00b7688a88d2a7ec4b179e7473aec05e3f9ccd3f9f1cab64a7fac482a77ac91a",
+    "mesh/extraction.json": "37aec9e04d1d424dd6fd6bee49888ca17c4318d193a606c864f7962e035b91b1",
+    "complete.json": "de38a8c59881433ac3e8a669beaa76cd2c77e37de2f4753a7305fcd66b237a7e",
+    "cd.json": "3db188b3cd7fa1cb415ab8ef05f06472334eb9f333d6ab89deb9a044cc57b78d",
+    "train-64.json": "1bfbb12de61ae940b1757d84cabadf355a1ee4614605908c4b3f087b9369ad00"
+  },
+  "schedule_changes": {
+    "renderer_settings.path_samples": 2
+  },
+  "positive_growth_steps": [
+    1001,
+    2001,
+    3001,
+    4001,
+    5001,
+    6001,
+    7001,
+    8001,
+    9001,
+    10001,
+    11001
+  ],
+  "compared_to": {
+    "assignment": "20261226-amd-shuffle1k-living",
+    "receipt_commit": "455660fed0f41da5ecd415df41c516a560082774",
+    "delta_cd_x100": 0.24941828062282667,
+    "delta_points": -5738,
+    "delta_raw_srgb_db": 0.18855395784920503,
+    "delta_denoised_srgb_db": 0.4003395498505178,
+    "delta_accuracy_x100": 0.919371431915339,
+    "delta_completion_x100": -0.42053487066968387,
+    "steady_time_per_update_ratio": 1.1249560959217269,
+    "identical_camera_order": true,
+    "evolution": {
+      "positive_growth_count": 11,
+      "at_step": [
+        2000,
+        4000,
+        6000,
+        8000,
+        10000,
+        12000,
+        30000
+      ],
+      "points": [
+        3136,
+        7636,
+        18009,
+        32498,
+        41547,
+        47689,
+        47689
+      ],
+      "hip_updates_per_second_from_previous_or_step20": [
+        48.795,
+        32.085,
+        23.158,
+        19.423,
+        18.344,
+        17.941,
+        17.608
+      ]
+    }
+  },
+  "camera_cycles": {
+    "seed": 0,
+    "verified_rounds": 357,
+    "verified_partial_views": 12,
+    "matching_seeded_order": true
+  },
+  "evolution": {
+    "positive_growth_count": 11,
+    "at_step": [
+      2000,
+      4000,
+      6000,
+      8000,
+      10000,
+      12000,
+      30000
+    ],
+    "points": [
+      3132,
+      7627,
+      17402,
+      30515,
+      37328,
+      41951,
+      41951
+    ],
+    "hip_updates_per_second_from_previous_or_step20": [
+      45.801,
+      28.852,
+      19.985,
+      17.312,
+      16.373,
+      16.01,
+      15.63
+    ]
+  }
+}
