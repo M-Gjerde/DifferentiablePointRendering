@@ -1,0 +1,99 @@
+{
+  "assignment": "20261226-amd-growth1k-living",
+  "commit": "0ef588a64caa778578817e2a7a96ef1f41df09a5",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "gpu": "AMD Radeon RX 7900 XTX gfx1100",
+  "backend": "hip",
+  "build": "Clang 22, AdaptiveCpp 25.10 SSCP HIP, ROCm 7.2, OIDN 2.5.1 HIP, Release, PALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON",
+  "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+  "inputs": "c2104c31974f8826265c473b73e4ce4fff6e1e9a00ae9cec5b09fad424af5bb2",
+  "settings": "80dd481d75325f96f1ae7d861d2d0aedd9209135e7ca03d72e1e6b68bae86879",
+  "sharing": "PaleRealtimeViewer PID 25418 reported 4763201536 bytes before launch",
+  "pid": 279069,
+  "initial_points": 1989,
+  "xyz_rgb_mismatches": 0,
+  "mls": false,
+  "reference_training": false,
+  "views": 84,
+  "image_size": [
+    500,
+    500
+  ],
+  "start_utc": "2026-12-26T12:47:31.039+00:00",
+  "fit_and_extraction_seconds": 1808.5735619068146,
+  "training_elapsed_seconds": 1645.2895830119996,
+  "iterations": 30000,
+  "hip_updates_per_second": {
+    "all_steps": 18.233872206909364,
+    "steady": 18.941733180799016,
+    "last_3k": 16.459093947167595
+  },
+  "steady_skip": 20,
+  "peak_bytes": {
+    "whole_card": 14521417728,
+    "trainer_kfd": 6764605440
+  },
+  "minimum_available": {
+    "disk_free_B": 91041656832,
+    "ram_available_B": 35385073664,
+    "vram_free_B": 11231608832
+  },
+  "final_points": 49583,
+  "full_mesh_triangles": 21739054,
+  "cd_x100": {
+    "accuracy": 14.093724235888061,
+    "completion": 19.45556356022703,
+    "cd": 16.774643898057544,
+    "samples_per_direction": 5000000,
+    "seed": 0,
+    "metric_sha256": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd"
+  },
+  "baseline_2dgs_cd_x100": 10.94976689942863,
+  "delta_cd_x100": 5.824876998628914,
+  "train_psnr": {
+    "raw_srgb_db": 19.890160188149007,
+    "denoised_srgb_db": 23.77070399582371,
+    "samples": 64,
+    "gain": 1.0
+  },
+  "verified_after": "2026-12-26T14:19:04+01:00",
+  "hashes": {
+    "run_config.yaml": "582480c5ac7b1b5f4ca3455e10f2c46e5f66b92da5d655c649faf17592e83cf2",
+    "initial_points.ply": "bb15d575febf785db4c82b143bc4482f76b5276a23f5de783b9f92214200209f",
+    "points_final.ply": "53d1378cac5eedb1ce4dda310c5c46dd5247aebf02795dabc3f277434372b46d",
+    "metrics.csv": "2e932124f8f90e8e3c1997387caea94d49b775dc411fd7ebefdf2deddf118194",
+    "mesh/fuse_post.ply": "72dbfa6a3eb9317c9ed16ec3275eba0885494ab6aa63a56808e97e1abce33c77",
+    "mesh/extraction.json": "c41dc496e8ff3793e127b5b453fa4e3f3d9e1ffeb47a79bf8414ab41ffa0c87d",
+    "complete.json": "b8a07ab767e7dac523665cfe53c09b76c9a91d81d2fda5deb3216312ee3c14b2",
+    "cd.json": "d347b406c077d2e17fe604ab2970cbe58970eb750992e82d57b363cf1b06deda",
+    "train-64.json": "7cfa7ee0cd0b38d4871954c6d8460fe9829f6d8c2c7e1dc87c4a71e23c9d2b4f"
+  },
+  "schedule_changes": {
+    "densification_interval": 1000,
+    "densification_grad_abs_min": 0.00055,
+    "densification_grad_abs_min_final": 0.0014,
+    "densification_grad_abs_min_decay_start_iteration": 6000,
+    "densification_grad_abs_min_decay_end_iteration": 11000
+  },
+  "positive_growth_steps": [
+    1001,
+    2001,
+    3001,
+    4001,
+    5001,
+    6001,
+    7001,
+    8001,
+    9001,
+    10001,
+    11001
+  ],
+  "compared_to": {
+    "assignment": "20261226-amd-plain11-living",
+    "receipt_commit": "23ca281dc08e22bd0ac12cc115995ed57087d0b5",
+    "delta_cd_x100": -1.2069467492888286,
+    "delta_points": -38914,
+    "delta_raw_srgb_db": 0.3730252771905036,
+    "delta_denoised_srgb_db": 1.0543091481280058
+  }
+}
