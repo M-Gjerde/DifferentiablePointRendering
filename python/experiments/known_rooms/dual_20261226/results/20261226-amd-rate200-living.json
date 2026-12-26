@@ -1,0 +1,213 @@
+{
+  "assignment": "20261226-amd-rate200-living",
+  "commit": "f8b147173bd1615aa01e27e9553a1e5aa1b67985",
+  "base": "4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1",
+  "gpu": "AMD Radeon RX 7900 XTX gfx1100",
+  "backend": "hip",
+  "build": "Clang 22, AdaptiveCpp 25.10 SSCP HIP, ROCm 7.2, OIDN 2.5.1 HIP, Release, PALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON",
+  "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+  "inputs": "c2104c31974f8826265c473b73e4ce4fff6e1e9a00ae9cec5b09fad424af5bb2",
+  "settings": "85ac31eaebab57359de9579844cc8078cdb0c4beeb4b4dca31fed34e11f51206",
+  "sharing": "PaleRealtimeViewer PID 25418 reported 4763201536 bytes before launch",
+  "pid": 868785,
+  "initial_points": 1989,
+  "xyz_rgb_mismatches": 0,
+  "mls": false,
+  "reference_training": false,
+  "views": 84,
+  "image_size": [
+    500,
+    500
+  ],
+  "start_utc": "2026-12-26T16:17:20.387+00:00",
+  "fit_and_extraction_seconds": 2550.1488904953003,
+  "training_elapsed_seconds": 2352.843003938997,
+  "iterations": 30000,
+  "hip_updates_per_second": {
+    "all_steps": 12.750531994602145,
+    "steady": 13.114360498824107,
+    "last_3k": 11.792926510743564
+  },
+  "steady_skip": 20,
+  "peak_bytes": {
+    "whole_card": 14733172736,
+    "trainer_kfd": 8641556480
+  },
+  "minimum_available": {
+    "disk_free_B": 73211449344,
+    "ram_available_B": 33439027200,
+    "vram_free_B": 11019853824
+  },
+  "final_points": 324529,
+  "full_mesh_triangles": 31451693,
+  "cd_x100": {
+    "accuracy": 20.370597766722813,
+    "completion": 16.858485521871657,
+    "cd": 18.614541644297237,
+    "samples_per_direction": 5000000,
+    "seed": 0,
+    "metric_sha256": "7e06256e40451f22756ceba1ca75864b3b497a0528fac86a6153ab14b00955fd"
+  },
+  "baseline_2dgs_cd_x100": 10.94976689942863,
+  "delta_cd_x100": 7.664774744868607,
+  "train_psnr": {
+    "raw_srgb_db": 18.176573789846408,
+    "denoised_srgb_db": 20.7258664899135,
+    "samples": 64,
+    "gain": 1.0
+  },
+  "verified_after": "2026-12-26T18:01:35+01:00",
+  "hashes": {
+    "run_config.yaml": "5d0ebcc96c3e21a17ae3e3f2891eca4407292d8b46d9be4a2d7f4f5596cc28d3",
+    "initial_points.ply": "bb15d575febf785db4c82b143bc4482f76b5276a23f5de783b9f92214200209f",
+    "points_final.ply": "76c4281d5f1120317e43f4bc85788b02be0763ecb5984061364a228c2cc48f8e",
+    "metrics.csv": "6ebb374b231b102d5e81f8ec20e9958bbd182cbc1c0b09d63cc202440b936ab9",
+    "mesh/fuse_post.ply": "81e4303cd15de26ac65ca3e7ab186b02a463016b52035dfbe1a12364d4301df3",
+    "mesh/extraction.json": "f20e189bbe00e070ccdc5321a289a60fe7dc17a4707355abf73dc7d00adb431c",
+    "complete.json": "128b201ddfb5f518cd960da0b1d3df495a22e5a208c0e5c1c50c99e887658e22",
+    "cd.json": "e3826ebdd0b72c24e066f380f333329288c724325c6e079d8a32eb9c3137f054",
+    "train-64.json": "d3c5be9c2eebc963f5450425415a82ad47c4e95f7cce4f97ca16f80dc69c859e"
+  },
+  "prior_interruption": {
+    "pid": 819782,
+    "step": 3200,
+    "reason": "Whole-card VRAM guard during concurrent Ollama load",
+    "minimum_sampled_free_bytes": 3471020032,
+    "restarted_from_original_seed": true
+  },
+  "schedule_changes": {
+    "densification_interval": 200
+  },
+  "positive_growth_steps": [
+    401,
+    601,
+    801,
+    1001,
+    1201,
+    1401,
+    1601,
+    1801,
+    2001,
+    2201,
+    2401,
+    2601,
+    2801,
+    3001,
+    3201,
+    3401,
+    3601,
+    3801,
+    4001,
+    4201,
+    4401,
+    4601,
+    4801,
+    5001,
+    5201,
+    5401,
+    5601,
+    5801,
+    6001,
+    6201,
+    6401,
+    6601,
+    6801,
+    7001,
+    7201,
+    7401,
+    7601,
+    7801,
+    8001,
+    8201,
+    8401,
+    8601,
+    8801,
+    9001,
+    9201,
+    9401,
+    9601,
+    9801,
+    10001,
+    10201,
+    10401,
+    10601,
+    10801,
+    11001,
+    11201,
+    11401,
+    11601,
+    11801
+  ],
+  "compared_to": {
+    "assignment": "20261226-amd-growth1k-living",
+    "receipt_commit": "40ffb8460dcdd243f8ad9d5348b907bd9da3ac5f",
+    "delta_cd_x100": 1.8398977462396928,
+    "delta_points": 274946,
+    "delta_raw_srgb_db": -1.7135863983025992,
+    "delta_denoised_srgb_db": -3.044837505910209,
+    "delta_accuracy_x100": 6.276873530834752,
+    "delta_completion_x100": -2.5970780383553738,
+    "steady_time_per_update_ratio": 1.4443505028321753,
+    "identical_camera_order": true,
+    "evolution": {
+      "positive_growth_count": 11,
+      "at_step": [
+        2000,
+        4000,
+        6000,
+        8000,
+        10000,
+        12000,
+        30000
+      ],
+      "points": [
+        3131,
+        7765,
+        18383,
+        33736,
+        42823,
+        49583,
+        49583
+      ],
+      "hip_updates_per_second_from_previous_or_step20": [
+        49.31,
+        32.383,
+        22.808,
+        19.225,
+        17.879,
+        17.301,
+        16.955
+      ]
+    }
+  },
+  "evolution": {
+    "positive_growth_count": 58,
+    "at_step": [
+      2000,
+      4000,
+      6000,
+      8000,
+      10000,
+      12000,
+      30000
+    ],
+    "points": [
+      60018,
+      218882,
+      303778,
+      307662,
+      309954,
+      324529,
+      324529
+    ],
+    "hip_updates_per_second_from_previous_or_step20": [
+      37.973,
+      16.341,
+      12.347,
+      11.833,
+      12.027,
+      11.822,
+      12.457
+    ]
+  }
+}
