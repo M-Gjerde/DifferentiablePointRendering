@@ -125,7 +125,7 @@ def main():
         raise RuntimeError("Run without -O to retain validation")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["verify", "preflight", "train", "geometry", "validation", "test"])
-    parser.add_argument("--assignment", required=True, choices=["desk21"])
+    parser.add_argument("--assignment", required=True, choices=["desk21", "roof11"])
     parser.add_argument("--data", type=Path, default=Path.home() / "ValeDrive/phd/pbdr/datasets")
     parser.add_argument("--root", type=Path, default=REPO / "python/OptimizationOutput/MLS/dual")
     parser.add_argument("--module", type=Path)

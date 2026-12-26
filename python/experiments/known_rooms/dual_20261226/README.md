@@ -1,14 +1,14 @@
-# AMD assignment for Living Room 2
+# AMD assignment for the roof lamp
 
-AMD owns **20261226-amd-depth1k-living** only. The [last receipt](https://github.com/M-Gjerde/DifferentiablePointRendering/commit/57127a083b2c98366526d249b72e45e6e0e2a4dc) is already recorded. Do not duplicate any previous trial. NVIDIA owns interval11 and AAU owns open1k.
-
-Compare directly against shuffle1k on the same RX 7900 XTX. Use one forward and one adjoint sample, shuffled views, growth every 1,000 steps. Raise only depth_distort_weight from 0.004 to 0.012, between the current setting and the original relative preset. Check whether concentrating the depth along each ray improves surface accuracy and completion. Keep all earlier fits available for final evaluation.
+AMD owns **20261226-amd-roof11-roof** only. The [previous receipt](https://github.com/M-Gjerde/DifferentiablePointRendering/commit/2e24a8e583dbbd218d30753a753d679826f6cef3) is recorded. Do not run any Living Room job or any other lamp fit from this checkout. NVIDIA owns slim21 roof, AMD completed desk21 and AAU owns open11. Keep existing results.
 
 Keep the same hardware, compiler and training conditions as plain11. The native and training source is unchanged. Reuse the verified HIP module if available. Its SHA-256 is d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3. Set B to the original build directory if reusing the module. Use a fresh output directory and report any concurrent GPU work.
 
 The coordinator owns `experiments/pbdr-dual-20261226`, based on `4219fa09ed6b7f4d3b6b3b4b39d73e6944cddec1`. Check out the exact published handoff commit in a fresh worktree. Record the SHA with `git rev-parse HEAD`. Keep the main checkout unchanged.
 
-Run one full 30,000-step fit from the original 1,989 positions and colors of 2DGS job 1258592. The reference CD ×100 is 10.9497669 (10.9329642 reconstruction to reference, 10.9665696 reverse). All 84 original 500 × 500 EXRs, supplied XML and three fixed mesh lights are required. No extra seeds, stereo, planes, masks or learned emitters. MLS loss and diagnostics are off. Use 1 forward and 1 adjoint samples, three bounces and roulette from bounce 1. Freeze topology after step 12,000. Only the dataset path differs from the sealed depth1k YAML. See [assignment](depth1k.json) for the source and scoring hashes.
+The ordered AAU open11 is a different trial. This fit measures whether shuffled views and one path each way meet the speed and quality goals for the lamp. Use [lamp.py](lamp.py) and the [pinned recipe](roof11.json). The dataset root for this command is the ValeDrive **datasets** directory. Wait for all 66 files including the new seed and evaluation assets to sync by hash. Keep the originals read-only.
+
+Run 30,000 updates with 1 forward and 1 adjoint sample per pixel, seeded shuffling without replacement of the 21 views, roulette at bounce 1, three bounces, fixed topology, no MLS and known two-sided emission. The training-only 130,324-point prior comes from 21 stereo views and fitting the fixture and receivers. The runner replaces the exported estimated bulb with the true emitter alone, merges clipped long-exposure channels with the measured short exposure and verifies all merged pixels and camera XML. Data are staged privately inside the assignment folder. The scoring reference is used only by the geometry command. Avoid launching the YAML directly.
 
 ## Build and verify
 
@@ -19,14 +19,14 @@ From the clean handoff worktree root, in Bash, run
 ```bash
 set -euo pipefail
 export H="$PWD/python/experiments/known_rooms/dual_20261226"
-export D="$HOME/ValeDrive/phd/pbdr/datasets/blender/living_room_pbdr_2"
-export B="$PWD/build-amd-depth1k"
+export D="$HOME/ValeDrive/phd/pbdr/datasets"
+export B="$PWD/build-amd-roof11"
 export R="$PWD/python/OptimizationOutput/MLS/dual"
 export ACPP_VISIBILITY_MASK=hip OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 export OPENCV_IO_ENABLE_OPENEXR=1 OMP_WAIT_POLICY=PASSIVE
 export PYTHONPATH="$B:$PWD/python" PYTHONDONTWRITEBYTECODE=1
-(cd "$D" && sha256sum --quiet -c "$H/living.sha256")
-python -B "$H/run.py" verify --data "$D"
+(cd "$D" && sha256sum --quiet -c "$H/roof.sha256")
+python -B "$H/lamp.py" verify --assignment roof11 --data "$D"
 git submodule update --init --recursive
 cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="${ACPP_PREFIX:-/opt/AdaptiveCpp}" \
@@ -34,26 +34,26 @@ cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DACPP_TARGETS=generic -DBUILD_PYBIND=ON -DPALE_DEFAULT_SURFEL_BUFFERS_ONLY=ON \
   -DPALE_TRAINING_OIDN=ON -DPython3_EXECUTABLE="$(command -v python)"
 cmake --build "$B" --target pale --parallel 4
-args=(--module "$B/pale.so" --data "$D" --root "$R")
-python -B "$H/run.py" preflight "${args[@]}"
+args=(--assignment roof11 --module "$B/pale.so" --data "$D" --root "$R")
+python -B "$H/lamp.py" preflight "${args[@]}"
 ```
 
-All 91 hashes must match the [ValeDrive manifest](living.sha256) before training. Wait for sync if a file is missing. Keep ValeDrive read-only. Verify the selected HIP device is the discrete GPU, leave at least 3 GiB GPU headroom after expected growth, allow ample host RAM and disk for extraction, and preserve viewer priority. Keep AMD timings separate from CUDA, reporting other concurrent GPU work. Stop if HIP or OIDN is unavailable.
+If reusing the verified module, set B before exporting PYTHONPATH and skip the submodule and CMake build commands. Check the discrete HIP GPU, OIDN, host resources and aggregate reservations with a generous margin for extraction. Desk21 used 6,989 MiB in KFD. Allow for the larger roof seed and full-mesh export, accounting for the viewer, any other user workloads and reserved starts. Defer the fit if the expected peak does not fit safely. Keep at least 3 GiB GPU headroom for the viewer. Keep results separate from CUDA timings. Report sharing and preserve user priority.
 
 ## Single launch and scoring
 
-Check the study deadline (27 December 2026 at 01:51:17 UTC) and allow time for extraction and scoring. Do not retry a completed fit. The runner creates a new, exclusive assignment directory, records hashes and memory, then extracts just the final mesh after releasing the optimizer. Keep the same environment in this shell.
+Check the study deadline (27 December 2026 at 01:51:17 UTC). Allow time for extraction and scoring. Do not repeat a completed fit. The runner reserves a fresh assignment directory, records hashes and memory, then extracts only the final mesh. Keep the same environment.
 
 ```bash
 mkdir -p "$R/amd-hip"
 limit=$((1798334760 - $(date -u +%s)))
 test "$limit" -gt 5400
-timeout --kill-after=30s "$limit" python -B -u "$H/run.py" train "${args[@]}" \
-  2>&1 | tee "$R/amd-hip/depth1k-$(date -u +%Y%m%dT%H%M%SZ).log"
-python -B -u "$H/run.py" geometry "${args[@]}"
-python -B -u "$H/run.py" rgb "${args[@]}"
+timeout --kill-after=30s "$limit" python -B -u "$H/lamp.py" train "${args[@]}" \
+  2>&1 | tee "$R/amd-hip/roof11-$(date -u +%Y%m%dT%H%M%SZ).log"
+python -B -u "$H/lamp.py" geometry "${args[@]}"
+python -B -u "$H/lamp.py" validation "${args[@]}"
 ```
 
-Results live in `$R/amd-hip/20261226-amd-depth1k-living/`. The CD score uses all final triangles, five million surface samples each way, seed zero, no alignment or filtering. PSNR averages the 84 full-frame sRGB scores, raw and OIDN separately at 64 samples. This is a HIP evaluation. Report training rates after 20 warmups, all-step and last 3k rates. Memory CSV samples KFD process counters and whole-card VRAM every 500 ms. Label them separately.
+Files remain in `$R/amd-hip/20261226-amd-roof11-roof/`. The CD score uses every triangle, five million samples per direction, seed zero, no alignment or filtering. PSNR measures full frames on three validation views at gain 16, raw and OIDN separately at 64 samples. Leave the six test views sealed.
 
-Return only a small receipt (assignment ID, commit and module hashes, GPU, sharing status, times, peak memory, final count, both CD directions, CD and raw/denoised PSNR) in `results/20261226-amd-depth1k-living.json` next to this README on `experiments/pbdr-dual-20261226-amd-results`. Preserve the previous receipt. Include this new handoff commit as an ancestor of your results update and fast-forward your results branch. Keep logs, outputs, datasets and binaries off Git. Report failures with the last completed stage and any existing paths. The original assignment stays reserved to AMD until released by the coordinator.
+Return one small receipt next to this README in `results/20261226-amd-roof11-roof.json` on `experiments/pbdr-dual-20261226-amd-results`. Include the assignment SHA as an ancestor of your fast-forward. Use desk21 as the receipt template, with 21 views, initial and final counts, training rates after 20 warmups, all-step and last 3k rates, full-mesh CD and directions, peak KFD and card memory, timing, binary, inputs, settings, file hashes, sharing, and `validation_psnr` in place of train_psnr. Omit the Living Room baseline. Keep raw outputs, datasets and binaries off Git. Report any failure stage and existing paths. Keep this assignment reserved until released.
