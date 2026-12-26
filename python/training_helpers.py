@@ -1145,6 +1145,7 @@ def load_target_images(
     all_camera_ids = render.get_all_camera_names(renderer)
     target_images: dict[str, np.ndarray] = {}
     images_path = io_utils.dataset_image_directory(target_path)
+    exposure = io_utils.training_exposure(target_path)
     if not images_path.is_dir():
         raise RuntimeError(f"Target dataset is missing images directory: {images_path}")
 
@@ -1172,6 +1173,11 @@ def load_target_images(
             )
         image_path = candidates[0]
 
+        if exposure is not None:
+            if target_color_space == "srgb":
+                raise ValueError("A linear RGB16 sensor exposure cannot be interpreted as sRGB.")
+            target_images[camera_name] = io_utils.load_exposed_rgb16(image_path, exposure)
+            continue
         target_images[camera_name] = io_utils.load_target_image(
             image_path,
             color_space=target_color_space,

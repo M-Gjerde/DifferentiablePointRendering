@@ -21,6 +21,7 @@ struct Stats {
 struct Buffers {
     unsigned* candidates = nullptr;
     float3* centers = nullptr;
+    SearchCenter* leafCenters = nullptr;
     Frame* frames = nullptr;
     Patch* patches = nullptr;
     float3* position = nullptr;
@@ -40,6 +41,7 @@ struct Workspace {
         auto freeIfAllocated = [&](auto* p) { if (p) sycl::free(p, q); };
         freeIfAllocated(buffers.candidates);
         freeIfAllocated(buffers.centers);
+        freeIfAllocated(buffers.leafCenters);
         freeIfAllocated(buffers.frames);
         freeIfAllocated(buffers.patches);
         freeIfAllocated(buffers.position);
@@ -60,6 +62,7 @@ struct Workspace {
             };
             allocate(buffers.candidates, size_t(n) * k);
             allocate(buffers.centers, n);
+            allocate(buffers.leafCenters, n);
             allocate(buffers.frames, n);
             allocate(buffers.patches, n);
             allocate(buffers.position, n);
@@ -139,11 +142,18 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         const auto* nodes = scene.blasNodes;
         const auto* ranges = scene.blasRanges;
         const auto* instance = scene.instances + scene.soleCloudInstance;
+        q.parallel_for<class GatherCenters>(rows, [=](sycl::id<1> id) {
+            if (!b.stats->rebuilt) return;
+            const unsigned i = permutation[id[0]];
+            b.centers[i] = points[i].position;
+            b.leafCenters[id[0]] = searchCenter(points, i);
+        });
         q.parallel_for<class Search>(rows, [=](sycl::id<1> id) {
             if (!b.stats->rebuilt) return;
-            const unsigned i = id[0];
-            b.centers[i] = points[i].position;
-            gather(nodes + ranges[instance->blasRangeIndex].firstNode, permutation, points, i,
+            // Nearby queries usually take the same branches. Launch in BLAS
+            // leaf order, keeping candidate lists and ties in optimizer rows.
+            const unsigned i = permutation[id[0]];
+            gather(nodes + ranges[instance->blasRangeIndex].firstNode, b.leafCenters, points, i,
                    options.candidates, b.candidates + size_t(i)*options.candidates);
         });
         if (profile) q.wait_and_throw();

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -539,7 +540,50 @@ def resolve_dataset_file(dataset_folder: Path, filename: str, description: str) 
     return file_path.resolve()
 
 
+def training_exposure(dataset_folder: Path) -> dict | None:
+    """Read an explicit linear sensor target, leaving other capture layouts alone."""
+    manifest = Path(dataset_folder) / "exposures.json"
+    if not manifest.is_file():
+        return None
+    data = json.loads(manifest.read_text())
+    target = data.get("pbdr_training") if isinstance(data, dict) else None
+    if target is None:
+        return None
+    directory = Path(target["directory"])
+    gain = float(target["multiplier"])
+    if (target["encoding"] != "linear_rgb16" or not np.isfinite(gain) or gain <= 0
+            or directory.is_absolute() or ".." in directory.parts or directory.parts[:1] != ("images",)):
+        raise ValueError(f"Invalid PBdR training exposure in {manifest}")
+    return target
+
+
+def load_exposed_rgb16(path: Path, exposure: dict) -> np.ndarray:
+    """Preserve all 16 bits and the same scene-linear scale as the fitted lights."""
+    import cv2
+
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw is None or raw.dtype != np.uint16 or raw.ndim != 3 or raw.shape[-1] != 3:
+        raise ValueError(f"Expected a three-channel RGB16 image at {path}")
+    return np.ascontiguousarray(raw[..., ::-1], dtype=np.float32) / (65535.0 * float(exposure["multiplier"]))
+
+
+def mask_saturated_targets(targets: dict, weights: dict, exposure: dict) -> dict:
+    """Give zero RGB weight to any pixel with a censored channel."""
+    limit = np.float32(1.0 / float(exposure["multiplier"]))
+    result = {}
+    for name, image in targets.items():
+        valid = image[..., :3].max(axis=-1) < limit
+        weight = np.asarray(weights.get(name, 1.0), dtype=np.float32)
+        if weight.shape == (*valid.shape, 1):
+            weight = weight[..., 0]
+        result[name] = np.ascontiguousarray(valid * weight, dtype=np.float32)
+    return result
+
+
 def dataset_image_directory(dataset_folder: Path) -> Path:
+    exposure = training_exposure(dataset_folder)
+    if exposure is not None:
+        return Path(dataset_folder) / exposure["directory"]
     images = Path(dataset_folder) / "images"
     primary = images / "exposure_0ev"
     return primary if primary.is_dir() else images
@@ -565,7 +609,12 @@ def configure_paths_from_dataset_folder(config) -> None:
     # A portable dataset owns its optional ground-truth geometry.
     local_ground_truth = dataset_folder / "gt.ply"
     if config.ground_truth is None and getattr(config, "auto_dataset_ground_truth", True) and local_ground_truth.is_file():
-        config.ground_truth = local_ground_truth.resolve()
+        # The lamp archives tag reference-only bulb meshes in the PLY header.
+        # Auto-scoring a full scene against just its light is meaningless.
+        with local_ground_truth.open("rb") as stream:
+            header = stream.read(1024).split(b"end_header", 1)[0]
+        if b"comment Emitter ground truth only." not in header:
+            config.ground_truth = local_ground_truth.resolve()
 
 def resolve_output_dir(output_dir: Path, output_dir_is_explicit: bool) -> Path:
     python_project_dir = Path(__file__).resolve().parent

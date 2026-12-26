@@ -48,6 +48,14 @@ METRICS_COLUMNS = (
 )
 
 
+def flush_training_logs(csv_file, mls_file, step: int, interval: int, last: int) -> None:
+    """Keep the first and final rows visible even in a short batch."""
+    if step == 1 or step == last or step % interval == 0:
+        csv_file.flush()
+        if mls_file is not None:
+            mls_file.flush()
+
+
 class MetricsCSVWriter:
     """Validate every optimization row against the canonical CSV schema."""
 

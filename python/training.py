@@ -28,7 +28,7 @@ from config import OptimizationConfig
 from geometry_metrics import GeometryMetricsTrail
 from iteration_profile import profiled_step
 from mesh_subprocess import run_mesh_subprocess
-from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter
+from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter, flush_training_logs
 from known_lighting import resolve_radiance
 from densification_diagnostics import DensificationDiagnostics
 from terminal_output import print_status, supports_color
@@ -866,6 +866,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         else:
             print_status("No initialized emitter has positive radiance and area. Using uniform RGB weights.")
 
+    highlight_weighted = bool(rgb_weights)
+    exposure = io_utils.training_exposure(Path(config.dataset_path))
+    if exposure and exposure.get("ignore_saturation"):
+        rgb_weights = io_utils.mask_saturated_targets(target_images, rgb_weights, exposure)
+        masked = sum(np.count_nonzero(w == 0) for w in rgb_weights.values())
+        total = sum(w.size for w in rgb_weights.values())
+        print_status(f"Linear sensor gain {exposure['multiplier']:g}. Excluded {masked}/{total} RGB pixels ({masked/total:.2%}).")
+
     rgb_asinh_scale = losses.resolve_rgb_asinh_scale(
         target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
     )
@@ -910,7 +918,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_relative_anchor": rgb_relative_anchor,
         "resolved_relative_floor": rgb_relative_floor,
         "rgb_highlight_weighting": config.rgb_highlight_weighting,
-        "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if rgb_weights else None,
+        "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if highlight_weighted else None,
+        "sensor_exposure": exposure,
         "rgb_highlight_floor": config.rgb_highlight_floor,
         "rgb_highlight_bound_fraction": config.rgb_highlight_bound_fraction,
         "rgb_highlight_receiver_bounds": highlight_receiver_bounds,
@@ -1452,11 +1461,15 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         )
     if config.profile_iterations and not use_device_training_step:
         raise ValueError("Iteration profiling requires native fused training")
-    with open(metrics_csv_path, "w", newline="") as csv_file, (
+    # Preserve per-step visibility for both viewers. On network filesystems
+    # batch writers can otherwise spend more time on flushes than rendering.
+    flush_every = 1 if viewer_session or config.enable_metrics else config.metrics_flush_interval
+    with open(metrics_csv_path, "w", newline="", buffering=131072 if flush_every > 1 else -1) as csv_file, (
         (config.output_dir / "iteration_profile.jsonl").open("w", buffering=1)
         if config.profile_iterations else nullcontext()
     ) as profile_file, (
-        (config.output_dir / "mls.jsonl").open("w", buffering=1) if mls_enabled else nullcontext()
+        (config.output_dir / "mls.jsonl").open("w", buffering=131072 if flush_every > 1 else 1)
+        if mls_enabled else nullcontext()
     ) as mls_file:
         csv_writer = csv.writer(csv_file)
         mls_topology_changed = True
@@ -2154,7 +2167,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             grad_opacity_total_max,
                         ] + mls_values + (density_diagnostics.values if density_diagnostics else [])
                     )
-                    csv_file.flush()
+                    flush_training_logs(csv_file, mls_file, iteration, flush_every, config.iterations)
                     if viewer_session:
                         if should_save_point_cloud:
                             viewer_session.state["saved_iteration"] = global_iteration
@@ -2768,7 +2781,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     ]
                 )
 
-                csv_file.flush()
+                flush_training_logs(csv_file, mls_file, iteration, flush_every, config.iterations)
                 if viewer_session:
                     if should_save_point_cloud:
                         viewer_session.state["saved_iteration"] = global_iteration

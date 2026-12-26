@@ -32,7 +32,7 @@ SCENES = ("horse", "teapot", "workbench", "dragon", "plant", "restaurant")
 ORB_SCENES = ("cactus", "baking", "ball", "blocks", "chips", "curry", "teapot", "gnome")
 SPECULAR_SCENES = ("horse", "dragon", "plant", "teapot")
 DATA_ROOT = Path.home() / "ValeDrive/phd/pbdr/datasets"
-BATCH_CONFIG = PYTHON_DIR.parent / "config/train_all.yaml"
+BATCH_CONFIG = PYTHON_DIR.parent / "config/ggx_bounded_relative_default.yaml"
 
 
 def check_scene(dataset: Path, masked: bool) -> int:

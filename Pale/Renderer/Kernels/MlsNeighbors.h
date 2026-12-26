@@ -52,9 +52,24 @@ inline float lowerBound2(const BVHNode& node, const float3& p) {
     return dot(delta, delta);
 }
 
+// Training stages only the data used by the search in contiguous leaf order.
+// The CPU viewer can use the original permutation directly.
+struct alignas(16) SearchCenter {
+    float x, y, z;
+    unsigned row;
+};
+
+inline SearchCenter searchCenter(const Point* points, unsigned row) {
+    const auto p = points[row].position;
+    return {p.x(), p.y(), p.z(), points[row].isEmissive() ? UINT32_MAX : row};
+}
+
+inline SearchCenter searchCenter(const Point*, SearchCenter center) { return center; }
+
 // The already refitted point BLAS conservatively encloses the centers in
 // cloud space. Leaves index permutation slots, never optimizer rows directly.
-inline void gather(const BVHNode* nodes, const unsigned* permutation, const Point* points,
+template<class Entry>
+inline void gather(const BVHNode* nodes, const Entry* order, const Point* points,
                    unsigned i, unsigned k, unsigned* ids) {
     ids[0] = i;
     for (unsigned j = 1; j < k; ++j) ids[j] = UINT32_MAX;
@@ -78,9 +93,10 @@ inline void gather(const BVHNode* nodes, const unsigned* permutation, const Poin
             continue;
         }
         for (unsigned slot = node.leftFirst; slot < node.leftFirst + node.triCount; ++slot) {
-            const unsigned j = permutation[slot];
-            if (j == i || points[j].isEmissive()) continue;
-            const auto v = points[j].position - p;
+            const auto c = searchCenter(points, order[slot]);
+            const unsigned j = c.row;
+            if (j == i || j == UINT32_MAX) continue;
+            const auto v = float3{c.x, c.y, c.z} - p;
             const float d2 = dot(v, v);
             if (d2 <= nearest.limit()) nearest.insert({d2, j});
         }

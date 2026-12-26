@@ -382,17 +382,20 @@ namespace Pale {
         const auto scene = pkg.scene;
         const size_t pixels = size_t(sensor.width) * sensor.height;
         if (settings.sharedHeightEnabled || settings.integratorKind != IntegratorKind::pathTracing ||
-            settings.pathSamples < 2 ||
             (!scene.triangleCount && scene.soleCloudInstance != kInvalidIndex &&
              rendererDebugPointHitBatchSize(settings) > 1) ||
             !pixels || pixels > UINT32_MAX)
             return {};
-        if (pixels > w.primaryCapacity) {
+        // Even a single draw reuses the gather in forward transport and replay.
+        // Start with the sparse film budget. If a view overflows it, grow once
+        // on the next gather, up to 768 x 768 full prefixes (1,296 MiB).
+        constexpr size_t maxRecords = 27u * 1024u * 1024u;
+        constexpr size_t stride = PrimaryHitRecord::recordsPerActiveRay;
+        const size_t capacity = std::max<size_t>(pixels, w.primaryCapacity);
+        const size_t sparse = capacity * PrimaryHitRecord::recordsPerPixel;
+        const size_t budget = std::min(maxRecords, w.peakActivePixels * stride > sparse ? capacity * stride : sparse);
+        if (pixels > w.primaryCapacity || budget > w.primaryRecordBudget) {
             pkg.queue.wait_and_throw();
-            if (w.primaryHits.records) sycl::free(w.primaryHits.records, pkg.queue);
-            if (w.primaryHits.instances) sycl::free(w.primaryHits.instances, pkg.queue);
-            w.primaryHits = {};
-            w.primaryCapacity = 0;
             // Compaction and staged replay need only the pixel list. Bound
             // prefix storage independently of film size and keep the list
             // usable even when no records fit. Overflow rays retrace normally.
@@ -405,11 +408,17 @@ namespace Pale {
                 return nullptr;
             };
             auto& cache = w.primaryHits;
-            cache.instances = allocate.template operator()<uint32_t>(CameraPixelList::storage(pixels));
-            if (!cache.instances) return {};
-            constexpr size_t maxRecords = 24u * 1024u * 1024u; // 1,152 MiB, 524,288 ray prefixes
-            for (size_t n = std::min(maxRecords, pixels * PrimaryHitRecord::recordsPerPixel);
-                 n >= PrimaryHitRecord::recordsPerActiveRay; n /= 2) {
+            if (pixels > w.primaryCapacity) {
+                if (cache.instances) sycl::free(cache.instances, pkg.queue);
+                cache.instances = allocate.template operator()<uint32_t>(CameraPixelList::storage(pixels));
+                w.primaryCapacity = cache.instances ? static_cast<uint32_t>(pixels) : 0u;
+                if (!cache.instances) return {};
+            }
+            if (cache.records) sycl::free(cache.records, pkg.queue);
+            cache.records = nullptr;
+            cache.recordCapacity = 0;
+            w.primaryRecordBudget = static_cast<uint32_t>(budget);
+            for (size_t n = budget; n >= stride; n /= 2) {
                 cache.records = allocate.template operator()<PrimaryHitRecord>(n);
                 if (cache.records) {
                     cache.recordCapacity = static_cast<uint32_t>(n);
@@ -417,7 +426,6 @@ namespace Pale {
                 }
                 if (n <= 1024u * 1024u) break;
             }
-            w.primaryCapacity = static_cast<uint32_t>(pixels);
         }
         return w.primaryHits;
     }
@@ -553,6 +561,7 @@ namespace Pale {
             ScopedTimer paths(hybrid ? "Forward paths: hybrid continuation" : "Forward paths: transport");
             if (primary.instances) {
                 primary.activePixelCount = compactCameraPixels(queue, sensor, primary, pixels);
+                w.peakActivePixels = std::max(w.peakActivePixels, primary.activePixelCount);
             }
             if (pkg.sensors.size() == 1) pkg.primaryHits = primary;
             const auto* arguments = pkg.cameraArguments;

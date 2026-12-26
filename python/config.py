@@ -335,6 +335,7 @@ class OptimizationConfig:
 
     # Output and monitoring
     log_interval: int = 25
+    metrics_flush_interval: int = 1  # Batch CSV and MLS writes for non-interactive training.
     # Save selected images every N updates and on the last update. 0 skips those
     # periodic saves. Initial, first-update and final snapshots are separate.
     save_interval: int = 5
@@ -415,6 +416,8 @@ class OptimizationConfig:
             raise ValueError(f"densification_split_method must be one of {DENSIFICATION_SPLIT_METHODS}")
         if type(self.rebuild_bvh_interval) is not int or self.rebuild_bvh_interval < 0:
             raise ValueError("rebuild_bvh_interval must be a nonnegative integer")
+        if type(self.metrics_flush_interval) is not int or self.metrics_flush_interval < 1:
+            raise ValueError("metrics_flush_interval must be a positive integer")
         if not 0.0 <= self.densification_clone_second_view_ratio <= 1.0:
             raise ValueError("densification_clone_second_view_ratio must be in [0, 1]")
         if self.densification_clone_second_view_start_iteration < 0:

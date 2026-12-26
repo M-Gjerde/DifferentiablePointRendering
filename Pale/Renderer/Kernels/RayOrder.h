@@ -2,25 +2,38 @@
 #include "KernelHelpers.h"
 
 namespace Pale {
-    // Replace counts with exclusive bucket starts. One group scans contiguous
-    // tiles on the in-order renderer queue, without a host count or readback.
+    // Replace counts with exclusive bucket starts on the in-order renderer queue.
     inline void prefixRayBins(sycl::queue& queue, uint32_t* bins, uint32_t binCount) {
-        constexpr uint32_t threads = 128, width = 8;
-        queue.parallel_for(sycl::nd_range<1>{{threads}, {threads}}, [=](sycl::nd_item<1> it) {
-            uint32_t carry = 0;
-            for (uint32_t base = 0; base < binCount; base += threads * width) {
-                const uint32_t first = base + it.get_local_linear_id() * width;
-                uint32_t local[width], total = 0;
-                for (uint32_t j = 0; j < width; ++j) {
-                    local[j] = total;
-                    if (first + j < binCount) total += bins[first + j];
+        constexpr size_t threads = 128, width = 8, tile = threads * width;
+        const auto scan = [&]<bool tiled>(size_t count, size_t stride) {
+            const size_t groups = tiled ? (count + tile - 1) / tile : 1;
+            queue.parallel_for(sycl::nd_range<1>{{groups * threads}, {threads}}, [=](sycl::nd_item<1> it) {
+                uint32_t carry = 0;
+                for (size_t base = it.get_group_linear_id() * tile; base < count; base += groups * tile) {
+                    const size_t first = base + it.get_local_linear_id() * width;
+                    uint32_t local[width], total = 0;
+                    for (size_t j = 0; j < width; ++j) {
+                        local[j] = total;
+                        if (first + j < count) total += bins[(first + j) * stride];
+                    }
+                    const auto group = it.get_group();
+                    const auto start = carry + sycl::exclusive_scan_over_group(group, total, sycl::plus<uint32_t>{});
+                    carry = sycl::group_broadcast(group, start + total, threads - 1);
+                    // The first exclusive offset of an independent tile is zero.
+                    // Borrow its slot for the sum until the next scan replaces it.
+                    for (size_t j = 0; j < width; ++j)
+                        if (first + j < count)
+                            bins[(first + j) * stride] = tiled && first + j == base ? carry : start + local[j];
                 }
-                const auto group = it.get_group();
-                const uint32_t start = carry + sycl::exclusive_scan_over_group(group, total, sycl::plus<uint32_t>{});
-                for (uint32_t j = 0; j < width; ++j)
-                    if (first + j < binCount) bins[first + j] = start + local[j];
-                carry = sycl::group_broadcast(group, start + total, threads - 1);
-            }
+            });
+        };
+        if (binCount < 16 * tile)
+            return scan.template operator()<false>(binCount, 1);
+        scan.template operator()<true>(binCount, 1);
+        scan.template operator()<false>((binCount + tile - 1) / tile, tile);
+        queue.parallel_for(sycl::range<1>{binCount}, [=](sycl::id<1> id) {
+            const size_t i = id[0], base = i / tile * tile;
+            if (i != base) bins[i] += bins[base];
         });
     }
 

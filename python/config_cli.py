@@ -506,6 +506,8 @@ def _add_output_arguments(parser) -> None:
     output.add_argument("--viewer-live-interval", type=float,
                         help="Minimum seconds between viewer live scene publications.")
     _add_typed_fields(output, int, "log_interval", "save_interval", "save_ply_files_interval")
+    output.add_argument("--metrics-flush-interval", type=int,
+                        help="Flush metrics.csv and mls.jsonl every N steps. Default 1. Live viewers always flush.")
     _add_boolean_argument(output, "--save-snapshot-rgb", help="Save the unfiltered forward render as PNG.")
     _add_boolean_argument(output, "--save-snapshot-rgb-denoised",
                           help="Save the OIDN training-view PNG from the same forward samples. "

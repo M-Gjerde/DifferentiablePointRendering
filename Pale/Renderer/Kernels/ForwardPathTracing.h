@@ -41,6 +41,8 @@ namespace Pale {
         uint32_t capacity = 0;
         PrimaryHitCache primaryHits{};
         uint32_t primaryCapacity = 0;
+        uint32_t peakActivePixels = 0;
+        uint32_t primaryRecordBudget = 0; // Requested size, even if allocation fell back.
         // Remember a successful smaller allocation on devices with less memory.
         uint32_t wavefrontLimit = UINT32_MAX;
     };
