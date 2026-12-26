@@ -1,0 +1,391 @@
+{
+  "assignment": "20261226-amd-evaluate-selected",
+  "commit": "a57270b16fd740bc88e8426b28e8936fd19d259b",
+  "scores": {
+    "20261226-amd-nodepth1k-living": {
+      "backend": "hip",
+      "group": "novel",
+      "gain": 1.0,
+      "samples": 64,
+      "views": [
+        {
+          "name": "Novel_000",
+          "raw_srgb_db": 20.591517222403397,
+          "raw_linear_db": 15.620382168609142,
+          "denoised_srgb_db": 24.855788145992527,
+          "denoised_linear_db": 19.395331423867756
+        },
+        {
+          "name": "Novel_001",
+          "raw_srgb_db": 21.278710481217193,
+          "raw_linear_db": 18.697225686545796,
+          "denoised_srgb_db": 25.12356824739817,
+          "denoised_linear_db": 22.908111588298247
+        },
+        {
+          "name": "Novel_002",
+          "raw_srgb_db": 19.90864077222414,
+          "raw_linear_db": 18.265655214395675,
+          "denoised_srgb_db": 22.845774079529733,
+          "denoised_linear_db": 21.14776581009428
+        },
+        {
+          "name": "Novel_003",
+          "raw_srgb_db": 21.594138781472477,
+          "raw_linear_db": 18.37359823183917,
+          "denoised_srgb_db": 26.192330236844708,
+          "denoised_linear_db": 23.441554192869354
+        },
+        {
+          "name": "Novel_004",
+          "raw_srgb_db": 21.38891825134971,
+          "raw_linear_db": 18.452748973014167,
+          "denoised_srgb_db": 24.510688396023546,
+          "denoised_linear_db": 21.633706892991032
+        },
+        {
+          "name": "Novel_005",
+          "raw_srgb_db": 20.0495291740698,
+          "raw_linear_db": 17.62053805028865,
+          "denoised_srgb_db": 23.24730720282361,
+          "denoised_linear_db": 21.017270717177198
+        },
+        {
+          "name": "Novel_006",
+          "raw_srgb_db": 19.65294593338108,
+          "raw_linear_db": 18.0370968186427,
+          "denoised_srgb_db": 22.86707891806081,
+          "denoised_linear_db": 20.97992324197432
+        },
+        {
+          "name": "Novel_007",
+          "raw_srgb_db": 19.549362089840393,
+          "raw_linear_db": 18.068161132546816,
+          "denoised_srgb_db": 22.36123215831903,
+          "denoised_linear_db": 20.82311006443847
+        },
+        {
+          "name": "Novel_008",
+          "raw_srgb_db": 20.023409968735045,
+          "raw_linear_db": 16.8286459228219,
+          "denoised_srgb_db": 23.522644121909092,
+          "denoised_linear_db": 20.11985284270147
+        }
+      ],
+      "settings": {
+        "integrator": "path_tracing",
+        "logging": 4,
+        "surfel_bsdf": "ggx",
+        "stable_ggx": true,
+        "ggx_slab_shading_normal": false,
+        "surface_depth_use_slab_consensus": false,
+        "median_depth_retain_last_hit": false,
+        "path_samples": 64,
+        "adjoint_spp": 1,
+        "renderer_seed": 8517,
+        "path_sample_offset": 123456,
+        "path_bounces": 3,
+        "adjoint_short_path_cache": true,
+        "path_roulette_start": 3,
+        "path_light_samples": 1,
+        "emitter_samples": 1,
+        "adjoint_shadow_footprint_samples": 0,
+        "max_splat_events_per_ray": 16,
+        "max_local_surfel_hits": 20,
+        "point_hit_batch_size": 8,
+        "point_hit_batch_lookahead": true,
+        "local_layer_depth_mode": "symmetric_ray_depth",
+        "local_layer_min_view_cosine": 0.05,
+        "local_layer_normal_cosine_threshold": -1.0,
+        "share_local_layer_direct_lighting": false,
+        "parallel_bvh_refit": true,
+        "depth_distort_weight": 0.0,
+        "depth_distort_world_space": true,
+        "depth_distort_squared": false,
+        "normal_consistency_mode": "pgsr",
+        "normal_consistency_weight": 0.001,
+        "normal_from_depth_use_mean_depth": false,
+        "intra_slab_depth_weight": 0.0,
+        "adjoint_bounces": 3,
+        "enable_primal_activity_tracking": false,
+        "single_camera_buffers": true
+      },
+      "raw_srgb_db": 20.448574741632584,
+      "raw_linear_db": 17.77378357763378,
+      "denoised_srgb_db": 23.94737905632236,
+      "denoised_linear_db": 21.274069641601344,
+      "assignment": "20261226-amd-nodepth1k-living",
+      "source": {
+        "version": "nodepth1k",
+        "group": "novel",
+        "commit": "f601004f0437e04ec7d40cd1a85d0d3bba8f71f2",
+        "receipt": "58782b530a2c1496f8aa248d500f7d4671a0464a",
+        "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+        "complete": "5c877f17d4879e99701c0df91cb4ddf1910af278de66bd6a99627c67ee527c9a",
+        "points": "4aff8d45c28b7397e1dcac2d3ba0a3a0bce70b6f56dc46b904e6b34ffb2cdb73"
+      },
+      "plan": "400fe173c8a50e20f311d6069de78c004c53164b7f00133b87e290daf78a44ee",
+      "output_dir": "output/amd_dual_20261226/results/amd-hip/20261226-amd-nodepth1k-living",
+      "output_sha256": "88032426ee28e0a574585ffe942f0376c6dacb15203e7b2dc8f6c5270fa62075",
+      "view_count": 9
+    },
+    "20261226-amd-alpha1k-living": {
+      "backend": "hip",
+      "group": "novel",
+      "gain": 1.0,
+      "samples": 64,
+      "views": [
+        {
+          "name": "Novel_000",
+          "raw_srgb_db": 20.386901954770163,
+          "raw_linear_db": 15.550007565772217,
+          "denoised_srgb_db": 24.619904586596103,
+          "denoised_linear_db": 19.25924748017275
+        },
+        {
+          "name": "Novel_001",
+          "raw_srgb_db": 20.39272791908092,
+          "raw_linear_db": 17.91073885054917,
+          "denoised_srgb_db": 24.422828969973146,
+          "denoised_linear_db": 22.06954017192651
+        },
+        {
+          "name": "Novel_002",
+          "raw_srgb_db": 19.823402053900054,
+          "raw_linear_db": 18.168180160155245,
+          "denoised_srgb_db": 23.261773539590354,
+          "denoised_linear_db": 21.720491027608002
+        },
+        {
+          "name": "Novel_003",
+          "raw_srgb_db": 22.08301299128078,
+          "raw_linear_db": 18.928907408899335,
+          "denoised_srgb_db": 26.42592944317998,
+          "denoised_linear_db": 23.651920592416996
+        },
+        {
+          "name": "Novel_004",
+          "raw_srgb_db": 21.127299981611827,
+          "raw_linear_db": 18.36233238339574,
+          "denoised_srgb_db": 24.581227264839868,
+          "denoised_linear_db": 21.826433532093688
+        },
+        {
+          "name": "Novel_005",
+          "raw_srgb_db": 18.969467665554035,
+          "raw_linear_db": 16.638044601906024,
+          "denoised_srgb_db": 22.141948436672468,
+          "denoised_linear_db": 20.199888335149325
+        },
+        {
+          "name": "Novel_006",
+          "raw_srgb_db": 18.78467431882404,
+          "raw_linear_db": 17.27930923715668,
+          "denoised_srgb_db": 22.79887241268196,
+          "denoised_linear_db": 20.957967614109524
+        },
+        {
+          "name": "Novel_007",
+          "raw_srgb_db": 19.666451120984277,
+          "raw_linear_db": 17.988035220680278,
+          "denoised_srgb_db": 22.38936364196542,
+          "denoised_linear_db": 20.523854581989475
+        },
+        {
+          "name": "Novel_008",
+          "raw_srgb_db": 19.63365969902879,
+          "raw_linear_db": 16.73239839128462,
+          "denoised_srgb_db": 23.21878319948532,
+          "denoised_linear_db": 20.21379296138063
+        }
+      ],
+      "settings": {
+        "integrator": "path_tracing",
+        "logging": 4,
+        "surfel_bsdf": "ggx",
+        "stable_ggx": true,
+        "ggx_slab_shading_normal": false,
+        "surface_depth_use_slab_consensus": false,
+        "median_depth_retain_last_hit": false,
+        "path_samples": 64,
+        "adjoint_spp": 1,
+        "renderer_seed": 8517,
+        "path_sample_offset": 123456,
+        "path_bounces": 3,
+        "adjoint_short_path_cache": true,
+        "path_roulette_start": 3,
+        "path_light_samples": 1,
+        "emitter_samples": 1,
+        "adjoint_shadow_footprint_samples": 0,
+        "max_splat_events_per_ray": 16,
+        "max_local_surfel_hits": 20,
+        "point_hit_batch_size": 8,
+        "point_hit_batch_lookahead": true,
+        "local_layer_depth_mode": "symmetric_ray_depth",
+        "local_layer_min_view_cosine": 0.05,
+        "local_layer_normal_cosine_threshold": -1.0,
+        "share_local_layer_direct_lighting": false,
+        "parallel_bvh_refit": true,
+        "depth_distort_weight": 0.0,
+        "depth_distort_world_space": true,
+        "depth_distort_squared": false,
+        "normal_consistency_mode": "pgsr",
+        "normal_consistency_weight": 0.0,
+        "normal_from_depth_use_mean_depth": false,
+        "intra_slab_depth_weight": 0.0,
+        "adjoint_bounces": 3,
+        "enable_primal_activity_tracking": false,
+        "single_camera_buffers": true
+      },
+      "raw_srgb_db": 20.096399745003875,
+      "raw_linear_db": 17.506439313311034,
+      "denoised_srgb_db": 23.762292388331627,
+      "denoised_linear_db": 21.158126255205207,
+      "assignment": "20261226-amd-alpha1k-living",
+      "source": {
+        "version": "alpha1k",
+        "group": "novel",
+        "commit": "c738719eff283dd42389d3390720eab3b8882662",
+        "receipt": "33619baa7646004c5ec5824d6cc9cf2ed01527f2",
+        "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+        "complete": "1a85443c0758a10e84b81e04e51c58191a693fac9ff448d5bcb8d33d448629cd",
+        "points": "7d9a762a5e08c9b969c3387b8f2c98fe6af76ff0c2e845501031e10bfd568a49"
+      },
+      "plan": "400fe173c8a50e20f311d6069de78c004c53164b7f00133b87e290daf78a44ee",
+      "output_dir": "output/amd_dual_20261226/results/amd-hip/20261226-amd-alpha1k-living",
+      "output_sha256": "5f5f598ec6ddc3fa065da28dd13b8ca9816b70228fe1490d5bb657b7a8000c47",
+      "view_count": 9
+    },
+    "20261226-amd-shuffle1k-living": {
+      "backend": "hip",
+      "group": "novel",
+      "gain": 1.0,
+      "samples": 64,
+      "views": [
+        {
+          "name": "Novel_000",
+          "raw_srgb_db": 19.98747704355436,
+          "raw_linear_db": 15.11905466748232,
+          "denoised_srgb_db": 24.59381390068296,
+          "denoised_linear_db": 19.219241596534967
+        },
+        {
+          "name": "Novel_001",
+          "raw_srgb_db": 20.428553205762498,
+          "raw_linear_db": 17.885236228132506,
+          "denoised_srgb_db": 24.340076130677282,
+          "denoised_linear_db": 22.054028709539413
+        },
+        {
+          "name": "Novel_002",
+          "raw_srgb_db": 19.475047392816744,
+          "raw_linear_db": 17.98080764556175,
+          "denoised_srgb_db": 22.299515520310425,
+          "denoised_linear_db": 21.000528424401566
+        },
+        {
+          "name": "Novel_003",
+          "raw_srgb_db": 21.998098074701407,
+          "raw_linear_db": 18.836102070138956,
+          "denoised_srgb_db": 26.139093830321997,
+          "denoised_linear_db": 23.479862237288028
+        },
+        {
+          "name": "Novel_004",
+          "raw_srgb_db": 21.311825454087142,
+          "raw_linear_db": 18.40419428925137,
+          "denoised_srgb_db": 24.325920051177313,
+          "denoised_linear_db": 21.576619418601926
+        },
+        {
+          "name": "Novel_005",
+          "raw_srgb_db": 19.681164533109698,
+          "raw_linear_db": 17.491954685285048,
+          "denoised_srgb_db": 22.249834696919816,
+          "denoised_linear_db": 20.11295682979337
+        },
+        {
+          "name": "Novel_006",
+          "raw_srgb_db": 19.006555073257925,
+          "raw_linear_db": 17.468142383785374,
+          "denoised_srgb_db": 21.920710333309117,
+          "denoised_linear_db": 20.228336990628396
+        },
+        {
+          "name": "Novel_007",
+          "raw_srgb_db": 19.695779905930507,
+          "raw_linear_db": 18.32762177255827,
+          "denoised_srgb_db": 22.239203326936305,
+          "denoised_linear_db": 20.7789080294814
+        },
+        {
+          "name": "Novel_008",
+          "raw_srgb_db": 19.437971318614508,
+          "raw_linear_db": 16.569739069077844,
+          "denoised_srgb_db": 22.8159970881365,
+          "denoised_linear_db": 19.916392708258094
+        }
+      ],
+      "settings": {
+        "integrator": "path_tracing",
+        "logging": 4,
+        "surfel_bsdf": "ggx",
+        "stable_ggx": true,
+        "ggx_slab_shading_normal": false,
+        "surface_depth_use_slab_consensus": false,
+        "median_depth_retain_last_hit": false,
+        "path_samples": 64,
+        "adjoint_spp": 1,
+        "renderer_seed": 8517,
+        "path_sample_offset": 123456,
+        "path_bounces": 3,
+        "adjoint_short_path_cache": true,
+        "path_roulette_start": 3,
+        "path_light_samples": 1,
+        "emitter_samples": 1,
+        "adjoint_shadow_footprint_samples": 0,
+        "max_splat_events_per_ray": 16,
+        "max_local_surfel_hits": 20,
+        "point_hit_batch_size": 8,
+        "point_hit_batch_lookahead": true,
+        "local_layer_depth_mode": "symmetric_ray_depth",
+        "local_layer_min_view_cosine": 0.05,
+        "local_layer_normal_cosine_threshold": -1.0,
+        "share_local_layer_direct_lighting": false,
+        "parallel_bvh_refit": true,
+        "depth_distort_weight": 0.004,
+        "depth_distort_world_space": true,
+        "depth_distort_squared": false,
+        "normal_consistency_mode": "pgsr",
+        "normal_consistency_weight": 0.001,
+        "normal_from_depth_use_mean_depth": false,
+        "intra_slab_depth_weight": 0.0,
+        "adjoint_bounces": 3,
+        "enable_primal_activity_tracking": false,
+        "single_camera_buffers": true
+      },
+      "raw_srgb_db": 20.113608000203865,
+      "raw_linear_db": 17.564761423474827,
+      "denoised_srgb_db": 23.43601831983019,
+      "denoised_linear_db": 20.92965277161413,
+      "assignment": "20261226-amd-shuffle1k-living",
+      "source": {
+        "version": "shuffle1k",
+        "group": "novel",
+        "commit": "b42f4303b03b587228f61882cdeed64c2ede9bae",
+        "receipt": "455660fed0f41da5ecd415df41c516a560082774",
+        "binary": "d9f6fe2e2745d8e3331d2fca1e022a7e15cd93ed5448a44dd156a9f2eb977fc3",
+        "complete": "01e3f9346d985e1d46b9d3319eab5fa1849ca839e2cfe6b24a08a3d51a030911",
+        "points": "2e061aca4a23b9c3f3d13b0b33eebe5d481789a224360399780e4dd7770da097"
+      },
+      "plan": "400fe173c8a50e20f311d6069de78c004c53164b7f00133b87e290daf78a44ee",
+      "output_dir": "output/amd_dual_20261226/results/amd-hip/20261226-amd-shuffle1k-living",
+      "output_sha256": "fc131ff09dc64c248ff9f68070c10de99ed3aafa68c83751c47b8af40254d76d",
+      "view_count": 9
+    }
+  },
+  "pending": {
+    "20261226-amd-desk21-desk": "Test views remain sealed.",
+    "20261226-amd-roof11-roof": "Test views remain sealed."
+  }
+}
