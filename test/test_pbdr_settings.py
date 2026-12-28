@@ -754,7 +754,7 @@ SCENE = """<scene version="3.0.0">
 </scene>"""
 
 
-def write_scene(root, old_ply=False, second_receiver=False, *, lamp_surfels=1):
+def write_scene(root, old_ply=False, second_receiver=False, *, lamp_surfels=1, backlight=False):
     (root / "scene.xml").write_text(SCENE)
     fields = "x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta power emission_r emission_g emission_b".split()
     rows = ["0 0 0  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0"]
@@ -767,6 +767,9 @@ def write_scene(root, old_ply=False, second_receiver=False, *, lamp_surfels=1):
                         f"0 0 0  1 0  1  {40+i} 30 {40-i}")
     if second_receiver:
         rows.insert(1, "0 0 -0.08  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0")
+    if backlight:
+        # Outside the film, facing the back of the opaque receiver.
+        rows.append("0.7 0 -1  1 0 0 0  .17 .17  0 0 0  1 0  1  40 30 20")
     if old_ply:
         fields.append("shape")
         rows = [row + " 1" for row in rows]
@@ -786,11 +789,18 @@ class RendererTests(unittest.TestCase):
             settings = dict(integrator="path_tracing", surfel_bsdf="ggx", logging=5,
                             renderer_seed=137, path_samples=8, adjoint_spp=8, path_bounces=3,
                             path_light_samples=1, adjoint_shadow_footprint_samples=0,
-                            point_hit_batch_size=8, emitter_response_matrix=np.eye(3).tolist())
+                            point_hit_batch_size=8, adjoint_short_path_cache=True,
+                            emitter_response_matrix=np.eye(3).tolist())
+            target = np.full((5, 5, 4), .5, np.float32)
+            options = dict(denoise_forward=False, denoise_adjoint_source=False, alpha_loss_weight=0.)
             r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
             try:
                 scene = r.get_profiling_stats()["scene"]
                 self.assertEqual((scene["light_count"], scene["shadow_group_count"]), (19, 1))
+                # All 25 pixels hit. Only eight prefixes fit on the first
+                # gather, so the cold pass must retry the remaining rays.
+                r.upload_training_targets({"camera": target})
+                cold, _ = r.render_rgb_loss_backward(["camera"], options)
                 queued = r.render_forward()["camera"]["raw"].copy()
                 # Traversal counters force inline shadows with the same random draws.
                 r.set_profiling_enabled(timers=False, counters=True)
@@ -801,19 +811,62 @@ class RendererTests(unittest.TestCase):
 
                 # An independent backward call retraces the primary rays. The
                 # paired loss can instead reuse the batched gather's cache.
-                target = np.full_like(inline, .5)
-                r.upload_training_targets({"camera": target})
-                options = dict(denoise_forward=False, denoise_adjoint_source=False, alpha_loss_weight=0.)
                 paired, _ = r.render_rgb_loss_backward(["camera"], options)
                 source = compute_l2_grad(queued[..., :3], target[..., :3])
                 independent, _ = r.render_backward({"camera": source})
+            finally:
+                del r
+
+            r = pale.Renderer(tmp, "scene.xml", "points.ply", dict(settings, adjoint_short_path_cache=False))
+            try:
+                r.upload_training_targets({"camera": target})
+                uncached, _ = r.render_rgb_loss_backward(["camera"], options)
                 for key in ("position", "rotation", "scale", "opacity", "albedo", "beta",
                             "roughness", "metalness", "emission"):
-                    np.testing.assert_allclose(paired[key], independent[key], rtol=2e-4, atol=2e-7, err_msg=key)
+                    for mode, grads in (("cold", cold), ("warm", paired), ("independent", independent)):
+                        np.testing.assert_allclose(grads[key], uncached[key], rtol=2e-4, atol=2e-7,
+                                                   err_msg=f"{mode} {key}")
                 # A draw must route gradients to the actual sampled light.
                 self.assertTrue(np.all(np.linalg.norm(paired["emission"][1:], axis=1) > 0))
             finally:
                 del r
+
+    def test_fused_surfel_replay_matches_gradient_diagnostics(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp), lamp_surfels=19, backlight=True)
+            settings = dict(integrator="path_tracing", surfel_bsdf="ggx", stable_ggx=True, logging=5,
+                            renderer_seed=137, path_samples=8, adjoint_spp=8, path_bounces=3,
+                            path_light_samples=1, adjoint_shadow_footprint_samples=0,
+                            point_hit_batch_size=8, adjoint_short_path_cache=True, single_camera_buffers=True)
+            target = np.random.default_rng(42).uniform(.1, .7, (5, 5, 4)).astype(np.float32)
+            rates = {f"learning_rate_{key}": .001 for key in (
+                "position", "rotation", "scale", "opacity", "beta", "albedo", "roughness", "metalness")}
+
+            def step(diagnostics):
+                r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    r.upload_training_targets({"camera": target})
+                    result = r.render_training_step(["camera"], dict(
+                        rates, return_gradient_stats=diagnostics, alpha_loss_weight=.2,
+                        accumulate_densification_stats=True, track_densification_cameras=True,
+                        densification_image_space=True))
+                    self.assertEqual("gradient_stats" in result, diagnostics)
+                    if diagnostics:
+                        counts = result["gradient_stats"]["position_record_count_per_camera"]
+                        self.assertGreater(counts[-1].sum(), 0)  # Backlight records include zero contributions.
+                    losses = {k: result[k]["camera"] for k in ("rgb_loss_values", "alpha_loss_values")}
+                    return dict(losses, **r.capture_device_adam_state(), **r.get_densification_stats(),
+                                camera_sums=r.get_densification_camera_sums())
+                finally:
+                    del r
+
+            fast, reference = step(False), step(True)
+            self.assertGreater(np.linalg.norm(reference["position_m"]), 0.)
+            self.assertGreater(reference["camera_sums"].sum(), 0.)
+            for key, value in reference.items():
+                np.testing.assert_allclose(fast[key], value, rtol=2e-4, atol=2e-7, err_msg=key)
 
     def test_single_camera_buffers_reuse_storage_but_preserve_camera_slots(self):
         import pale

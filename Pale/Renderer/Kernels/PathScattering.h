@@ -204,6 +204,7 @@ namespace Pale::forward_path {
         return evaluate(m,wi,guide,refracted ? TransmissionEvent::Refracted : TransmissionEvent::Thin);
     }
 
+    template <bool evaluateDensity = true>
     inline Scatter sample(const Material& m, rng::Xorshift128& rng, const DiffuseGuide& guide) {
         if (m.idealConductor()) return sampleConductor(m);
         Scatter s;
@@ -223,6 +224,9 @@ namespace Pale::forward_path {
             s=sampleDielectric(m,m.smoothGlass() ? m.n : visibleNormal(m,rng),rng);
             if (s.delta || dot(s.wi,s.wi)<.5f) return s;
         }
+        // Replay evaluates the continuous event with its support mixture
+        // after picking a direction. Delta events retain their own weights.
+        if constexpr (!evaluateDensity) return s;
         const auto marginal=evaluate(m,s.wi,guide);
         const auto bsdf=eventDensity(m,s.wi,guide,s.refracted,marginal);
         s.marginalPdf=marginal.pdf;

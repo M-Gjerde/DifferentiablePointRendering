@@ -153,9 +153,10 @@ namespace Pale::forward_path {
                 connection = meshConnection<false>(scene, arguments->settings, ray, lamp,
                     dot(light.positionW - ray.origin, ray.direction), draw.triangle, nullptr);
             } else {
-                connection = connectLight<false, shadowBatch>(
+                using Record = std::conditional_t<shadowBatch, SurfelShadowHit, LocalSurfelLayerHit>;
+                connection = connectLight<false, shadowBatch, false, Record>(
                     scene, arguments->settings, ray, lamp, light,
-                    [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
+                    [](const auto&, uint32_t, uint32_t, float) {});
             }
             const auto direct = draw.bsdfRadiance.value() *
                 (connection.weight() * draw.absoluteCosine * draw.emitterCosine / draw.denominator * draw.misWeight);

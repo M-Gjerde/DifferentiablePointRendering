@@ -217,7 +217,8 @@ namespace Pale::replay {
                                     distance, barOrigin, barEndpoint, cameraFootprint);
     }
 
-    inline float layerWeightDerivative(const PointCloudLocalLayer& layer, uint32_t member, uint32_t i,
+    template <class Layer>
+    inline float layerWeightDerivative(const Layer& layer, uint32_t member, uint32_t i,
                                        const SlabWeightNormalization& norm) {
         if (member == kInvalidIndex) {
             float derivative = -1.f;

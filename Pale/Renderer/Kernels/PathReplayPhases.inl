@@ -112,7 +112,8 @@
             return std::bit_cast<RecordedBounce>(body);
         }
     };
-    inline void recordShort(const GradientSink& sink, const PathTracerSettings& settings,
+    template <bool cachedCamera>
+    inline bool recordShort(const GradientSink& sink, const PathTracerSettings& settings,
                             const PlanarLightGuide& lights, Ray cameraRay, float3 adjoint, uint32_t sample,
                             PathTape tape, size_t lane) {
         ForwardPathRay path;
@@ -130,9 +131,12 @@
                 s.spill = tape.segmentSpill + lane;
                 s.spillOffset = spillOffset;
             }
-            if (!advanceReplay<true, true, true>(sink, settings, lights, sample, d, delta, path, s, true, prefix,
-                                                 nullptr, &task))
+            if (!advanceReplay<true, true, true, false, false, cachedCamera>(
+                    sink, settings, lights, sample, d, delta, path, s, true, prefix, nullptr, &task)) {
+                if constexpr (cachedCamera)
+                    if (s.retryCamera) return false;
                 break;
+            }
             // A failed segment cache is never read, so its scratch can be
             // reused by the next bounce without invalidating earlier hits.
             if (s.slot) spillOffset = s.nextSpillOffset();
@@ -154,6 +158,7 @@
             prefix *= s.segment.value() * s.continuation;
         }
         tape.counts[lane] = count;
+        return true;
     }
     template <bool shadowBatch>
     inline void shadeSaved(const GradientSink& sink, const PathTracerSettings& settings, const PlanarLightGuide& lights,

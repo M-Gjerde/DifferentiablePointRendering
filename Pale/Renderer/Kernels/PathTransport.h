@@ -48,13 +48,14 @@ namespace Pale::forward_path {
         return dot(n, wo) >= 0.f ? n : -n;
     }
 
-    // Secondary transport reads a contiguous subrange of the sorted slot
-    // list. Its lifetime ends before the next batch reuses the candidates.
-    struct SecondaryLayer {
+    // Queued secondary and shadow rays read a contiguous subrange of the
+    // sorted slots. The visitor must consume it before the next batch.
+    template <class Record>
+    struct BatchedLayer {
         struct Members {
-            const LocalSurfelLayerHit* data;
+            const Record* data;
             const uint32_t* slots;
-            const LocalSurfelLayerHit& operator[](uint32_t i) const { return data[slots[i]]; }
+            const Record& operator[](uint32_t i) const { return data[slots[i]]; }
         } hits;
         uint32_t hitCount = 0;
         float alphaEff[kMaxLocalSurfelHits], weight[kMaxLocalSurfelHits];
@@ -91,7 +92,7 @@ namespace Pale::forward_path {
         if (u >= layer.opacity || !layer.hitCount)
             return false;
         // The forward draw only needs member weights on a non-null event.
-        if constexpr (std::is_same_v<Layer, SecondaryLayer>)
+        if constexpr (std::is_same_v<Layer, BatchedLayer<LocalSurfelLayerHit>>)
             computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
         uint32_t member = 0;
         while (member + 1 < layer.hitCount && u >= layer.weight[member]) {
@@ -114,7 +115,7 @@ namespace Pale::forward_path {
     // Each cached camera slab retains all members and weights, including
     // zero-weight derivatives. Resume at the original depth and visit count.
     template <bool countQueries = true, bool shadowBatch = false, bool secondaryBatch = false,
-              bool deferWeights = false, class VisitLayer, class VisitMesh>
+              bool deferWeights = false, class Record = LocalSurfelLayerHit, class VisitLayer, class VisitMesh>
     inline bool walkLayers(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
                            uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
@@ -165,23 +166,22 @@ namespace Pale::forward_path {
             uint32_t visits = 0;
             while (visits < layers) {
                 uint32_t slots[kMaxPointHitBatchWithLookahead];
-                LocalSurfelLayerHit hits[kMaxPointHitBatchWithLookahead];
+                Record hits[kMaxPointHitBatchWithLookahead];
                 if constexpr (countQueries)
                     if (!scene.triangleCount)
                         flushTlasProfile(scene, 1u, 0u, 0u, 0u);
-                auto count = collectBLASPointCloudLocalLayer<countQueries>(ray, toObjectSpace(ray, transform),
-                                                                           instance.blasRangeIndex, transform,
-                                                                           RayEpsilon, end, hits, capacity, scene,
-                                                                           bounded ? batch : 0u, eps + RayEpsilon,
-                                                                           contiguous ? slots : nullptr);
-                const auto at = [&](uint32_t n) -> const LocalSurfelLayerHit& {
+                // Terminal secondary rays still need facing to recognize emitter hits.
+                auto count = collectBLASPointCloudLocalLayer<countQueries, !shadowBatch>(
+                    ray, toObjectSpace(ray, transform), instance.blasRangeIndex, transform, RayEpsilon, end, hits,
+                    capacity, scene, bounded ? batch : 0u, eps + RayEpsilon, contiguous ? slots : nullptr);
+                const auto at = [&](uint32_t n) -> const Record& {
                     return hits[contiguous ? slots[n] : n];
                 };
                 // Replacing a rounded geometric hit with a known sampled endpoint can
                 // move its depth past a neighbor. Keep the original visit order in that case.
                 const bool hasKnownEndpoint = !queued && known && knownInstance == instanceId && known->tWorld < end;
-                if (hasKnownEndpoint)
-                    includeMaterialHit(hits, count, capacity, *known, ray);
+                if constexpr (!queued)
+                    if (hasKnownEndpoint) includeMaterialHit(hits, count, capacity, *known, ray);
                 if (!count)
                     break;
                 uint32_t i = 0;
@@ -192,9 +192,9 @@ namespace Pale::forward_path {
                     if (i >= batch && (!reuse || (count == capacity &&
                         at(i).tWorld + eps >= at(count - 1).tWorld)))
                         break;
-                    std::conditional_t<secondaryBatch, SecondaryLayer, PointCloudLocalLayer> layer;
+                    std::conditional_t<queued, BatchedLayer<Record>, PointCloudLocalLayer> layer;
                     if (contiguous) {
-                        if constexpr (secondaryBatch) layer.hits = {hits, slots + i};
+                        if constexpr (queued) layer.hits = {hits, slots + i};
                         // For an unrestricted symmetric slab the members are exactly
                         // a contiguous prefix. Secondary and shadow rays need no
                         // reference normal, depth fit or per-member light offsets.
@@ -203,7 +203,7 @@ namespace Pale::forward_path {
                         for (auto k = i; k < stop && at(k).tWorld <= endT; ++k) {
                             const auto& hit = at(k);
                             const auto a = sycl::clamp(scene.points[hit.primitiveIndex].opacity * hit.alphaGeom, 0.f, 1.f);
-                            if constexpr (!secondaryBatch) layer.hits[k - i] = hit;
+                            if constexpr (!queued) layer.hits[k - i] = hit;
                             layer.alphaEff[k - i] = a;
                             if constexpr (!deferWeights || secondaryBatch)
                                 layer.opacity += layer.transmission * a;
@@ -213,7 +213,7 @@ namespace Pale::forward_path {
                         }
                         if (!deferWeights && computeWeights)
                             computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
-                    } else if constexpr (!secondaryBatch) {
+                    } else if constexpr (!queued) {
                         layer = buildPointCloudLocalLayerFromHits(
                             ray, hits[i], hits + i, count - i, scene, eps, members, cosine, depth, &transform,
                             !hasKnownEndpoint, computeWeights && !deferWeights);
@@ -358,9 +358,9 @@ namespace Pale::forward_path {
             uint32_t slots[kMaxPointHitBatchWithLookahead];
             using Record = std::conditional_t<record, LocalSurfelLayerHit, TransmissionHit>;
             Record hits[kMaxPointHitBatchWithLookahead];
-            const auto count = collectBLASPointCloudLocalLayer<false>(ray, toObjectSpace(ray, transform),
-                                                                      instance.blasRangeIndex, transform, RayEpsilon,
-                                                                      mesh.t, hits, capacity, scene, 0u, 0.f, slots);
+            const auto count = collectBLASPointCloudLocalLayer<false, false>(
+                ray, toObjectSpace(ray, transform), instance.blasRangeIndex, transform, RayEpsilon,
+                mesh.t, hits, capacity, scene, 0u, 0.f, slots);
             const auto at = [&](uint32_t j) -> const Record& { return hits[slots[j]]; };
             uint32_t i = 0;
             float last = 0.f;
@@ -396,7 +396,8 @@ namespace Pale::forward_path {
         return result;
     }
 
-    template <bool countQueries = true, bool shadowBatch = false, bool scoreOccluders = false, class Visit>
+    template <bool countQueries = true, bool shadowBatch = false, bool scoreOccluders = false,
+              class Record = LocalSurfelLayerHit, class Visit>
     inline Connection connectLight(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                                    uint32_t index, const AreaLightSample& light, Visit visit,
                                    const LocalSurfelLayerHit* materialHit = nullptr,
@@ -408,18 +409,23 @@ namespace Pale::forward_path {
         // A shadow consumes only transmission before reaching the sampled
         // surfel. The direct camera pass also uses individual occluder weights
         // for its activity scores, so retain its eager evaluation.
-        walkLayers<countQueries, shadowBatch, false, !scoreOccluders>(
+        walkLayers<countQueries, shadowBatch, false, !scoreOccluders, Record>(
             scene, settings, ray,
-            [&](PointCloudLocalLayer& layer, uint32_t instance) {
+            [&](auto& layer, uint32_t instance) {
                 uint32_t member = kInvalidIndex;
                 if (record.lightType == LightType::Surfel &&
                     scene.instances[instance].transformIndex == record.transformIndex)
                     for (uint32_t j = 0; j < layer.hitCount; ++j)
                         if (layer.hits[j].primitiveIndex == record.primitiveIndex)
                             member = j;
-                if (member == kInvalidIndex && layer.hitCount &&
-                    dot(layer.hits[0].position() - ray.origin, ray.direction) > distance + RayEpsilon)
-                    return true;
+                if (member == kInvalidIndex && layer.hitCount) {
+                    // The batched walk never moves the origin. Its tWorld is
+                    // already the projection onto this exact shadow ray.
+                    float first;
+                    if constexpr (shadowBatch) first = layer.hits[0].tWorld;
+                    else first = dot(layer.hits[0].position() - ray.origin, ray.direction);
+                    if (first > distance + RayEpsilon) return true;
+                }
                 if constexpr (!scoreOccluders) {
                     if (member != kInvalidIndex) {
                         // Keep the entire slab, including members beyond the

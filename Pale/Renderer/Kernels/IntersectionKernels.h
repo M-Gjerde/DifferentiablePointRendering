@@ -713,12 +713,19 @@ namespace Pale {
     struct TransmissionHit {
         float tWorld, alpha;
     };
+    // Visibility to a surfel also needs the primitive ID for the sampled
+    // endpoint. Only replay needs the position and UV for its pullback.
+    struct SurfelShadowHit {
+        float tWorld;
+        uint32_t primitiveIndex;
+        float alphaGeom;
+    };
 
     // Keep BVH traversal and the large hit buffers out of each inlined
     // continuation, particularly in the combined shadow and replay kernels.
     // When slots is supplied, hits[slots[i]] is the i-th nearest hit.
     // Otherwise the hit records themselves are returned in depth order.
-    template <bool countQueries = true, class Record = LocalSurfelLayerHit>
+    template <bool countQueries = true, bool needEmitterFacing = true, class Record = LocalSurfelLayerHit>
     [[gnu::noinline]] SYCL_EXTERNAL static uint32_t collectBLASPointCloudLocalLayer(
         const Ray& rayWorld, const Ray& rayObject, uint32_t blasRangeIndex, const Transform& transform, float tMinWorld,
         float tMaxWorld, Record* localHits, uint32_t maxLocalHitCount, const GPUSceneBuffers& scene,
@@ -755,8 +762,12 @@ namespace Pale {
             const auto id = surfel.primitiveIndex;
             if constexpr (std::is_same_v<Record, TransmissionHit>) {
                 return TransmissionHit{t, sycl::clamp(scene.points[id].opacity * alpha, 0.f, 1.f)};
+            } else if constexpr (std::is_same_v<Record, SurfelShadowHit>) {
+                return SurfelShadowHit{t, id, alpha};
             } else {
-                const bool facing = surfel.isEmissive() && emitterFacesRay(scene.points[id], transform, rayWorld);
+                // Shadows use the sampled emitter normal directly.
+                const bool facing = needEmitterFacing && surfel.isEmissive() &&
+                                    emitterFacesRay(scene.points[id], transform, rayWorld);
                 return LocalSurfelLayerHit{t, id, alpha, position, uv, facing};
             }
         };

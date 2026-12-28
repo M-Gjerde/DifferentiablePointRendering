@@ -91,7 +91,7 @@ namespace Pale::replay {
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
-        bool hasScatter = false, terminal = false;
+        bool hasScatter = false, terminal = false, retryCamera = false;
         bool gatherVisible = false, cameraEmission = false;
         float3 gatherPosition{}, gatherShadowNormal{};
         ShadingAdjoint gatherBar;
@@ -210,11 +210,16 @@ namespace Pale::replay {
         return CameraResult::Miss;
     }
 
-    template <bool staged = false>
+    template <bool staged = false, bool cachedCamera = false>
     inline bool selectHit(const GradientSink& sink, const PathTracerSettings& settings, rng::Xorshift128& rng, Step& s,
                           bool primaryGather, SampledFootprint* footprint = nullptr) {
-        if (s.ray.cameraRay && sink.primaryHits.instances && !primaryGather && !footprint && !s.terminal) {
+        static_assert(!cachedCamera || staged);
+        if (s.ray.cameraRay && (cachedCamera || (sink.primaryHits.instances && !primaryGather && !footprint && !s.terminal))) {
             const auto result = selectCameraPrefix(sink, settings, rng, s);
+            if constexpr (cachedCamera) {
+                s.retryCamera = result == CameraResult::Continue;
+                return result == CameraResult::Hit;
+            }
             if (result != CameraResult::Continue) return result == CameraResult::Hit;
         }
         const auto layerVisit = [&]<class Layer>(const Layer& layer, uint32_t instance) {
@@ -292,7 +297,7 @@ namespace Pale::replay {
             s.hit.instance = world.instanceIndex;
         };
         if constexpr (staged) {
-            if (!s.ray.cameraRay && !footprint && fp::canBatchTransport(sink.scene, settings))
+            if (cachedCamera || (!s.ray.cameraRay && !footprint && fp::canBatchTransport(sink.scene, settings)))
                 return fp::walkLayers<false, false, true>(sink.scene, settings, s.ray, layerVisit, meshVisit, nullptr,
                                                           kInvalidIndex, {}, sink.pixel, s.terminal);
         }
@@ -472,7 +477,7 @@ namespace Pale::replay {
                 s.refracted = twoMedia && dot(s.wi, m.n) < 0.f && rng.nextFloat() < .5f;
             }
         } else {
-            s = fp::sample(m, rng, guide);
+            s = fp::sample<false>(m, rng, guide);
         }
         if (dot(s.wi, s.wi) < .5f)
             return {};
@@ -531,7 +536,7 @@ namespace Pale::replay {
     }
 
     // These are the zero-support tests of a sampled MIS light connection.
-    inline bool contributesDirect(const GPUSceneBuffers& scene, const Material& m, const Step& s, uint32_t index,
+    inline bool contributesDirect(const GradientSink& sink, const Material& m, const Step& s, uint32_t index,
                                   const AreaLightSample& light) {
         if (!light.valid || !(light.pdfArea > 0.f))
             return false;
@@ -546,7 +551,7 @@ namespace Pale::replay {
         const auto wi = delta / sycl::sqrt(r2);
         const auto ci = dot(m.n, wi);
         return light.cosine(-wi) > 0.f && ci * side > 0.f &&
-               !(ci < 0.f && m.point.alpha_t == 0.f && scene.lights[index].lightType != LightType::Surfel);
+               !skipOpaqueBackside(sink, m, ci, sink.scene.lights[index].lightType == LightType::Surfel);
     }
 
     struct ShadowDraw {
@@ -563,7 +568,7 @@ namespace Pale::replay {
     // A material-chart suffix estimates radiance only. Keep its GPU call stack
     // free of the shadow adjoint and its traversal workspaces.
     template <bool allowAdjoint = true, bool skipPrimaryGather = false, bool deferShadow = false,
-              bool directOnly = false, bool withRims = allowAdjoint && !skipPrimaryGather>
+              bool directOnly = false, bool withRims = allowAdjoint && !skipPrimaryGather, bool cachedCamera = false>
     [[gnu::noinline]] inline bool advanceReplay(const GradientSink& sink, const PathTracerSettings& settings,
                                                 const PlanarLightGuide& lights, uint32_t sample, uint32_t depth,
                                                 bool previousDelta, ForwardPathRay& path, Step& s, bool differentiate,
@@ -575,7 +580,7 @@ namespace Pale::replay {
         rng::Xorshift128 rng(traversalSeed(settings.seed, sink.pixel, depth, sample));
         const bool primaryGather = directOnly ||
             (!skipPrimaryGather && depth == 0 && settings.integratorKind != IntegratorKind::pathTracing);
-        if (!selectHit<deferShadow>(sink, settings, rng, s, primaryGather, footprint))
+        if (!selectHit<deferShadow, cachedCamera>(sink, settings, rng, s, primaryGather, footprint))
             return false;
         s.normalSign = dot(s.hit.normal, -s.ray.direction) >= 0.f ? 1.f : -1.f;
         if (settings.includesScatteringOrder(depth) && (path.includeHitEmission || (s.gatherVisible && s.cameraEmission))) {
@@ -626,7 +631,7 @@ namespace Pale::replay {
                     const uint32_t index = fp::chooseLight(sink.scene, rng.nextFloat());
                     const auto light = sampleAreaLightByIndex(sink.scene, settings, index, rng);
                     if (settings.includesScatteringOrder(depth + 1u) &&
-                        contributesDirect(sink.scene, m, s, index, light)) {
+                        contributesDirect(sink, m, s, index, light)) {
                         ticket->light = light;
                         ticket->index = index;
                         ticket->inversePdf = 1.f / (settings.pathLightSamples * fp::selectPdf(sink.scene, index));
@@ -1213,9 +1218,9 @@ namespace Pale {
     static void submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
                                     uint32_t firstPixel, uint32_t activePixels, size_t first, size_t count,
                                     uint32_t shadowGroupCount, uint32_t bounces, replay::PathTape tape,
-                                    replay::CameraAdjointDraw* draws, bool shadowBatch) {
+                                    replay::CameraAdjointDraw* draws, bool shadowBatch, bool primaryCache) {
         const auto bins = cellsPerShadowGroup * shadowGroupCount;
-        queue.fill(tape.bucketCounts, 0u, bins + 1u);
+        queue.fill(tape.bucketCounts, 0u, bins + 2u);
         // Keep all eight draws from nearby pixels in the same replay batch.
         // The tape is lane-local. Camera draws, pixel IDs and random keys
         // remain sample-major, including in the partial final batch.
@@ -1238,11 +1243,19 @@ namespace Pale {
                 args->primary,
                 draw};
         };
-        auto transport = [&]<bool record>() {
+        // The common recorder needs only the camera prefix and the batched
+        // secondary traversal. Keep the much larger generic walk in a separate
+        // kernel, and borrow the unused shadow order array until the prefix scan.
+        auto transport = [&]<bool record, bool cachedCamera = false>(bool retry = false) {
             const AdjointKernelDispatch dispatch(record ? "Short-path replay · Record paths" :
                                                            "Short-path replay · Differentiate recorded paths");
             const auto event = queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-                const size_t lane = id[0], slot = pathSlot(lane);
+                size_t lane = id[0];
+                if (retry) {
+                    if (lane >= tape.bucketCounts[bins + 1]) return;
+                    lane = tape.order[lane];
+                }
+                const auto slot = pathSlot(lane);
                 auto* draw = draws ? draws + slot : nullptr;
                 if constexpr (record) {
                     tape.counts[lane] = 0;
@@ -1259,14 +1272,25 @@ namespace Pale {
                 if constexpr (record) {
                     const auto ray = makePrimaryRayFromPixelJitteredFov(sensor.camera, float(pixel % sensor.width),
                                                                         float(pixel / sensor.width), 0.f, 0.f);
-                    replay::recordShort(sink, args->settings, args->lights, ray, adjoint, sample, tape, lane);
+                    if (!replay::recordShort<cachedCamera>(sink, args->settings, args->lights, ray, adjoint,
+                                                           sample, tape, lane)) {
+                        // Only an incomplete primary prefix can request a retry.
+                        // No task or vertex was published. Preserve the lane for
+                        // the original sample, pixel, RNG key and tape indices.
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                         sycl::access::address_space::global_space>
+                            cursor(tape.bucketCounts[bins + 1]);
+                        tape.order[cursor.fetch_add(1u)] = uint32_t(lane);
+                    }
                 } else {
                     replay::reverseShort(sink, args->settings, adjoint, sample, tape, lane);
                 }
             });
             dispatch.submitted(event);
         };
-        transport.template operator()<true>();
+        const bool cached = shadowBatch && primaryCache;
+        if (cached) transport.template operator()<true, true>();
+        transport.template operator()<true>(cached);
         prefixRayBins(queue, tape.bucketCounts, bins + 1u);
         queue.parallel_for(sycl::range<1>(count * bounces), [=](sycl::id<1> id) {
             const uint32_t lane = id[0] % count, d = id[0] / count;
@@ -1492,7 +1516,7 @@ namespace Pale {
                 tape.keys = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                 tape.ranks = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                 tape.order = arena.take<uint32_t>(tape.stride * settings.pathBounces);
-                tape.bucketCounts = arena.take<uint32_t>(scene.shadowGroupCount * cellsPerShadowGroup + 1u);
+                tape.bucketCounts = arena.take<uint32_t>(scene.shadowGroupCount * cellsPerShadowGroup + 2u);
                 tape.spill =
                     arena.take<replay::ShadowOperand>(std::min(maxShadowBatch, tape.stride * settings.pathBounces) *
                                                       replay::ShadowPullbackCache::overflowCapacity);
@@ -1526,7 +1550,8 @@ namespace Pale {
                         submitShadowBuckets(pkg.queue, arguments, firstPixel, dispatchPixels, first,
                                             std::min(total - first, tape.stride), scene.shadowGroupCount,
                                             settings.pathBounces, tape, cameraDraws,
-                                            forward_path::canBatchTransport(scene, settings));
+                                            forward_path::canBatchTransport(scene, settings),
+                                            pkg.primaryHits.instances && pkg.primaryHits.records);
                     }
                     return;
                 }

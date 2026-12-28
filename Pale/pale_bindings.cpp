@@ -1605,7 +1605,14 @@ public:
                     launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions, true, primaryHits);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
-            pathTracer->renderBackward(batch.sensors, gradients, batch.debugImages.data(), false,
+            // Training consumes the summed gradient and separate clone signals.
+            // Per-camera position sums and counts are only exported on request.
+            auto stepGradients = gradients;
+            if (!returnGradientStats) {
+                stepGradients.gradPositionPerPrimitivePerCamera = nullptr;
+                stepGradients.gradPositionRecordCountPerPrimitivePerCamera = nullptr;
+            }
+            pathTracer->renderBackward(batch.sensors, stepGradients, batch.debugImages.data(), false,
                                        returnGradientStats, primaryHits);
             {
                 Pale::ScopedTimer timer("Training: densification statistics");

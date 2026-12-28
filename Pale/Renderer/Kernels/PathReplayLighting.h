@@ -9,8 +9,8 @@ namespace Pale::replay {
     // dT/dalpha_i = -product_{j != i}(1-alpha_j). A transmitted
     // slab has no sampled member, so its unused weight slots can hold
     // the suffixes. No division at opaque hits, even with multiple zeros.
-    template <class Visit>
-    inline void shadowSlopes(PointCloudLocalLayer& layer, uint32_t selected, Visit visit) {
+    template <class Layer, class Visit>
+    inline void shadowSlopes(Layer& layer, uint32_t selected, Visit visit) {
         if (layer.hitCount == 1u) {
             visit(0u, selected == kInvalidIndex ? -1.f : 1.f);
             return;
@@ -68,7 +68,8 @@ namespace Pale::replay {
             }
         }
 
-        void append(PointCloudLocalLayer& layer, uint32_t instance, uint32_t selected, float weight) {
+        template <class Layer>
+        void append(Layer& layer, uint32_t instance, uint32_t selected, float weight) {
             if (count + layer.hitCount > limit()) {
                 count = limit() + 1u;
                 return;
@@ -96,6 +97,13 @@ namespace Pale::replay {
     // from choosing a different triangle on a shared area-light edge.
     [[gnu::noinline]] inline float inverseShadowDistance(float distance) {
         return 1.f / distance;
+    }
+
+    // Opaque reflection and its fitted derivatives vanish on the back side.
+    // Keep zero-valued surfel writes when diagnostic record counts are observable.
+    inline bool skipOpaqueBackside(const GradientSink& sink, const Material& m, float ci, bool surfelLight) {
+        return ci < 0.f && m.point.alpha_t == 0.f &&
+               (!surfelLight || !sink.gradients.gradPositionRecordCountPerPrimitivePerCamera);
     }
 
     // The gather evaluates the BSDF and G at the actual primary shading point.
@@ -126,10 +134,7 @@ namespace Pale::replay {
         if (ce <= 0.f || ci * side <= 0.f)
             return {};
 
-        // Opaque reflection has no support behind the surface and its fitted
-        // material parameters cannot differentiate transmission there. A mesh
-        // lamp has no per-surfel geometry bookkeeping for this zero result.
-        if (useMis && ci < 0.f && m.point.alpha_t == 0.f && !pointLight)
+        if (useMis && skipOpaqueBackside(sink, m, ci, pointLight))
             return {};
 
         const auto shadowSegment = light.positionW - start;
@@ -151,7 +156,7 @@ namespace Pale::replay {
         } else {
             connection = forward_path::connectLight<false, shadowBatch>(
                 sink.scene, settings, shadowRay, lightIndex, light,
-                [&](PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                [&](auto& layer, uint32_t instance, uint32_t member, float w) {
                     if (differentiate) cached.append(layer, instance, member, w);
                 });
         }
@@ -201,7 +206,7 @@ namespace Pale::replay {
             } else if (barWeight != 0.f && connection.hasLayers) {
                 forward_path::connectLight<false, shadowBatch>(
                     sink.scene, settings, shadowRay, lightIndex, light,
-                    [&](PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                    [&](auto& layer, uint32_t instance, uint32_t member, float w) {
                         const float factor = barWeight * connection.excluding(w);
                         if (factor == 0.f) return;
                         shadowSlopes(layer, member, [&](uint32_t i, float derivative) {
