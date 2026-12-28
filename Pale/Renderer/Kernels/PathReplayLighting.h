@@ -6,6 +6,33 @@ namespace Pale::replay {
         float3 position{}, normal{}, outgoing{}, shadowNormal{};
     };
 
+    // dT/dalpha_i = -product_{j != i}(1-alpha_j). A transmitted
+    // slab has no sampled member, so its unused weight slots can hold
+    // the suffixes. No division at opaque hits, even with multiple zeros.
+    template <class Visit>
+    inline void shadowSlopes(PointCloudLocalLayer& layer, uint32_t selected, Visit visit) {
+        if (layer.hitCount == 1u) {
+            visit(0u, selected == kInvalidIndex ? -1.f : 1.f);
+            return;
+        }
+        if (selected == kInvalidIndex) {
+            float suffix = 1.f;
+            for (uint32_t j = layer.hitCount; j > 0u; --j) {
+                layer.weight[j - 1] = suffix;
+                suffix *= 1.f - layer.alphaEff[j - 1];
+            }
+            float prefix = -1.f;
+            for (uint32_t i = 0; i < layer.hitCount; ++i) {
+                visit(i, prefix * layer.weight[i]);
+                prefix *= 1.f - layer.alphaEff[i];
+            }
+            return;
+        }
+        const auto norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
+        for (uint32_t i = 0; i < layer.hitCount; ++i)
+            visit(i, layerWeightDerivative(layer, selected, i, norm));
+    }
+
     // Save the operands of the original per-member pullback while visibility
     // visits them. A longer segment is replayed with the ordinary callback.
     struct ShadowPullbackCache {
@@ -41,15 +68,12 @@ namespace Pale::replay {
             }
         }
 
-        void append(const PointCloudLocalLayer& layer, uint32_t instance, uint32_t selected, float weight) {
+        void append(PointCloudLocalLayer& layer, uint32_t instance, uint32_t selected, float weight) {
             if (count + layer.hitCount > limit()) {
                 count = limit() + 1u;
                 return;
             }
-            SlabWeightNormalization norm;
-            if (selected != kInvalidIndex && layer.hitCount > 1)
-                norm = computeSlabWeightNormalization(layer.alphaEff, layer.hitCount);
-            for (unsigned i = 0; i < layer.hitCount; ++i) {
+            shadowSlopes(layer, selected, [&](uint32_t i, float derivative) {
                 const auto& hit = layer.hits[i];
                 const auto p = hit.position();
                 at(count++) = {instance,
@@ -62,8 +86,8 @@ namespace Pale::replay {
                                hit.uv().y(),
                                hit.alphaGeom,
                                weight,
-                               layerWeightDerivative(layer, selected, i, norm)};
-            }
+                               derivative};
+            });
         }
     };
 
@@ -127,7 +151,7 @@ namespace Pale::replay {
         } else {
             connection = forward_path::connectLight<false, shadowBatch>(
                 sink.scene, settings, shadowRay, lightIndex, light,
-                [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                [&](PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                     if (differentiate) cached.append(layer, instance, member, w);
                 });
         }
@@ -177,11 +201,14 @@ namespace Pale::replay {
             } else if (barWeight != 0.f && connection.hasLayers) {
                 forward_path::connectLight<false, shadowBatch>(
                     sink.scene, settings, shadowRay, lightIndex, light,
-                    [&](const PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
+                    [&](PointCloudLocalLayer& layer, uint32_t instance, uint32_t member, float w) {
                         const float factor = barWeight * connection.excluding(w);
-                        if (factor != 0.f)
-                            layerAdjoint(sink, layer, instance, member, factor, true, shadowRay,
-                                         shadowDistance, barStart, barEnd, false, separateRim);
+                        if (factor == 0.f) return;
+                        shadowSlopes(layer, member, [&](uint32_t i, float derivative) {
+                            footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance),
+                                             factor * derivative, i == member, shadowRay.origin,
+                                             shadowRay.direction, shadowDistance, barStart, barEnd, false, separateRim);
+                        });
                     });
             }
             if (useMis)

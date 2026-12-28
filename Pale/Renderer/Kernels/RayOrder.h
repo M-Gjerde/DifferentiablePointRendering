@@ -39,7 +39,7 @@ namespace Pale {
 
     // A shadow ray keeps its original path and random draw. Schedule nearby
     // receivers together to reduce divergence when a lamp has many blockers.
-    inline constexpr uint32_t cellsPerLamp = 32768;
+    inline constexpr uint32_t cellsPerShadowGroup = 32768;
     inline float3 cloudCoordinates(const GPUSceneBuffers& scene, const float3& p) {
         const auto& instance = scene.instances[scene.soleCloudInstance];
         const auto& root = scene.blasNodes[scene.blasRanges[instance.blasRangeIndex].firstNode];
@@ -61,5 +61,9 @@ namespace Pale {
             return (x | (x << 2u)) & 0x1249u;
         };
         return spread(quantize(v.x())) | (spread(quantize(v.y())) << 1) | (spread(quantize(v.z())) << 2);
+    }
+
+    inline uint32_t shadowKey(const GPUSceneBuffers& scene, uint32_t lightIndex, const float3& origin) {
+        return scene.lights[lightIndex].shadowGroup * cellsPerShadowGroup + shadowCell(scene, origin);
     }
 } // namespace Pale

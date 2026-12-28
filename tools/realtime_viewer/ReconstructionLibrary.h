@@ -13,7 +13,7 @@ namespace viewer {
     struct ReconstructionEntry {
         std::filesystem::path directory;
         std::string label;
-        bool hasLoss=false,hasGeometry=false;
+        bool hasLoss=false,hasGeometry=false,isEmitter=false,hasEmitterOutput=false;
         FolderTimestamp created;
     };
 
@@ -73,6 +73,9 @@ namespace viewer {
         ReconstructionEntry entry;entry.directory=reconstructionDirectory(directory);
         entry.created=folderTimestamp(entry.directory);
         const auto config=reconstructionJson(findRunConfig(entry.directory));
+        entry.isEmitter=reconstructionSetting(config,"emitter_reconstruction").as<bool>(false);
+        entry.hasEmitterOutput=entry.isEmitter && (reconstructionFile(entry.directory/"points_final.ply") ||
+            !listOptimizationPointCloudSnapshots(entry.directory/"points").empty());
         const auto dataset=reconstructionSetting(config,"dataset_path");
         if (dataset.IsScalar()) {
             auto path = std::filesystem::path(dataset.Scalar()).lexically_normal();
@@ -81,8 +84,11 @@ namespace viewer {
             // The specular datasets share the same two capture variant names.
             if ((entry.label == "visible" || entry.label == "hidden") && !path.parent_path().filename().empty())
                 entry.label = path.parent_path().filename().string() + " / " + entry.label;
+            if (entry.isEmitter && entry.label == "output" && !path.parent_path().filename().empty())
+                entry.label = path.parent_path().filename().string();
         }
         if(entry.label.empty())entry.label=entry.directory.filename().string();
+        if(entry.isEmitter)entry.label+=" / emitters";
         entry.hasLoss=reconstructionFile(entry.directory/"metrics.csv");
         entry.hasGeometry=reconstructionFile(entry.directory/"geometry_metrics.csv");
         return entry;
@@ -114,6 +120,22 @@ namespace viewer {
         return entries;
     }
 
+    inline uint64_t reconstructionIteration(double value) {
+        return std::isfinite(value)&&value>=0&&value<static_cast<double>(std::numeric_limits<uint64_t>::max())?
+            static_cast<uint64_t>(value):0;
+    }
+    inline uint64_t configuredTargetIteration(const YAML::Node& config) {
+        // A resumed run records its remaining steps and its global starting iteration.
+        const auto steps = reconstructionSetting(config, "iterations").as<double>(0);
+        const auto offset = reconstructionSetting(config, "resume_iteration_offset").as<double>(0);
+        return reconstructionIteration(steps + offset);
+    }
+    inline uint64_t completionIteration(const YAML::Node& config) {
+        if (!reconstructionSetting(config, "emitter_reconstruction").as<bool>(false))
+            return reconstructionCompletionIteration;
+        const auto target = configuredTargetIteration(config);
+        return target ? target : 5'000;
+    }
     struct SavedReconstruction {
         ReconstructionEntry entry;
         std::filesystem::path scene,sessionDirectory;
@@ -125,13 +147,9 @@ namespace viewer {
         bool checkpointIterationKnown=false,manuallyCompleted=false;
 
         [[nodiscard]] bool completed() const {
-            return iteration>=reconstructionCompletionIteration||manuallyCompleted;
+            return iteration>=completionIteration(config)||manuallyCompleted;
         }
     };
-    inline uint64_t reconstructionIteration(double value) {
-        return std::isfinite(value)&&value>=0&&value<static_cast<double>(std::numeric_limits<uint64_t>::max())?
-            static_cast<uint64_t>(value):0;
-    }
     // Disk/CSV work runs off the UI thread. This is a fixed inspection snapshot:
     // no process is adopted and no commands or changes are written to the run.
     inline SavedReconstruction loadSavedReconstruction(const std::filesystem::path& folder) {
@@ -154,9 +172,6 @@ namespace viewer {
         saved.checkpoints=listOptimizationPointCloudSnapshots(root/"points");
         saved.checkpointIterationKnown=!saved.checkpoints.empty();
         if(!saved.checkpoints.empty())saved.iteration=std::max(saved.iteration,saved.checkpoints.back().iteration);
-        const auto iterations=reconstructionSetting(saved.config,"iterations");
-        const auto offset=reconstructionSetting(saved.config,"resume_iteration_offset");
-        try {saved.targetIteration=reconstructionIteration(iterations.as<double>(0)+offset.as<double>(0));}catch(...) {}
         const auto final=root/"points_final.ply";
         const bool finalIterationKnown=std::isfinite(lastMetric)&&lastMetric>=0&&metricIteration>=saved.iteration;
         if(reconstructionFile(final)&&(saved.checkpoints.empty()||
@@ -169,7 +184,8 @@ namespace viewer {
             saved.checkpointIterationKnown=finalIterationKnown;
         }
         if(saved.checkpoints.empty())throw std::runtime_error("No saved point cloud found. Expected points/iter_*_points.ply or points_final.ply.");
-        saved.targetIteration=std::max({saved.targetIteration,saved.iteration,reconstructionCompletionIteration});
+        saved.targetIteration = std::max({configuredTargetIteration(saved.config), saved.iteration,
+                                          completionIteration(saved.config)});
         saved.manuallyCompleted=reconstructionFile(root/reconstructionCompletionMarker);
         auto logPath=root/"training.log";
         auto commandPath=root/"launch_command.txt";

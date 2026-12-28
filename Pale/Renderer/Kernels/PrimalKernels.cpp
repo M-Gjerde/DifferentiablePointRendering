@@ -87,7 +87,7 @@ namespace Pale {
 
         struct CameraGatherPixel {
             Ray originalRay;
-            uint32_t meshInstance = kInvalidIndex;
+            uint32_t viewportId = kInvalidIndex;
             CameraRadianceAccumulation rendering;
             CameraSurfaceDiagnostics surface;
             CameraGatherProfile profile;
@@ -99,6 +99,7 @@ namespace Pale {
         inline bool accumulateRegularizerHit(
             const CameraGatherInputs &inputs,
             const LocalSurfelLayerHit &regularizerHit,
+            uint32_t instanceIndex,
             CameraGatherPixel &pixel) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
@@ -159,7 +160,11 @@ namespace Pale {
                 }
             }
 
-            float3 orientedNormalW = normalize(cross(surfel.tanU, surfel.tanV));
+            // Clay occlusion compares this normal to world-space offsets, even
+            // when the entire cloud has been rotated or scaled in the viewer.
+            const auto* transform = settings.meshDisplay == pbr::Display::Clay
+                ? &scene.transforms[scene.instances[instanceIndex].transformIndex] : nullptr;
+            float3 orientedNormalW = normalize(surfelChartNormal(surfel, transform));
             if (dot(orientedNormalW, -originalRay.direction) < 0.0f) { orientedNormalW = -orientedNormalW; }
             surface.weightedNormal += compositeWeight * orientedNormalW;
 
@@ -432,40 +437,51 @@ namespace Pale {
             }
 
             auto &rendering = pixel.rendering;
-            const bool studio = pbr::usesStudioShading(inputs.settings.meshDisplay);
-            if ((studio || (inputs.sensor.meshInstanceIndexBuffer && pixel.meshInstance == kInvalidIndex)) &&
-                rendering.transmittance > 0.f && localLayer.opacity > 0.f) {
-                // Only emitters survive the mesh-view point filter. Choose the
-                // dominant member of an overlapping layer before tracing past it.
+            if (inputs.sensor.meshInstanceIndexBuffer && pixel.viewportId == kInvalidIndex &&
+                rendering.transmittance > 0.f) {
+                // The first contributing surface owns the click. Within one
+                // overlapping slab choose its strongest positive contributor.
                 float best = 0.f;
-                uint32_t bestId = kInvalidIndex;
                 for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
-                    const auto id = localLayer.hits[i].primitiveIndex;
-                    if (localLayer.weight[i] > best && inputs.scene.points[id].isEmissive()) {
-                        bestId = viewportSurfelBit | id;
+                    if (localLayer.weight[i] > best) {
+                        pixel.viewportId = viewportSurfelBit | localLayer.hits[i].primitiveIndex;
                         best = localLayer.weight[i];
                     }
                 }
-                if (pixel.meshInstance == kInvalidIndex) pixel.meshInstance = bestId;
-                if (best > 0.f && studio)
-                    rendering.radiance += rendering.transmittance * localLayer.opacity * float3{1.f, .78f, .34f};
             }
             recordCameraSlabActivity(
                 inputs.primalActivityStats, localLayer, inputs.scene.pointCount, rendering.transmittance);
 
-            PointCloudLocalLayerConsensus slabConsensus{};
             const bool computeSlabDepthDiagnostics = inputs.settings.computeSurfaceDiagnostics &&
                     inputs.sensor.computeIntraSlabDepth && localLayer.hitCount > 1u;
             const Transform* chartTransform = &inputs.scene.transforms[inputs.scene.instances[instanceIndex].transformIndex];
             if (computeSlabDepthDiagnostics) {
-                slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
+                const auto slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene);
                 accumulateSlabDepthDiagnostics(inputs, localLayer, slabConsensus, pixel);
             }
-            if constexpr (SharedLighting && !CoverageOnly) {
-                slabConsensus = computePointCloudLocalLayerConsensus(localLayer, pixel.originalRay, inputs.scene, chartTransform);
-            }
 
-            if constexpr (CoverageOnly) {
+            const auto mode = inputs.settings.meshDisplay;
+            if (mode != pbr::Display::Rendered && !pbr::requiresMesh(mode)) {
+                for (uint32_t i = 0; i < localLayer.hitCount; ++i) {
+                    if (localLayer.weight[i] <= 0.f) continue;
+                    const auto& point = inputs.scene.points[localLayer.hits[i].primitiveIndex];
+                    // Keep light markers gold in studio previews. Material views
+                    // use the same world normals and color mapping as triangles.
+                    float3 color{1.f, .78f, .34f};
+                    if (!point.isEmissive() || !pbr::usesStudioShading(mode)) {
+                        MeshSurface surface;
+                        surface.normal = normalize(surfelChartNormal(point, chartTransform));
+                        if (dot(surface.normal, layerRay.direction) > 0.f) surface.normal = -surface.normal;
+                        surface.baseColor = point.albedo;
+                        surface.roughness = point.roughness;
+                        surface.metallic = point.metalness;
+                        if (mode == pbr::Display::Emission && point.isEmissive())
+                            surface.emission = projectEmission(inputs.settings.emitterResponse, point.emission);
+                        color = meshDiagnostic(surface, surface.normal, {}, mode, inputs.sensor.camera);
+                    }
+                    rendering.radiance += rendering.transmittance * localLayer.weight[i] * color;
+                }
+            } else if constexpr (CoverageOnly) {
                 // Paths own RGB. Only the denoiser needs per-member attributes.
                 if (inputs.sensor.denoiseGuides) {
                     const auto& scene = inputs.scene;
@@ -486,20 +502,75 @@ namespace Pale {
                 }
             } else {
                 accumulateSlabMemberRadiance<SharedLighting, ProfileCounters>(inputs, localLayer, layerRay, chartTransform, pixel);
-            }
-            if constexpr (SharedLighting && !CoverageOnly) {
-                const float3 sharedSlabPositionW =
-                        slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].position();
-                accumulateSharedSlabDirectLighting<ProfileCounters>(
-                    inputs, localLayer, layerRay, sharedSlabPositionW, chartTransform, pixel);
+                if constexpr (SharedLighting) {
+                    const auto slabConsensus = computePointCloudLocalLayerConsensus(
+                        localLayer, pixel.originalRay, inputs.scene, chartTransform);
+                    const float3 sharedSlabPositionW =
+                            slabConsensus.valid != 0u ? slabConsensus.pointW : localLayer.hits[0].position();
+                    accumulateSharedSlabDirectLighting<ProfileCounters>(
+                        inputs, localLayer, layerRay, sharedSlabPositionW, chartTransform, pixel);
+                }
             }
 
             rendering.weight += rendering.transmittance * localLayer.opacity;
             rendering.transmittance *= localLayer.transmission;
         }
 
+        // A geometric miss needs just the per-pixel marker. Keep every geometric
+        // hit active, even at zero opacity or when the record arena is full.
+        struct CameraPrefixWriter {
+            PrimaryHitRecord* next = nullptr;
+            uint32_t remaining = 0;
+
+            void begin(const CameraGatherInputs& inputs, PrimaryHitCache cache) {
+                if (!cache.instances) return;
+                const uint32_t pixels = inputs.sensor.width * inputs.sensor.height;
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>
+                    cursor(*CameraPixelList(cache, pixels).count);
+                constexpr auto stride = PrimaryHitRecord::recordsPerActiveRay;
+                // Count rays so even a large raster cannot wrap the record cursor.
+                const auto slot = cursor.fetch_add(1u);
+                if (slot >= cache.recordCapacity / stride) {
+                    cache.instances[inputs.pixelIndex] = PrimaryHitRecord::resumeTraversal;
+                    return;
+                }
+                cache.instances[inputs.pixelIndex] = slot * stride;
+                next = cache.records + slot * stride;
+                remaining = stride;
+                next->payload.slab = {PrimaryHitRecord::resumeTraversal};
+            }
+
+            void append(uint32_t instance, float anchor, const PointCloudLocalLayer& layer) {
+                if (!next) return;
+                const auto count = 1u + layer.hitCount;
+                // Transport advances past both the anchor and the last member.
+                // Keep the preceding resume marker if that would change this ray.
+                if (!layer.hitCount || layer.furthestT < anchor || count >= remaining) {
+                    next = nullptr;
+                    return;
+                }
+                writeCameraSlab(next, instance, anchor, layer);
+                next += count;
+                remaining -= count;
+                // The independent replay draw can continue past a fully opaque
+                // slab. Only a proven end of geometry may replace this marker.
+                next->payload.slab = {PrimaryHitRecord::resumeTraversal};
+            }
+
+            void miss() const {
+                if (!next) return;
+                next->payload.slab = {kInvalidIndex};
+                // Publish completeness only after all slabs fit. Neither the
+                // event limit nor an opaque slab alone proves a geometric miss.
+                const auto span = PrimaryHitRecord::recordsPerActiveRay - remaining;
+                if (span) (next - span)->payload.slab.completeSpan = span;
+            }
+        };
+
         template<bool SharedLighting, bool ProfileCounters, bool CoverageOnly>
-        inline void traceBatchedCameraSlabs(const CameraGatherInputs &inputs, CameraGatherPixel &pixel) {
+        inline void traceBatchedCameraSlabs(const CameraGatherInputs &inputs, CameraGatherPixel &pixel,
+                                            PrimaryHitCache cache) {
             const auto &scene = inputs.scene;
             const auto &settings = inputs.settings;
             const uint32_t maxSplatEventsPerRay = inputs.maxSplatEventsPerRay;
@@ -509,6 +580,7 @@ namespace Pale {
             auto &surface = pixel.surface;
             auto &profile = pixel.profile;
             Ray renderingRay = pixel.originalRay;
+            CameraPrefixWriter prefix;
 
             for (uint32_t traversalIndex = 0u; traversalIndex < maxSplatEventsPerRay;) {
                 LocalSurfelLayerHit pointHits[kMaxPointHitBatchWithLookahead];
@@ -527,12 +599,14 @@ namespace Pale {
                 }
 
                 if (hitCount == 0u) {
+                    prefix.miss();
                     if constexpr (ProfileCounters) {
                         profile.stoppedByNoHit = true;
                     }
                     break;
                 }
 
+                if (traversalIndex == 0u) prefix.begin(inputs, cache);
                 const uint32_t coreHitCount =
                         hitCount < pointHitBatchSize ? hitCount : pointHitBatchSize;
                 uint32_t hitCursor = 0u;
@@ -551,6 +625,9 @@ namespace Pale {
                         inputs.localLayerNormalCosineThreshold,
                         settings.rendererDebugLocalLayerDepth, &scene.transforms[scene.instances[pointInstanceIndex].transformIndex]);
 
+                    // Store the assembled slab, including any members spanning
+                    // the core batch boundary, before advancing the cursor.
+                    prefix.append(pointInstanceIndex, anchorHit.tWorld, localLayer);
                     renderPointLocalLayer<SharedLighting, ProfileCounters, CoverageOnly>(
                         inputs, localLayer, renderingRay, pointInstanceIndex, pixel);
                     ++traversalIndex;
@@ -579,7 +656,8 @@ namespace Pale {
                             break;
                         }
 
-                        surface.keepTracing = accumulateRegularizerHit<ProfileCounters>(inputs, pointHit, pixel);
+                        surface.keepTracing = accumulateRegularizerHit<ProfileCounters>(
+                            inputs, pointHit, pointInstanceIndex, pixel);
                         ++surface.hitCount;
                         if (!surface.keepTracing) {
                             break;
@@ -588,6 +666,8 @@ namespace Pale {
                 }
 
                 const bool consumedAllFetchedHits = hitCursor >= hitCount;
+                if (consumedAllFetchedHits && hitCount < pointHitBatchLookaheadCapacity)
+                    prefix.miss();
                 if (furthestConsumedT <= 0.0f) {
                     break;
                 }
@@ -614,8 +694,8 @@ namespace Pale {
             // Use the exact same coverage test as the BVH and stochastic
             // continuation, even if a coarser mip was used for the color.
             const float weight = rendering.transmittance * hit.alphaGeom;
-            if (inputs.sensor.meshInstanceIndexBuffer && weight > 0.f && pixel.meshInstance == kInvalidIndex)
-                pixel.meshInstance = hit.instanceIndex;
+            if (inputs.sensor.meshInstanceIndexBuffer && weight > 0.f && pixel.viewportId == kInvalidIndex)
+                pixel.viewportId = hit.instanceIndex;
             rendering.weight += weight;
             rendering.transmittance *= 1.f - hit.alphaGeom;
             if constexpr (ProfileCounters) {
@@ -647,9 +727,11 @@ namespace Pale {
             } else {
                 surface.normal = geometric;
                 surface.baseColor = float3{sycl::clamp(binding.baseColor.v, 0.f, 1.f)};
+                if (mode == pbr::Display::Emission && binding.isEmissive())
+                    surface.emission = meshEmitterRadiance(scene, instance);
             }
 
-            if ((textured || vertexOnly) && pixel.surface.keepTracing) {
+            if ((textured || mode != pbr::Display::Rendered) && pixel.surface.keepTracing) {
                 auto& s = pixel.surface;
                 const float depth = dot(hit.hitPositionW - camera.pos, camera.forward);
                 const float coverage = s.transmittance * hit.alphaGeom;
@@ -667,8 +749,7 @@ namespace Pale {
                 ++s.hitCount;
                 s.keepTracing = s.transmittance > kAlphaEpsilon;
             }
-            // Studio shading and normal views need only the center-ray gather.
-            if (vertexOnly || (textured && mode != pbr::Display::Rendered)) {
+            if (mode != pbr::Display::Rendered) {
                 rendering.radiance += weight * meshDiagnostic(surface, geometric, hit.barycentric, mode, camera);
                 return;
             }
@@ -727,9 +808,7 @@ namespace Pale {
             auto &surface = pixel.surface;
             auto &profile = pixel.profile;
             Ray renderingRay = pixel.originalRay;
-            uint32_t write = 0, end = 0;
-            if (cache.instances)
-                cache.instances[inputs.pixelIndex] = kInvalidIndex;
+            CameraPrefixWriter prefix;
 
             for (uint32_t traversalIndex = 0u; traversalIndex < maxSplatEventsPerRay; ++traversalIndex) {
                 WorldHit worldHit{};
@@ -738,32 +817,13 @@ namespace Pale {
                 }
                 intersectScene(renderingRay, &worldHit, scene);
                 if (!worldHit.hit) {
-                    if (write < end)
-                        cache.records[write].payload.slab = {kInvalidIndex};
+                    prefix.miss();
                     if constexpr (ProfileCounters) {
                         profile.stoppedByNoHit = true;
                     }
                     break;
                 }
-                if (traversalIndex == 0 && cache.instances) {
-                    // Spend the same bounded cache on rays with a hit. Misses
-                    // need only the marker. Uncached rays resume normal traversal.
-                    const uint32_t pixels = inputs.sensor.width * inputs.sensor.height;
-                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                     sycl::access::address_space::global_space>
-                        cursor(*CameraPixelList(cache, pixels).count);
-                    constexpr auto stride = PrimaryHitRecord::recordsPerActiveRay;
-                    // Count rays, not records. A large raster can exhaust the
-                    // arena without wrapping the cursor into a live prefix.
-                    const auto slot = cursor.fetch_add(1u);
-                    if (slot < cache.recordCapacity / stride) {
-                        write = slot * stride;
-                        end = write + stride;
-                        cache.instances[inputs.pixelIndex] = write;
-                    } else {
-                        cache.instances[inputs.pixelIndex] = PrimaryHitRecord::resumeTraversal;
-                    }
-                }
+                if (traversalIndex == 0u) prefix.begin(inputs, cache);
                 buildIntersectionNormal(scene, worldHit);
                 const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
                 if (instance.geometryType == GeometryType::PointCloud) {
@@ -776,20 +836,7 @@ namespace Pale {
                         inputs.maxLocalSurfelHits,
                         inputs.localLayerNormalCosineThreshold,
                         settings.rendererDebugLocalLayerDepth, true);
-                    if (write < end) {
-                        // The gather advances to furthestT. Transport also includes its anchor.
-                        // Resume native transport if these two rays would advance differently.
-                        if (!localLayer.hitCount || localLayer.furthestT < worldHit.t ||
-                            write + 1u + localLayer.hitCount >= end) {
-                            cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
-                            end = write;
-                        } else {
-                            writeCameraSlab(cache.records + write, worldHit.instanceIndex, worldHit.t, localLayer);
-                            write += 1u + localLayer.hitCount;
-                            // Gather can stop at zero opacity before the independent replay draw ends.
-                            cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
-                        }
-                    }
+                    prefix.append(worldHit.instanceIndex, worldHit.t, localLayer);
                     if constexpr (ProfileCounters) {
                         profile.pointHitCandidates += localLayer.hitCount;
                     }
@@ -798,7 +845,7 @@ namespace Pale {
                              localHitIndex < localLayer.hitCount && surface.hitCount < maxSplatEventsPerRay;
                              ++localHitIndex) {
                             surface.keepTracing = accumulateRegularizerHit<ProfileCounters>(
-                                inputs, localLayer.hits[localHitIndex], pixel);
+                                inputs, localLayer.hits[localHitIndex], worldHit.instanceIndex, pixel);
                             ++surface.hitCount;
                             if (!surface.keepTracing) {
                                 break;
@@ -823,24 +870,12 @@ namespace Pale {
                     // A cached mesh record terminates the primary traversal.
                     // Blended hits can reveal more geometry and must be sampled
                     // afresh by each path.
-                    if (write < end && worldHit.alphaGeom < 1.f) {
-                        cache.records[write].payload.slab = {PrimaryHitRecord::resumeTraversal};
-                        end = write;
-                    }
-                    if (write < end) {
+                    if (worldHit.alphaGeom < 1.f) prefix.next = nullptr;
+                    if (prefix.next) {
                         const auto p = worldHit.hitPositionW, n = worldHit.geometricNormalW;
-                        cache.records[write].payload.mesh = {worldHit.instanceIndex,
-                                                             PrimaryHitRecord::meshTag,
-                                                             worldHit.primitiveIndex,
-                                                             worldHit.t,
-                                                             worldHit.barycentric.x(),
-                                                             worldHit.barycentric.y(),
-                                                             p.x(),
-                                                             p.y(),
-                                                             p.z(),
-                                                             n.x(),
-                                                             n.y(),
-                                                             n.z()};
+                        prefix.next->payload.mesh = {worldHit.instanceIndex, PrimaryHitRecord::meshTag,
+                            worldHit.primitiveIndex, worldHit.t, worldHit.barycentric.x(), worldHit.barycentric.y(),
+                            p.x(), p.y(), p.z(), n.x(), n.y(), n.z()};
                     }
                     renderCameraMeshHit<ProfileCounters, CoverageOnly>(inputs, worldHit, instance, pixel);
                     if (rendering.transmittance <= 0.f) break;
@@ -862,7 +897,7 @@ namespace Pale {
             };
             sensor.framebuffer[pixelIndex] = value;
             if (sensor.meshInstanceIndexBuffer)
-                sensor.meshInstanceIndexBuffer[pixelIndex] = pixel.meshInstance;
+                sensor.meshInstanceIndexBuffer[pixelIndex] = pixel.viewportId;
 
             // Every forward output is overwritten by its producing kernel. Reset
             // only the adjoint inputs here, avoiding 15 separate blocking clears.
@@ -957,8 +992,9 @@ namespace Pale {
                 sensor.camera, static_cast<float>(pixelX), static_cast<float>(pixelY), 0.0f, 0.0f);
             pixel.surface.keepTracing = settings.computeSurfaceDiagnostics;
 
+            if (cache.instances) cache.instances[pixelIndex] = kInvalidIndex;
             if constexpr (BatchedTraversal) {
-                traceBatchedCameraSlabs<SharedLighting, ProfileCounters, CoverageOnly>(inputs, pixel);
+                traceBatchedCameraSlabs<SharedLighting, ProfileCounters, CoverageOnly>(inputs, pixel, cache);
             } else {
                 traceCameraScene<SharedLighting, ProfileCounters, CoverageOnly>(inputs, pixel, cache);
             }

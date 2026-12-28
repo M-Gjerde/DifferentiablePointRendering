@@ -32,6 +32,7 @@ struct Buffers {
 struct Workspace {
     Buffers buffers;
     unsigned count = 0, k = 0, age = 0;
+    bool includeEmitters = false;
 
     void invalidate() { age = 0; }
 
@@ -114,7 +115,8 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
     state.ensure(q, scene.pointCount, options.candidates);
     const auto b = state.buffers;
     const auto* points = scene.points;
-    const bool refresh = !state.age || state.age >= options.interval;
+    const bool refresh = !state.age || state.age >= options.interval || state.includeEmitters != options.includeEmitters;
+    state.includeEmitters = options.includeEmitters;
     const bool profile = ScopedTimerDetail::isProfilingEnabled();
     const sycl::range<1> rows(scene.pointCount);
     {
@@ -122,7 +124,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         q.memset(b.stats, 0, sizeof(Stats));
         q.parallel_for<class Prepare>(rows, [=](sycl::id<1> id) {
             const unsigned i = id[0];
-            const Frame f = frame(points[i], options.radiusScale);
+            const Frame f = frame(points[i], options.radiusScale, options.includeEmitters);
             b.frames[i] = f;
             b.position[i] = b.rotation[i] = float3{0.f};
             if (refresh) {
@@ -146,7 +148,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
             if (!b.stats->rebuilt) return;
             const unsigned i = permutation[id[0]];
             b.centers[i] = points[i].position;
-            b.leafCenters[id[0]] = searchCenter(points, i);
+            b.leafCenters[id[0]] = searchCenter(points, i, options.includeEmitters);
         });
         q.parallel_for<class Search>(rows, [=](sycl::id<1> id) {
             if (!b.stats->rebuilt) return;
@@ -154,7 +156,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
             // leaf order, keeping candidate lists and ties in optimizer rows.
             const unsigned i = permutation[id[0]];
             gather(nodes + ranges[instance->blasRangeIndex].firstNode, b.leafCenters, points, i,
-                   options.candidates, b.candidates + size_t(i)*options.candidates);
+                   options.candidates, b.candidates + size_t(i)*options.candidates, options.includeEmitters);
         });
         if (profile) q.wait_and_throw();
     }
@@ -163,7 +165,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         q.parallel_for<class Fit>(rows, [=](sycl::id<1> id) {
             const unsigned i = id[0];
             Patch patch;
-            if (points[i].isEmissive()) patch.status = Emitter;
+            if (!options.includeEmitters && points[i].isEmissive()) patch.status = Emitter;
             else patch = fit(b.frames, b.candidates + size_t(i)*options.candidates, options);
             b.patches[i] = patch;
         });
@@ -193,7 +195,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         const auto* rotation = rgb.gradRotation;
         q.parallel_for<class Calibration>(rows, [=](sycl::id<1> id) {
             const unsigned i = id[0];
-            if (points[i].isEmissive()) return;
+            if (!options.includeEmitters && points[i].isEmissive()) return;
             const float3 gp = position[i] * cameraScale, gr = rotation[i] * cameraScale;
             const float p2 = dot(gp,gp), r2 = dot(gr,gr);
             if (!(p2 + r2 > 0.f) || !sycl::isfinite(p2 + r2)) return;

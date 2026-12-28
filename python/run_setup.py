@@ -11,7 +11,7 @@ from pathlib import Path
 
 from terminal_output import print_status
 from config import OptimizationConfig
-from io_utils import configure_paths_from_dataset_folder, resolve_output_dir, save_run_config
+from io_utils import configure_paths_from_dataset_folder, dataset_image_directory, resolve_output_dir, save_run_config
 
 
 def _format_camera_summary(camera_ids: list[str]) -> str:
@@ -78,6 +78,17 @@ def _copy_scene_xml(scene_xml: str | Path, output_dir: Path) -> None:
     print_status(f"Copied scene XML       : {destination}")
 
 
+def _emitter_scene(scene_xml: str | Path) -> ET.ElementTree:
+    """Keep calibration, excluding fixed lights and geometry that could explain the target."""
+    source = Path(scene_xml).expanduser().resolve()
+    root = ET.parse(source).getroot()
+    sensors = root.findall("sensor")
+    if not sensors:
+        raise ValueError(f"Emitter reconstruction requires camera sensors in {source}")
+    root[:] = sensors
+    return ET.ElementTree(root)
+
+
 def prepare_run(config: OptimizationConfig) -> None:
     configure_paths_from_dataset_folder(config)
     config.assets_root = Path(config.assets_root).expanduser().resolve()
@@ -109,8 +120,37 @@ def prepare_run(config: OptimizationConfig) -> None:
         raise ValueError(f"Viewer launches require a fresh output directory: {config.output_dir}")
     if config.mesh_tsdf_settings is not None and config.mesh_tsdf_settings.is_relative_to(config.output_dir.resolve()):
         raise ValueError("--mesh-tsdf-settings must be outside the output directory cleared at startup")
+    filtered_scene = fixed = None
+    if config.emitter_reconstruction or config.emitter_reconstruction_output is not None:
+        sources = [dataset_image_directory(config.dataset_path), config.dataset_path / "masks",
+                   config.scene_xml, config.pointcloud_ply]
+        if config.emitter_reconstruction:
+            filtered_scene = _emitter_scene(config.scene_xml)
+        else:
+            from fixed_emitters import prepare_fixed_emitters, scene_without_mesh_emitters
+            sources.append(config.emitter_reconstruction_output)
+            if config.checkpoint is None:
+                fixed = prepare_fixed_emitters(config.scene_xml, config.pointcloud_ply,
+                                               config.emitter_reconstruction_output, config.assets_root)
+                config.emitter_reconstruction_output = fixed.emitter_ply
+                sources.append(fixed.emitter_ply)
+            else:
+                # The checkpoint already contains the lights. Filter any explicit
+                # scene override as well to avoid reintroducing a reference mesh.
+                filtered_scene = scene_without_mesh_emitters(config.scene_xml, config.assets_root)
+        for path in sources:
+            if Path(path).expanduser().resolve().is_relative_to(config.output_dir.resolve()):
+                raise ValueError(f"Emitter input must be outside the output directory cleared at startup: {path}")
     config.output_dir = _recreate_output_dir(config.output_dir)
-    _copy_scene_xml(config.scene_xml, config.output_dir)
+    if fixed is not None:
+        config.scene_xml, config.pointcloud_ply = fixed.write(config.output_dir)
+        print_status(f"Fixed emitter surfels  : {fixed.emitter_count} from {fixed.emitter_ply}")
+    elif filtered_scene is not None:
+        config.scene_xml = str(config.output_dir / "scene.xml")
+        filtered_scene.write(config.scene_xml, encoding="utf-8", xml_declaration=True)
+        print_status(f"Saved scene XML        : {config.scene_xml}")
+    else:
+        _copy_scene_xml(config.scene_xml, config.output_dir)
     save_run_config(config.output_dir, config, run_name)
 
 
@@ -142,6 +182,9 @@ def print_run_configuration(
         ("lr_beta", config.learning_rate_beta),
         ("lr_roughness", config.learning_rate_roughness),
         ("lr_metalness", config.learning_rate_metalness),
+        ("lr_emission", config.learning_rate_emission),
+        ("emitter_reconstruction", config.emitter_reconstruction),
+        ("emitter_reconstruction_output", config.emitter_reconstruction_output),
         (
             "global_lr_decay",
             f"{config.use_global_lr_decay} "

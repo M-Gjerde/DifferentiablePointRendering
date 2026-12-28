@@ -1464,7 +1464,8 @@ namespace Pale {
     collectPointCloudLocalLayer(const Ray& rayWorld, const WorldHit& firstHit, const InstanceRecord& instance,
                                 const GPUSceneBuffers& scene, float localLayerDepthEpsilon, uint32_t maxLocalSurfelHits,
                                 float localLayerNormalCosineThreshold, LocalLayerDepth depth,
-                                bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr) {
+                                bool worldFrame = false, const LocalSurfelLayerHit* known = nullptr,
+                                bool computeWeights = true) {
         if (maxLocalSurfelHits == 0u) {
             return PointCloudLocalLayer{};
         }
@@ -1510,7 +1511,7 @@ namespace Pale {
             localLayerDepthEpsilon,
             maxLocalSurfelHits,
             localLayerNormalCosineThreshold,
-            depth, chartTransform);
+            depth, chartTransform, false, computeWeights);
     }
 
     template <bool MeshesOnly = false, bool countQueries = true>

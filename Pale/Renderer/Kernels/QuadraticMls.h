@@ -14,6 +14,7 @@ struct Options {
     unsigned interval = 50;
     bool alignSigns = false;
     bool diagnostics = false;
+    bool includeEmitters = false;
 
     bool active() const { return weight > 0.f || diagnostics; }
 };
@@ -32,10 +33,10 @@ struct Frame {
     }
 };
 
-inline Frame frame(const Point& p, float radiusScale) {
+inline Frame frame(const Point& p, float radiusScale, bool includeEmitters = false) {
     // PALE keeps orthonormal tangents and physical radii even with log-scale Adam.
     Frame f{p.position, p.tanU, p.tanV, cross(p.tanU, p.tanV), 0.f};
-    if (p.isEmissive()) return f;
+    if (!includeEmitters && p.isEmissive()) return f;
     const float h = 3.f * sycl::sqrt(p.scale.x() * p.scale.y()) * radiusScale;
     if (p.scale.x() > 0.f && p.scale.y() > 0.f && h > 0.f && sycl::isfinite(h) &&
         sycl::isfinite(dot(f.p, f.p)) && sycl::fabs(dot(f.n, f.n) - 1.f) < 1.e-3f &&

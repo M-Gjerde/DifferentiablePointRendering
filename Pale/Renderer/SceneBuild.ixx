@@ -39,6 +39,16 @@ export namespace Pale {
         struct PointCloudRange {
             uint32_t firstPoint;
             uint32_t pointCount;
+            // Only populated for partial visibility. Keep original point rows
+            // addressable while building the BVH over the visible subset.
+            std::vector<uint32_t> visibleIndices{};
+
+            uint32_t visibleCount() const {
+                return visibleIndices.empty() ? pointCount : static_cast<uint32_t>(visibleIndices.size());
+            }
+            uint32_t localIndex(uint32_t slot) const {
+                return visibleIndices.empty() ? slot : visibleIndices[slot];
+            }
         };
 
         struct BuildProducts {
@@ -80,6 +90,7 @@ export namespace Pale {
             std::vector<std::string> meshInstanceNames;
 
             std::vector<GPULightRecord> lights;
+            uint32_t shadowGroupCount = 0;
             std::vector<GPUEmissiveTriangle> emissiveTriangles;
 
             std::vector<CameraGPU> cameraGPUs; // camera data for sensors

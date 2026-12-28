@@ -90,6 +90,12 @@ def _add_inputs_arguments(parser, config) -> None:
     inputs.add_argument("--scene", "--scene-xml", dest="scene_xml", type=str)
     inputs.add_argument("--pointcloud", "--ply", dest="pointcloud_ply", type=str)
     inputs.add_argument("-s", "--dataset-path", type=Path)
+    _add_boolean_argument(inputs, "--emitter-reconstruction",
+                          help="Fit emitter_surfels.ply using only scene cameras and masks/<camera>.png. "
+                               "See config/emitter_default.yaml for the associated training settings.")
+    inputs.add_argument("--emitter-reconstruction-output", type=Path, metavar="RUN_OR_PLY",
+                        help="Replace scene mesh lights and prior emitting points with fixed surfels "
+                             "from an emitter reconstruction directory or emitter-only PLY.")
     inputs.add_argument(
         "--target-color-space",
         choices=["auto", "srgb", "linear"],
@@ -108,7 +114,8 @@ def _add_inputs_arguments(parser, config) -> None:
         help=(
             "Resume the latest saved point cloud from a run directory (defaults to -o). "
             "Restores saved settings and continues to --iterations total. The default target is "
-            f"the larger of {config.iterations} and the saved schedule's end. "
+            f"the larger of {config.iterations} and the saved schedule's end, "
+            "except that emitter runs keep their saved target. "
             "Use --ply and --resume-iteration-offset together to select a specific checkpoint. "
             "Optimizer moments restart; output defaults to a new sibling directory."
         ),
@@ -214,13 +221,25 @@ def _add_objective_arguments(parser, config) -> None:
                                 "using the asinh slope at the reference. Linear uses radiance half-MSE. "
                                 "Relative Huber multiplies RGB residuals by anchor / hypot(target RMS, floor) before Huber.")
     objective.add_argument("--radiance-scaling", choices=("known_lighting", "unscaled"),
-                           help="Scale training from the calibrated area lights or keep preset units.")
+                           help="Known lighting uses emitted flux for RGB and independent normalized weight pairs "
+                                "for regularization and densification. Unscaled keeps preset units.")
+    objective.add_argument("--densification-flux-weight", type=float,
+                           help="Flux weight in the geometric mean for densification, paired with the P75 weight.")
+    objective.add_argument("--densification-p75-weight", type=float,
+                           help="Target RGB RMS 75th percentile weight in the geometric mean for densification.")
+    objective.add_argument("--regularization-flux-weight", type=float,
+                           help="Flux weight in the arithmetic mean for penalties, paired with the median weight.")
+    objective.add_argument("--regularization-median-weight", type=float,
+                           help="Target RGB RMS median weight in the arithmetic mean for penalties.")
     objective.add_argument("--rgb-relative-anchor", type=float,
                            help="Global radiance anchor before lighting scaling (relative Huber).")
     objective.add_argument("--rgb-relative-floor", type=float,
                            help="Smooth reference RMS floor before lighting scaling (relative Huber).")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units.")
+    objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),
+                           help="Above delta, relative Huber uses a constant slope (linear) or a slope "
+                                "that falls with the inverse square root of the normalized error (sqrt).")
     _add_boolean_argument(objective, "--rgb-highlight-weighting",
                           help="Weight each pixel's RGB loss and adjoint using its target luminance "
                                "and the initialized emitters' direct diffuse bound.")
@@ -248,7 +267,7 @@ def _add_objective_arguments(parser, config) -> None:
     )
     _add_boolean_argument(
         objective, "--use-opacity-masks",
-        help="Use opacity_masks/<camera>.alpha.npz from the dataset as training coverage targets.",
+        help="Use opacity_masks/<camera>.alpha.npz, or masks/<camera>.png for emitter reconstruction.",
     )
     _add_boolean_argument(
         objective, "--alpha-loss-black-background",
@@ -367,7 +386,7 @@ def _add_densification_arguments(parser) -> None:
     densification_signal = parser.add_argument_group("densification: gradient signal")
     _add_boolean_argument(
         densification_signal, "--densification-relative-error",
-        help="Use a frozen per-pixel relative-MSE source for densification and disable the albedo boost.",
+        help="Use a per-pixel radiance denominator for unscaled training. Known lighting always uses global scaling.",
     )
     _add_boolean_argument(
         densification_signal, "--densification-image-space",
@@ -387,7 +406,7 @@ def _add_densification_arguments(parser) -> None:
     )
     densification_signal.add_argument(
         "--densification-radiance-floor", type=float,
-        help="Positive linear-RGB floor in the symmetric relative-error normalizer.",
+        help="Positive linear-RGB floor for per-pixel densification weighting in unscaled mode.",
     )
     _add_boolean_argument(
         densification_signal,
@@ -399,6 +418,10 @@ def _add_densification_arguments(parser) -> None:
     )
 
     densification_selection = parser.add_argument_group("densification: candidate selection")
+    densification_selection.add_argument(
+        "--densification-min-observation-fraction", type=float,
+        help="Floor the score denominator at this fraction of accumulated steps (0 to disable).",
+    )
     _add_typed_fields(
         densification_selection,
         float,

@@ -93,7 +93,7 @@ namespace Pale::forward_path {
         };
         Vector origin, direction, lightPosition, bsdfRadiance, throughput;
         float absoluteCosine, emitterCosine, denominator, misWeight;
-        uint32_t triangle;
+        uint32_t triangle, lightIndex;
     };
 
     // With one light sample at most one draw can own each sample slot per
@@ -106,9 +106,9 @@ namespace Pale::forward_path {
         uint32_t* ranks = nullptr;
         uint32_t bins = 0;
 
-        void append(const GPUSceneBuffers& scene, uint32_t lamp, uint32_t slot, const ShadowDraw& draw) const {
+        void append(const GPUSceneBuffers& scene, uint32_t slot, const ShadowDraw& draw) const {
             draws[slot] = draw;
-            const auto key = lamp * cellsPerLamp + shadowCell(scene, draw.origin.value());
+            const auto key = shadowKey(scene, draw.lightIndex, draw.origin.value());
             keys[slot] = key;
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                              sycl::access::address_space::global_space> counter(counts[key]);
@@ -119,7 +119,7 @@ namespace Pale::forward_path {
     static ShadowQueue prepareShadowQueue(RenderPackage& pkg, uint32_t capacity) {
         // Forward and replay are disjoint on the renderer's in-order queue.
         // The primary cache needed by both passes has separate storage.
-        const uint32_t bins = pkg.scene.lightCount * cellsPerLamp;
+        const uint32_t bins = pkg.scene.shadowGroupCount * cellsPerShadowGroup;
         const size_t bytes = sizeof(ShadowDraw) * capacity + sizeof(uint32_t) * (3u * capacity + bins + 1u);
         auto* draws = static_cast<ShadowDraw*>(pkg.replayWorkspace->acquire(pkg.queue, bytes));
         if (!draws) return {}; // Use inline lighting if scratch is unavailable.
@@ -142,8 +142,8 @@ namespace Pale::forward_path {
             scene.pbrMaterials = nullptr;
             scene.hasBlend = false;
             const auto slot = shadows.slots[id[0]];
-            const auto lamp = shadows.keys[slot] / cellsPerLamp;
             const auto& draw = shadows.draws[slot];
+            const auto lamp = draw.lightIndex;
             AreaLightSample light{};
             light.positionW = draw.lightPosition.value();
             light.meshTriangleIndex = draw.triangle;
@@ -193,9 +193,9 @@ namespace Pale::forward_path {
             const float lightPdf=p*light.pdfArea*distance2/emitterCos;
             const float weight = mis(settings.pathLightSamples * lightPdf, bsdf.pdf);
             if constexpr (deferShadows) {
-                shadows.append(scene, index, path.sampleSlot,
+                shadows.append(scene, path.sampleSlot,
                                {start, wi, light.positionW, bsdf.f * radianceOverPdf, path.throughput,
-                                sycl::fabs(ci), emitterCos, p * distance2, weight, light.meshTriangleIndex});
+                                sycl::fabs(ci), emitterCos, p * distance2, weight, light.meshTriangleIndex, index});
             } else {
                 const auto connection =
                     connectLight<countQueries>(scene, settings, {start, wi}, index, light,
@@ -375,15 +375,13 @@ namespace Pale {
         w={};
     }
 
-    // The batched pure-cloud walk owns its lookahead across null events. Use
-    // this cache only where the production walk already advances slab by slab.
+    // Both gathers record the slabs they actually visit. On a truncated
+    // batched prefix the sampler restarts the original ray with its RNG intact,
+    // so a partially consumed batch never loses its lookahead.
     static PrimaryHitCache preparePrimaryHits(RenderPackage& pkg, ForwardPathWorkspace& w, const SensorGPU& sensor) {
         const auto settings = pkg.settings;
-        const auto scene = pkg.scene;
         const size_t pixels = size_t(sensor.width) * sensor.height;
         if (settings.sharedHeightEnabled || settings.integratorKind != IntegratorKind::pathTracing ||
-            (!scene.triangleCount && scene.soleCloudInstance != kInvalidIndex &&
-             rendererDebugPointHitBatchSize(settings) > 1) ||
             !pixels || pixels > UINT32_MAX)
             return {};
         // Even a single draw reuses the gather in forward transport and replay.
@@ -572,7 +570,7 @@ namespace Pale {
                                     scene.pbrEnvironmentIntensity == 0.f;
             forward_path::ShadowQueue shadows{};
             if (activePixels && !hybrid && plainScene && !scene.profileCounters && pkg.replayWorkspace &&
-                settings.pathLightSamples == 1 && scene.lightCount && scene.lightCount <= 8u)
+                settings.pathLightSamples == 1 && scene.shadowGroupCount && scene.shadowGroupCount <= 8u)
                 shadows = forward_path::prepareShadowQueue(pkg, w.capacity);
             for (uint32_t first=0; first<activePixels;) {
                 const uint32_t tile=std::min(activePixels-first,w.capacity);

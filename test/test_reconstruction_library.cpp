@@ -105,6 +105,195 @@ namespace {
         std::filesystem::create_directories(path.parent_path());std::ofstream(path)<<"ply\nformat ascii 1.0\nelement vertex 0\nend_header\n";
     }
 
+    void testEmitterCompletion(const std::filesystem::path& root) {
+        const auto run = root / "emitter";
+        point(run / "points/iter_03200_points.ply");
+        std::ofstream(run / "scene.xml") << "<scene/>";
+        std::ofstream(run / "run_config.yaml")
+            << "dataset_path: /synthetic/desk_lamp/output\noptimization_config:\n"
+               "  emitter_reconstruction: true\n  iterations: 5000\n";
+        viewer::TrainingControls controls(root);
+        prepare(controls, run);
+        controls.openPreparedReconstruction();
+        assert(controls.openedReconstruction->entry.label == "desk_lamp / emitters");
+        assert(controls.openedReconstruction->entry.hasEmitterOutput);
+        assert(controls.continuesSavedRun() && controls.integer("target_iteration") == 5000);
+        controls.useFixedEmitters = true;
+        controls.set(controls.fixedEmitterOutput, "another run");
+        std::vector<std::string> args;
+        controls.addContinuationArguments(args, root);
+        assert(std::find(args.begin(), args.end(), "--emitter-reconstruction-output") == args.end());
+        const auto flag = std::find(args.begin(), args.end(), "--iterations");
+        assert(flag != args.end() && flag + 1 != args.end() && flag[1] == "5000");
+
+        point(run / "points/iter_05000_points.ply");
+        prepare(controls, run);
+        controls.openPreparedReconstruction();
+        assert(!controls.continuesSavedRun() && controls.progressState() == "Completed");
+
+        // A custom schedule resumed at step 3200 with 2200 steps still to run.
+        std::ofstream(run / "run_config.yaml")
+            << "emitter_reconstruction: true\niterations: 2200\nresume_iteration_offset: 3200\n";
+        const auto resumed = viewer::loadSavedReconstruction(run);
+        assert(resumed.targetIteration == 5400 && !resumed.completed());
+        assert(viewer::completionIteration(YAML::Load("iterations: 5000")) == 30000);
+    }
+
+    void testEmitterSetup(const std::filesystem::path& root) {
+        const auto dataset = root / "lamp dataset";
+        const auto preset = root / "config/emitter_default.yaml";
+        std::filesystem::create_directories(preset.parent_path());
+        std::filesystem::create_directories(root / "python");
+        std::filesystem::create_directories(dataset / "images");
+        std::ofstream(dataset / "scene.xml") << "<scene/>";
+        std::ofstream(preset) << "emitter_reconstruction: true\niterations: 5000\n"
+            "learning_rate_emission: 0.1\ndataset_path: " << dataset.string() << "\n";
+        viewer::TrainingControls controls(root);
+        assert(controls.emitterDataset.data() == dataset.string());
+        assert(std::string_view(controls.emitterPly.data()) == "emitter_surfels.ply");
+        controls.set(controls.python, "/bin/true");
+        controls.set(controls.dataset, (root / "ordinary dataset").string());
+        controls.set(controls.emitterPly, "clustered lights.ply");
+        controls.set(controls.fixedEmitterOutput, "another lamp");
+        controls.useFixedEmitters = true;
+        point(dataset / controls.emitterPly.data());
+        controls.overrideRunSettings = controls.useWorkingSnapshot = true;
+        controls.traversal.layers = 4;
+        controls.selectedConfig = "ordinary.yaml";
+        constexpr auto mode = viewer::TrainingLaunch::Emitter;
+        assert(!controls.usesWorkingSnapshot(mode) && !controls.continuesSavedRun(mode));
+        std::vector<std::string> command;
+        try {
+            controls.addEmitterArguments(command, root);
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find("masks/") != std::string_view::npos);
+        }
+        std::filesystem::create_directories(dataset / "masks");
+        bool clicked = false;
+        const auto frame = [&](bool locateLoad = false) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({0, 0});
+            ImGui::SetNextWindowSize({410, 640});
+            ImGui::Begin("Emitter setup");
+            auto* window = ImGui::GetCurrentWindow();
+            if (locateLoad) {
+                ImGui::SetNavWindow(window);
+                ImGui::SetNavID(ImGui::GetID("Load dataset"), ImGuiNavLayer_Main, ImGui::GetCurrentFocusScope(), ImRect{});
+            }
+            clicked = controls.drawEmitterSetup();
+            const auto pos = locateLoad
+                ? ImGui::WindowRectRelToAbs(window, window->NavRectRel[ImGuiNavLayer_Main]).GetCenter()
+                : ImGui::GetItemRectMin();
+            ImGui::End();
+            ImGui::Render();
+            return pos;
+        };
+        auto& io = ImGui::GetIO();
+        const auto click = [&](ImVec2 pos) {
+            io.AddMousePosEvent(pos.x, pos.y);
+            frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+        };
+        frame();
+        const auto load = frame(true);
+        assert(!controls.datasetLoadRequest);
+        click(load);
+        assert(!clicked && !controls.hasRun());
+        assert(controls.datasetLoadRequest && controls.datasetLoadRequest->camerasOnly);
+        assert(controls.datasetLoadRequest->directory == dataset);
+        assert(controls.datasetLoadRequest->points == dataset / "clustered lights.ply");
+        assert(controls.startUnavailable(false, mode));
+        controls.datasetLoadRequest.reset();
+
+        const auto externalPly = root / "external emitter.ply";
+        controls.set(controls.emitterPly, externalPly.string());
+        assert(controls.datasetInputs(mode, root).points == externalPly);
+        controls.set(controls.emitterPly, "clustered lights.ply");
+
+        const auto pos = frame();
+        click({pos.x + 10, pos.y + 10});
+        assert(clicked);
+        controls.launch(root / "unrelated workspace.json", mode);
+        const auto& args = controls.process.arguments;
+        for (const auto& file : {preset, dataset, dataset / "clustered lights.ply"})
+            assert(std::count(args.begin(), args.end(), file.string()) == 1);
+        for (auto flag : {"--iterations", "--checkpoint", "--viewer-workspace", "--max-splat-events-per-ray",
+                          "--emitter-reconstruction-output"})
+            assert(std::find(args.begin(), args.end(), flag) == args.end());
+        viewer::TrainingControls restored(root);
+        assert(restored.selectedConfig == "ordinary.yaml" &&
+               std::string_view(restored.emitterPly.data()) == controls.emitterPly.data());
+    }
+
+    void testFixedEmitterSetup(const std::filesystem::path& root) {
+        const auto dataset = root / "lamp dataset";
+        const auto outputs = root / "python/OptimizationOutput";
+        const auto lamp = outputs / "emitter run";
+        const auto ordinary = outputs / "ordinary run";
+        const auto preset = root / "config/ordinary.yaml";
+        std::filesystem::create_directories(preset.parent_path());
+        std::filesystem::create_directories(dataset / "images");
+        std::ofstream(preset) << "iterations: 30000\n";
+        std::ofstream(dataset / "scene.xml") << "<scene/>";
+        point(dataset / "points.ply");
+        point(lamp / "points_final.ply");
+        point(ordinary / "points_final.ply");
+        std::ofstream(lamp / "run_config.yaml") << "optimization_config:\n  emitter_reconstruction: true\n";
+        assert(viewer::reconstructionEntry(lamp).hasEmitterOutput);
+        assert(!viewer::reconstructionEntry(ordinary).hasEmitterOutput);
+
+        viewer::TrainingControls controls(root);
+        controls.selectDataset(viewer::datasetEntry(dataset));
+        controls.set(controls.output, outputs.string());
+        controls.set(controls.python, "/bin/true");
+        controls.useFixedEmitters = true;
+        assert(controls.startUnavailable(false));
+        controls.openReconstructionBrowser(viewer::ReconstructionPurpose::Emitter);
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            controls.drawReconstructionBrowser();
+            ImGui::Render();
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        do {
+            frame();
+            std::this_thread::yield();
+        } while (controls.reconstructionBrowser.scanning() && std::chrono::steady_clock::now() < deadline);
+        assert(controls.reconstructionBrowser.selection() == lamp);
+        assert(ImGui::GetTopMostPopupModal());
+        auto& tables = ImGui::GetCurrentContext()->Tables;
+        for (int i = 0; i < tables.GetMapSize(); ++i)
+            if (auto* table = tables.TryGetMapData(i); table && table->ColumnsCount == 5)
+                ImGui::FocusWindow(table->InnerWindow);
+        auto& io = ImGui::GetIO();
+        io.AddKeyEvent(ImGuiKey_DownArrow, true); frame();
+        io.AddKeyEvent(ImGuiKey_DownArrow, false); frame();
+        assert(controls.reconstructionBrowser.selection() == lamp);
+        io.AddKeyEvent(ImGuiKey_Enter, true); frame();
+        io.AddKeyEvent(ImGuiKey_Enter, false); frame();
+        assert(!controls.openingSaved() && !controls.hasRun());
+        assert(controls.fixedEmitterOutput.data() == lamp.string() && !controls.startUnavailable(false));
+        controls.selectedConfig.clear();
+        std::snprintf(controls.launchParameters[6].data(), controls.launchParameters[6].size(), "1");
+        std::vector<std::string> manual;
+        controls.addNewRunArguments(manual, root, {});
+        assert(std::find(manual.begin(), manual.end(), "--lr-emission") == manual.end());
+        assert(std::count(manual.begin(), manual.end(), lamp.string()) == 1);
+        controls.selectedConfig = "ordinary.yaml";
+        controls.launch();
+        const auto& args = controls.process.arguments;
+        const auto flag = std::find(args.begin(), args.end(), "--emitter-reconstruction-output");
+        assert(flag != args.end() && flag + 1 != args.end() && flag[1] == lamp);
+        assert(std::count(args.begin(), args.end(), preset.string()) == 1);
+        controls.process.shutdown();
+        viewer::TrainingControls restored(root);
+        assert(restored.useFixedEmitters && restored.fixedEmitterOutput == controls.fixedEmitterOutput);
+        restored.selectDataset(viewer::datasetEntry(root / "other dataset"));
+        assert(!restored.useFixedEmitters && !restored.fixedEmitterOutput[0]);
+    }
+
     void testMeshButtons(const std::filesystem::path& root) {
         viewer::TrainingControls controls(root);
         assert(controls.finalMeshRun({}).empty());
@@ -176,6 +365,11 @@ namespace {
         click();
         assert(controls.takeMeshToggle(true) == false && controls.view == viewer::TrainingView::Frozen);
         controls.status["state"] = "completed";
+        controls.status["iteration"] = 5000;
+        controls.runConfig = YAML::Load("optimization_config: {emitter_reconstruction: true, iterations: 5000}");
+        assert(controls.progressState() == "Completed");
+        controls.runConfig = {};
+        assert(controls.progressState() == "Unfinished");
         controls.status["iteration"] = 153;
         assert(controls.finalMeshRun({}) == run);
         button = Button::Final;
@@ -303,6 +497,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     const auto root=viewer::reserveDirectory(std::filesystem::temp_directory_path(),"pbdr_saved_runs_");
+    testEmitterCompletion(root);
     const auto outputs=root/"outputs",a=outputs/"run with spaces",b=outputs/"paper/mug";
     std::filesystem::create_directories(a);
     std::filesystem::create_directories(b);
@@ -438,6 +633,8 @@ int main(int argc,char** argv) {
     io.DisplaySize=ImVec2(1280,900);io.DeltaTime=1.f/60;io.IniFilename=nullptr;
     io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.ConfigInputTrickleEventQueue=false;
     unsigned char* pixels;int width,height;io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+    testEmitterSetup(root / "emitter setup");
+    testFixedEmitterSetup(root / "fixed emitter setup");
     testMeshButtons(root);
     bool visible=true;
     for(int tab=0;tab<4;++tab) {

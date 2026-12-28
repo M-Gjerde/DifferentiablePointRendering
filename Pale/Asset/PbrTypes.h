@@ -12,6 +12,10 @@ namespace Pale::pbr {
         return mode == Display::Solid || mode == Display::Clay;
     }
 
+    constexpr bool requiresMesh(Display mode) {
+        return mode == Display::UV || mode == Display::Occlusion || mode == Display::Wireframe;
+    }
+
     struct Vertex {
         float uv[2]{};
         float uv1[2]{};

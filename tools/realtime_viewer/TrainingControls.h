@@ -93,7 +93,11 @@ namespace viewer {
         "Position LR", "Rotation LR", "Scale LR", "Albedo LR", "Opacity LR", "Beta LR", "Emission LR",
         "Alpha weight", "Depth distortion weight", "Normal consistency weight", "Slab weight"};
     enum class TrainingView { Live, Frozen, Saved, History, Snapshot, Initializer, SceneFiles };
-    enum class TrainingLaunch { Primary, New };
+    enum class TrainingLaunch { Primary, New, Emitter };
+    struct DatasetLoadRequest {
+        std::filesystem::path directory, points;
+        bool camerasOnly;
+    };
     inline std::string trainingNumber(double value) {
         char buffer[32];
         const auto result = std::to_chars(std::begin(buffer), std::end(buffer), value);
@@ -626,16 +630,22 @@ namespace viewer {
         std::array<char, 2048> dataset{}, output{}, groundTruth{}, python{}, workingDirectory{}, moduleDirectory{}, datasetRoot{};
         std::vector<DatasetEntry> datasets;
         DatasetBrowser datasetBrowser;
+        static constexpr auto emitterConfig = "emitter_default.yaml";
+        std::array<char, 2048> emitterDataset{}, emitterPly{};
+        std::array<char, 2048> fixedEmitterOutput{};
+        bool useFixedEmitters = false;
+        NativeFileDialog emitterFolderPicker;
+        YAML::Node emitterPreset;
         std::filesystem::path configDirectory;
         std::vector<std::string> configFiles;
         std::chrono::steady_clock::time_point nextConfigRefresh{};
         std::string selectedConfig;
         bool evaluateGroundTruth=true;
         bool datasetChanged=false;
-        std::optional<std::filesystem::path> initializedPointCloudRequest;
+        std::optional<DatasetLoadRequest> datasetLoadRequest;
         bool loadingInitializer=false;
         int iterations = 30000, snapshotInterval = 100;
-        float liveInterval = 3.0f;
+        float liveInterval = 1.0f;
         bool useWorkingSnapshot = false;
         bool overrideRunSettings=false,stopRequested=false;
         bool includeCheckpointMesh=false;
@@ -846,6 +856,7 @@ namespace viewer {
             : configDirectory(std::filesystem::absolute(repository / "config")) {
             set(output, (repository / "python/OptimizationOutput").string());
             set(workingDirectory, (repository / "python").string());
+            set(emitterPly, "emitter_surfels.ply");
             set(datasetRoot, expandedPath("~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic",repository).string());
 #ifdef PALE_TRAINING_PYTHON_EXECUTABLE
             set(python,PALE_TRAINING_PYTHON_EXECUTABLE);
@@ -895,20 +906,33 @@ namespace viewer {
 #endif
                     if (useSavedModule) set(moduleDirectory, modulePreference);
                 }
-                for (const auto& [key, buffer] : std::array<std::pair<const char*, std::array<char,2048>*>,5>{
+                for (const auto& [key, buffer] : std::array<std::pair<const char*, std::array<char,2048>*>,8>{
                     {{"dataset", &dataset}, {"output", &output}, {"ground_truth", &groundTruth},
+                     {"emitter_dataset", &emitterDataset}, {"emitter_ply", &emitterPly},
+                     {"emitter_reconstruction_output", &fixedEmitterOutput},
                      {"working_directory", &workingDirectory}, {"dataset_root", &datasetRoot}}})
                     if (saved[key]) set(*buffer, saved[key].as<std::string>());
+                useFixedEmitters = fixedEmitterOutput[0] != 0;
                 densification.restore(saved["densification"]);
                 traversal.restore(saved["traversal"]);
                 const auto filename = saved["training_config"].as<std::string>("");
                 if (!filename.empty() && filename == std::filesystem::path(filename).filename() &&
-                    isConfigFilename(filename)) selectedConfig = filename;
+                    isConfigFilename(filename) && filename != emitterConfig) selectedConfig = filename;
                 if(const auto records=saved["geometry_control_runs"];records&&records.IsMap())
                     for(const auto& entry:records)if(entry.first.IsScalar()&&entry.second.IsScalar())
                         controlRuns.emplace(entry.first.Scalar(),entry.second.Scalar());
             }
             refreshDatasets();
+            emitterPreset = readJson(configDirectory / emitterConfig);
+            if (!emitterDataset[0]) {
+                if (dataset[0] && reconstructionFile(std::filesystem::path(dataset.data()) / "emitter_surfels.ply"))
+                    set(emitterDataset, dataset.data());
+                else {
+                    auto path = reconstructionSetting(emitterPreset, "dataset_path").as<std::string>("");
+                    if (path.starts_with("${HOME}/")) path.replace(0, 7, "~");
+                    if (!path.empty()) set(emitterDataset, expandedPath(path, workingDirectory.data()).string());
+                }
+            }
         }
         static bool isConfigFilename(const std::filesystem::path& path) {
             auto extension = path.extension().string();
@@ -917,12 +941,13 @@ namespace viewer {
             return extension == ".yaml" || extension == ".yml";
         }
         void refreshConfigs() {
+            emitterPreset = readJson(configDirectory / emitterConfig);
             configFiles.clear();
             std::error_code error;
             for (std::filesystem::directory_iterator it(configDirectory, error), end;
                  !error && it != end; it.increment(error)) {
                 std::error_code fileError;
-                if (isConfigFilename(it->path()) && it->is_regular_file(fileError))
+                if (it->path().filename() != emitterConfig && isConfigFilename(it->path()) && it->is_regular_file(fileError))
                     configFiles.push_back(it->path().filename().string());
             }
             std::sort(configFiles.begin(), configFiles.end());
@@ -963,7 +988,10 @@ namespace viewer {
         void selectDataset(const DatasetEntry& item) {
             const bool changed=std::filesystem::path(dataset.data())!=item.directory;
             datasetChanged=datasetChanged || changed;
-            if(changed)useWorkingSnapshot=false;
+            if(changed) {
+                useWorkingSnapshot = useFixedEmitters = false;
+                fixedEmitterOutput.fill(0);
+            }
             set(dataset,item.directory.string());
             set(groundTruth,item.groundTruth ? item.groundTruth->string() : "");
             evaluateGroundTruth=item.groundTruth.has_value();
@@ -1011,12 +1039,12 @@ namespace viewer {
         }
         [[nodiscard]] bool pending() const { return process.active() && !stopRequested && process.commandSequence > integer("ack"); }
         [[nodiscard]] bool hasRun() const {return openedReconstruction.has_value()||process.launched();}
-        [[nodiscard]] bool initializingDataset() const {return initializedPointCloudRequest.has_value()||loadingInitializer;}
+        [[nodiscard]] bool initializingDataset() const {return datasetLoadRequest.has_value()||loadingInitializer;}
         [[nodiscard]] bool hasCurrentRun() const {return hasRun()&&view!=TrainingView::Initializer&&view!=TrainingView::SceneFiles&&!initializingDataset();}
         [[nodiscard]] bool viewingEditableScene() const {return view==TrainingView::Snapshot||view==TrainingView::Initializer||view==TrainingView::SceneFiles;}
         [[nodiscard]] bool editingSnapshot() const { return view == TrainingView::Snapshot && hasRun(); }
         [[nodiscard]] const char* sceneStatus() const {
-            if (view == TrainingView::Initializer) return "Initialized point cloud";
+            if (view == TrainingView::Initializer) return "Dataset preview";
             if (editingSnapshot()) return "Editable snapshot";
             if (!hasRun() || view == TrainingView::SceneFiles) return "Editable scene";
             return openedReconstruction ? "Read-only saved reconstruction" : "Read-only training view";
@@ -1032,7 +1060,7 @@ namespace viewer {
             return mode == TrainingLaunch::Primary && (usingBasis() || unfinishedSavedRun());
         }
         [[nodiscard]] bool usesWorkingSnapshot(TrainingLaunch mode) const {
-            return useWorkingSnapshot&&!continuesSavedRun(mode);
+            return mode != TrainingLaunch::Emitter && useWorkingSnapshot && !continuesSavedRun(mode);
         }
         [[nodiscard]] const PointCloudSnapshot& continuationCheckpoint() const {
             const auto& saved = openedReconstruction->checkpoints;
@@ -1056,7 +1084,7 @@ namespace viewer {
             const auto phase=state();
             if((process.active()&&phase!="completed")||!hasRun())return phase;
             const bool completed=openedReconstruction?openedReconstruction->completed():
-                std::max(integer("iteration"),reconstructionIteration(metrics.latest("iteration")))>=reconstructionCompletionIteration;
+                std::max(integer("iteration"),reconstructionIteration(metrics.latest("iteration")))>=completionIteration(runConfig);
             return completed?"Completed":phase=="failed"?"Failed":"Unfinished";
         }
         void markSavedRunCompleted() {
@@ -1074,13 +1102,16 @@ namespace viewer {
             return hasCurrentRun() && !openingSaved() &&
                 (inspecting || (process.active() && !latestMesh.empty() && latestMesh.parent_path() == runDirectory()));
         }
+        static const char* latestMeshLabel(bool inspecting) {
+            return inspecting ? "Remove preview mesh" : "Load latest mesh";
+        }
         void drawLatestMeshButton(bool inspecting, float width = 0.f) {
             if (!canToggleLatestMesh(inspecting)) return;
-            if (ImGui::Button(inspecting ? "Back to surfels" : "Load latest mesh", ImVec2(width, 0)))
+            if (ImGui::Button(latestMeshLabel(inspecting), ImVec2(width, 0)))
                 requestedMeshToggle = MeshToggle{runIdentity(), !inspecting};
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", inspecting ? "Return to the previous training view" :
-                    "Inspect the last completed mesh in Clay shading. Training continues in the background.");
+                    "Preview the last completed mesh in Clay with surfels hidden. Use the Scene Tree to show them.");
         }
         std::optional<bool> takeMeshToggle(bool inspecting) {
             if (!requestedMeshToggle) return {};
@@ -1116,7 +1147,7 @@ namespace viewer {
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 if (file.empty()) ImGui::SetTooltip("No final mesh found in %s", (run / "mesh").c_str());
-                else ImGui::SetTooltip("Open in Mesh View with Clay shading\n%s", file.c_str());
+                else ImGui::SetTooltip("Open the final mesh in Clay with companion surfels hidden\n%s", file.c_str());
             }
             return true;
         }
@@ -1150,7 +1181,9 @@ namespace viewer {
             try {
                 const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
                 browserPurpose=purpose;
-                const auto selected=purpose==ReconstructionPurpose::Control?controlDirectory:(hasRun()?runDirectory():std::filesystem::path{});
+                auto selected=purpose==ReconstructionPurpose::Control?controlDirectory:(hasRun()?runDirectory():std::filesystem::path{});
+                if (purpose == ReconstructionPurpose::Emitter && fixedEmitterOutput[0])
+                    selected = expandedPath(fixedEmitterOutput.data(), cwd);
                 reconstructionBrowser.open(expandedPath(output.data(),cwd),selected);
             }catch(const std::exception& error) {message=error.what();}
         }
@@ -1176,7 +1209,10 @@ namespace viewer {
             const bool choosingControl = browserPurpose == ReconstructionPurpose::Control;
             if(const auto folder=reconstructionBrowser.draw(choosingControl||(!process.active()&&!openingSaved()),browserPurpose)) {
                 try {
-                    if(choosingControl)rememberControl(*folder);
+                    if (browserPurpose == ReconstructionPurpose::Emitter) {
+                        set(fixedEmitterOutput, folder->string());
+                        useFixedEmitters = true;
+                    } else if(choosingControl)rememberControl(*folder);
                     else requestOpenReconstruction(*folder, browserPurpose == ReconstructionPurpose::Basis);
                 }catch(const std::exception& error) {
                     if(choosingControl)controlError=error.what();
@@ -1282,6 +1318,13 @@ namespace viewer {
             const auto now = std::chrono::steady_clock::now();
             if (now >= nextConfigRefresh) refreshConfigs();
             try {
+                if (const auto folder = emitterFolderPicker.poll()) {
+                    if (folder->string().size() >= emitterDataset.size())
+                        throw std::runtime_error("Emitter dataset path is too long");
+                    set(emitterDataset, folder->string());
+                    set(emitterPly, "emitter_surfels.ply");
+                    message.clear();
+                }
                 if(const auto folder=datasetBrowser.poll()) {
                     selectDataset(datasetEntry(*folder));
                     message="Dataset selected for the next reconstruction";
@@ -1394,6 +1437,7 @@ namespace viewer {
                 throw std::runtime_error("Iterations and snapshot interval must be positive");
             densification.appendArguments(args);
             for (std::size_t i = 0; i < launchParameters.size(); ++i) {
+                if (useFixedEmitters && std::string_view(trainingParameterNames[i]) == "learning_rate_emission") continue;
                 const char* text = launchParameters[i].data();
                 if (!*text) continue;
                 if (!trainingParameterValue(text))
@@ -1444,7 +1488,7 @@ namespace viewer {
                     openedReconstruction->manuallyCompleted = true;
                     throw std::runtime_error("This reconstruction has been marked as completed");
                 }
-                args.insert(args.end(), {"--iterations", std::to_string(reconstructionCompletionIteration)});
+                args.insert(args.end(), {"--iterations", std::to_string(completionIteration(saved.config))});
                 if (overrideSavedLighting) lighting.appendArguments(args, {});
             }
             if (!reconstructionFile(checkpoint.path) || !std::filesystem::file_size(checkpoint.path))
@@ -1453,15 +1497,40 @@ namespace viewer {
             args.insert(args.end(), {"--checkpoint", runDirectory().string(), "--scene", saved.scene.string(),
                 "--ply", checkpoint.path.string(), "--resume-iteration-offset", std::to_string(checkpoint.iteration)});
         }
+        [[nodiscard]] DatasetLoadRequest datasetInputs(TrainingLaunch mode, const std::filesystem::path& cwd) const {
+            const bool emitter = mode == TrainingLaunch::Emitter;
+            const auto directory = expandedPath(emitter ? emitterDataset.data() : dataset.data(), cwd);
+            return {directory, emitter ? expandedPath(emitterPly.data(), directory) : directory / "points.ply", emitter};
+        }
+        void addEmitterArguments(std::vector<std::string>& args, const std::filesystem::path& cwd) const {
+            const auto preset = configDirectory / emitterConfig;
+            if (!reconstructionSetting(readJson(preset), "emitter_reconstruction").as<bool>(false))
+                throw std::runtime_error("Expected an emitter reconstruction preset at " + preset.string());
+            if (!emitterDataset[0]) throw std::runtime_error("Choose an emitter dataset first");
+            const auto [input, points, camerasOnly] = datasetInputs(TrainingLaunch::Emitter, cwd);
+            if (!reconstructionFile(input / "scene.xml") || !std::filesystem::is_directory(input / "images") ||
+                !std::filesystem::is_directory(input / "masks"))
+                throw std::runtime_error("Emitter reconstruction needs scene.xml, images/ and masks/ in " + input.string());
+            if (!reconstructionFile(points))
+                throw std::runtime_error("Missing emitter surfels at " + points.string());
+            args.insert(args.end(), {"--config", preset.string(), "-s", input.string(), "--ply", points.string()});
+        }
         void addNewRunArguments(std::vector<std::string>& args,const std::filesystem::path& cwd,
                                 const std::filesystem::path& workspace) const {
             if (!dataset[0]) throw std::runtime_error("Select a dataset before starting reconstruction");
-            const auto input = expandedPath(dataset.data(), cwd);
+            const auto [input, points, camerasOnly] = datasetInputs(TrainingLaunch::New, cwd);
             if (!std::filesystem::is_directory(input / "images")) throw std::runtime_error("Dataset needs an images/ directory");
             if (workspace.empty() && (!std::filesystem::is_regular_file(input / "scene.xml") ||
-                                      !std::filesystem::is_regular_file(input / "points.ply")))
+                                      !std::filesystem::is_regular_file(points)))
                 throw std::runtime_error("Dataset needs scene.xml and points.ply");
             args.insert(args.end(), {"-s", input.string()});
+            if (useFixedEmitters) {
+                if (!fixedEmitterOutput[0]) throw std::runtime_error("Choose an emitter reconstruction output");
+                const auto source = expandedPath(fixedEmitterOutput.data(), cwd);
+                if (!std::filesystem::is_directory(source) && !reconstructionFile(source))
+                    throw std::runtime_error("Emitter reconstruction output not found: " + source.string());
+                args.insert(args.end(), {"--emitter-reconstruction-output", source.string()});
+            }
             if (selectedConfig.empty()) {
                 addManualRunArguments(args, cwd);
             } else {
@@ -1504,13 +1573,17 @@ namespace viewer {
         void launch(const std::filesystem::path& workspace = {},TrainingLaunch mode=TrainingLaunch::Primary) {
             if(process.active())throw std::runtime_error("A reconstruction is already running");
             if(openingSaved())throw std::runtime_error("Wait for the saved reconstruction to finish loading");
-            if(initializingDataset())throw std::runtime_error("Wait for the initialized point cloud to finish loading");
+            if(initializingDataset())throw std::runtime_error("Wait for the dataset to finish loading");
             const auto cwd = expandedPath(workingDirectory.data(), std::filesystem::current_path());
             auto args=trainingCommand(cwd);
             const bool continuing=continuesSavedRun(mode);
-            if (continuing) addContinuationArguments(args, cwd);
-            else addNewRunArguments(args,cwd,workspace);
-            if (!continuing || !usingBasis()) traversal.appendArguments(args, continuing);
+            if (mode == TrainingLaunch::Emitter) {
+                addEmitterArguments(args, cwd);
+            } else {
+                if (continuing) addContinuationArguments(args, cwd);
+                else addNewRunArguments(args,cwd,workspace);
+                if (!continuing || !usingBasis()) traversal.appendArguments(args, continuing);
+            }
             process.launch(expandedPath(output.data(), cwd), cwd, args);
             latestMesh.clear();
             requestedMeshToggle.reset();
@@ -1527,6 +1600,9 @@ namespace viewer {
             plottedIteration = viewedIteration = loadedGeneration = 0; view = TrainingView::Live;
             YAML::Node saved;
             saved["dataset"] = std::string(dataset.data()); saved["output"] = std::string(output.data());
+            saved["emitter_dataset"] = std::string(emitterDataset.data());
+            saved["emitter_ply"] = std::string(emitterPly.data());
+            saved["emitter_reconstruction_output"] = useFixedEmitters ? fixedEmitterOutput.data() : "";
             saved["ground_truth"] = std::string(groundTruth.data());
             saved["working_directory"] = std::string(workingDirectory.data());
             if (detectedPython != python.data()) saved["python"] = std::string(python.data());
@@ -1556,6 +1632,8 @@ namespace viewer {
             ImGui::TextWrapped("%s", running ? "Click a value to edit, then apply the changes." :
                 "Type a value to use it when you start a new run. Blank fields use config.py.");
             const bool awaiting = running && pending();
+            const bool fixed = running ? reconstructionSetting(recordedConfig(), "emitter_reconstruction_output").IsScalar()
+                                       : useFixedEmitters;
             ImGui::BeginDisabled(running && (awaiting || stopRequested));
             if (ImGui::BeginTable("HyperparameterValues", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
                 ImGui::TableSetupColumn("Parameter", ImGuiTableColumnFlags_WidthStretch, .57f);
@@ -1563,6 +1641,10 @@ namespace viewer {
                 ImGui::TableHeadersRow();
                 for (std::size_t i = 0; i < launchParameters.size(); ++i) {
                     trainingParameterRow(trainingParameterLabels[i]);
+                    if (fixed && std::string_view(trainingParameterNames[i]) == "learning_rate_emission") {
+                        ImGui::TextDisabled("Fixed at 0");
+                        continue;
+                    }
                     ImGui::PushID(static_cast<int>(i));
                     if (running) {
                         ImGui::InputDouble("##live", &liveParameters[i], 0, 0, "%.9g");
@@ -1595,7 +1677,10 @@ namespace viewer {
         }
         void drawDatasetPicker() {
             const auto selected=std::find_if(datasets.begin(),datasets.end(),[&](const auto& entry){return entry.directory==std::filesystem::path(dataset.data());});
-            const std::string label=selected==datasets.end() ? (dataset[0] ? std::filesystem::path(dataset.data()).filename().string() : "Choose dataset") : selected->label;
+            const std::filesystem::path path(dataset.data());
+            std::string label=selected==datasets.end() ? (dataset[0] ? path.filename().string() : "Choose dataset") : selected->label;
+            if (path.filename() == "output" && !path.parent_path().filename().empty())
+                label = path.parent_path().filename().string() + " / output";
             const float datasetButtonWidth=28.f;
             ImGui::SetNextItemWidth(-2.f*(datasetButtonWidth+ImGui::GetStyle().ItemSpacing.x));
             if(ImGui::BeginCombo("##Dataset",label.c_str())) {
@@ -1616,6 +1701,39 @@ namespace viewer {
                 ImGui::SetTooltip("Choose a dataset from any folder, or paste its path.\nThe folder must contain images/, scene.xml and points.ply.");
             ImGui::SameLine();
             if(ui::iconButton("Refresh dataset library",ui::Icon::Refresh,false,ImVec2(datasetButtonWidth,ImGui::GetFrameHeight())))refreshDatasets();
+        }
+        static std::string emitterSourceLabel(std::filesystem::path path) {
+            if (path.filename().empty()) path = path.parent_path();
+            if (path.extension() != ".ply") return path.filename().string();
+            auto folder = path.parent_path();
+            if (folder.filename() == "points") folder = folder.parent_path();
+            return (folder.filename() / path.filename()).string();
+        }
+        void drawFixedEmitterPicker() {
+            if (process.active() || continuesSavedRun()) {
+                const auto source = reconstructionSetting(recordedConfig(), "emitter_reconstruction_output");
+                if (source.IsScalar()) {
+                    ImGui::TextWrapped("Fixed emitters from %s", emitterSourceLabel(source.Scalar()).c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", source.Scalar().c_str());
+                }
+                if (process.active()) return;
+                ImGui::TextDisabled("Lighting for new reconstructions only");
+            }
+            ImGui::Checkbox("Use reconstructed emitters", &useFixedEmitters);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Replace the scene's mesh lights and emitter points. Keep the selected surfels' geometry and radiance fixed.");
+            if (!useFixedEmitters) return;
+            if (ImGui::Button("Choose emitter reconstruction...", ImVec2(-1, 0)))
+                openReconstructionBrowser(ReconstructionPurpose::Emitter);
+            if (hasCurrentRun() && reconstructionSetting(recordedConfig(), "emitter_reconstruction").as<bool>(false)
+                && ImGui::Button("Use current emitter run", ImVec2(-1, 0)))
+                set(fixedEmitterOutput, runDirectory().string());
+            ui::pathInput("Emitter run folder or PLY", fixedEmitterOutput);
+            if (ImGui::IsItemHovered() && fixedEmitterOutput[0]) ImGui::SetTooltip("%s", fixedEmitterOutput.data());
+            if (fixedEmitterOutput[0])
+                ImGui::TextWrapped("Fixed emitters from %s", emitterSourceLabel(fixedEmitterOutput.data()).c_str());
+            else
+                ImGui::TextWrapped("Choose a run in the same world coordinates as the dataset.");
         }
         void useCurrentRunAsBasis(const OptimizationFolderAnchor& folder) {
             if (process.active() || openingSaved() || initializingDataset()) return;
@@ -1651,6 +1769,80 @@ namespace viewer {
             ImGui::EndDisabled();
             return selected;
         }
+        void drawLoadDatasetButton(TrainingLaunch mode) {
+            const bool emitter = mode == TrainingLaunch::Emitter;
+            const bool ready = emitter ? emitterDataset[0] && emitterPly[0] && !emitterFolderPicker.active()
+                                       : dataset[0] && !datasetBrowser.active();
+            ImGui::BeginDisabled(!ready || initializingDataset() || openingSaved());
+            if (ImGui::Button("Load dataset", ImVec2(-1, 0))) {
+                const auto cwd = expandedPath(workingDirectory.data(), std::filesystem::current_path());
+                datasetLoadRequest = datasetInputs(mode, cwd);
+                message.clear();
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) {
+                if (emitter) ImGui::SetTooltip("Preview the initial emitter PLY and cameras from scene.xml without starting a fit.");
+                else if (useFixedEmitters) ImGui::SetTooltip("Preview points.ply and the original scene. Fixed emitters are applied when training starts.");
+                else ImGui::SetTooltip("Preview points.ply, cameras and the rest of scene.xml without starting training.");
+            }
+        }
+        bool drawEmitterSetup() {
+            ImGui::SeparatorText("Emitter reconstruction");
+            ImGui::TextWrapped("Fit emissive surfels to the HDR images and silhouettes in masks/. Only the cameras from scene.xml are used.");
+            ImGui::Spacing();
+            auto folder = std::filesystem::path(emitterDataset.data()).lexically_normal();
+            if (folder.filename().empty()) folder = folder.parent_path();
+            const auto label = folder.parent_path().filename() / folder.filename();
+            if (label.empty()) ImGui::TextDisabled("Dataset folder");
+            else ImGui::TextDisabled("Dataset folder  ·  %s", label.c_str());
+            const float size = ImGui::GetFrameHeight();
+            ImGui::SetNextItemWidth(-size - ImGui::GetStyle().ItemSpacing.x);
+            if (ImGui::InputText("##EmitterDataset", emitterDataset.data(), emitterDataset.size()))
+                message.clear();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", emitterDataset.data());
+            ImGui::SameLine();
+            if (ui::iconButton("Choose emitter dataset", ui::Icon::Folder, false, ImVec2(size, size))) {
+                const auto cwd = expandedPath(workingDirectory.data(), std::filesystem::current_path());
+                emitterFolderPicker.open(expandedPath(emitterDataset.data(), cwd), "Choose emitter dataset");
+            }
+            if (ui::pathInput("Initial emitter PLY", emitterPly)) message.clear();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use an absolute path or a filename relative to the dataset folder.");
+            drawLoadDatasetButton(TrainingLaunch::Emitter);
+            ImGui::Spacing();
+            ImGui::SeparatorText(emitterConfig);
+            if (reconstructionSetting(emitterPreset, "emitter_reconstruction").as<bool>(false)) {
+                ImGui::Text("%d iterations  ·  Emission LR %.4g", emitterPreset["iterations"].as<int>(0),
+                            emitterPreset["learning_rate_emission"].as<double>(0));
+                ImGui::TextDisabled("Loss weights and start iterations");
+                if (ImGui::BeginTable("EmitterLosses", 3, ImGuiTableFlags_RowBg)) {
+                    ImGui::TableSetupColumn("Loss");
+                    ImGui::TableSetupColumn("Weight");
+                    ImGui::TableSetupColumn("Start");
+                    ImGui::TableHeadersRow();
+                    const auto row = [&](const char* name, const std::string& key) {
+                        ImGui::TableNextColumn(); ImGui::TextUnformatted(name);
+                        ImGui::TableNextColumn(); ImGui::Text("%.4g", emitterPreset[key + "_weight"].as<double>(0));
+                        ImGui::TableNextColumn(); ImGui::Text("%d", emitterPreset[key + "_start_iteration"].as<int>(0));
+                    };
+                    row("Depth", "depth_distort");
+                    row("Normal", "normal_consistency");
+                    row("MLS", "mls");
+                    row("Alpha", "alpha_loss");
+                    ImGui::EndTable();
+                }
+            } else ImGui::TextWrapped("Missing or invalid config/%s", emitterConfig);
+            if (ImGui::SmallButton("Reload preset")) refreshConfigs();
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy path")) ImGui::SetClipboardText((configDirectory / emitterConfig).c_str());
+            if (ui::section("Output")) ui::pathInput("Output root", output);
+            if (process.active() && reconstructionSetting(recordedConfig(), "emitter_reconstruction").as<bool>(false))
+                drawHyperparameters();
+            ImGui::Spacing();
+            const bool start = drawRunButtons(ImVec2(-1,32), false, TrainingLaunch::Emitter);
+            if (hasCurrentRun() && ImGui::Button("Open output folder", ImVec2(-1,0))) openRunOutputFolder();
+            if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
+            return start;
+        }
         // Returns true when the user requests a launch; ownership changes live in main.cpp.
         bool drawSetup(bool hasWorkspace, bool previewBusy=false, const OptimizationFolderAnchor& folder = {},
                        bool inspectingMesh = false) {
@@ -1672,14 +1864,8 @@ namespace viewer {
                 }
             } else if (ui::section("Dataset", ImGuiTreeNodeFlags_DefaultOpen)) {
                 drawDatasetPicker();
-                const bool canLoadInitializer=dataset[0]&&!initializingDataset();
-                ImGui::BeginDisabled(!canLoadInitializer);
-                if(ImGui::Button("Load initialized point cloud",ImVec2(-1,0))) {
-                    const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
-                    initializedPointCloudRequest=expandedPath(dataset.data(),cwd);
-                }
-                ImGui::EndDisabled();
-                if(ImGui::IsItemHovered())ImGui::SetTooltip("Inspect the selected dataset's starting point cloud without starting reconstruction.");
+                drawFixedEmitterPicker();
+                drawLoadDatasetButton(TrainingLaunch::New);
                 if (manual) {
                     if(groundTruth[0])ImGui::Checkbox("Evaluate with dataset ground truth",&evaluateGroundTruth);
                     else ImGui::TextDisabled("Ground truth optional · not included");
@@ -1748,7 +1934,8 @@ namespace viewer {
             if (manual && densification.draw(recordedConfig(), recordedTitle)) saveTrainingPreferences();
             if (!basis && !manual) DensificationControls::drawRecordedSettings(recordedConfig(), "Recorded densification settings");
             if(!basis && continuesSavedRun())
-                ImGui::TextWrapped("Continue %s to 30,000 iterations %s.",openedReconstruction->entry.label.c_str(),
+                ImGui::TextWrapped("Continue %s to %llu iterations %s.",openedReconstruction->entry.label.c_str(),
+                                   static_cast<unsigned long long>(completionIteration(openedReconstruction->config)),
                                    overrideSavedLighting || traversal.applyOnContinue ?
                                        "with the selected overrides" : "using saved settings");
             start=drawRunButtons(ImVec2(-1,32),previewBusy&&useWorkingSnapshot);
@@ -1769,7 +1956,7 @@ namespace viewer {
             if(ImGui::Button("Open output folder",ImVec2(-1,0)))openRunOutputFolder();
             ImGui::EndDisabled();
             if(!canOpenOutput&&ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s",initializingDataset()?"Loading the initialized point cloud.":"Start a reconstruction to create an output folder for this scene.");
+                ImGui::SetTooltip("%s",initializingDataset()?"Loading the dataset.":"Start a reconstruction to create an output folder for this scene.");
             if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
             return start;
         }
@@ -1919,10 +2106,10 @@ namespace viewer {
             }
         }
         static constexpr float stopButtonWidth=60.f;
-        bool drawRunButtons(ImVec2 size,bool previewBlocked=false) {
+        bool drawRunButtons(ImVec2 size,bool previewBlocked=false, TrainingLaunch mode=TrainingLaunch::Primary) {
             const bool running=process.active();
             if(running&&size.x<0)size.x=std::max(1.f,ImGui::GetContentRegionAvail().x-stopButtonWidth-ImGui::GetStyle().ItemSpacing.x);
-            const bool start=drawStartButton(size,previewBlocked);
+            const bool start=drawStartButton(size,previewBlocked,mode);
             if(running) {ImGui::SameLine();drawStopButton(ImVec2(stopButtonWidth,size.y));}
             return start;
         }
@@ -1972,21 +2159,31 @@ namespace viewer {
             }
             ImGui::EndPopup();
         }
-        [[nodiscard]] const char* startUnavailable(bool previewBlocked) const {
+        [[nodiscard]] const char* startUnavailable(bool previewBlocked, TrainingLaunch mode=TrainingLaunch::Primary) const {
             if (process.active()) return "A reconstruction is running. You can launch another after it exits.";
             if (openingSaved()) return "A saved reconstruction is loading.";
-            if (initializingDataset()) return "Loading the initialized point cloud.";
-            if (continuesSavedRun()) return continuationUnavailable();
+            if (initializingDataset()) return "Loading the dataset.";
+            if (mode == TrainingLaunch::Emitter) {
+                if (emitterFolderPicker.active()) return "Finish choosing the emitter dataset.";
+                if (!emitterDataset[0] || !emitterPly[0]) return "Choose an emitter dataset and initial PLY.";
+                if (!reconstructionSetting(emitterPreset, "emitter_reconstruction").as<bool>(false))
+                    return "Reload a valid config/emitter_default.yaml.";
+                return nullptr;
+            }
+            if (continuesSavedRun(mode)) return continuationUnavailable();
+            if (useFixedEmitters && !fixedEmitterOutput[0]) return "Choose an emitter reconstruction folder or PLY.";
             return previewBlocked ? "Wait for the current preview before starting from an edited snapshot." : nullptr;
         }
         [[nodiscard]] const char* startLabel() const {
             if (usingBasis()) return "Continue optimizing";
             return continuesSavedRun() ? "Continue with saved settings" : "Start reconstruction";
         }
-        void drawStartTooltip(const char* unavailable) const {
+        void drawStartTooltip(const char* unavailable, TrainingLaunch mode=TrainingLaunch::Primary) const {
             if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
             if (unavailable) ImGui::SetTooltip("%s", unavailable);
-            else if (continuesSavedRun()) {
+            else if (mode == TrainingLaunch::Emitter)
+                ImGui::SetTooltip("Start a fresh run from the selected emitter PLY using %s.", emitterConfig);
+            else if (continuesSavedRun(mode)) {
                 ImGui::SetTooltip("Continue %s from iteration %llu with %s.\nSave to a new run folder. Adam moments and RNG state restart.",
                     openedReconstruction->entry.label.c_str(), static_cast<unsigned long long>(continuationCheckpoint().iteration),
                     usingBasis() ? selectedConfig.c_str() : "the saved settings");
@@ -2002,12 +2199,12 @@ namespace viewer {
             drawStartTooltip(unavailable);
             return pressed;
         }
-        bool drawStartButton(ImVec2 size, bool previewBlocked=false) {
+        bool drawStartButton(ImVec2 size, bool previewBlocked=false, TrainingLaunch mode=TrainingLaunch::Primary) {
             const bool running=process.active();
-            const char* unavailable=startUnavailable(previewBlocked);
+            const char* unavailable=startUnavailable(previewBlocked, mode);
             const bool disabled=unavailable!=nullptr;
             const auto phase=running?state():std::string{};
-            const char* caption=!running?startLabel():
+            const char* caption=!running?(mode == TrainingLaunch::Emitter ? "Start emitter reconstruction" : startLabel()):
                 phase=="stopping"?"Stopping...":
                 phase=="finalizing"||phase=="completed"||phase=="stopped"?"Finalizing...":
                 phase=="paused"?"Paused":"Reconstructing...";
@@ -2024,7 +2221,7 @@ namespace viewer {
                 const ImVec2 center(min.x+std::max(9.f,(max.x-min.x-text)*.5f-12.f),(min.y+max.y)*.5f);
                 ui::drawSpinner(center, 5.f);
             }
-            drawStartTooltip(unavailable);
+            drawStartTooltip(unavailable, mode);
             return pressed&&!disabled;
         }
         void drawCheckpoints() {
@@ -2125,11 +2322,6 @@ namespace viewer {
                     ImGui::TableNextColumn();lossHistory.plotIterationRate(recentRate,rollingMetrics,metricWindow);
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();lossHistory.plot("Cumulative pruning",{{"prune_scale_area_points","Area"},{"prune_opacity_points","Opacity"},{"prune_inactive_transport_points","Transport"}},rollingMetrics,metricWindow,false,120,false,true,true);
-                    if (lossHistory.columns.contains("loss_intra_slab_depth_weighted_mean")) {
-                        ImGui::TableNextColumn();
-                        lossHistory.plot("Weighted intra-slab depth loss",TrainingMetrics::slabSeries,
-                                         rollingMetrics,metricWindow,logMetrics);
-                    }
                     ImGui::EndTable();
                 }
                 ImGui::TreePop();

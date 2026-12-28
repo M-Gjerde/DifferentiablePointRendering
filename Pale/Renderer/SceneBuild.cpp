@@ -278,6 +278,7 @@ namespace Pale {
         // Build one shared BLAS per asset or per glTF primitive.
         std::unordered_set<UUID> seen;
         for (auto [e, component] : scene->getAllEntitiesWith<MeshComponent>().each()) {
+            if (!component.visible) continue;
             const auto &meshId = component.meshID;
             if (!seen.insert(meshId).second) continue;
             const uint32_t vertexBaseIndex = static_cast<uint32_t>(vertices.size());
@@ -511,6 +512,7 @@ namespace Pale {
 
         auto view = scene->getAllEntitiesWith<MeshComponent, TransformComponent, TagComponent>();
         for (auto [entityId, meshComponent, transformComponent, tagComponent]: view.each()) {
+            if (!meshComponent.visible) continue;
             auto it = meshIndexById.find(meshComponent.meshID);
             if (it == meshIndexById.end()) continue;
             const uint32_t geometryIndex = it->second;
@@ -557,8 +559,7 @@ namespace Pale {
             }
             // transform
             Transform gpuTransform{};
-            auto objectToWorldGLM = transformComponent.getTransform();
-            if (primitive) objectToWorldGLM *= meshComponent.primitiveTransform;
+            const auto objectToWorldGLM = transformComponent.getTransform() * meshComponent.primitiveTransform;
             gpuTransform.objectToWorld = glm2sycl(objectToWorldGLM);
             gpuTransform.worldToObject = glm2sycl(glm::inverse(objectToWorldGLM));
             const uint32_t transformIndex = static_cast<uint32_t>(outBuildProducts.transforms.size());
@@ -595,6 +596,7 @@ namespace Pale {
         {
             // de-dup assets
             for (auto [e, pc]: scene->getAllEntitiesWith<PointCloudComponent>().each()) {
+                if (!pc.visible) continue;
                 const auto [it, inserted] = emittersOnly.emplace(pc.pointCloudID, pc.emittersOnly);
                 if (inserted)
                     uniquePointCloudIds.push_back(pc.pointCloudID);
@@ -616,6 +618,19 @@ namespace Pale {
 
             const uint32_t firstPointIndex = static_cast<uint32_t>(collectedPoints.size());
             const bool filter = emittersOnly.at(pointCloudID);
+            PointCloudRange range{firstPointIndex, 0};
+            const auto &hidden = pointGeometry.hidden;
+            if (!hidden.empty()) {
+                // The emitter filter compacts the cloud. Visibility uses the original
+                // PLY indices, but the BLAS needs indices in the filtered cloud.
+                uint32_t local = 0;
+                for (size_t i = 0; i < pointGeometry.positions.size(); ++i) {
+                    if (filter && !(pointGeometry.powers.at(i) > 0.f)) continue;
+                    if (i >= hidden.size() || !hidden[i]) range.visibleIndices.push_back(local);
+                    ++local;
+                }
+                if (range.visibleIndices.empty()) continue;
+            }
             if (!filter) collectedPoints.reserve(firstPointIndex + pointGeometry.positions.size());
 
             for (size_t i = 0; i < pointGeometry.positions.size(); ++i) {
@@ -656,10 +671,10 @@ namespace Pale {
                 collectedPoints.push_back(gpuPoint);
             }
 
-            const uint32_t pointCount = static_cast<uint32_t>(collectedPoints.size()) - firstPointIndex;
-            if (!pointCount) continue;
+            range.pointCount = static_cast<uint32_t>(collectedPoints.size()) - firstPointIndex;
+            if (!range.pointCount) continue;
             const uint32_t rangeIndex = static_cast<uint32_t>(outBuildProducts.pointCloudRanges.size());
-            outBuildProducts.pointCloudRanges.push_back(PointCloudRange{firstPointIndex, pointCount});
+            outBuildProducts.pointCloudRanges.push_back(std::move(range));
             outBuildProducts.pointCloudIndexById.emplace(pointCloudID, rangeIndex);
         }
 
@@ -670,6 +685,7 @@ namespace Pale {
                                                 BuildProducts &outBuildProducts) {
         auto view = scene->getAllEntitiesWith<PointCloudComponent, TransformComponent, TagComponent>();
         for (auto [entityId, pointCloudComponent, transformComponent, tagComponent]: view.each()) {
+            if (!pointCloudComponent.visible) continue;
             auto it = outBuildProducts.pointCloudIndexById.find(pointCloudComponent.pointCloudID);
             if (it == outBuildProducts.pointCloudIndexById.end()) continue;
 
@@ -704,6 +720,7 @@ namespace Pale {
                                    IAssetAccess &assetAccess,
                                    BuildProducts &out) {
         out.lights.clear();
+        out.shadowGroupCount = 0;
         out.emissiveTriangles.clear();
         out.pbrLights.clear();
         for (auto [id, source] : scene->getAllEntitiesWith<PbrLightComponent>().each())
@@ -788,6 +805,7 @@ namespace Pale {
 
             GPULightRecord light{};
             light.lightType = LightType::Mesh; // mesh area
+            light.shadowGroup = out.shadowGroupCount++;
             light.geometryIndex = instanceRecord.geometryIndex;
             light.transformIndex = instanceRecord.transformIndex;
             light.materialIndex = instanceRecord.materialIndex;
@@ -813,19 +831,25 @@ namespace Pale {
             out.lights.push_back(light);
         }
 
+        // Keep the sampling CDF and primitive lookup in their original order.
+        // Nearby shadow rays to the same emitter cloud share a sorting grid,
+        // even if the cloud contains many independently sampled surfels.
         for (auto& instance : out.instances) {
             if (instance.geometryType != GeometryType::PointCloud) continue;
             instance.firstLight = static_cast<uint32_t>(out.lights.size());
-            const auto range = out.pointCloudRanges.at(instance.geometryIndex);
-            for (uint32_t i = range.firstPoint; i < range.firstPoint + range.pointCount; ++i) {
+            const auto &range = out.pointCloudRanges.at(instance.geometryIndex);
+            for (uint32_t slot = 0; slot < range.visibleCount(); ++slot) {
+                const uint32_t i = range.firstPoint + range.localIndex(slot);
                 if (!out.points[i].isEmissive()) continue;
                 GPULightRecord light{};
                 light.lightType = LightType::Surfel;
+                light.shadowGroup = out.shadowGroupCount;
                 light.primitiveIndex = i;
                 light.transformIndex = instance.transformIndex;
                 out.lights.push_back(light);
             }
             instance.lightCount = static_cast<uint32_t>(out.lights.size()) - instance.firstLight;
+            if (instance.lightCount) ++out.shadowGroupCount;
         }
         // Integrated emitted power in all three bands. A small uniform mixture
         // preserves support when an editable lamp changes between scene builds.
@@ -994,11 +1018,11 @@ namespace Pale {
                                                            const PointCloudRange &pointCloudRange,
                                                            const std::vector<Point> &allPoints,
                                                            const BuildOptions &buildOptions) {
-        // 1) Localize points
+        // 1) Localize only the visible points.
         std::vector<Point> localPoints;
-        localPoints.reserve(pointCloudRange.pointCount);
-        for (uint32_t i = 0; i < pointCloudRange.pointCount; ++i)
-            localPoints.push_back(allPoints[pointCloudRange.firstPoint + i]);
+        localPoints.reserve(pointCloudRange.visibleCount());
+        for (uint32_t slot = 0; slot < pointCloudRange.visibleCount(); ++slot)
+            localPoints.push_back(allPoints[pointCloudRange.firstPoint + pointCloudRange.localIndex(slot)]);
 
         // 2) Build AABBs and centroids
         std::vector<AABB> localAabbs(localPoints.size());
@@ -1018,6 +1042,8 @@ namespace Pale {
                                  localPointOrder,
                                  buildOptions.bvhMaxLeafPoints,
                                  buildOptions.pointBvhUseBinnedSah);
+        if (!pointCloudRange.visibleIndices.empty())
+            for (auto &index : localPointOrder) index = pointCloudRange.localIndex(index);
 
         // 4) Package
         BLASResult result{};

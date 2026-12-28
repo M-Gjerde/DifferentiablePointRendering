@@ -53,9 +53,18 @@ namespace viewer {
             throw std::invalid_argument("Invalid quadratic MLS preview settings");
         QuadraticMlsView result;
         result.anchors.resize(scene.points.size());
+        // Standalone emitter checkpoints may be opened without a run config.
+        // Ordinary mixed scenes still exclude the known lights from the fit.
+        std::size_t visibleCount = 0;
+        for (const auto& range : scene.pointCloudRanges) visibleCount += range.visibleCount();
+        if (scene.pointPermutation.size() != visibleCount)
+            throw std::runtime_error("Missing point acceleration data for quadratic MLS");
+        const bool includeEmitters = options.includeEmitters ||
+            std::all_of(scene.pointPermutation.begin(), scene.pointPermutation.end(),
+                [&](auto i) { return scene.points.at(i).isEmissive(); });
         std::vector<Frame> frames;
         frames.reserve(scene.points.size());
-        for (const auto& point : scene.points) frames.push_back(frame(point, options.radiusScale));
+        for (const auto& point : scene.points) frames.push_back(frame(point, options.radiusScale, includeEmitters));
         std::vector<bool> visited(scene.pointCloudRanges.size());
         double sumRadius = 0.;
         for (const auto& instance : scene.instances) {
@@ -66,22 +75,22 @@ namespace viewer {
             if (!range.pointCount) continue;
             const auto& tree = scene.bottomLevelRanges.at(instance.blasRangeIndex);
             if (!tree.nodeCount || std::size_t(tree.firstNode) + tree.nodeCount > scene.bottomLevelNodes.size() ||
-                std::size_t(range.firstPoint) + range.pointCount > frames.size() ||
-                scene.pointPermutation.size() != frames.size())
+                std::size_t(range.firstPoint) + range.pointCount > frames.size())
                 throw std::runtime_error("Missing point acceleration data for quadratic MLS");
             const auto* nodes = scene.bottomLevelNodes.data() + tree.firstNode;
-            #pragma omp parallel for schedule(static) if(range.pointCount >= 4096)
-            for (uint32_t local = 0; local < range.pointCount; ++local) {
-                const auto i = range.firstPoint + local;
+            const auto count = range.visibleCount();
+            #pragma omp parallel for schedule(static) if(count >= 4096)
+            for (uint32_t slot = 0; slot < count; ++slot) {
+                const auto i = range.firstPoint + range.localIndex(slot);
                 auto& row = result.anchors[i];
-                if (scene.points[i].isEmissive()) {
+                if (!includeEmitters && scene.points[i].isEmissive()) {
                     row.status = Emitter;
                     continue;
                 }
                 row.radius = frames[i].radius;
                 if (!row.radius) continue;
                 unsigned ids[maxCandidates];
-                gather(nodes, scene.pointPermutation.data(), scene.points.data(), i, options.candidates, ids);
+                gather(nodes, scene.pointPermutation.data(), scene.points.data(), i, options.candidates, ids, includeEmitters);
                 const Patch patch = fit(frames.data(), ids, options);
                 row.status = patch.status;
                 row.support = patch.support;
@@ -95,8 +104,8 @@ namespace viewer {
                 }
                 if (!std::isfinite(row.loss)) row.status = IllConditioned;
             }
-            for (uint32_t local = 0; local < range.pointCount; ++local) {
-                const auto& row = result.anchors[range.firstPoint + local];
+            for (uint32_t slot = 0; slot < count; ++slot) {
+                const auto& row = result.anchors[range.firstPoint + range.localIndex(slot)];
                 ++result.counts[row.status];
                 if (row.status != Valid) continue;
                 result.mean += row.loss;

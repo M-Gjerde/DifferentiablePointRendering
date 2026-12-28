@@ -11,6 +11,21 @@
 #include <pugixml.hpp>
 
 namespace viewer {
+    // Match the emitter trainer's camera-only scene, even when the source
+    // includes reference lights or meshes that would obscure the initial PLY.
+    inline pugi::xml_document emitterCameraScene(const std::filesystem::path& source) {
+        pugi::xml_document document;
+        if (!document.load_file(source.c_str())) throw std::runtime_error("Could not read scene " + source.string());
+        auto root = document.child("scene");
+        if (!root.child("sensor")) throw std::runtime_error("No camera sensors in " + source.string());
+        for (auto node = root.first_child(); node;) {
+            const auto next = node.next_sibling();
+            if (std::string_view(node.name()) != "sensor") root.remove_child(node);
+            node = next;
+        }
+        return document;
+    }
+
     // Keep an ordinary, reopenable PBdR scene beside the edited PLY. Rebase
     // relative asset paths before moving the original XML into the snapshot.
     inline void writeEditedScene(const std::filesystem::path& source, const std::filesystem::path& assetRoot,

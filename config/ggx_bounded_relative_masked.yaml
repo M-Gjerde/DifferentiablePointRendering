@@ -9,8 +9,12 @@ camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 scale_single_camera_gradients: false
 target_color_space: linear
-# Use fixed radiance units for the relative objective.
+# Flux scales RGB. Known lighting normalizes the two weight pairs independently.
 radiance_scaling: known_lighting
+densification_flux_weight: 0.55  # Geometric mean with the target P75 ratio.
+densification_p75_weight: 0.45
+regularization_flux_weight: 0.50  # Arithmetic mean with the target median ratio.
+regularization_median_weight: 0.50
 rgb_objective: relative_huber
 rgb_asinh_scale: 5  # Inactive with the Huber objective.
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
@@ -108,16 +112,16 @@ densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
 densification_full_gradient_norm: false
-densification_relative_error: true
-densification_radiance_floor: 0.15
+densification_relative_error: false  # Known lighting uses one global flux and P75 multiplier.
+densification_radiance_floor: 0.15  # Only used for per-pixel weighting in unscaled mode.
 densification_full_position: false
 densification_fixed_radiance: false  # Score footprint changes at fixed radiance. Is automatically disabled when blended normals is also disabled.
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true
 # Ramp the gradient cutoff for cloning and splitting independently of the size schedule.
-densification_grad_abs_min: 0.0006
-densification_grad_abs_min_final: 0.0009
+densification_grad_abs_min: 0.00004
+densification_grad_abs_min_final: 0.00006
 densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 

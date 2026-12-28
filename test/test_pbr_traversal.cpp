@@ -1,10 +1,88 @@
 // Host tests for the same inline intersection and transport code used on device.
 #include "Renderer/Kernels/PbrLighting.h"
+#include "Renderer/Kernels/PathReplayLighting.h"
 #include <cassert>
 #include <cmath>
 
+static void checkSurfelShadow() {
+    using namespace Pale;
+    // A dense blocker slab crosses the eight-hit batch and the inline
+    // shadow cache. The endpoint slab also includes a disc behind the lamp.
+    constexpr unsigned lamp = 10, count = lamp + 2;
+    Point points[count]{};
+    SurfelTraversalData hits[count]{};
+    for (unsigned i = 0; i < count; ++i) {
+        auto& p = points[i];
+        p.position = {0, 0, (i < lamp ? 1.f : 0.f) - .0005f * i};
+        p.tanU = {1, 0, 0};
+        p.tanV = {0, 1, 0};
+        p.scale = {1, 1};
+        p.emitter = i == lamp;
+        p.opacity = i < lamp ? .02f * i : i == lamp ? .7f : .4f;
+        hits[i] = makeSurfelTraversalData(p, i);
+    }
+    Transform transform{};
+    for (unsigned i = 0; i < 4; ++i)
+        transform.objectToWorld.row[i][i] = transform.worldToObject.row[i][i] = 1.f;
+    InstanceRecord instance{};
+    instance.geometryType = GeometryType::PointCloud;
+    instance.lightCount = 1;
+    BLASRange range{0, 1};
+    BVHNode leaf{{-1, -1, -1}, {1, 1, 1}, 0, count};
+    GPULightRecord light{};
+    light.lightType = LightType::Surfel;
+    light.primitiveIndex = lamp;
+    GPUSceneBuffers scene{};
+    scene.points = points;
+    scene.pointTraversalData = hits;
+    scene.pointCount = scene.pointTraversalDataCount = count;
+    scene.blasRanges = &range;
+    scene.blasNodes = &leaf;
+    scene.instances = &instance;
+    scene.soleCloudInstance = 0;
+    scene.transforms = &transform;
+    scene.lights = &light;
+    scene.lightCount = 1;
+    PathTracerSettings settings{};
+    settings.rendererDebugLocalLayerDepthEpsilon = .01f;
+    settings.rendererDebugMaxLocalSurfelHits = lamp;
+    const Ray ray{{0, 0, 2}, {0, 0, -1}};
+    AreaLightSample target{};
+    target.positionW = points[lamp].position;
+    for (unsigned opaque = 0; opaque <= 2; ++opaque) {
+        if (opaque) points[opaque].opacity = hits[opaque].opacity = 1.f;
+        replay::ShadowOperand spill[replay::ShadowPullbackCache::overflowCapacity];
+        replay::ShadowPullbackCache cache{};
+        cache.overflow = spill;
+        cache.stride = 1;
+        const auto connection = forward_path::connectLight<false, true>(
+            scene, settings, ray, 0, target, [&](PointCloudLocalLayer& layer, unsigned id, unsigned member, float w) {
+                cache.append(layer, id, member, w);
+            });
+        assert(connection.connected && cache.count == count);
+        const auto eager = forward_path::connectLight<false, true, true>(
+            scene, settings, ray, 0, target, [](const PointCloudLocalLayer&, unsigned, unsigned, float) {});
+        assert(eager.connected && connection.weight() == eager.weight());
+        const auto transmission = [&](unsigned skip) {
+            float t = 1.f;
+            for (unsigned i = 0; i < lamp; ++i)
+                if (i != skip) t *= 1.f - points[i].opacity;
+            return t;
+        };
+        // A two-member endpoint has normalized weight a * (1 - b/2).
+        assert(std::abs(connection.weight() - .56f * transmission(lamp)) < 1.e-6f);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& op = cache.at(i);
+            assert(op.primitive == i && op.endpoint == (i == lamp));
+            const float expected = transmission(i) * (i < lamp ? -.56f : i == lamp ? .8f : -.35f);
+            assert(std::abs(connection.excluding(op.weight) * op.derivative - expected) < 1.e-6f);
+        }
+    }
+}
+
 int main() {
     using namespace Pale;
+    checkSurfelShadow();
     // Two triangles in the same BLAS. Only the nearer triangle has a
     // varying alpha profile, matching glTF export of PALE beta emitters.
     Vertex vertices[6]{};

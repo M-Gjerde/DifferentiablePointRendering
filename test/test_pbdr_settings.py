@@ -384,12 +384,48 @@ class ConfigurationTests(unittest.TestCase):
             np.testing.assert_allclose(compute_l2_grad(image*r, ref*r, rgb_weights=weights, **scaled),
                                        r*grad, rtol=1.e-6)
 
+    def test_relative_huber_sqrt_tail(self):
+        from losses import compute_l2_grad, compute_l2_loss
+
+        # With target RMS 3 and floor 4, the relative weight is exactly 2.
+        ref = np.full((1, 3, 3), 3.)
+        z = np.array([[[-4., -1., -.5], [0., .5, 1.], [4., 9., 16.]]])
+        image = ref + z / 2.
+        weights = np.array([[1., .25, .75]])
+        opts = dict(rgb_huber_delta=1., rgb_relative_anchor=10., rgb_relative_floor=4.,
+                    rgb_relative_huber_tail="sqrt", rgb_weights=weights)
+        expected = np.array([[[2.5, .5, .125], [0., .125, .5], [2.5, 4.5, 6.5]]])
+        slope = np.array([[[-.5, -1., -.5], [0., .5, 1.], [.5, 1./3., .25]]])
+        loss = compute_l2_loss(image, ref, **opts)
+        grad = compute_l2_grad(image, ref, **opts)
+        self.assertAlmostEqual(loss, np.mean(expected * weights[..., None]))
+        np.testing.assert_allclose(grad, 2 * slope * weights[..., None] / image.size, rtol=1.e-6)
+        for i in np.ndindex(image.shape):
+            step = np.zeros_like(image)
+            step[i] = 1.e-7
+            fd = (compute_l2_loss(image + step, ref, **opts) - compute_l2_loss(image - step, ref, **opts)) / 2.e-7
+            self.assertAlmostEqual(fd, grad[i], places=7)
+        gain = .0125
+        scaled = dict(opts, rgb_huber_delta=gain, rgb_relative_anchor=10*gain, rgb_relative_floor=4*gain)
+        self.assertAlmostEqual(compute_l2_loss(image*gain, ref*gain, **scaled), gain**2 * loss)
+        np.testing.assert_allclose(compute_l2_grad(image*gain, ref*gain, **scaled), gain*grad, atol=1.e-12)
+        for fn in (compute_l2_loss, compute_l2_grad):
+            with self.assertRaises(ValueError):
+                fn(image, ref, rgb_huber_delta=1., rgb_relative_huber_tail="sqrt")
+
     def test_huber_objective_and_radiance_threshold(self):
         from losses import compute_l2_grad, compute_l2_loss
 
         self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, .1)
-        ggx = parse("--config", str(Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"))
-        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("relative_huber", .1, .03))
+        ggx_path = str(Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml")
+        ggx = parse("--config", ggx_path)
+        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("relative_huber", .08, .03))
+        self.assertEqual(ggx.rgb_relative_huber_tail, "sqrt")
+        self.assertEqual(parse("--rgb-objective", "relative_huber").rgb_relative_huber_tail, "linear")
+        override = parse("--config", ggx_path, "--rgb-relative-huber-tail", "linear")
+        self.assertEqual(override.rgb_relative_huber_tail, "linear")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse("--rgb-relative-huber-tail", "unknown")
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "huber.yaml"
             preset.write_text("rgb_objective: huber\nrgb_huber_delta: 2.5\n")
@@ -482,6 +518,7 @@ class ConfigurationTests(unittest.TestCase):
             run = root / "successful-run"
             cfg = parse("-s", tmp, "-o", str(run), "--iterations", "123",
                         "--lr", "0.5", "--lr-pos", "0.001",
+                        "--rgb-objective", "relative_huber", "--rgb-relative-huber-tail", "sqrt",
                         "--integrator", "direct", "--no-denoise-forward", "--viewer-session", tmp)
             save_run_config(run, cfg, run.name)
             self.assertFalse((run / "run_config.json").exists())
@@ -490,6 +527,7 @@ class ConfigurationTests(unittest.TestCase):
             preset.write_bytes((run / RUN_CONFIG_FILENAME).read_bytes())
 
             restored = parse("--config", str(preset), "--forward-spp", "7")
+            self.assertEqual(restored.rgb_relative_huber_tail, "sqrt")
             self.assertEqual(restored.dataset_path, root)
             self.assertEqual(restored.iterations, cfg.iterations)
             self.assertEqual(restored.learning_rate, cfg.learning_rate)
@@ -716,13 +754,17 @@ SCENE = """<scene version="3.0.0">
 </scene>"""
 
 
-def write_scene(root, old_ply=False, second_receiver=False):
+def write_scene(root, old_ply=False, second_receiver=False, *, lamp_surfels=1):
     (root / "scene.xml").write_text(SCENE)
     fields = "x y z rot_w rot_x rot_y rot_z su sv albedo_r albedo_g albedo_b opacity beta power emission_r emission_g emission_b".split()
-    rows = [
-        "0 0 0  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0",
-        "0.5 0 1  0 1 0 0  0.1 0.1  0 0 0  1 0  1  40 30 20",
-    ]
+    rows = ["0 0 0  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0"]
+    if lamp_surfels == 1:
+        rows.append("0.5 0 1  0 1 0 0  0.1 0.1  0 0 0  1 0  1  40 30 20")
+    else:
+        # Distinct endpoints outside the camera frustum, all facing the receiver.
+        for i, angle in enumerate(np.arange(lamp_surfels) * (2 * np.pi / lamp_surfels)):
+            rows.append(f"{.6*np.cos(angle)} {.6*np.sin(angle)} 1  0 1 0 0  .055 .055  "
+                        f"0 0 0  1 0  1  {40+i} 30 {40-i}")
     if second_receiver:
         rows.insert(1, "0 0 -0.08  1 0 0 0  1 1  0.7 0.5 0.3  0.7 0  0  0 0 0")
     if old_ply:
@@ -734,6 +776,45 @@ def write_scene(root, old_ply=False, second_receiver=False):
 
 
 class RendererTests(unittest.TestCase):
+    def test_many_surfel_lights_preserve_sampled_endpoints(self):
+        import pale
+        from losses import compute_l2_grad
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            # Above both queue limits if each light is assigned its own grid.
+            write_scene(Path(tmp), lamp_surfels=19)
+            settings = dict(integrator="path_tracing", surfel_bsdf="ggx", logging=5,
+                            renderer_seed=137, path_samples=8, adjoint_spp=8, path_bounces=3,
+                            path_light_samples=1, adjoint_shadow_footprint_samples=0,
+                            point_hit_batch_size=8, emitter_response_matrix=np.eye(3).tolist())
+            r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            try:
+                scene = r.get_profiling_stats()["scene"]
+                self.assertEqual((scene["light_count"], scene["shadow_group_count"]), (19, 1))
+                queued = r.render_forward()["camera"]["raw"].copy()
+                # Traversal counters force inline shadows with the same random draws.
+                r.set_profiling_enabled(timers=False, counters=True)
+                inline = r.render_forward()["camera"]["raw"].copy()
+                r.set_profiling_enabled(timers=False, counters=False)
+                self.assertGreater(inline[..., :3].sum(), 0.)
+                np.testing.assert_allclose(queued, inline, rtol=2e-5, atol=2e-7)
+
+                # An independent backward call retraces the primary rays. The
+                # paired loss can instead reuse the batched gather's cache.
+                target = np.full_like(inline, .5)
+                r.upload_training_targets({"camera": target})
+                options = dict(denoise_forward=False, denoise_adjoint_source=False, alpha_loss_weight=0.)
+                paired, _ = r.render_rgb_loss_backward(["camera"], options)
+                source = compute_l2_grad(queued[..., :3], target[..., :3])
+                independent, _ = r.render_backward({"camera": source})
+                for key in ("position", "rotation", "scale", "opacity", "albedo", "beta",
+                            "roughness", "metalness", "emission"):
+                    np.testing.assert_allclose(paired[key], independent[key], rtol=2e-4, atol=2e-7, err_msg=key)
+                # A draw must route gradients to the actual sampled light.
+                self.assertTrue(np.all(np.linalg.norm(paired["emission"][1:], axis=1) > 0))
+            finally:
+                del r
+
     def test_single_camera_buffers_reuse_storage_but_preserve_camera_slots(self):
         import pale
         import xml.etree.ElementTree as ET
@@ -1235,8 +1316,13 @@ class OidnTrainingTests(unittest.TestCase):
                     r.upload_training_targets({"camera": target})
                     raw_loss = compute_l2_loss(raw[..., :3], target[..., :3])
                     alpha = raw[..., 3] - target[..., 3]
+                    relative = dict(rgb_huber_delta=.1, rgb_relative_anchor=.1, rgb_relative_floor=.02)
                     modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2}, {"rgb_huber_delta": .2},
-                             {"rgb_huber_delta": .1, "rgb_relative_anchor": .1, "rgb_relative_floor": .02})
+                             relative, dict(relative, rgb_relative_huber_tail="sqrt"))
+                    for invalid in (dict(relative, rgb_relative_huber_tail="unknown"),
+                                    dict(rgb_huber_delta=.1, rgb_relative_huber_tail="sqrt")):
+                        with self.assertRaises(ValueError):
+                            r.evaluate_loss_from_current_forward(["camera"], invalid)
                     for forward, adjoint, hdr in product((False, True), (True, False), modes):
                         rgb = dict(denoise_forward=forward, denoise_adjoint_source=adjoint, **hdr)
                         opts = dict(rgb, alpha_loss_weight=.25)

@@ -25,6 +25,7 @@ _CHECKPOINT_DEFAULTS = {
     "integrator": "direct", "surfel_bsdf": "lambertian", "renderer_seed": 42,
     "adjoint_spp": 4, "path_bounces": 2, "path_roulette_start": 2, "adjoint_shadow_footprint_samples": 1,
     "denoise_forward": False, "save_snapshot_rgb_denoised": False, "rgb_objective": "linear",
+    "rgb_relative_huber_tail": "linear",
     "minimum_roughness": 0.01, "stable_ggx": False, "ggx_slab_shading_normal": False,
     "densification_split_method": "beta_footprint", "densification_fixed_radiance": False,
     "alpha_loss_black_background": False,
@@ -144,6 +145,19 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         raise NotADirectoryError(f"--checkpoint is not an existing run directory: {checkpoint_dir}")
 
     run_config = _load_checkpoint_run_config(checkpoint_dir)
+    # A preset may contain a null path, or repeat the original selection. Neither
+    # should unfreeze the lamp or require the original files to still exist.
+    saved_emitter = _checkpoint_config_value(run_config, "emitter_reconstruction_output")
+    lamp = Path(saved_emitter) if saved_emitter else None
+    if config.emitter_reconstruction_output is not None:
+        requested = config.emitter_reconstruction_output.expanduser().resolve()
+        run = lamp.parent if lamp else None
+        if run and run.name == "points":
+            run = run.parent
+        if requested not in (lamp, run):
+            raise ValueError("Choose the emitter reconstruction when starting a new run. "
+                             "A checkpoint already contains its lighting.")
+    config.emitter_reconstruction_output = lamp
     if {"pointcloud_ply", "resume_iteration_offset"} <= cli_overrides:
         checkpoint_points_path = Path(config.pointcloud_ply).expanduser().resolve()
         if not checkpoint_points_path.is_file() or checkpoint_points_path.stat().st_size == 0:
@@ -181,7 +195,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
 
     # Restore saved training settings; paths and bookkeeping are handled below.
     excluded = {
-        "checkpoint", "output_dir", "pointcloud_ply", "iterations",
+        "checkpoint", "output_dir", "pointcloud_ply", "iterations", "emitter_reconstruction_output",
         "resume_iteration_offset", "output_dir_is_explicit",
         "scene_xml_is_explicit", "pointcloud_ply_is_explicit",
         "assets_root", "scene_xml", "dataset_path", "target_color_space",
@@ -225,7 +239,8 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         # A Blender dataset may have been resampled or switched back to surfel
         # lamps. Resume with the fixed geometry and radiance saved in this run.
         snapshot = checkpoint_dir / Path(config.scene_xml).name
-        if snapshot.is_file() and ET.parse(snapshot).find("shape[@pbdr_generated='mesh_emitter']") is not None:
+        if snapshot.is_file() and (config.emitter_reconstruction or config.emitter_reconstruction_output is not None or
+                                   ET.parse(snapshot).find("shape[@pbdr_generated='mesh_emitter']") is not None):
             config.scene_xml = str(snapshot)
         config.scene_xml_is_explicit = True
 
@@ -240,7 +255,9 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
         saved_steps = _checkpoint_config_value(run_config, "iterations")
         if saved_steps is not None:
             saved_offset = _checkpoint_config_value(run_config, "resume_iteration_offset") or 0
-            target_iteration = max(target_iteration, int(saved_offset) + int(saved_steps))
+            saved_target = int(saved_offset) + int(saved_steps)
+            # The shorter emitter schedule must not expand to the full 30k scene fit.
+            target_iteration = saved_target if config.emitter_reconstruction else max(target_iteration, saved_target)
     if config.resume_iteration_offset < 0 or target_iteration <= config.resume_iteration_offset:
         raise ValueError(
             f"Target --iterations ({target_iteration}) must exceed checkpoint iteration "

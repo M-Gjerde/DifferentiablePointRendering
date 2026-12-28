@@ -124,10 +124,12 @@ def write_preview(path: Path, arrays, metadata=None) -> int:
     if has_age:
         names+=("primitive_age",)
     # Match the canonical PLY names (scale/albedo names are intentionally explicit).
-    header = "ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % count
+    header = "ply\nformat binary_little_endian 1.0\n"
+    header += "".join(f"comment {group}\n" for group in metadata.get("surfel_groups", ()))
+    header += f"element vertex {count}\n"
     header += "".join("property float %s\n" % name for name in names) + "end_header\n"
     with path.open("wb") as stream:
-        stream.write(header.encode("ascii"))
+        stream.write(header.encode("utf-8"))
         data.tofile(stream)
     return count
 
@@ -186,6 +188,9 @@ class ViewerSession:
                     command = request["command"]
                     if command == "tune":
                         patch = validate_patch(request.get("parameters"))
+                        if (getattr(config, "emitter_reconstruction_output", None) is not None
+                                and patch.get("learning_rate_emission", 0) > 0):
+                            raise ValueError("The emission learning rate must stay zero for fixed emitter surfels")
                         with (Path(self.state["run_dir"]) / "parameter_changes.jsonl").open("a") as history:
                             history.write(json.dumps({"iteration": iteration + 1, "sequence": sequence,
                                                       "parameters": patch}) + "\n")

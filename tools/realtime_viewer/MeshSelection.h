@@ -15,6 +15,9 @@ namespace viewer {
         std::vector<uint32_t> instances;
         std::vector<std::string> names;
         std::vector<int> emitterIndices;
+        // In combined view IDs are global and unfiltered. Only the first
+        // editable cloud has a corresponding set of editor indices.
+        uint32_t firstSurfel{}, surfelCount{};
 
         [[nodiscard]] uint32_t pixel(float u, float v) const {
             if (!(u >= 0.f && u < 1.f && v >= 0.f && v < 1.f) ||
@@ -29,6 +32,13 @@ namespace viewer {
             const auto index = id & ~Pale::viewportSurfelBit;
             return id != UINT32_MAX && (id & Pale::viewportSurfelBit) && index < emitterIndices.size()
                 ? emitterIndices[index] : -1;
+        }
+
+        [[nodiscard]] int pickSurfel(float u, float v) const {
+            const auto id = pixel(u, v);
+            if (id == UINT32_MAX || !(id & Pale::viewportSurfelBit)) return -1;
+            const auto index = (id & ~Pale::viewportSurfelBit) - firstSurfel;
+            return index < surfelCount ? static_cast<int>(index) : -1;
         }
 
         [[nodiscard]] uint32_t pick(float u, float v) const {

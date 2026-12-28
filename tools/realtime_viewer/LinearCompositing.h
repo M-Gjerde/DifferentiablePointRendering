@@ -9,11 +9,26 @@
 #include <vector>
 
 namespace viewer {
+    inline constexpr float maxExposureEV = 64.f;
+
+    inline float exposureGain(float ev) {
+        return std::exp2(ev);
+    }
+
     struct DisplayTransform {
-        float exposure = 1.0f;
+        float exposure = 1.0f; // Linear gain applied before display encoding.
         float gamma = 1.0f;
         bool srgb = true;
         std::shared_ptr<const BlenderAgx> agx;
+        // A cached frame can outlive the shading selection that produced it.
+        bool exposureEnabled = true;
+
+        bool setExposureEV(float ev) {
+            const float gain = exposureEnabled ? exposureGain(ev) : 1.f;
+            if (exposure == gain) return false;
+            exposure = gain;
+            return true;
+        }
     };
 
     inline float encodeDisplay(float linear, const DisplayTransform& transform) {

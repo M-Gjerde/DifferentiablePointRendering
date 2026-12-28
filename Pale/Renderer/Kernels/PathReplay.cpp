@@ -60,6 +60,15 @@ namespace Pale::replay {
     };
     static_assert(sizeof(VertexSlot) == 76 && std::is_trivially_copyable_v<VertexSlot>);
 
+    // All secondary vertices on a path share a small overflow stack. The
+    // recording lane appends in path order, and the sorted reverse jobs only
+    // read their own slices. No global allocator or capacity races.
+    struct SegmentSpill {
+        static constexpr uint32_t capacity = 6;
+        SegmentHit hits[capacity];
+    };
+    constexpr uint32_t maxSegmentHits = VertexSlot::capacity + SegmentSpill::capacity;
+
     struct Step : Reconnection {
         fp::WeightProduct segment;
         uint32_t cameraSlabs = kInvalidIndex, cameraMember = kInvalidIndex;
@@ -67,8 +76,18 @@ namespace Pale::replay {
         // layers ending at a mesh (zero) or a selected surfel (positive).
         float selectedProbability = 0.f, selectedRatio = 1.f;
         VertexSlot* slot = nullptr;
+        SegmentSpill* spill = nullptr;
+        uint32_t spillOffset = 0, nullEnds = 0;
         uint32_t nullCount = 0, selectedCount = 1, selectedMember = 0;
-        bool pairedNull = false;
+
+        SegmentHit& segmentHit(uint32_t i) const {
+            return i < VertexSlot::capacity ? slot->hits[i] : spill->hits[spillOffset + i - VertexSlot::capacity];
+        }
+        uint32_t nextSpillOffset() const {
+            if (selectedProbability < 0.f) return spillOffset;
+            const uint32_t count = nullCount + selectedCount - 1u;
+            return spillOffset + (count > VertexSlot::capacity ? count - VertexSlot::capacity : 0u);
+        }
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
@@ -205,15 +224,15 @@ namespace Pale::replay {
                 if (layer.hitCount == 1u && c.member == 0u) {
                     s.selectedProbability = c.probability;
                     s.selectedRatio = ratio;
-                } else if (s.slot && layer.hitCount &&
-                           s.nullCount + layer.hitCount <= VertexSlot::capacity + (c.member != kInvalidIndex)) {
+                } else if (staged && s.slot && layer.hitCount &&
+                           s.spillOffset + s.nullCount + layer.hitCount <= maxSegmentHits + (c.member != kInvalidIndex)) {
                     uint32_t write = s.nullCount;
                     for (uint32_t j = 0; j < layer.hitCount; ++j) {
                         if (j == c.member) continue;
                         const auto& h = layer.hits[j];
                         const auto x = h.position();
-                        s.slot->hits[write++] = {h.primitiveIndex, x.x(),       x.y(),         x.z(), h.uv().x(),
-                                                 h.uv().y(),       h.alphaGeom, c.probability, ratio};
+                        s.segmentHit(write++) = {h.primitiveIndex, x.x(), x.y(), x.z(), h.uv().x(),
+                                                h.uv().y(), h.alphaGeom, c.probability, ratio};
                     }
                     if (c.member != kInvalidIndex) {
                         s.selectedCount = layer.hitCount;
@@ -221,9 +240,8 @@ namespace Pale::replay {
                         s.selectedProbability = c.probability;
                         s.selectedRatio = ratio;
                     } else {
-                        // Two stored null members can be two singleton layers
-                        // or one pair. In the latter each slope includes its neighbor.
-                        s.pairedNull = layer.hitCount == 2;
+                        // Null derivatives include only neighbors in this slab.
+                        s.nullEnds |= 1u << (write - 1u);
                         s.nullCount = write;
                     }
                 } else {
@@ -343,10 +361,10 @@ namespace Pale::replay {
     [[gnu::noinline]] inline void cachedSelectedAdjoint(const GradientSink& sink, const Step& s,
                                                         float factor, bool fixedUV, float distance,
                                                         float3& start, float3& end, bool separateRim) {
-        constexpr uint32_t maxMembers = VertexSlot::capacity + 1;
+        constexpr uint32_t maxMembers = maxSegmentHits + 1;
         float alpha[maxMembers], column[maxMembers];
         const auto neighbor = [&](uint32_t j) -> const SegmentHit& {
-            return s.slot->hits[s.nullCount + j - (j > s.selectedMember)];
+            return s.segmentHit(s.nullCount + j - (j > s.selectedMember));
         };
         for (uint32_t j = 0; j < s.selectedCount; ++j) {
             const bool endpoint = j == s.selectedMember;
@@ -375,19 +393,26 @@ namespace Pale::replay {
             const float distance = length(s.hit.position - s.ray.origin);
             // Only a selected endpoint can have fixed UVs. Keep traversal
             // order and the full zero-factor rule.
-            for (uint32_t j = 0; j < s.nullCount; ++j) {
-                const auto& h = s.slot->hits[j];
-                const float factor = barWeight * s.segment.excluding(h.ratio) / h.probability;
-                if (factor == 0.f) continue;
-                float slope = -1.f;
-                if (s.pairedNull) {
-                    static_assert(VertexSlot::capacity == 2, "Larger caches need explicit slab boundaries");
-                    const auto& other = s.slot->hits[1u - j];
-                    slope *= 1.f - sycl::clamp(sink.scene.points[other.primitive].opacity * other.profile, 0.f, 1.f);
+            for (uint32_t first = 0; first < s.nullCount;) {
+                const uint32_t end = first + 1u + sycl::ctz(s.nullEnds >> first);
+                const auto& head = s.segmentHit(first);
+                const float factor = barWeight * s.segment.excluding(head.ratio) / head.probability;
+                if (factor != 0.f) {
+                    for (uint32_t j = first; j < end; ++j) {
+                        float slope = -1.f;
+                        for (uint32_t k = first; k < end; ++k) {
+                            if (k == j) continue;
+                            const auto& other = s.segmentHit(k);
+                            slope *= 1.f - sycl::clamp(sink.scene.points[other.primitive].opacity * other.profile,
+                                                       0.f, 1.f);
+                        }
+                        const auto& h = s.segmentHit(j);
+                        footprintAdjoint(sink, surfelVertex(sink.scene, h.hit(), sink.scene.soleCloudInstance),
+                                         factor * slope, false, s.ray.origin, s.ray.direction, distance,
+                                         barOrigin, barEnd, false, separateRim);
+                    }
                 }
-                footprintAdjoint(sink, surfelVertex(sink.scene, h.hit(), sink.scene.soleCloudInstance),
-                                 factor * slope, false, s.ray.origin, s.ray.direction, distance,
-                                 barOrigin, barEnd, false, separateRim);
+                first = end;
             }
             if (s.selectedProbability > 0.f) {
                 const float others = s.nullCount ? s.segment.excluding(s.selectedRatio) : 1.f;
@@ -1187,9 +1212,9 @@ namespace Pale {
     // light immediately, then evaluates visibility after the independent scatter choices.
     static void submitShadowBuckets(sycl::queue& queue, const ReplayLaunchArguments* args,
                                     uint32_t firstPixel, uint32_t activePixels, size_t first, size_t count,
-                                    uint32_t lightCount, uint32_t bounces, replay::PathTape tape,
+                                    uint32_t shadowGroupCount, uint32_t bounces, replay::PathTape tape,
                                     replay::CameraAdjointDraw* draws, bool shadowBatch) {
-        const auto bins = cellsPerLamp * lightCount;
+        const auto bins = cellsPerShadowGroup * shadowGroupCount;
         queue.fill(tape.bucketCounts, 0u, bins + 1u);
         // Keep all eight draws from nearby pixels in the same replay batch.
         // The tape is lane-local. Camera draws, pixel IDs and random keys
@@ -1434,7 +1459,8 @@ namespace Pale {
         const uint32_t activePixels = activeIds ? pkg.primaryHits.activePixelCount : pixels;
         replay::CameraAdjointDraw* cameraDraws = nullptr;
         const bool shortReplay = cached && specialize && !rims && activePixels && pkg.replayWorkspace;
-        const bool bucketLights = settings.pathLightSamples == 1 && scene.lightCount > 0 && scene.lightCount <= 16;
+        const bool bucketLights = settings.pathLightSamples == 1 && scene.shadowGroupCount > 0 &&
+                                  scene.shadowGroupCount <= 16;
         // Keep all samples of a pixel together. At 8 spp a full tile uses
         // three 655,360-path batches, then the grouped pullback frees the
         // draw buffer for the next tile on the in-order queue.
@@ -1455,15 +1481,18 @@ namespace Pale {
                     tape.sorted = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                     tape.sortedCounts = arena.take<uint32_t>(((tape.stride + 2047) / 2048) * settings.pathBounces);
                     tape.vertices = arena.take<replay::VertexSlot>(n);
+                    tape.segmentSpill = arena.take<replay::SegmentSpill>(tape.stride);
                 }
                 tape.words = arena.take<uint32_t>(n * tape.wordCount);
                 tape.counts = arena.take<uint32_t>(tape.stride);
-                tape.tasks = arena.take<replay::ShadowDraw>(n);
-                tape.results = arena.take<replay::ShadowResult>(n);
+                // A terminal vertex never samples a light. Spend that storage
+                // on the secondary cache instead of a dead task/result pair.
+                tape.tasks = arena.take<replay::ShadowDraw>(tape.stride * settings.pathBounces);
+                tape.results = arena.take<replay::ShadowResult>(tape.stride * settings.pathBounces);
                 tape.keys = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                 tape.ranks = arena.take<uint32_t>(tape.stride * settings.pathBounces);
                 tape.order = arena.take<uint32_t>(tape.stride * settings.pathBounces);
-                tape.bucketCounts = arena.take<uint32_t>(scene.lightCount * cellsPerLamp + 1u);
+                tape.bucketCounts = arena.take<uint32_t>(scene.shadowGroupCount * cellsPerShadowGroup + 1u);
                 tape.spill =
                     arena.take<replay::ShadowOperand>(std::min(maxShadowBatch, tape.stride * settings.pathBounces) *
                                                       replay::ShadowPullbackCache::overflowCapacity);
@@ -1495,7 +1524,7 @@ namespace Pale {
                 if (tape.words) {
                     for (size_t first = 0; first < total; first += tape.stride) {
                         submitShadowBuckets(pkg.queue, arguments, firstPixel, dispatchPixels, first,
-                                            std::min(total - first, tape.stride), scene.lightCount,
+                                            std::min(total - first, tape.stride), scene.shadowGroupCount,
                                             settings.pathBounces, tape, cameraDraws,
                                             forward_path::canBatchTransport(scene, settings));
                     }

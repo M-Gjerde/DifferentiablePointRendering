@@ -49,12 +49,53 @@ namespace {
         assert(viewer::latestMeshExtractionFolder(run) == failed);
     }
 
+    void testImageFolders(const fs::path& root) {
+        viewer::DropState drop;
+        const char* paths[] = {root.c_str(), "cloud.ply", "scene.gltf"};
+        assert(!viewer::isExrFolder(root));
+        touch(root / "frame.png");
+        touch(root / "nested.exr/frame.exr");
+        drop.receive(1, paths);
+        assert(drop.pendingPath == root && drop.image.empty());
+
+        const auto frame = touch(root / "frame.ExR");
+        assert(!viewer::isExrFolder(frame));
+        assert(viewer::isExrFolder(root / ""));
+        drop.receive(1, paths);
+        assert(drop.image == root && drop.pendingPath.empty());
+        drop.receive(2, paths);
+        assert(drop.pendingPath == paths[1] && drop.image.empty());
+        drop.receive(3, paths);
+        assert(drop.pendingPath == paths[2] && drop.image.empty());
+
+        int index = 0;
+        for (const auto* marker : {"scene.xml", "Model.GLB", "mesh/reconstruction.gltf", "points_final.ply",
+                                   "iter_00042_points.ply", "points/iter_00042_points.ply", "run_config.yaml"}) {
+            const auto folder = root / ("mixed " + std::to_string(++index));
+            touch(folder / "preview.exr");
+            touch(folder / marker);
+            const char* mixed[] = {folder.c_str()};
+            drop.receive(1, mixed);
+            assert(drop.pendingPath == folder && drop.image.empty());
+        }
+    }
+
     void testPaths(const fs::path& root) {
         const char* files[] = {"map.png", "fuse_post.ply", "other.gltf", "Horse.GLB"};
         assert(viewer::droppedScene(1, files).empty());
         assert(viewer::droppedScene(2, files) == files[1]);
         assert(viewer::droppedScene(3, files) == files[2]);
         assert(viewer::droppedScene(4, files) == files[3]);
+        viewer::DropState drop;
+        drop.receive(1, files);
+        assert(drop.image == "map.png" && drop.pendingPath.empty());
+        drop.receive(4, files);
+        assert(drop.pendingPath == "Horse.GLB" && drop.image.empty());
+        const char* images[] = {"ignore.exr.old", "camera.ExR", "other.PnG"};
+        drop.receive(3, images);
+        assert(drop.image == "camera.ExR" && drop.pendingPath.empty());
+        drop.receive(1, images + 2);
+        assert(drop.image == "other.PnG");
         assert(viewer::isPlyPath("Cloud.PLY"));
         const char* folders[] = {root.c_str()};
         assert(viewer::droppedScene(1, folders) == root);
@@ -143,10 +184,16 @@ namespace {
         const auto picker = root / "zenity";
         std::ofstream(picker) << R"(#!/bin/sh
 [ "$1" = "--file-selection" ] || exit 2
-[ "$3" = "--filename=$TEST_ROOT/" ] || exit 2
 case "$2" in
     --title=Cancel) exit 1 ;;
+    "--title=Save mask")
+        [ "$3" = "--filename=$TEST_ROOT/Test mask.png" ] || exit 2
+        [ "$4" = "--save" ] && [ "$5" = "--confirm-overwrite" ] || exit 2
+        [ "$6" = "--file-filter=PNG | *.png" ] || exit 2
+        printf '%s\n' "$TEST_ROOT/New mask.png"
+        exit 0 ;;
 esac
+[ "$3" = "--filename=$TEST_ROOT/" ] || exit 2
 case "$4" in
     --directory) printf '%s\n' "$TEST_ROOT" ;;
     "--file-filter=Mesh files | *.glb *.gltf *.ply *.GLB *.GLTF *.PLY") printf '%s\n' "$TEST_ROOT/Custom model.Glb" ;;
@@ -163,6 +210,8 @@ esac
         assert(selection(dialog) == root / "Custom model.Glb");
         dialog.open(root, "Cancel");
         assert(!selection(dialog));
+        dialog.save(root / "Test mask.png", "Save mask", "PNG | *.png");
+        assert(selection(dialog) == root / "New mask.png");
         viewer::DatasetBrowser dataset;
         dataset.open(root);
         bool rejected = false;
@@ -177,6 +226,7 @@ esac
 
 int main() {
     Scratch scratch;
+    testImageFolders(scratch.root / "image sequence");
     testMeshExtractionFolders(scratch.root / "training run");
     testPaths(scratch.root);
     testPicker(scratch.root);

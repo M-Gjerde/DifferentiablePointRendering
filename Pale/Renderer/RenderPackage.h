@@ -24,6 +24,7 @@ namespace Pale {
         bool densificationFullPosition = true;
         bool densificationFixedRadiance = false; // Score camera compositing at fixed outgoing radiance.
         bool densificationImageSpace = false;
+        bool densifyEmitters = false;
         uint32_t width{}, height{};
         uint32_t cameraSlotIndex; // original scene.xml camera index
 
@@ -61,7 +62,7 @@ namespace Pale {
         DenoiseGuides* denoiseGuides = nullptr;
         // Optional forward-only depth at 35% opacity on rays reaching 65%.
         float* frontDepthBuffer = nullptr;
-        // Optional viewport selection map. See ViewportPick.h for light IDs.
+        // Optional viewport selection map. See ViewportPick.h for surfel IDs.
         uint32_t* meshInstanceIndexBuffer = nullptr;
     };
 

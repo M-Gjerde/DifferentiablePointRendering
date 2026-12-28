@@ -3,6 +3,7 @@
 #include "Asset/GltfSceneLoader.h"
 #include "Asset/PbrEnvironment.h"
 #include "GltfEntities.h"
+#include "GeometryView.h"
 #include "MeshPaths.h"
 #include <unordered_set>
 
@@ -18,28 +19,71 @@ namespace viewer {
     }
 
     struct GltfView {
+        // Receiver entities are recreated when swapping the preview mesh.
+        // Match by scene name so hidden objects survive the round trip.
+        struct Visibility {
+            std::unordered_set<std::string> hiddenMeshes, hiddenClouds;
+            struct Block {
+                std::size_t count;
+                std::vector<std::uint8_t> hidden;
+            };
+            std::shared_ptr<Pale::PointAsset> editable;
+            std::vector<Block> blocks;
+
+            explicit Visibility(const std::shared_ptr<Pale::Scene>& scene, std::shared_ptr<Pale::PointAsset> cloud = {})
+                : editable(std::move(cloud)) {
+                for (auto [id, mesh, tag] : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TagComponent>().each())
+                    if (!mesh.visible) hiddenMeshes.insert(tag.tag);
+                for (auto [id, cloud, tag] : scene->getAllEntitiesWith<Pale::PointCloudComponent, Pale::TagComponent>().each())
+                    if (!cloud.visible) hiddenClouds.insert(tag.tag);
+                if (editable)
+                    for (const auto& block : editable->points)
+                        blocks.push_back({block.positions.size(), block.hidden});
+            }
+
+            void restore(const std::shared_ptr<Pale::Scene>& scene) const {
+                for (auto [id, mesh, tag] : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TagComponent>().each())
+                    mesh.visible = !hiddenMeshes.contains(tag.tag);
+                for (auto [id, cloud, tag] : scene->getAllEntitiesWith<Pale::PointCloudComponent, Pale::TagComponent>().each())
+                    cloud.visible = !hiddenClouds.contains(tag.tag);
+                // A user may have edited the cloud during inspection. Never
+                // apply the old mask to a differently sized set of vertices.
+                if (editable && blocks.size() == editable->points.size())
+                    for (std::size_t i = 0; i < blocks.size(); ++i)
+                        if (auto& block = editable->points[i]; block.positions.size() == blocks[i].count)
+                            block.hidden = blocks[i].hidden;
+            }
+        };
+
         std::filesystem::path path;
         Pale::pbr::Scene model;
         std::unordered_map<const Pale::pbr::MaterialAsset*, Pale::pbr::Material> originals;
-        std::unordered_map<std::string, Pale::TransformComponent> meshTransforms;
+        struct MeshPose {
+            Pale::TransformComponent transform;
+            glm::mat4 primitiveTransform;
+        };
+        std::unordered_map<std::string, MeshPose> meshTransforms;
+        std::unordered_set<std::string> removedReceivers;
         std::unordered_set<const Pale::pbr::Primitive*> emitters;
-        bool mesh = false, paired = false;
-        bool defaultCube = false, temporaryStudio = false;
+        GeometryView geometry = GeometryView::Combined;
+        bool paired = false;
+        bool meshOnly() const { return geometry == GeometryView::Mesh; }
         Pale::pbr::Display channel = Pale::pbr::Display::Rendered;
         glm::vec3 center{};
         float radius = 1.f;
         size_t triangles{};
         std::string lightSource;
         std::shared_ptr<Pale::pbr::Environment> environment;
-        float environmentStrength = 1.f;
+        float environmentStrength = 0.f;
         std::shared_ptr<const GltfView> beforeTrainingMesh;
+        std::shared_ptr<const Visibility> previousVisibility;
 
         static GltfView read(const std::filesystem::path& file) {
             GltfView result;
             result.path = file;
             if (isPlyPath(file)) {
                 // A completed extraction can lack a texture bake. Use the same
-                // removable receiver geometry as a GLB so surfel view stays clean.
+                // removable receiver geometry as a GLB for training previews.
                 Pale::AssimpMeshLoader loader;
                 auto mesh = loader.load({}, {.type = Pale::AssetType::Mesh, .path = file});
                 if (!mesh) throw std::runtime_error("Could not read mesh " + file.string());
@@ -100,59 +144,44 @@ namespace viewer {
             return {"Cube", glm::mat4(1.f), shape};
         }
 
-        static bool hasSceneMesh(const std::shared_ptr<Pale::Scene>& scene) {
-            for (auto [id, mesh] : scene->getAllEntitiesWith<Pale::MeshComponent>().each())
-                if (!mesh.primitive && !Pale::Entity(id, scene.get()).hasComponent<Pale::AreaLightComponent>())
-                    return true;
-            return false;
+        // Standalone meshes can accept new surfels without a companion PLY.
+        static void ensureCloud(const std::shared_ptr<Pale::Scene>& scene, auto createEmptyCloud) {
+            if (!scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty()) return;
+            const auto handle = createEmptyCloud();
+            scene->createEntity("RealtimePointCloud").addComponent<Pale::PointCloudComponent>().pointCloudID = handle;
         }
 
-        // A missing export must leave path empty so a later reconstruction can
-        // replace this preview. Keep the in-memory material across toggles.
-        void showLocalMesh(const std::shared_ptr<Pale::Scene>& scene, Pale::IAssetAccess& assets) {
-            if (mesh) return;
-            paired = !scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty();
-            const bool needCube = !hasSceneMesh(scene);
-            if (needCube != defaultCube) {
-                defaultCube = needCube;
-                model = {};
-                originals.clear();
-                meshTransforms.clear();
-                if (needCube) {
-                    model.instances.push_back(cube());
-                    describeModel();
-                    channel = Pale::pbr::Display::Solid;
-                }
-            }
-            temporaryStudio = scene->getAllEntitiesWith<Pale::PbrLightComponent>().empty() &&
-                              scene->getAllEntitiesWith<Pale::PbrEnvironmentComponent>().empty() &&
-                              scene->getAllEntitiesWith<Pale::AreaLightComponent>().empty() &&
-                              !hasSurfelLights(scene, assets);
-            select(scene, true);
+        static void hideSurfels(const std::shared_ptr<Pale::Scene>& scene) {
+            for (auto [id, cloud] : scene->getAllEntitiesWith<Pale::PointCloudComponent>().each())
+                cloud.visible = false;
         }
 
         // The published PLY can change under the same filename. Read it afresh
         // before touching the scene and keep the original rig and cloud in place.
-        void inspectTrainingMesh(const std::shared_ptr<Pale::Scene>& scene, const std::filesystem::path& file) {
+        void inspectTrainingMesh(const std::shared_ptr<Pale::Scene>& scene, const std::filesystem::path& file,
+                                 std::shared_ptr<const Visibility> visibility = {}) {
             auto preview = read(file);
             preview.channel = Pale::pbr::Display::Clay;
             preview.paired = !scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty();
             preview.emitters = emitters;
             preview.lightSource = lightSource.empty() ? "Reconstruction" : lightSource;
-            select(scene, false);
+            preview.previousVisibility = visibility ? std::move(visibility) : std::make_shared<Visibility>(scene);
+            select(scene, GeometryView::Surfels);
             preview.beforeTrainingMesh = std::make_shared<GltfView>(std::move(*this));
             *this = std::move(preview);
-            select(scene, true);
+            geometry = GeometryView::Surfels;
+            select(scene, GeometryView::Combined);
+            hideSurfels(scene);
         }
 
-        void showSurfels(const std::shared_ptr<Pale::Scene>& scene, auto createEmptyCloud) {
-            // A paired cloud is still in the scene while its receivers are hidden.
-            if (scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty()) {
-                const auto handle = createEmptyCloud();
-                scene->createEntity("RealtimePointCloud").addComponent<Pale::PointCloudComponent>().pointCloudID = handle;
-            }
-            select(scene, false);
-            if (auto prior = beforeTrainingMesh) *this = *prior;
+        void closeTrainingMesh(const std::shared_ptr<Pale::Scene>& scene) {
+            if (!beforeTrainingMesh) return;
+            select(scene, GeometryView::Surfels);
+            auto prior = beforeTrainingMesh;
+            auto visibility = std::move(previousVisibility);
+            *this = *prior;
+            select(scene, GeometryView::Combined);
+            if (visibility) visibility->restore(scene);
         }
 
         // Only PALE exports may implicitly pull in a neighboring reconstruction.
@@ -160,32 +189,41 @@ namespace viewer {
             return model.paleExport ? meshRunDirectory(path) : std::filesystem::path{};
         }
 
-        // The camera entities, editable XML lamps and emitting PLY surfels stay
-        // in one scene for the entire comparison. Only receiver geometry changes.
-        void select(const std::shared_ptr<Pale::Scene>& scene, bool useMesh) {
-            if (useMesh == mesh) return;
-            if (useMesh) {
+        // Isolate receivers for headless comparisons and swap training meshes
+        // without replacing the cameras, editable XML lamps or emitting surfels.
+        void select(const std::shared_ptr<Pale::Scene>& scene, GeometryView target) {
+            if (target == geometry) return;
+            if (geometry == GeometryView::Surfels) {
                 addGltfGeometry(scene, model, [&](const auto& instance) {
                     return !emitters.contains(instance.primitive.get());
                 });
+                // Assign all names first so deleting "Mesh" leaves "Mesh.2" intact.
+                if (!removedReceivers.empty())
+                    eraseGltfEntities<Pale::MeshComponent>(scene, [&](Pale::Entity entity, const auto& m) {
+                        return m.primitive && !emitters.contains(m.primitive.get()) && removedReceivers.contains(entity.getName());
+                    });
                 for (auto [id, m, pose, tag] : scene->getAllEntitiesWith<Pale::MeshComponent, Pale::TransformComponent, Pale::TagComponent>().each()) {
-                    if (m.primitive && !emitters.contains(m.primitive.get()))
-                        if (auto it = meshTransforms.find(tag.tag); it != meshTransforms.end()) pose = it->second;
+                    if (!m.primitive || emitters.contains(m.primitive.get())) continue;
+                    if (auto it = meshTransforms.find(tag.tag); it != meshTransforms.end()) {
+                        pose = it->second.transform;
+                        m.primitiveTransform = it->second.primitiveTransform;
+                    }
                 }
-            } else eraseGltfEntities<Pale::MeshComponent>(scene, [&](Pale::Entity entity, const auto& m) {
-                if (!m.primitive || emitters.contains(m.primitive.get())) return false;
-                meshTransforms[entity.getComponent<Pale::TagComponent>().tag] = entity.getComponent<Pale::TransformComponent>();
-                return true;
-            });
-            if (temporaryStudio) {
-                if (useMesh) {
-                    for (const auto& light : Pale::pbr::studioLights())
-                        scene->createEntity("Preview light").addComponent<Pale::PbrLightComponent>().light = light;
-                } else eraseGltfEntities<Pale::PbrLightComponent>(scene, [](auto, const auto&) { return true; });
+            } else if (target == GeometryView::Surfels) {
+                eraseGltfEntities<Pale::MeshComponent>(scene, [&](Pale::Entity entity, const auto& m) {
+                    if (!m.primitive || emitters.contains(m.primitive.get())) return false;
+                    meshTransforms[entity.getComponent<Pale::TagComponent>().tag] =
+                        {entity.getComponent<Pale::TransformComponent>(), m.primitiveTransform};
+                    return true;
+                });
             }
+            const bool isolateMesh = target == GeometryView::Mesh;
+            for (auto [id, m] : scene->getAllEntitiesWith<Pale::MeshComponent>().each())
+                if (!m.primitive && !Pale::Entity(id, scene.get()).hasComponent<Pale::AreaLightComponent>())
+                    m.visible = target != GeometryView::Surfels;
             for (auto [id, cloud] : scene->getAllEntitiesWith<Pale::PointCloudComponent>().each())
-                cloud.emittersOnly = useMesh;
-            mesh = useMesh;
+                cloud.emittersOnly = isolateMesh;
+            geometry = target;
         }
 
         void setEnvironment(const std::shared_ptr<Pale::Scene>& scene,
@@ -219,7 +257,8 @@ namespace viewer {
             return false;
         }
 
-        void attach(const std::shared_ptr<Pale::Scene>& scene, Pale::IAssetAccess& assets, bool comparing) {
+        void attach(const std::shared_ptr<Pale::Scene>& scene, Pale::IAssetAccess& assets, bool comparing,
+                    GeometryView target = GeometryView::Combined) {
             paired = !scene->getAllEntitiesWith<Pale::PointCloudComponent>().empty();
             const bool nativeEmitters = hasSurfelLights(scene, assets);
             // Classify once, so editing emission cannot turn an imported light
@@ -255,18 +294,20 @@ namespace viewer {
                     scene->createEntity("Punctual light").addComponent<Pale::PbrLightComponent>().light = source;
             }
             lightSource = studio ? "Studio" : useEmbedded ? "glTF" : "Reconstruction";
-            select(scene, true);
+            geometry = GeometryView::Surfels;
+            select(scene, target);
             Pale::Log::PA_INFO("glTF: {} receiver triangles, {} lighting, {}",
                 triangles, lightSource, paired ? "paired with beta surfels" : "standalone");
         }
 
         void detach(const std::shared_ptr<Pale::Scene>& scene) {
             if (path.empty() && lightSource.empty()) {
-                select(scene, false);
+                select(scene, GeometryView::Combined);
                 *this = {};
                 return;
             }
             eraseGltfEntities<Pale::MeshComponent>(scene, [](auto, const auto& m) { return bool(m.primitive); });
+            for (auto [id, m] : scene->getAllEntitiesWith<Pale::MeshComponent>().each()) m.visible = true;
             eraseGltfEntities<Pale::PbrLightComponent>(scene, [](auto, const auto&) { return true; });
             eraseGltfEntities<Pale::PbrEnvironmentComponent>(scene, [](auto, const auto&) { return true; });
             for (auto [id, pc] : scene->getAllEntitiesWith<Pale::PointCloudComponent>().each()) pc.emittersOnly = false;

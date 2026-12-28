@@ -6,6 +6,7 @@ module;
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
+#include <cctype>
 
 export module Pale.Assets:AssimpMeshLoader;
 
@@ -17,9 +18,15 @@ export namespace Pale {
     struct AssimpMeshLoader : IAssetLoader<Mesh> {
         AssetPtr<Mesh> load(const AssetHandle & /*id*/, const AssetMeta &meta) override {
             Assimp::Importer importer;
+            auto extension = meta.path.extension().string();
+            for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            // Assimp's smooth-normal pass assumes separate face corners. Indexed
+            // PLYs can share a vertex across sharp edges, overwriting its normal
+            // with that of the last incident face. Keep authored normals as-is.
+            const auto normals = extension == ".ply" ? 0u : unsigned(aiProcess_GenSmoothNormals);
             const aiScene *scene = importer.ReadFile(
                 meta.path.string(),
-                aiProcess_GenSmoothNormals |
+                normals |
                 aiProcess_CalcTangentSpace |
                 aiProcess_Triangulate |
                 aiProcess_ImproveCacheLocality |
@@ -49,7 +56,8 @@ export namespace Pale {
                         auto N = am->mNormals[v];
                         sm.normals.push_back({N.x, N.y, N.z});
                     } else {
-                        sm.normals.push_back({0.f, 0.f, 1.f});
+                        // meshVertexNormal falls back to the hit triangle's normal.
+                        sm.normals.push_back({0.f, 0.f, 0.f});
                     }
                     if (am->HasTextureCoords(0)) {
                         auto T = am->mTextureCoords[0][v];

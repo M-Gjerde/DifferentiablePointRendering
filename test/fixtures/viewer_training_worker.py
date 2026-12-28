@@ -29,7 +29,7 @@ session = ViewerSession(args.viewer_session, .1)
 received = dict(arguments=sys.argv,auto_dataset_ground_truth=parsed_config.auto_dataset_ground_truth,
                 override_iterations='--iterations' in sys.argv,override_sampling='--adjoint-spp' in sys.argv,
                 override_cadence='--save-ply-files-interval' in sys.argv,
-                iterations=parsed_config.iterations,samples=parsed_config.adjoint_spp,
+                iterations=parsed_config.iterations,samples=parsed_config.renderer_settings.adjoint_spp,
                 cadence=parsed_config.save_ply_files_interval)
 if args.viewer_workspace:
     bundle = materialize_workspace(args.viewer_workspace, args.viewer_session / 'initial_scene.xml')

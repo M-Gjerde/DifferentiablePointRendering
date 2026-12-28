@@ -49,6 +49,8 @@ export namespace Pale {
         std::vector<float> densificationPositionSignals{};
         std::vector<std::uint32_t> densificationPositionSampleCounts{};
         std::vector<float> densificationPositionThresholds{};
+        // Viewport visibility in source vertex order. Missing entries are visible.
+        std::vector<std::uint8_t> hidden{};
     };
 
 

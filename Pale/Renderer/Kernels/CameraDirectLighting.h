@@ -11,7 +11,7 @@ namespace Pale {
         if (makeEmitterShadowRay(position, shadowNormal, light.positionW, eps, ray) == 0.f)
             return 0.f;
         float prefix = 1.f;
-        const auto connection = forward_path::connectLight(
+        const auto connection = forward_path::connectLight<true, false, true>(
             scene, settings, ray, lightIndex, light,
             [&](const PointCloudLocalLayer& layer, uint32_t, uint32_t endpoint, float weight) {
                 if (occluderHits || occluderScore) {

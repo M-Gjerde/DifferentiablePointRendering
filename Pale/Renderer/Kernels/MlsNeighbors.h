@@ -59,21 +59,21 @@ struct alignas(16) SearchCenter {
     unsigned row;
 };
 
-inline SearchCenter searchCenter(const Point* points, unsigned row) {
+inline SearchCenter searchCenter(const Point* points, unsigned row, bool includeEmitters = false) {
     const auto p = points[row].position;
-    return {p.x(), p.y(), p.z(), points[row].isEmissive() ? UINT32_MAX : row};
+    return {p.x(), p.y(), p.z(), !includeEmitters && points[row].isEmissive() ? UINT32_MAX : row};
 }
 
-inline SearchCenter searchCenter(const Point*, SearchCenter center) { return center; }
+inline SearchCenter searchCenter(const Point*, SearchCenter center, bool) { return center; }
 
 // The already refitted point BLAS conservatively encloses the centers in
 // cloud space. Leaves index permutation slots, never optimizer rows directly.
 template<class Entry>
 inline void gather(const BVHNode* nodes, const Entry* order, const Point* points,
-                   unsigned i, unsigned k, unsigned* ids) {
+                   unsigned i, unsigned k, unsigned* ids, bool includeEmitters = false) {
     ids[0] = i;
     for (unsigned j = 1; j < k; ++j) ids[j] = UINT32_MAX;
-    if (points[i].isEmissive()) return;
+    if (!includeEmitters && points[i].isEmissive()) return;
     const float3 p = points[i].position;
     Nearest nearest;
     nearest.capacity = k - 1;
@@ -93,7 +93,7 @@ inline void gather(const BVHNode* nodes, const Entry* order, const Point* points
             continue;
         }
         for (unsigned slot = node.leftFirst; slot < node.leftFirst + node.triCount; ++slot) {
-            const auto c = searchCenter(points, order[slot]);
+            const auto c = searchCenter(points, order[slot], includeEmitters);
             const unsigned j = c.row;
             if (j == i || j == UINT32_MAX) continue;
             const auto v = float3{c.x, c.y, c.z} - p;

@@ -130,7 +130,7 @@ class MedianDepthTest(unittest.TestCase):
                               median_depth_retain_last_hit=False)
             self.assertAlmostEqual(float(out["median_depth"][2, 2]), 1., places=5)
 
-    def write_layers(self, layers, members, opacity, *, light=False):
+    def write_layers(self, layers, members, opacity, *, light=False, backlight=False):
         # The central ray intersects every disc through its center. Members
         # fit in one slab, with a large gap to the next slab.
         path = self.root / "points.ply"
@@ -138,7 +138,9 @@ class MedianDepthTest(unittest.TestCase):
         # A lamp behind the camera exercises the same light-bucket replay as
         # GGX training. It has no influence on the center ray's coverage.
         lamp = "0.65 0.35 1.3 0 0 0 0 0 0 1 .9 .8 0 0 0 35\n" if light else ""
-        header = header.replace("element vertex 2\n", f"element vertex {layers * members + int(light)}\n")
+        if backlight:
+            lamp = f"0 0 {-1 - layers * .2} 1 0 0 0 .1 .1 1 .9 .8 1 0 0 1\n"
+        header = header.replace("element vertex 2\n", f"element vertex {layers * members + bool(lamp)}\n")
         path.write_text(header + "end_header\n" + "".join(
             f"0 0 {-1 - layer * .2 - member * .0004} 1 0 0 0 1 1 .5 .5 .5 {opacity} 0 0 0\n"
             for layer in range(layers) for member in range(members)) + lamp)
@@ -175,8 +177,8 @@ class MedianDepthTest(unittest.TestCase):
 
     def test_partial_camera_cache_preserves_dense_alpha_and_adjoint(self):
         # A slab of 20 members fits in the active-ray cache. Four such slabs
-        # require a traversal restart. Batch size one enables the primary cache
-        # in a pure cloud, including the fallback when the image fills its pool.
+        # require a traversal restart. Check both pure-cloud gathers, including
+        # the fallback when the image fills the initial sparse cache.
         self.write_layers(4, 20, .01, light=True)
         settings = dict(max_splat_events_per_ray=16, max_local_surfel_hits=20,
                         point_hit_batch_lookahead=True, adjoint_shadow_footprint_samples=0,
@@ -193,6 +195,74 @@ class MedianDepthTest(unittest.TestCase):
                 gradients, _ = self.renderer.render_rgb_loss_backward(["camera"], options)
                 np.testing.assert_allclose(gradients["opacity"][:80], .99**79, rtol=2e-5)
                 np.testing.assert_array_equal(gradients["opacity"][80:], 0.)
+
+    def test_batched_cache_overflow_reaches_light_through_transparent_slabs(self):
+        # Three 20-member slabs exceed 48 records per ray. Every forward draw
+        # must pass through all three, even when the gather ran out of records.
+        self.write_layers(3, 20, 0., backlight=True)
+        self.check_batched_backlight(.05)
+
+    def test_batched_alpha_cache_requires_proven_end_of_geometry(self):
+        self.write_layers(2, 1, .5, light=True)
+        self.render(8, point_hit_batch_lookahead=True, path_samples=8, adjoint_spp=8,
+                    path_light_samples=1, adjoint_shadow_footprint_samples=0)
+        options = dict(denoise_forward=False, denoise_adjoint_source=False,
+                       alpha_loss_weight=16., alpha_loss_absolute=True, alpha_loss_opacity_only=True)
+        # At a limit of two both slabs fit. Even a fully opaque first hit
+        # needs the second slab's transmission for its one-sided derivative.
+        # With one permitted slab the ray is incomplete, so alpha loss is masked.
+        for front, limit, loss, slopes in ((.5, 2, .75, [.5, .5, 0.]),
+                                           (0., 2, .5, [.5, 1., 0.]),
+                                           (1., 2, 1., [.5, 0., 0.]),
+                                           (1., 1, 0., [0., 0., 0.])):
+            with self.subTest(front=front, limit=limit):
+                self.renderer.set_point_opacity(front, 0)
+                self.renderer.set_traversal_sampling_options({"max_splat_events_per_ray": limit})
+                target = self.renderer.render_forward()["camera"]["raw"].copy()
+                target[2, 2, 3] = 0.
+                self.renderer.upload_training_targets({"camera": target})
+                gradients, info = self.renderer.render_rgb_loss_backward(["camera"], options)
+                self.assertAlmostEqual(info["alpha_loss_values"]["camera"], loss, places=6)
+                np.testing.assert_allclose(gradients["opacity"], slopes, atol=1e-6)
+
+    def test_batched_cache_keeps_light_at_far_edge_of_last_slab(self):
+        # In float32, 16 + (.01 + RayEpsilon) rounds to 16 + .01. The ninth
+        # disc is part of the eighth (last permitted) slab, even on retrace.
+        path = self.root / "points.ply"
+        header = path.read_text().split("end_header\n")[0].replace("element vertex 2", "element vertex 9")
+        path.write_text(header + "end_header\n" + "".join(
+            f"0 0 {-z} 1 0 0 0 .1 .1 .5 .5 .5 0 0 0 0\n" for z in (1, 2, 3, 4, 5, 6, 7, 16))
+            + "0 0 -16.01 1 0 0 0 .1 .1 1 .9 .8 1 0 0 1\n")
+        self.check_batched_backlight(.01)
+
+    def check_batched_backlight(self, epsilon):
+        first = self.render(8, local_layer_depth_epsilon=epsilon,
+                            max_local_surfel_hits=20, point_hit_batch_lookahead=True,
+                            path_samples=8, adjoint_spp=8, path_light_samples=1,
+                            adjoint_shadow_footprint_samples=0,
+                            emitter_response_matrix=np.eye(3).tolist())["raw"].copy()
+        expected = np.zeros_like(first)
+        expected[2, 2, :3] = self.renderer.get_point_parameters()["emission"][-1]
+        expected[2, 2, 3] = 1.
+        np.testing.assert_allclose(first, expected, rtol=2e-6)
+        # Repeat after the arena grows to accommodate every active pixel.
+        raw = self.renderer.render_forward()["camera"]["raw"].copy()
+        np.testing.assert_array_equal(raw, first)
+
+        # Standalone backward retraces from the camera. The paired loss reuses
+        # the forward cache. A red residual of 3*N gives a unit L2 cotangent.
+        source = np.zeros_like(raw)
+        source[2, 2, 0] = -1.
+        independent, _ = self.renderer.render_backward({"camera": source})
+        target = raw.copy()
+        target[2, 2, 0] += raw[..., :3].size
+        self.renderer.upload_training_targets({"camera": target})
+        paired, _ = self.renderer.render_rgb_loss_backward(
+            ["camera"], dict(denoise_forward=False, denoise_adjoint_source=False, alpha_loss_weight=0.))
+        self.assertGreater(np.linalg.norm(independent["opacity"][:-1]), 0.)
+        self.assertLess(independent["emission"][-1, 0], 0.)
+        for key in ("opacity", "emission"):
+            np.testing.assert_allclose(paired[key], independent[key], rtol=2e-5, atol=1e-6, err_msg=key)
 
     def test_limits_are_checked_in_constructor_and_live_updates(self):
         for key, maximum in (("max_splat_events_per_ray", pale.MAX_SPLAT_EVENTS_PER_RAY),

@@ -191,6 +191,8 @@ export namespace Pale {
         // node transform intact, including reflections and parent shear.
         std::shared_ptr<pbr::Primitive> primitive;
         glm::mat4 primitiveTransform{1.f};
+        // Keep the editable instance and its transform when isolating surfels.
+        bool visible = true;
     };
 
     struct PbrLightComponent {
@@ -210,5 +212,6 @@ export namespace Pale {
         // A reconstruction mesh can replace the receivers while retaining
         // the original calibrated beta emitters in this cloud.
         bool emittersOnly = false;
+        bool visible = true;
     };
 }

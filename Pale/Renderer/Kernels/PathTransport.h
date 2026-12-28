@@ -119,7 +119,6 @@ namespace Pale::forward_path {
                            VisitLayer visitLayer, VisitMesh visitMesh, const LocalSurfelLayerHit* known = nullptr,
                            uint32_t knownInstance = kInvalidIndex, PrimaryHitCache primary = {}, uint32_t pixel = 0,
                            bool onlyEmission = false, bool computeWeights = true, uint32_t targetTriangle = kInvalidIndex) {
-        static_assert(!deferWeights || secondaryBatch);
         const auto layers = rendererDebugMaxSplatEventsPerRay(settings);
         const auto members = rendererDebugMaxLocalSurfelHits(settings);
         const auto eps = rendererDebugLocalLayerDepthEpsilon(settings);
@@ -154,7 +153,12 @@ namespace Pale::forward_path {
             constexpr bool queued = shadowBatch || secondaryBatch;
             const bool symmetricLookahead = (queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth)) &&
                                             capacity > batch;
-            const bool bounded = symmetricLookahead && computeWeights;
+            // Camera replay must see exactly the gather's candidates. A rounded
+            // core-depth cutoff can drop a member on the last slab's far edge
+            // and invalidate the member index saved by the primary sampler.
+            // Deferring a surfel lamp's weights must not switch to the mesh
+            // lookahead policy or change the candidates in the endpoint slab.
+            const bool bounded = symmetricLookahead && computeWeights && !ray.cameraRay;
             const bool reuse = symmetricLookahead && !computeWeights;
             const bool contiguous = queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
                                                cosine <= -1.f && !ray.cameraRay);
@@ -201,7 +205,8 @@ namespace Pale::forward_path {
                             const auto a = sycl::clamp(scene.points[hit.primitiveIndex].opacity * hit.alphaGeom, 0.f, 1.f);
                             if constexpr (!secondaryBatch) layer.hits[k - i] = hit;
                             layer.alphaEff[k - i] = a;
-                            layer.opacity += layer.transmission * a;
+                            if constexpr (!deferWeights || secondaryBatch)
+                                layer.opacity += layer.transmission * a;
                             layer.transmission *= 1.f - a;
                             layer.furthestT = hit.tWorld;
                             ++layer.hitCount;
@@ -211,7 +216,7 @@ namespace Pale::forward_path {
                     } else if constexpr (!secondaryBatch) {
                         layer = buildPointCloudLocalLayerFromHits(
                             ray, hits[i], hits + i, count - i, scene, eps, members, cosine, depth, &transform,
-                            !hasKnownEndpoint, computeWeights);
+                            !hasKnownEndpoint, computeWeights && !deferWeights);
                     }
                     if (visitLayer(layer, instanceId))
                         return true;
@@ -255,7 +260,7 @@ namespace Pale::forward_path {
                         visitMesh(world);
                         return true;
                     }
-                    const auto layer = readCameraSlab(record);
+                    auto layer = readCameraSlab(record);
                     if (visitLayer(layer, header.instance)) return true;
                     ++firstVisit;
                     advanceRayPast(ray, sycl::fmax(header.anchor, header.furthest), RayEpsilon);
@@ -291,9 +296,9 @@ namespace Pale::forward_path {
                         continue;
                     }
                 }
-                const auto layer = collectPointCloudLocalLayer<countQueries>(
+                auto layer = collectPointCloudLocalLayer<countQueries>(
                     ray, world, instance, scene, eps, members, cosine, depth, true,
-                    world.instanceIndex == knownInstance ? known : nullptr);
+                    world.instanceIndex == knownInstance ? known : nullptr, !deferWeights);
                 if (visitLayer(layer, world.instanceIndex))
                     return true;
                 advanceRayPast(ray, sycl::fmax(world.t, layer.furthestT), RayEpsilon);
@@ -391,7 +396,7 @@ namespace Pale::forward_path {
         return result;
     }
 
-    template <bool countQueries = true, bool shadowBatch = false, class Visit>
+    template <bool countQueries = true, bool shadowBatch = false, bool scoreOccluders = false, class Visit>
     inline Connection connectLight(const GPUSceneBuffers& scene, const PathTracerSettings& settings, Ray ray,
                                    uint32_t index, const AreaLightSample& light, Visit visit,
                                    const LocalSurfelLayerHit* materialHit = nullptr,
@@ -400,11 +405,12 @@ namespace Pale::forward_path {
         const auto& record = scene.lights[index];
         const float distance = meshTarget ? std::numeric_limits<float>::infinity()
                                           : dot(light.positionW - ray.origin, ray.direction);
-        // Share the BVH walk between emitter types so the device compiler only
-        // has one traversal to optimize. Mesh lamps need only layer transmission.
-        walkLayers<countQueries, shadowBatch>(
+        // A shadow consumes only transmission before reaching the sampled
+        // surfel. The direct camera pass also uses individual occluder weights
+        // for its activity scores, so retain its eager evaluation.
+        walkLayers<countQueries, shadowBatch, false, !scoreOccluders>(
             scene, settings, ray,
-            [&](const PointCloudLocalLayer& layer, uint32_t instance) {
+            [&](PointCloudLocalLayer& layer, uint32_t instance) {
                 uint32_t member = kInvalidIndex;
                 if (record.lightType == LightType::Surfel &&
                     scene.instances[instance].transformIndex == record.transformIndex)
@@ -414,6 +420,14 @@ namespace Pale::forward_path {
                 if (member == kInvalidIndex && layer.hitCount &&
                     dot(layer.hits[0].position() - ray.origin, ray.direction) > distance + RayEpsilon)
                     return true;
+                if constexpr (!scoreOccluders) {
+                    if (member != kInvalidIndex) {
+                        // Keep the entire slab, including members beyond the
+                        // sampled depth. Use the same normalization as BSDF hits.
+                        layer.opacity = computeSlabOpacity(layer.alphaEff, layer.hitCount);
+                        computeSlabWeights(layer.alphaEff, layer.hitCount, layer.opacity, layer.weight);
+                    }
+                }
                 const float w = member == kInvalidIndex ? layer.transmission : layer.weight[member];
                 result.hasLayers = true;
                 result.multiply(w);

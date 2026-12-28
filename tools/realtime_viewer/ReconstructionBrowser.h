@@ -8,7 +8,7 @@
 #include <cfloat>
 
 namespace viewer {
-    enum class ReconstructionPurpose { Inspect, Basis, Control };
+    enum class ReconstructionPurpose { Inspect, Basis, Control, Emitter };
 
     class ReconstructionBrowser {
         bool requested_=false,visible_=false,runsChanged_=false,revealSelection_=false;
@@ -18,6 +18,7 @@ namespace viewer {
         std::string datasetFilter_;
         std::vector<ReconstructionEntry> runs_;
         std::vector<ReconstructionFolder> folders_;
+        std::optional<ReconstructionEntry> folderEntry_;
         std::future<std::vector<ReconstructionEntry>> scan_;
         std::string error_;
         static std::string displayName(std::string label) {
@@ -64,6 +65,7 @@ namespace viewer {
             std::error_code error;
             if(!std::filesystem::is_directory(path,error)) {error_="Folder does not exist or is inaccessible";return;}
             folder_=std::filesystem::absolute(path).lexically_normal();
+            folderEntry_.reset();
             std::snprintf(folderText_.data(),folderText_.size(),"%s",folder_.string().c_str());
             folders_=reconstructionFolders(folder_);error_.clear();
         }
@@ -83,19 +85,24 @@ namespace viewer {
         std::optional<std::filesystem::path> draw(bool enabled, ReconstructionPurpose purpose) {
             const bool control = purpose == ReconstructionPurpose::Control;
             const bool basis = purpose == ReconstructionPurpose::Basis;
+            const bool emitter = purpose == ReconstructionPurpose::Emitter;
+            const auto eligible = [control, emitter](const ReconstructionEntry& run) {
+                return (!control || run.hasGeometry) && (!emitter || run.hasEmitterOutput);
+            };
             if(scan_.valid()&&scan_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                 try {
                     auto runs=scan_.get();
                     if(scanRoot_==root_) {runs_=std::move(runs);runsChanged_=true;revealSelection_=true;}else refresh();
                 }catch(const std::exception& error) {error_=error.what();}
             }
-            const char* title=control?"Select control run":basis?"Select basis run":"Open reconstruction";
+            const char* title=emitter?"Select emitter reconstruction":control?"Select control run":basis?"Select basis run":"Open reconstruction";
             if(requested_) {ImGui::OpenPopup(title);requested_=false;}
             std::optional<std::filesystem::path> selected;
             ImGui::SetNextWindowSize(ImVec2(940,600),ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSizeConstraints(ImVec2(720,440),ImVec2(FLT_MAX,FLT_MAX));
             if(ImGui::BeginPopupModal(title,&visible_)) {
-                ImGui::TextUnformatted(control?"Choose a run with recorded mesh CD.":
+                ImGui::TextUnformatted(emitter?"Choose an emitter reconstruction to use its optimized surfels as fixed lights.":
+                    control?"Choose a run with recorded mesh CD.":
                     basis?"Choose a starting checkpoint. Review the optimization config in Training setup before launching.":
                           "Open a saved point cloud, objective history and recorded geometry metrics.");
                 if(!enabled)ImGui::TextWrapped("Stop the current reconstruction before opening a saved run.");
@@ -112,13 +119,15 @@ namespace viewer {
                         if(ImGui::BeginCombo("##DatasetFilter",datasetFilter_.empty()?"All datasets":datasetFilter_.c_str())) {
                             if(ImGui::Selectable("All datasets",datasetFilter_.empty()))datasetFilter_.clear();
                             std::set<std::string> datasets;
-                            for(const auto& run:runs_)datasets.insert(displayName(run.label));
+                            for(const auto& run:runs_)if(eligible(run))datasets.insert(displayName(run.label));
                             for(const auto& dataset:datasets)
                                 if(ImGui::Selectable(dataset.c_str(),dataset==datasetFilter_))datasetFilter_=dataset;
                             ImGui::EndCombo();
                         }
                         if(scan_.valid())ImGui::TextDisabled("Scanning saved reconstructions...");
-                        else ImGui::TextDisabled("%zu saved runs · click headers to sort · Up/Down to select · Enter or double-click to open",runs_.size());
+                        else ImGui::TextDisabled("%zu saved runs · click headers to sort · Up/Down to select · Enter or double-click to confirm",
+                            static_cast<std::size_t>(std::count_if(runs_.begin(),runs_.end(),eligible)));
+                        bool canSelect=false;
                         if(ImGui::BeginTable("SavedRuns",5,ImGuiTableFlags_Sortable|ImGuiTableFlags_Resizable|ImGuiTableFlags_RowBg|
                             ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_ScrollY,ImVec2(0,-98))) {
                             ImGui::TableSetupColumn("Dataset",ImGuiTableColumnFlags_WidthStretch,.30f,0);
@@ -130,10 +139,11 @@ namespace viewer {
                             ImGui::TableSetupScrollFreeze(0,1);ImGui::TableHeadersRow();
                             auto* specs=ImGui::TableGetSortSpecs();sortRuns(specs);if(specs)specs->SpecsDirty=false;
                             std::vector<std::size_t> filtered;
-                            for(std::size_t i=0;i<runs_.size();++i)if(matches(runs_[i])&&(!control||runs_[i].hasGeometry))filtered.push_back(i);
+                            for(std::size_t i=0;i<runs_.size();++i)if(eligible(runs_[i])&&matches(runs_[i]))filtered.push_back(i);
                             auto current=std::find_if(filtered.begin(),filtered.end(),[&](auto i) {return runs_[i].directory==selection_;});
                             if(current==filtered.end()&&!filtered.empty()) {selection_=runs_[filtered.front()].directory;current=filtered.begin();revealSelection_=true;}
                             if(filtered.empty()&&!scan_.valid())selection_.clear();
+                            canSelect=enabled&&!filtered.empty();
                             const bool keyboard=enabled&&!ImGui::GetIO().WantTextInput&&ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
                             if(keyboard&&!filtered.empty()) {
                                 const int step=int(ImGui::IsKeyPressed(ImGuiKey_DownArrow))-int(ImGui::IsKeyPressed(ImGuiKey_UpArrow));
@@ -152,7 +162,7 @@ namespace viewer {
                                     selection_=run.directory;
                                     if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))selected=selection_;
                                 }
-                                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\nDouble-click or press Enter to open",run.directory.string().c_str());
+                                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\nDouble-click or press Enter to confirm",run.directory.string().c_str());
                                 if(active&&revealSelection_)ImGui::SetScrollHereY();
                                 ImGui::TableSetColumnIndex(1);drawCreated(run.created);
                                 ImGui::TableSetColumnIndex(2);ImGui::TextUnformatted(run.directory.lexically_relative(root_).string().c_str());
@@ -164,9 +174,9 @@ namespace viewer {
                             revealSelection_=false;ImGui::EndTable();
                         }
                         ImGui::TextDisabled("Selected: %s",selection_.empty()?"None":selection_.lexically_relative(root_).string().c_str());
-                        if(!enabled||selection_.empty())ImGui::BeginDisabled();
-                        if(ImGui::Button(control?"Use selected control":basis?"Use selected run as basis":"Open selected reconstruction",ImVec2(-1,30)))selected=selection_;
-                        if(!enabled||selection_.empty())ImGui::EndDisabled();
+                        ImGui::BeginDisabled(!canSelect);
+                        if(ImGui::Button(emitter?"Use selected emitters":control?"Use selected control":basis?"Use selected run as basis":"Open selected reconstruction",ImVec2(-1,30)))selected=selection_;
+                        ImGui::EndDisabled();
                         ImGui::EndTabItem();
                     }
                     if(ImGui::BeginTabItem("Choose folder")) {
@@ -178,10 +188,14 @@ namespace viewer {
                             catch(const std::exception& error) {error_=error.what();}
                         }
                         if(ImGui::Button("Up"))navigate(folder_.parent_path());
-                        ImGui::SameLine();ImGui::TextUnformatted(control?"Select the folder containing geometry_metrics.csv.":"Select the folder containing the run config and saved outputs.");
-                        const bool valid=enabled&&(control?reconstructionFile(folder_/"geometry_metrics.csv"):isReconstructionDirectory(folder_));
+                        ImGui::SameLine();ImGui::TextUnformatted(emitter?"Choose an emitter run with points_final.ply or a saved checkpoint.":
+                            control?"Select the folder containing geometry_metrics.csv.":"Select the folder containing the run config and saved outputs.");
+                        if(emitter&&!folderEntry_&&!folder_.empty())folderEntry_=reconstructionEntry(folder_);
+                        const bool valid=enabled&&(emitter?folderEntry_&&folderEntry_->hasEmitterOutput:
+                            control?reconstructionFile(folder_/"geometry_metrics.csv"):isReconstructionDirectory(folder_));
                         if(!valid)ImGui::BeginDisabled();
-                        if(ImGui::Button(control?"Use this control":basis?"Use this run as basis":"Open this reconstruction",ImVec2(-1,30)))selected=folder_;
+                        if(ImGui::Button(emitter?"Use these emitters":control?"Use this control":basis?"Use this run as basis":"Open this reconstruction",ImVec2(-1,30)))
+                            selected=emitter?folderEntry_->directory:folder_;
                         if(!valid)ImGui::EndDisabled();
                         ImGui::TextDisabled("Folders · newest creation time first");
                         if(ImGui::BeginTable("RunFolders",2,ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_ScrollY,ImVec2(0,-42))) {

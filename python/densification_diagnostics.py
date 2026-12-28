@@ -1,8 +1,8 @@
 """Optional observation of native density windows, without extra renders.
 
 Each one-camera step adds its actual device accumulator delta to that camera.
-Summing the camera columns therefore recovers the training decision, including
-its positive-score-only denominator. Geometry groups are diagnostics, not priors.
+Summing the camera columns and applying the same denominator floor recovers
+the training score. Geometry groups are diagnostics, not priors.
 """
 from pathlib import Path
 import json
@@ -36,7 +36,7 @@ class DensificationDiagnostics:
         (self.output_dir / 'schema.json').write_text(json.dumps({
             'cameras': self.camera_names,
             'dark': 'max linear albedo < 0.1',
-            'score_sum': 'Sum over group of camera window sum / total positive observation count',
+            'score_sum': 'Sum over group of camera window sum / max(positive steps, min_observations)',
             'dominant_count': 'Number of positive-score surfels whose largest contribution is this camera',
             'timing': 'Populated only at densification decisions, before topology mutation; blanks otherwise',
             'snapshots': 'Canonical pre-topology row indices, exact selected parent indices, per-camera sums/counts',
@@ -84,21 +84,21 @@ class DensificationDiagnostics:
         self.counts.fill(0)
 
     def decision(self, iteration, parameters, result, device_sum, device_count,
-                 vector_sum=None, threshold=None):
+                 vector_sum=None, threshold=None, *, topology_mask=None, min_observations=0.0):
         # Check attribution against the actual selection inputs every time.
         np.testing.assert_allclose(self.sums.sum(axis=1), np.asarray(device_sum).reshape(-1), rtol=2e-6, atol=1e-9)
         np.testing.assert_array_equal(self.counts.sum(axis=1), np.asarray(device_count).reshape(-1))
         p = {k: np.asarray(v.detach().cpu() if hasattr(v, 'detach') else v)
              for k, v in parameters.items()}
         count = self.counts.sum(axis=1)
-        contribution = self.sums / np.maximum(count[:, None], 1)
+        contribution = self.sums / np.maximum(count[:, None], max(1.0, min_observations))
         score = contribution.sum(axis=1)
         selected = np.zeros(len(score), dtype=bool)
         if result is not None:
             selected[np.asarray(result.get('source_index', []), dtype=np.int64)] = True
-        surface = p['power'].reshape(-1) == 0
-        masks = {'all': surface,
-                 'dark': surface & (np.max(p['albedo'], axis=1) < .1),
+        eligible = p['power'].reshape(-1) == 0 if topology_mask is None else topology_mask.detach().cpu().numpy()
+        masks = {'all': eligible,
+                 'dark': eligible & (np.max(p['albedo'], axis=1) < .1),
                  'selected': selected}
         dominant = np.argmax(contribution, axis=1)
         values = [iteration]
@@ -112,6 +112,7 @@ class DensificationDiagnostics:
         np.savez_compressed(self.output_dir / f'iter_{iteration:05d}.npz',
                             **p, camera_sum=self.sums, camera_count=self.counts,
                             score=score, selected=selected,
+                            min_observations=np.asarray(min_observations),
                             surfel_ids=self.ids,
                             source_index=np.asarray(result['source_index'] if result else [], dtype=np.int64),
                             vector_sum=np.asarray(vector_sum if vector_sum is not None else []),

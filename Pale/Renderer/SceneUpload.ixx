@@ -158,6 +158,7 @@ export namespace Pale {
             gpuSceneBuffers.blasNodeCount = 0;
             gpuSceneBuffers.tlasNodeCount = 0;
             gpuSceneBuffers.lightCount = 0;
+            gpuSceneBuffers.shadowGroupCount = 0;
             gpuSceneBuffers.emissiveTriangleCount = 0;
             gpuSceneBuffers.pointPermutationCount = 0;
         }
@@ -532,6 +533,7 @@ export namespace Pale {
                     buildProducts.instances.size() * sizeof(InstanceRecord));
             }
 
+            gpuSceneBuffers.shadowGroupCount = buildProducts.shadowGroupCount;
             if (gpuSceneBuffers.lightCount > 0 &&
                 gpuSceneBuffers.lights != nullptr &&
                 !buildProducts.lights.empty()) {

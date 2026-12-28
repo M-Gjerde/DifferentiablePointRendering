@@ -35,6 +35,27 @@ namespace Pale {
         };
         uint32_t singleInstance = kInvalidIndex;
         if (batchSize > 1u && tryGetSinglePointCloudInstance(scene, singleInstance)) {
+            if (primary.instances) {
+                const uint32_t first = primary.instances[pixel];
+                if (first == kInvalidIndex) { result.complete = true; return result; }
+                if (first != PrimaryHitRecord::resumeTraversal) {
+                    // Preflight before invoking any callback. For a truncated
+                    // batch we must restart with the original lookahead, even
+                    // after an opaque hit whose derivative depends on the tail.
+                    const auto end = first + primary.records[first].payload.slab.completeSpan;
+                    if (end != first) {
+                        // The loss-only caller needs just these flags. Its
+                        // empty visitor and unused transmission can be elided.
+                        result.interacted = result.complete = true;
+                        for (auto index = first; index < end;) {
+                            const auto* record = primary.records + index;
+                            apply(readCameraSlab(record), record->payload.slab.instance);
+                            index += 1u + record->payload.slab.count;
+                        }
+                        return result;
+                    }
+                }
+            }
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
             for (uint32_t event = 0u; event < maxEvents;) {
                 LocalSurfelLayerHit hits[kMaxPointHitBatchWithLookahead];

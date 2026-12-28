@@ -5,15 +5,39 @@
 #include <spdlog/spdlog.h>
 #include "tools/realtime_viewer/ResponsiveWork.h"
 #include "tools/realtime_viewer/CameraImageView.h"
+#include "tools/realtime_viewer/EditorCameras.h"
 
 import Pale.Assets;
 import Pale.Assets.Core;
 import Pale.Log;
 
+static void checkEmitterCameraScene(const std::filesystem::path& directory) {
+    const auto source = directory / "scene.xml";
+    std::ofstream(source) << R"(<scene version="3.0">
+        <sensor id="one"><float name="fx" value="540"/></sensor>
+        <shape id="lamp"/><emitter type="constant"/>
+        <sensor id="two"/>
+    </scene>)";
+    const auto cameras = viewer::emitterCameraScene(source);
+    const auto scene = cameras.child("scene");
+    assert(scene.attribute("version").as_string() == std::string_view("3.0"));
+    assert(scene.select_nodes("sensor").size() == 2 && scene.select_nodes("*").size() == 2);
+    assert(scene.child("sensor").child("float").attribute("value").as_int() == 540);
+    pugi::xml_document original;
+    assert(original.load_file(source.c_str()) && original.child("scene").child("shape"));
+    const auto missing = directory / "no cameras.xml";
+    std::ofstream(missing) << "<scene><shape/></scene>";
+    try { viewer::emitterCameraScene(missing); assert(false); }
+    catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).find("No camera sensors") != std::string_view::npos);
+    }
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
     const std::filesystem::path repository(argv[1]);
     const auto root = viewer::reserveDirectory(std::filesystem::temp_directory_path(), "pale_integration_");
+    checkEmitterCameraScene(root);
     const std::vector<viewer::PointCloudSnapshot> timeline{{"1.ply",1},{"900.ply",900},{"1050.ply",1050},{"2000.ply",2000},{"2500.ply",2500}};
     assert(viewer::checkpointNavigationIndex(timeline,1500,-2)==2);
     assert(viewer::checkpointNavigationIndex(timeline,2000,-2)==2);
@@ -81,8 +105,8 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(dataset / "images");
     std::ofstream(dataset / "scene.xml") << "<scene/>";
     std::ofstream(dataset / "points.ply") << "placeholder";
-    viewer::TrainingControls controls(repository);
-    controls.preferences = root / "preferences.json";
+    // Keep saved viewer preferences (notably the selected preset) out of the manual launch.
+    viewer::TrainingControls controls(root);
     controls.set(controls.workingDirectory, cwd.string());
     controls.set(controls.python,"python3");
     controls.set(controls.dataset, dataset.string());
@@ -107,12 +131,12 @@ int main(int argc, char** argv) {
     controls.useWorkingSnapshot=true;
     controls.selectDataset({root/"another dataset",std::nullopt,"Another dataset"});
     assert(controls.datasetChanged&&!controls.useWorkingSnapshot);
-    assert(!controls.initializedPointCloudRequest);
+    assert(!controls.datasetLoadRequest);
     assert(controls.view==viewer::TrainingView::History&&controls.viewedIteration==900&&controls.loadedGeneration==17);
     assert(controls.historyPath==root/"inspected checkpoint.ply");
     controls.selectDataset(originalDataset);
     controls.evaluateGroundTruth=false;
-    controls.overrideParameters = true; controls.parameters[0] = 1e-9f;
+    std::snprintf(controls.launchParameters[0].data(), controls.launchParameters[0].size(), "1e-9");
     controls.iterations=17; // Ignored until the launch override is explicitly enabled.
     controls.launch();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -157,7 +181,7 @@ int main(int argc, char** argv) {
     assert(geometry.quat[0].w == 1);
     assert(std::abs(geometry.scales[0].x - .1f) < 1e-6f);
     assert(std::abs(geometry.albedos[0].r - .5f) < 1e-6f);
-    controls.parameters[0] = .0002f;
+    controls.liveParameters[0] = .0002;
     controls.request("tune", true);
     const auto wait = [&] {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -187,7 +211,7 @@ int main(int argc, char** argv) {
         ImGui::SetNextWindowSize(ImVec2(650,950),ImGuiCond_Always);
         ImGui::Begin("Dataset initializer action");
         auto* window=ImGui::GetCurrentWindow();
-        const auto id=ImGui::GetID("Load initialized point cloud");
+        const auto id=ImGui::GetID("Load dataset");
         ImGui::SetNavWindow(window);
         ImGui::SetNavID(id,ImGuiNavLayer_Main,ImGui::GetCurrentFocusScope(),ImRect{});
         assert(!controls.drawSetup(false,true));
@@ -195,15 +219,18 @@ int main(int argc, char** argv) {
         ImGui::End();ImGui::Render();
     };
     initializerFrame();initializerFrame();
-    assert(!controls.initializedPointCloudRequest);
+    assert(!controls.datasetLoadRequest);
     const auto viewedBeforeLoad=controls.viewedIteration,generationBeforeLoad=controls.loadedGeneration;
     io.AddMousePosEvent(initializerRect.GetCenter().x,initializerRect.GetCenter().y);
     io.AddMouseButtonEvent(0,true);initializerFrame();
     io.AddMouseButtonEvent(0,false);initializerFrame();
-    assert(controls.initializedPointCloudRequest==dataset);
+    assert(controls.datasetLoadRequest && !controls.datasetLoadRequest->camerasOnly);
+    assert(controls.datasetLoadRequest->directory == dataset);
+    assert(controls.datasetLoadRequest->points == dataset / "points.ply");
+    assert(controls.process.runDirectory == firstRun && controls.process.directory == firstSession);
     assert(controls.process.active()&&controls.view==viewer::TrainingView::Live);
     assert(controls.viewedIteration==viewedBeforeLoad&&controls.loadedGeneration==generationBeforeLoad);
-    controls.initializedPointCloudRequest.reset();
+    controls.datasetLoadRequest.reset();
     // Run options must keep their geometry and active input when preview work
     // starts/finishes. A live scene is not an editable initialization workspace.
     struct SetupFrame {ImRect interval;ImVec2 content;ImGuiID intervalId;};
@@ -215,9 +242,7 @@ int main(int argc, char** argv) {
         auto* window=ImGui::GetCurrentWindow();
         const auto options=ImGui::GetID("Run options");
         ImGui::GetStateStorage()->SetInt(options,1);
-        ImGui::PushID("Run options");
         const auto intervalId=ImGui::GetID("Live interval (s)");
-        ImGui::PopID();
         // Navigation records the actual submitted control rectangle, avoiding
         // a duplicate of production widget spacing in this regression check.
         ImGui::SetNavWindow(window);
@@ -397,7 +422,7 @@ int main(int argc, char** argv) {
     while (controls.process.active() && std::chrono::steady_clock::now() < until) {
         controls.lastPoll = {}; controls.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    assert(controls.process.exitCode == 128+SIGKILL);
+    assert(controls.process.exitCode == 0 && controls.integer("ack") == stopSequence);
     assert(controls.state() == "stopped");
     assert(controls.message=="Reconstruction stopped");
     startButtonFrame();startButtonFrame();
@@ -430,7 +455,7 @@ int main(int argc, char** argv) {
     entity["emitter"]["power"] = viewer::jsonNumber(7.f);
     workspace["entities"].push_back(entity);
     viewer::writeJsonAtomic(root / "workspace.json", workspace);
-    controls.overrideRunSettings=true;controls.samples=2;controls.snapshotInterval=10;
+    controls.overrideRunSettings=true;controls.lighting.adjointSamples=2;controls.snapshotInterval=10;
     controls.launch(root / "workspace.json");
     std::ofstream(editedPoints) << "subsequent edits";
     const auto nextDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -452,7 +477,7 @@ int main(int argc, char** argv) {
     while (controls.process.active() && std::chrono::steady_clock::now()<stopDeadline) {
         controls.lastPoll = {}; controls.poll(); std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    assert(controls.process.exitCode == 128+SIGKILL);
+    assert(controls.process.exitCode == 0 && controls.integer("ack") == controls.process.commandSequence);
     std::filesystem::remove_all(root);
     std::cout << "Viewer launch -> live PLY -> native loader -> tune/pause/stop integration passed\n";
 }

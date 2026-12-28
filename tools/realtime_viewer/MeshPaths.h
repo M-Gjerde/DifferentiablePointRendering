@@ -19,24 +19,68 @@ namespace viewer {
         return sceneExtension(path) == ".ply";
     }
 
+    inline bool isInspectorImage(const std::filesystem::path& path) {
+        const auto ext = sceneExtension(path);
+        return ext == ".exr" || ext == ".png";
+    }
+
     inline bool isGltf(const std::filesystem::path& path) {
         const auto ext = sceneExtension(path);
         return ext == ".glb" || ext == ".gltf";
     }
 
-    // A file manager can send the whole export (PLYs, PNGs, GLB) in any order.
-    inline std::filesystem::path droppedScene(int count, const char* const* paths) {
+    // A reconstruction may include EXR renders alongside the scene. Only claim
+    // directories with a direct EXR file and no scene or checkpoint markers.
+    inline bool isExrFolder(const std::filesystem::path& folder) {
+        std::error_code ec;
+        bool found = false;
+        for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            const auto ext = sceneExtension(path);
+            std::error_code entryError;
+            if (ext == ".exr") {
+                if (!found && it->is_regular_file(entryError)) found = true;
+                continue;
+            }
+            const auto name = path.filename();
+            if ((ext == ".glb" || ext == ".gltf" || ext == ".ply" || name == "scene.xml" ||
+                 name == "run_config.yaml" || name == "metrics.csv") && it->is_regular_file(entryError))
+                return false;
+            if ((name == "points" || name == "mesh" || name == "mesh_checkpoints") && it->is_directory(entryError))
+                return false;
+        }
+        return found && !ec;
+    }
+
+    // A file manager can send the whole export (PLYs, images, GLB) in any order.
+    inline std::filesystem::path droppedScene(int count, const char* const* paths,
+                                              std::filesystem::path* image = nullptr) {
         std::filesystem::path fallback;
         for (int i = 0; i < count; ++i) {
             const std::filesystem::path path(paths[i]);
             const auto ext = sceneExtension(path);
             if (ext == ".glb") return path;
             if (ext == ".gltf" && !isGltf(fallback)) fallback = path;
+            if (!fallback.empty()) continue;
             std::error_code ec;
-            if (fallback.empty() && (ext == ".ply" || std::filesystem::is_directory(path, ec))) fallback = path;
+            const bool folder = std::filesystem::is_directory(path, ec);
+            if (ext == ".ply" || (folder && !isExrFolder(path))) fallback = path;
+            else if (image && image->empty() && (folder || isInspectorImage(path))) *image = path;
         }
         return fallback;
     }
+
+    struct DropState {
+        std::filesystem::path pendingPath, image;
+
+        void receive(int count, const char* const* paths) {
+            // A glTF export can include its textures. Prefer the scene in that case.
+            std::filesystem::path firstImage;
+            if (auto path = droppedScene(count, paths, &firstImage); !path.empty())
+                *this = {std::move(path), {}};
+            else if (!firstImage.empty()) *this = {{}, std::move(firstImage)};
+        }
+    };
 
     // Automatic PLY pairing must never choose an arbitrary neighboring model.
     inline std::filesystem::path reconstructionMesh(const std::filesystem::path& directory) {

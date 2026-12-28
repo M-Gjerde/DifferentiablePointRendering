@@ -248,6 +248,7 @@ namespace Pale {
 
     struct GPULightRecord {
         LightType lightType; // 0 = mesh area
+        uint32_t shadowGroup = 0; // Scheduling only. Selection and visibility use the exact light index.
         double selectionCdf = 0.0;
         uint32_t geometryIndex;
         uint32_t transformIndex;
@@ -374,6 +375,7 @@ namespace Pale {
         uint32_t pointQbvhSourceCount{0};
         uint32_t pointQbvhRangeCount{0};
         uint32_t pointPermutationCount{0};
+        uint32_t shadowGroupCount{0};
 
         GPULightRecord *lights{nullptr};
         GPUEmissiveTriangle *emissiveTriangles{nullptr};

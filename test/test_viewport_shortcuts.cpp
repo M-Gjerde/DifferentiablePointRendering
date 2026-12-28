@@ -4,6 +4,7 @@
 #include <cassert>
 #include <future>
 #include <iostream>
+#include <string>
 
 namespace {
     constexpr auto modes = viewer::kViewImageModes.size();
@@ -42,10 +43,12 @@ namespace {
         viewer::ViewportModeShortcuts shortcuts;
         std::size_t renderingMode=0;
         std::optional<std::size_t> queued;
+        std::string edits;
+        const auto history = [&](bool redo) { edits += redo ? 'R' : 'U'; };
         const auto frame=[&](bool busy,bool typing=false) {
             ImGui::NewFrame();
             if(typing)io.WantTextInput=true;
-            const auto request=shortcuts.readFrame(queued.value_or(renderingMode),modes);
+            const auto request=shortcuts.readFrame(queued.value_or(renderingMode),modes,history);
             if(request) {
                 if(busy)queued=request;else renderingMode=*request;
             }
@@ -115,27 +118,70 @@ namespace {
         tap(ImGuiKey_5);drain(false);assert(renderingMode==4);
         // Pending input was consumed, not deferred until text editing ends.
         assert(!frame(false));
+
+        // Every history command matters, including multiple taps during a render.
+        io.AddKeyEvent(ImGuiMod_Ctrl,true);
+        tap(ImGuiKey_Z);
+        io.AddKeyEvent(ImGuiMod_Shift,true);tap(ImGuiKey_Z);tap(ImGuiKey_Y);
+        io.AddKeyEvent(ImGuiMod_Shift,false);tap(ImGuiKey_Y);tap(ImGuiKey_Z);
+        io.AddKeyEvent(ImGuiMod_Ctrl,false);drain(true);
+        assert(edits=="URRU" && !queued && renderingMode==4);
+        edits.clear();
+        io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_Z,true);
+        drain(false);
+        for(int i=0;i<40;++i)frame(false);
+        io.AddKeyEvent(ImGuiKey_Z,false);drain(false);
+        assert(edits=="U");
+        edits.clear();
+        for(const auto modifier:{ImGuiMod_Alt,ImGuiMod_Super}) {
+            io.AddKeyEvent(modifier,true);tap(ImGuiKey_Z);tap(ImGuiKey_Y);
+            io.AddKeyEvent(modifier,false);
+        }
+        io.AddKeyEvent(ImGuiMod_Ctrl,false);tap(ImGuiKey_Z);tap(ImGuiKey_Y);drain(false);
+        const auto undo = [&] {
+            io.AddKeyEvent(ImGuiMod_Ctrl,true);tap(ImGuiKey_Z);io.AddKeyEvent(ImGuiMod_Ctrl,false);
+        };
+        undo();drain(false,true);
+        assert(!frame(false) && edits.empty());
+
+        // Leave active controls and popup menus in charge of their own edits.
+        for (bool popup : {false,true}) {
+            undo();
+            do {
+                ImGui::NewFrame();
+                if (popup) ImGui::OpenPopup("Edit menu");
+                else ImGui::SetActiveID(ImGui::GetID("Transform"),ImGui::GetCurrentWindow());
+                assert(!shortcuts.readFrame(renderingMode,modes,history));
+                if (popup) {
+                    if (ImGui::BeginPopup("Edit menu")) {ImGui::CloseCurrentPopup();ImGui::EndPopup();}
+                } else ImGui::ClearActiveID();
+                ImGui::Render();
+            } while(!ImGui::GetCurrentContext()->InputEventsQueue.empty());
+            assert(!frame(false) && edits.empty());
+        }
+        undo();drain(false);assert(edits=="U");
+        edits.clear();
         // Browser dialogs own keyboard input; number presses while choosing a
         // run must not change the debug mode behind the modal.
         ImGui::NewFrame();ImGui::OpenPopup("Choose reconstruction");
         if(ImGui::BeginPopupModal("Choose reconstruction"))ImGui::EndPopup();
-        ImGui::Render();tap(ImGuiKey_2);
+        ImGui::Render();tap(ImGuiKey_2);undo();
         do {
             ImGui::NewFrame();
             if(ImGui::BeginPopupModal("Choose reconstruction")) {
-                assert(!shortcuts.readFrame(renderingMode,modes));ImGui::EndPopup();
+                assert(!shortcuts.readFrame(renderingMode,modes,history));ImGui::EndPopup();
             } else assert(false);
             ImGui::Render();
         }while(!ImGui::GetCurrentContext()->InputEventsQueue.empty());
         ImGui::NewFrame();
         if(ImGui::BeginPopupModal("Choose reconstruction")) {ImGui::CloseCurrentPopup();ImGui::EndPopup();}
         ImGui::Render();assert(!frame(false));
-        assert(renderingMode==4);
+        assert(renderingMode==4 && edits.empty());
         ImGui::DestroyContext();
     }
 }
 
 int main() {
     check(false);check(true);
-    std::cout<<"Viewport shortcuts: ordered taps, busy orbit, cycling and text capture passed\n";
+    std::cout<<"Viewport shortcuts: ordered taps, busy orbit, cycling, undo/redo and input capture passed\n";
 }

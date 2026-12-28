@@ -64,10 +64,11 @@ namespace viewer {
         return 0;
     }
 
-    inline std::optional<ViewImageMode> drawViewSelector(const char* id, ViewImageMode mode) {
+    inline std::optional<ViewImageMode> drawViewSelector(const char* id, ViewImageMode mode, bool shadingOverride = false) {
         const auto index = viewImageModeIndex(mode);
         const auto& current = kViewImageModes[index];
-        const auto preview = std::to_string(index + 1) + "  " + (current.compact ? current.compact : current.name);
+        const auto preview = shadingOverride ? "Diagnostics" :
+            std::to_string(index + 1) + "  " + (current.compact ? current.compact : current.name);
         std::optional<ViewImageMode> choice;
         if (ImGui::BeginCombo(id, preview.c_str(), ImGuiComboFlags_HeightLargest)) {
             const float nameX = ImGui::GetCursorPosX() + ImGui::CalcTextSize("00").x + ImGui::GetStyle().ItemSpacing.x;
@@ -78,7 +79,7 @@ namespace viewer {
                     ImGui::SeparatorText(option.section);
                     ImGui::PopStyleColor();
                 }
-                const bool selected = i == index;
+                const bool selected = !shadingOverride && i == index;
                 ImGui::PushStyleColor(ImGuiCol_Text, selected ? ui::accent : ui::muted);
                 if (ImGui::Selectable(std::to_string(i + 1).c_str(), selected)) choice = option.mode;
                 ImGui::PopStyleColor();
@@ -88,7 +89,8 @@ namespace viewer {
             }
             ImGui::EndCombo();
         } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-            ImGui::SetTooltip("%s\n1–9 and 0 select the first ten views. Use + or - to cycle.", current.name);
+            ImGui::SetTooltip("%s\n1–9 and 0 select the first ten views. Use + or - to cycle.",
+                              shadingOverride ? "Select a numbered view to leave the shading preview." : current.name);
         }
         return choice;
     }

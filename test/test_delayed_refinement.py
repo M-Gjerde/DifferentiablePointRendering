@@ -19,7 +19,7 @@ from training import configure_surfel_sizes
 from training_helpers import DelayedRefinement, cloning_max_scale_for_config, maybe_make_prune_indices
 
 
-GGX = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+GGX = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml"
 
 
 def camera(x, fx, fy):
@@ -37,6 +37,8 @@ class DelayedRefinementTests(unittest.TestCase):
         self.assertNotIn("min_surfel_scale_fraction", yaml.safe_load(GGX.read_text()))
         original = parse_args(argv=args)
         self.assertTrue(original.densification_delayed_refinement)
+        self.assertEqual(original.delayed_refinement_window(30000), (7000, 15000))
+        self.assertEqual(original.inactive_transport_min_score_end, 5.)
         enabled = parse_args(argv=["--densification-delayed-refinement", "--iterations", "15000"])
         self.assertTrue(enabled.densification_delayed_refinement)
         fixed = parse_args(argv=args + ["--no-densification-delayed-refinement"])
@@ -150,7 +152,8 @@ class DelayedRefinementTests(unittest.TestCase):
                     OptimizationConfig(**{name: value}).validate()
 
     def test_middle_third_and_pruning_decisions(self):
-        config = parse_args(argv=["--config", str(GGX), "--densification-delayed-refinement"])
+        # The preset sets explicit endpoints. Exercise the automatic schedule here.
+        config = parse_args(argv=["--densification-delayed-refinement"])
         schedule = DelayedRefinement.from_cameras(8.0, [camera(0, 800, 3200)], 30000)
         for step, blend in [(0, 0), (10000, 0), (12500, .15625), (15000, .5), (20000, 1), (30000, 1)]:
             with self.subTest(step=step):

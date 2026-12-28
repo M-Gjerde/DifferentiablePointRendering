@@ -16,6 +16,7 @@
 #include "Renderer/Kernels/PrimalKernels.h"
 #include "tools/realtime_viewer/OptimizationSnapshots.h"
 #include "tools/realtime_viewer/MeshSelection.h"
+#include "tools/realtime_viewer/MeshCenter.h"
 
 import Pale.Assets;
 import Pale.Assets.Core;
@@ -31,6 +32,7 @@ import Pale.SceneSerializer;
 
 namespace {
     using namespace Pale;
+    using viewer::GeometryView;
     using Build = SceneBuild::BuildProducts;
     namespace fs = std::filesystem;
 
@@ -203,8 +205,8 @@ namespace {
         CHECK(!surfels.points.empty() && surfels.pbrTextures.empty());
         auto view = viewer::GltfView::read(drop.mesh);
         CHECK(view.runDirectory() == run);
-        view.attach(scene, access, true);
-        CHECK(view.mesh && view.paired && view.lightSource == "Reconstruction");
+        view.attach(scene, access, true, GeometryView::Mesh);
+        CHECK(view.meshOnly() && view.paired && view.lightSource == "Reconstruction");
         const auto mesh = SceneBuild::build(scene, access, {});
         checkHorseRig(surfels, mesh);
         CHECK(mesh.triangles.size() == surfels.triangles.size() + 717020);
@@ -212,7 +214,7 @@ namespace {
         CHECK(mesh.pbrMaterials.size() == 1 && mesh.pbrTextures.size() == 2);
         CHECK(mesh.pbrTexels.size() == 2 * 1024 * 1024);
         CHECK(mesh.pbrMaterials[0].baseColorTex.texture == 0 && mesh.pbrMaterials[0].metallicRoughnessTex.texture == 1);
-        view.select(scene, false);
+        view.select(scene, GeometryView::Surfels);
         const auto restored = SceneBuild::build(scene, access, {});
         checkHorseRig(restored, mesh);
         CHECK(restored.pbrMaterials.empty() && restored.points.size() == surfels.points.size());
@@ -224,12 +226,139 @@ namespace {
 
     struct TestAssets : IAssetAccess {
         std::shared_ptr<PointAsset> cloud = std::make_shared<PointAsset>();
-        AssetPtr<Mesh> getMesh(AssetHandle) override { return {}; }
+        AssetPtr<Mesh> mesh;
+        AssetPtr<Mesh> getMesh(AssetHandle) override { return mesh; }
         AssetPtr<Material> getMaterial(AssetHandle) override { return {}; }
         AssetPtr<PointAsset> getPointCloud(AssetHandle) override { return cloud; }
     };
 
-    void defaultMesh(bool device) {
+    void mixedGeometry(bool device) {
+        TestAssets assets;
+        auto& cloud = assets.cloud->points.emplace_back();
+        // The two receivers project to (60, 50) behind the cube and (40, 50) in front.
+        cloud.positions = {{.6f, 0.f, -1.f}, {-.35f, 0.f, 1.5f}};
+        cloud.scales.resize(2, glm::vec2(.175f));
+        cloud.quat.resize(2, glm::quat(1.f, 0.f, 0.f, 0.f));
+        cloud.albedos.resize(2, glm::vec3(.1f, .8f, .2f));
+        cloud.roughnesses.resize(2, .37f);
+        cloud.metalnesses.resize(2, .21f);
+        cloud.opacities.resize(2, 1.f);
+        cloud.betas.resize(2, 0.f);
+        cloud.powers.resize(2, 0.f);
+        cloud.emission.resize(2, glm::vec3(0.f));
+
+        auto scene = std::make_shared<Scene>();
+        scene->createEntity("Receivers").addComponent<PointCloudComponent>();
+        // Same route as a triangle PLY dropped on an existing cloud.
+        assets.mesh = AssimpMeshLoader{}.load({}, {.type = AssetType::Mesh,
+            .path = fs::path(__FILE__).parent_path() / "fixtures/crease.ply"});
+        CHECK(assets.mesh && assets.mesh->submeshes.size() == 1);
+        const auto& part = assets.mesh->submeshes.front();
+        CHECK(part.positions.size() == 6 && part.normals.size() == part.positions.size());
+        for (auto normal : part.normals) CHECK(normal == glm::vec3(0.f));
+        auto entity = scene->createEntity("RuntimeMesh: crease.ply");
+        auto& mesh = entity.addComponent<MeshComponent>();
+        auto& pose = entity.getComponent<TransformComponent>();
+        viewer::GltfView view;
+        CHECK(view.geometry == GeometryView::Combined);
+        auto initial = SceneBuild::build(scene, assets, {});
+        CHECK(initial.points.size() == 2 && initial.triangles.size() == 4);
+        const auto center = viewer::meshCenter(initial, 0);
+        CHECK(center && !center->volume);
+        viewer::geometryToOrigin(pose, mesh.primitiveTransform, *center);
+        view.select(scene, GeometryView::Surfels);
+        const auto cloudOnly = SceneBuild::build(scene, assets, {});
+        CHECK(cloudOnly.points.size() == 2 && cloudOnly.triangles.empty() && cloudOnly.meshInstanceNames.empty());
+        view.select(scene, GeometryView::Mesh);
+        const auto isolated = SceneBuild::build(scene, assets, {});
+        CHECK(isolated.points.empty() && isolated.triangles.size() == 4);
+        view.select(scene, GeometryView::Combined);
+        const auto restored = SceneBuild::build(scene, assets, {});
+        CHECK(restored.points.size() == 2 && restored.meshInstanceNames == initial.meshInstanceNames);
+        const auto c = glm::vec3(center->local);
+        const auto pivot = toWorldPoint(float3{c.x, c.y, c.z}, restored.transforms.at(0));
+        CHECK(length(pivot) < 1.e-6f);
+        if (!device) return;
+        scene->destroyEntity(entity);
+        pbr::Scene rig;
+        rig.instances.push_back(viewer::GltfView::cube());
+        auto& camera = rig.cameras.emplace_back();
+        camera.width = camera.height = 100;
+        camera.fx = camera.fy = 100.f;
+        camera.cx = camera.cy = 50.f;
+        camera.transform[3] = {0.f, 0.f, 5.f, 1.f};
+        camera.znear = .01f;
+        camera.zfar = 10.f;
+        viewer::addGltfCameras(scene, rig);
+        // Shading also works without a mesh, scene lights or a mesh pick buffer.
+        const auto unlit = SceneBuild::build(scene, assets, {});
+        CHECK(unlit.triangles.empty() && unlit.points.size() == 2);
+        sycl::queue queue{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
+        auto gpu = SceneUpload::allocateAndUpload(unlit, queue);
+        for (auto mode : {pbr::Display::Solid, pbr::Display::Clay, pbr::Display::Roughness, pbr::Display::Metallic}) {
+            const auto image = render(queue, gpu, unlit.cameraGPUs.at(0), mode);
+            for (const int index : {5040, 5060}) {
+                const auto& pixel = image[index];
+                CHECK(pixel.w() > 0.f && pixel.z() > 0.f);
+                if (mode == pbr::Display::Solid) CHECK(pixel.x() == pixel.y());
+                if (mode == pbr::Display::Clay) CHECK(pixel.x() > pixel.y() && pixel.y() > pixel.z());
+                if (mode == pbr::Display::Roughness) CHECK(std::abs(pixel.x() - .37f * pixel.w()) < 1.e-5f);
+                if (mode == pbr::Display::Metallic) CHECK(std::abs(pixel.x() - .21f * pixel.w()) < 1.e-5f);
+            }
+        }
+        viewer::addGltfGeometry(scene, rig, [](const auto&) { return true; });
+        viewer::GltfView{}.addStudio(scene);
+        const auto mixed = SceneBuild::build(scene, assets, {});
+        CHECK(mixed.points.size() == 2 && mixed.meshInstanceNames.at(0) == "Cube");
+        SceneUpload::uploadOrReallocate(mixed, gpu, queue);
+        viewer::MeshSelectionMap map{camera.width, camera.height, {}, mixed.meshInstanceNames};
+        map.surfelCount = 2;
+        for (auto mode : {pbr::Display::Rendered, pbr::Display::Solid, pbr::Display::Clay,
+                          pbr::Display::BaseColor, pbr::Display::Normal, pbr::Display::GeometricNormal}) {
+            const auto image = render(queue, gpu, mixed.cameraGPUs.at(0), mode, &map);
+            const auto& front = image[5040];
+            CHECK(front.w() == 1.f && front.y() > 0.f);
+            if (mode == pbr::Display::Rendered) CHECK(front.y() > front.x());
+            if (mode == pbr::Display::Solid) CHECK(front.x() == front.y());
+            if (mode == pbr::Display::Clay) CHECK(front.x() > front.y() && front.y() > front.z());
+            if (mode == pbr::Display::BaseColor) {
+                CHECK(front.y() > front.z() && front.z() > front.x());
+                const auto& cube = image[5060];
+                CHECK(cube.x() > .99f && cube.y() > .99f && cube.z() > .99f);
+            }
+            if (mode == pbr::Display::Normal || mode == pbr::Display::GeometricNormal) {
+                for (const int index : {5040, 5060}) {
+                    const auto& n = image[index];
+                    CHECK(std::abs(n.x() - .5f) < 1.e-5f && std::abs(n.y() - .5f) < 1.e-5f && std::abs(n.z() - 1.f) < 1.e-5f);
+                }
+            }
+            CHECK(map.instances[5040] == (viewportSurfelBit | 1u));
+            CHECK(map.pickSurfel(.405f, .505f) == 1 && map.pickSurfel(.605f, .505f) == -1);
+            CHECK(map.pick(.405f, .505f) == UINT32_MAX && map.pickLight(.405f, .505f) == -1);
+            CHECK(map.pick(.605f, .505f) == 0 && image[5060].w() == 1.f);
+            CHECK(map.instances[505] == UINT32_MAX && image[505].w() == 0.f);
+            const auto outline = map.outline(0);
+            CHECK(outline.size() == 4 * image.size());
+            CHECK(outline[4 * 5040 + 3] == 0 && outline[4 * 5060 + 3] == 0);
+            // The mesh outline follows the hole cut by the foreground surfel.
+            size_t edge = 5040;
+            while (edge < 5050 && map.instances[edge] != 0) ++edge;
+            CHECK(edge < 5050 && outline[4 * edge + 3] == 255);
+        }
+        // The cloud's second surfel covers the cube. Hide first the other
+        // point, then this one, and verify the actual Clay selection buffer.
+        for (bool foreground : {true, false}) {
+            cloud.hidden = {uint8_t(foreground), uint8_t(!foreground)};
+            const auto filtered = SceneBuild::build(scene, assets, {});
+            SceneUpload::uploadOrReallocate(filtered, gpu, queue);
+            render(queue, gpu, filtered.cameraGPUs.at(0), pbr::Display::Clay, &map);
+            CHECK(map.pickSurfel(.405f, .505f) == (foreground ? 1 : -1));
+            CHECK(map.pick(.405f, .505f) == (foreground ? UINT32_MAX : 0));
+        }
+        SceneUpload::freeBuffers(gpu, queue);
+    }
+
+    void studioShading(bool device) {
         TestAssets assets;
         assets.cloud->points.emplace_back();
         auto scene = std::make_shared<Scene>();
@@ -245,9 +374,10 @@ namespace {
         viewer::addGltfCameras(scene, rig);
 
         viewer::GltfView view;
-        view.showLocalMesh(scene, assets);
-        CHECK(view.mesh && view.defaultCube && view.path.empty() && view.paired);
-        CHECK(view.triangles == 12 && view.channel == pbr::Display::Solid);
+        view.model.instances.push_back(viewer::GltfView::cube());
+        view.describeModel();
+        view.attach(scene, assets, true);
+        CHECK(view.geometry == GeometryView::Combined && view.paired && view.triangles == 12);
         const auto cube = view.model.instances.at(0).primitive;
         CHECK(cube->positions.size() == 24 && cube->vertices.size() == 24);
         for (size_t i = 0; i < cube->indices.size(); i += 3) {
@@ -300,29 +430,31 @@ namespace {
         pose.scale = {.5f, 1.5f, 2.f};
         for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
             transform = pose;
-        view.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Replaced an existing empty cloud"); });
+        view.select(scene, GeometryView::Surfels);
         const auto empty = SceneBuild::build(scene, assets, {});
-        CHECK(empty.triangles.empty() && empty.pbrLights.empty() && empty.points.empty());
+        CHECK(empty.triangles.empty() && empty.pbrLights.size() == mesh.pbrLights.size() && empty.points.empty());
         checkCamera(mesh.cameraGPUs.at(0), empty.cameraGPUs.at(0));
-        view.showLocalMesh(scene, assets);
+        view.select(scene, GeometryView::Combined);
         CHECK(view.model.instances.at(0).primitive == cube);
         CHECK(view.originals.at(cube->material.get()).roughness == .5f && cube->material->data.roughness == .25f);
         CHECK(SceneBuild::build(scene, assets, {}).triangles.size() == 12);
         for (auto [id, m, transform] : scene->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
             CHECK(transform.getTransform() == pose.getTransform());
         view.detach(scene);
-        CHECK(!view.mesh && scene->getAllEntitiesWith<MeshComponent>().empty());
+        CHECK(!view.meshOnly() && scene->getAllEntitiesWith<MeshComponent>().empty());
 
-        // A geometry-only final PLY must switch like an exported GLB.
+        // A geometry-only final PLY loads alongside the existing cloud.
         auto fold = viewer::GltfView::read(fs::path(__FILE__).parent_path() / "fixtures/crease.ply");
         fold.attach(scene, assets, true);
-        CHECK(fold.paired && fold.mesh && fold.triangles == 4);
+        CHECK(fold.paired && fold.geometry == GeometryView::Combined && fold.triangles == 4);
         if (device) {
             sycl::queue queue{sycl::default_selector_v, sycl::property_list{sycl::property::queue::in_order{}}};
             const auto folded = SceneBuild::build(scene, assets, {});
             auto gpu = SceneUpload::allocateAndUpload(folded, queue);
             const auto clay = render(queue, gpu, folded.cameraGPUs.at(0), pbr::Display::Clay);
+            const auto solid = render(queue, gpu, folded.cameraGPUs.at(0), pbr::Display::Solid);
             SceneUpload::freeBuffers(gpu, queue);
+            CHECK(solid[5051].x() > 0.f && std::abs(solid[5051].x() - solid[5070].x()) < 1e-5f);
             // Same normal across the right plate. Only the crease should darken.
             const auto red = [&](int x) { return clay[50 * camera.width + x].x(); };
             CHECK(red(51) > 0.f && red(51) < .99f * red(60));
@@ -330,9 +462,6 @@ namespace {
         }
         fold.detach(scene);
         CHECK(scene->getAllEntitiesWith<MeshComponent>().empty());
-        scene->createEntity("Existing PLY").addComponent<MeshComponent>();
-        view.showLocalMesh(scene, assets);
-        CHECK(view.mesh && !view.defaultCube && view.model.instances.empty());
     }
 
     void synthetic(bool device) {
@@ -348,28 +477,62 @@ namespace {
         cloud.emission = {glm::vec3(0.f), glm::vec3(2.f)};
 
         auto scene = std::make_shared<Scene>();
-        scene->createEntity("Receiver and lamp").addComponent<PointCloudComponent>();
+        auto& points = scene->createEntity("Receiver and lamp").addComponent<PointCloudComponent>();
         viewer::GltfView preview;
-        preview.showLocalMesh(scene, assets);
+        preview.model.instances.push_back(viewer::GltfView::cube());
+        preview.channel = pbr::Display::Solid;
+        preview.attach(scene, assets, true);
         const auto local = SceneBuild::build(scene, assets, {});
-        CHECK(local.triangles.size() == 12 && local.points.size() == 1 && local.pbrLights.empty());
-        preview.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Replaced a hidden cloud"); });
-        CHECK(SceneBuild::build(scene, assets, {}).points.size() == 2);
+        CHECK(local.triangles.size() == 12 && local.points.size() == 2 && local.pbrLights.empty());
+
+        // Partial visibility changes traversal and sampling but keeps source IDs for picks.
+        cloud.hidden = {1, 0};
+        const auto lampOnly = SceneBuild::build(scene, assets, {});
+        CHECK(lampOnly.pointPermutation == std::vector<uint32_t>{1});
+        CHECK(lampOnly.pointTraversalData.at(0).primitiveIndex == 1);
+        CHECK(lampOnly.lights.size() == 1 && lampOnly.lights[0].primitiveIndex == 1);
+        cloud.hidden = {0, 1};
+        const auto receiverOnly = SceneBuild::build(scene, assets, {});
+        CHECK(receiverOnly.pointPermutation == std::vector<uint32_t>{0} && receiverOnly.lights.empty());
+        cloud.hidden = {1, 1};
+        const auto hidden = SceneBuild::build(scene, assets, {});
+        CHECK(hidden.points.empty() && hidden.pointCloudRanges.empty() && hidden.lights.empty());
+        cloud.hidden.clear();
+
         const auto previousCube = preview.model.instances.at(0).primitive;
         const auto checkpoint = fs::path(__FILE__).parent_path() / "fixtures/crease.ply";
         std::shared_ptr<const pbr::Primitive> lastMesh;
-        for (int i = 0; i < 2; ++i) {
-            preview.inspectTrainingMesh(scene, checkpoint);
-            CHECK(preview.beforeTrainingMesh && preview.mesh && preview.paired && preview.channel == pbr::Display::Clay);
+        for (bool cloudVisible : {false, true}) {
+            points.visible = cloudVisible;
+            for (auto [id, mesh] : scene->getAllEntitiesWith<MeshComponent>().each())
+                mesh.visible = !cloudVisible;
+            const auto prior = SceneBuild::build(scene, assets, {});
+            CHECK(prior.points.size() == (cloudVisible ? 2 : 0) && prior.triangles.size() == (cloudVisible ? 0 : 12));
+            preview.inspectTrainingMesh(scene, checkpoint,
+                std::make_shared<viewer::GltfView::Visibility>(scene, assets.cloud));
+            CHECK(preview.beforeTrainingMesh && preview.geometry == GeometryView::Combined && preview.paired);
+            CHECK(preview.channel == pbr::Display::Clay && !points.visible);
             CHECK(preview.model.instances.at(0).primitive != lastMesh);
             lastMesh = preview.model.instances.at(0).primitive;
             const auto inspecting = SceneBuild::build(scene, assets, {});
-            CHECK(inspecting.triangles.size() == 4 && inspecting.points.size() == 1);
-            preview.showSurfels(scene, []() -> AssetHandle { throw std::runtime_error("Lost training cloud"); });
+            CHECK(inspecting.triangles.size() == 4 && inspecting.points.empty() && inspecting.lights.empty());
+            points.visible = true;
+            const auto overlay = SceneBuild::build(scene, assets, {});
+            CHECK(overlay.points.size() == 2 && overlay.lights.size() == 1 && overlay.triangles.size() == 4);
+            for (auto [id, mesh] : scene->getAllEntitiesWith<MeshComponent>().each())
+                mesh.visible = false;
+            CHECK(SceneBuild::build(scene, assets, {}).triangles.empty());
+            points.visible = !cloudVisible;
+            cloud.hidden = {1, 0}; // A single group was revealed while inspecting.
+            preview.closeTrainingMesh(scene);
+            CHECK(cloud.hidden.empty());
             const auto back = SceneBuild::build(scene, assets, {});
-            CHECK(!preview.mesh && !preview.beforeTrainingMesh && preview.model.instances.at(0).primitive == previousCube);
-            CHECK(back.points.size() == 2 && back.triangles.empty());
+            CHECK(!preview.beforeTrainingMesh && preview.model.instances.at(0).primitive == previousCube);
+            CHECK(preview.geometry == GeometryView::Combined && preview.channel == pbr::Display::Solid);
+            CHECK(points.visible == cloudVisible && back.points.size() == prior.points.size());
+            CHECK(back.triangles.size() == prior.triangles.size() && back.meshInstanceNames == prior.meshInstanceNames);
         }
+        preview.detach(scene);
         viewer::GltfView view;
         auto triangle = std::make_shared<pbr::Primitive>();
         triangle->positions = {{0,0,0}, {1,0,0}, {0,1,0}};
@@ -394,7 +557,7 @@ namespace {
         viewer::GltfView single;
         single.model = view.model;
         single.attach(standalone, scratch, false);
-        CHECK(!single.paired && single.mesh);
+        CHECK(!single.paired && single.geometry == GeometryView::Combined);
         int created = 0;
         const auto createCloud = [&] { ++created; return AssetHandle{}; };
         int moved = 0;
@@ -407,18 +570,16 @@ namespace {
             ++moved;
         }
         CHECK(moved == 1);
-        single.showSurfels(standalone, createCloud);
-        CHECK(!single.mesh && standalone->getAllEntitiesWith<MeshComponent>().empty());
-        CHECK(created == 1 && SceneBuild::build(standalone, scratch, {}).points.empty());
+        single.ensureCloud(standalone, createCloud);
+        const auto initial = SceneBuild::build(standalone, scratch, {});
+        CHECK(created == 1 && initial.points.empty() && initial.triangles.size() == 1);
         scratch.cloud->points.front() = cloud;
         scratch.cloud->points.front().positions[0][0] = -2.25f;
-        single.select(standalone, true);
-        CHECK(single.mesh && SceneBuild::build(standalone, scratch, {}).triangles.size() == 1);
         for (auto [id, m, pose] : standalone->getAllEntitiesWith<MeshComponent, TransformComponent>().each())
             CHECK(pose.scale == glm::vec3(pose.translation.x == 2.f ? .5f : 1.f));
-        single.showSurfels(standalone, createCloud);
+        single.ensureCloud(standalone, createCloud);
         const auto edited = SceneBuild::build(standalone, scratch, {});
-        CHECK(created == 1 && edited.points.size() == 2);
+        CHECK(created == 1 && edited.points.size() == 2 && edited.meshInstanceNames == initial.meshInstanceNames);
         CHECK(edited.points[0].position[0] == -2.25f || edited.points[1].position[0] == -2.25f);
         auto &camera = view.model.cameras.emplace_back();
         camera.width = camera.height = 100;
@@ -427,7 +588,7 @@ namespace {
         camera.transform[3] = {1.5f, .5f, 4.f, 1.f};
         camera.znear = .01f;
         camera.zfar = 10.f;
-        view.attach(scene, assets, true);
+        view.attach(scene, assets, true, GeometryView::Mesh);
         const auto mesh = SceneBuild::build(scene, assets, {});
         CHECK(mesh.points.size() == 1 && mesh.points[0].isEmissive());
         CHECK(mesh.instances.size() == 3 && mesh.meshRanges.size() == 1);
@@ -435,15 +596,21 @@ namespace {
         // Equal black/white coverage yields 188 in sRGB and 128 as linear data.
         CHECK(mesh.pbrTexels[4] == 0x80bcbcbcu && mesh.pbrTexels[9] == 0x80808080u);
         CHECK(mesh.cameraGPUs.size() == 1 && mesh.cameraGPUs[0].fx == camera.fx && mesh.cameraGPUs[0].cx == camera.cx);
-        view.select(scene, false);
+        view.select(scene, GeometryView::Combined);
+        view.select(scene, GeometryView::Combined);
+        const auto together = SceneBuild::build(scene, assets, {});
+        CHECK(together.points.size() == 2 && together.meshInstanceNames == mesh.meshInstanceNames);
+        CHECK(together.lights.size() == 1 && together.triangles.size() == mesh.triangles.size());
+        checkCamera(together.cameraGPUs.at(0), mesh.cameraGPUs.at(0));
+        view.select(scene, GeometryView::Surfels);
         const auto surfels = SceneBuild::build(scene, assets, {});
         CHECK(surfels.points.size() == 2 && surfels.triangles.empty() && surfels.cameraGPUs.size() == 1);
         CHECK(surfels.lights.size() == 1 && mesh.lights.size() == 1);
         const auto &lamp = surfels.points.at(surfels.lights[0].primitiveIndex);
         CHECK(lamp.position == mesh.points[0].position && lamp.emission == mesh.points[0].emission);
         checkCamera(surfels.cameraGPUs[0], mesh.cameraGPUs[0]);
-        view.select(scene, true);
-        view.select(scene, true);
+        view.select(scene, GeometryView::Mesh);
+        view.select(scene, GeometryView::Mesh);
         CHECK(SceneBuild::build(scene, assets, {}).instances.size() == mesh.instances.size());
         if (device) checkUpload(surfels, mesh);
         // A generic emissive glTF primitive stays visible and illuminates both
@@ -460,7 +627,7 @@ namespace {
         attached.model = view.model;
         attached.attach(noRig, assets, true);
         CHECK(SceneBuild::build(noRig, assets, {}).pbrLights.size() == studio.pbrLights.size());
-        attached.select(noRig, false);
+        attached.select(noRig, GeometryView::Surfels);
         CHECK(SceneBuild::build(noRig, assets, {}).points.size() == studio.points.size());
 
         auto paired = std::make_shared<Scene>();
@@ -473,7 +640,7 @@ namespace {
         imported.model.instances.push_back({"Light", copy, emitter});
         imported.attach(paired, assets, true);
         for (bool selectMesh : {true, false, true}) {
-            imported.select(paired, selectMesh);
+            imported.select(paired, selectMesh ? GeometryView::Mesh : GeometryView::Surfels);
             const auto checked = SceneBuild::build(paired, assets, {});
             CHECK(checked.lights.size() == 1 && checked.lights.front().lightType == LightType::Mesh);
             CHECK(checked.meshRanges.size() == (selectMesh ? 2 : 1));
@@ -490,7 +657,8 @@ int main(int argc, char **argv) {
         if (std::string_view(argv[i]) == "--device") device = true;
         else file = argv[i];
     }
-    defaultMesh(device);
+    studioShading(device);
     synthetic(device);
+    mixedGeometry(device);
     if (!file.empty()) horse(file, device);
 }

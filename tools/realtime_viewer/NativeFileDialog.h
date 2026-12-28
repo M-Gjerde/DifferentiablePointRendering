@@ -2,7 +2,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <array>
+#include <vector>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -41,17 +41,33 @@ namespace viewer {
 
         // Zenity uses a separate selection mode for directories.
         void open(std::filesystem::path folder, const std::string& title, const std::string& fileFilter = {}) {
+            launch(folder, title, fileFilter, {});
+        }
+        void save(const std::filesystem::path& suggested, const std::string& title, const std::string& fileFilter) {
+            if (suggested.filename().empty()) throw std::invalid_argument("Expected a suggested filename");
+            launch(suggested.parent_path(), title, fileFilter, suggested.filename());
+        }
+    private:
+        void launch(std::filesystem::path folder, const std::string& title, const std::string& fileFilter,
+                    const std::filesystem::path& filename) {
             if(active())return;
             std::error_code error;
             while(!folder.empty()&&!std::filesystem::is_directory(folder,error)&&folder!=folder.parent_path())
                 folder=folder.parent_path();
             if(folder.empty())folder=std::filesystem::current_path();
-            std::array<std::string,6> arguments{
-                "zenity", "--file-selection", "--title=" + title, "--filename=" + (folder / "").string(),
-                fileFilter.empty() ? "--directory" : "--file-filter=" + fileFilter, "--file-filter=All files | *"};
-            std::array<char*,7> argv{};
-            const auto count = fileFilter.empty() ? arguments.size() - 1 : arguments.size();
-            for (std::size_t i = 0; i < count; ++i) argv[i] = arguments[i].data();
+            std::vector<std::string> arguments{
+                "zenity", "--file-selection", "--title=" + title, "--filename=" + (folder / filename).string()};
+            if (!filename.empty()) {
+                arguments.emplace_back("--save");
+                arguments.emplace_back("--confirm-overwrite");
+            } else if (fileFilter.empty()) arguments.emplace_back("--directory");
+            if (!fileFilter.empty()) {
+                arguments.push_back("--file-filter=" + fileFilter);
+                arguments.emplace_back("--file-filter=All files | *");
+            }
+            std::vector<char*> argv;
+            for (auto& argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
             int pipe[2];
             if(::pipe2(pipe,O_CLOEXEC)<0)throw std::runtime_error("Could not open system picker: "+std::string(std::strerror(errno)));
             if(::fcntl(pipe[0],F_SETFL,O_NONBLOCK)<0) {
@@ -76,6 +92,7 @@ namespace viewer {
             }
             output_=pipe[0];selection_.clear();
         }
+    public:
         std::optional<std::filesystem::path> poll() {
             if(!active())return {};
             int status=0;

@@ -40,7 +40,7 @@ namespace Pale::replay {
 
         void cloneSignal(uint32_t id, float3 worldGradient, float2 imageGradient = {}, uint32_t count = 1u) const {
             if (!gradients.cloneSignal || cameraSlot >= gradients.cameraSlotCount ||
-                scene.points[id].isEmissive())
+                (!sensor.densifyEmitters && scene.points[id].isEmissive()))
                 return;
             const float weight = sensor.relativeDensification && sensor.relativeDensificationWeightBuffer
                                      ? sensor.relativeDensificationWeightBuffer[pixel]

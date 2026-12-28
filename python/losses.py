@@ -64,6 +64,42 @@ def camera_loss_targets(
     return result
 
 
+def emitter_loss_targets(targets: dict[str, np.ndarray], mask_dir: Path) -> dict[str, np.ndarray]:
+    """Keep linear emitter RGB and full-frame coverage in views with a visible emitter."""
+    from PIL import Image
+
+    result = {}
+    for camera, image in targets.items():
+        if image.ndim != 3 or image.shape[-1] not in (3, 4):
+            raise ValueError(f"Expected HxWx3 or HxWx4 targets for '{camera}'")
+        path = mask_dir / f"{camera}.png"
+        size = (image.shape[1], image.shape[0])
+        try:
+            with Image.open(path, formats=("PNG",)) as mask:
+                if mask.mode not in ("1", "L"):
+                    raise ValueError(f"Expected a grayscale emitter mask at {path}, got {mask.mode}")
+                if mask.size != size:
+                    raise ValueError(f"Emitter mask {path} has size {mask.size}, expected {size}")
+                coverage = np.asarray(mask.convert("L"))
+        except OSError as exc:
+            raise ValueError(f"Cannot load emitter mask {path}: {exc}") from exc
+
+        # The camera-only scene omits occluders such as a lampshade. Empty
+        # silhouettes cannot constrain the shape of the hidden emitter.
+        foreground = coverage > 0
+        if not foreground.any():
+            continue
+        # HDR pixels already include partial coverage at the silhouette.
+        rgba = np.zeros((*coverage.shape, 4), dtype=np.float32)
+        np.copyto(rgba[..., :3], image[..., :3], where=foreground[..., None])
+        rgba[..., 3] = coverage
+        rgba[..., 3] /= 255
+        result[camera] = rgba
+    if not result:
+        raise ValueError(f"All training emitter masks in {mask_dir} are empty. Check the emitter threshold.")
+    return result
+
+
 def compute_rgb_highlight_weights(
     targets: dict[str, np.ndarray], references: dict[str, np.ndarray], floor: float, *, offset: float = 0.01,
 ) -> dict[str, np.ndarray]:
@@ -140,9 +176,13 @@ def _validate_huber_delta(delta: float, asinh_scale: float, target_scale: float)
         raise ValueError("Huber delta must be finite, positive and exclusive with other RGB scales")
 
 
-def _relative_huber_weight(target, delta, anchor, floor):
+def _relative_huber_weight(target, delta, anchor, floor, tail):
     """Fixed per-pixel multiplier shared by the RGB channels."""
+    if tail not in ("linear", "sqrt"):
+        raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
     if anchor == 0 and floor == 0:
+        if tail == "sqrt":
+            raise ValueError("The sqrt tail requires relative Huber")
         return 1.0
     if not (delta > 0 and np.isfinite(anchor) and anchor > 0 and np.isfinite(floor) and floor > 0):
         raise ValueError("Relative Huber requires positive finite delta, anchor and floor")
@@ -155,6 +195,7 @@ def compute_l2_grad(
     denoise_adjoint_source: bool | None = None, rgb_target_scale: float = 0.0, denoise_forward: bool = False,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
     rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
+    rgb_relative_huber_tail: str = "linear",
 ) -> np.ndarray:
     """Camera source for independent replay. Evaluate the loss derivative at
     the estimated linear RGB, treating OIDN as a radiance estimate only.
@@ -162,12 +203,15 @@ def compute_l2_grad(
     # Older callers passed only denoise_forward. Training supplies the source switch explicitly.
     prediction = _prediction(rendered, denoise_forward if denoise_adjoint_source is None else denoise_adjoint_source)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
-    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor)
+    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                    rgb_relative_huber_tail)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_asinh_scale, rgb_target_scale)
         diff *= weight
-        np.clip(diff, -rgb_huber_delta, rgb_huber_delta, out=diff)
-        diff *= weight
+        slope = np.clip(diff, -rgb_huber_delta, rgb_huber_delta)
+        if rgb_relative_huber_tail == "sqrt":
+            slope *= np.sqrt(rgb_huber_delta / np.maximum(np.abs(diff), rgb_huber_delta))
+        diff = weight * slope
     if rgb_asinh_scale:
         diff *= rgb_asinh_scale / np.hypot(prediction, rgb_asinh_scale)
     if rgb_target_scale:
@@ -182,16 +226,23 @@ def compute_l2_loss(
     denoise_forward: bool = False, rgb_target_scale: float = 0.0, denoise_adjoint_source: bool | None = None,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
     rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
+    rgb_relative_huber_tail: str = "linear",
 ) -> float:
     """Mean forward RGB objective. Only denoise_forward affects the reported prediction."""
     prediction = _prediction(rendered, denoise_forward)
     diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64), rgb_asinh_scale)
-    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor)
+    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                    rgb_relative_huber_tail)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_asinh_scale, rgb_target_scale)
         magnitude = np.abs(weight * diff)
         quadratic = np.minimum(magnitude, rgb_huber_delta)
         contributions = quadratic * (magnitude - 0.5 * quadratic)
+        if rgb_relative_huber_tail == "sqrt":
+            # Integrate the decaying slope, matching half-squared error at delta.
+            above = magnitude > rgb_huber_delta
+            contributions[above] = rgb_huber_delta * (
+                2 * np.sqrt(rgb_huber_delta * magnitude[above]) - 1.5 * rgb_huber_delta)
     else:
         if rgb_target_scale:
             diff *= _target_weight(target, rgb_target_scale, rgb_asinh_scale)

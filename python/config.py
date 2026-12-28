@@ -189,6 +189,7 @@ class OptimizationConfig:
     # across the training images. rgb_objective.json records the resolved scale for the active objective.
     rgb_asinh_scale: float | None = None
     rgb_huber_delta: float = 0.1  # Threshold after any reference normalization.
+    rgb_relative_huber_tail: str = "linear"  # Above delta for relative_huber only.
     rgb_relative_anchor: float = 0.1  # Global radiance anchor for full relative Huber.
     rgb_relative_floor: float = 0.02  # Smooth floor on reference RMS radiance.
     # Weight every RGB camera adjoint once using target luminance and the initial lights' direct diffuse bound.
@@ -255,7 +256,7 @@ class OptimizationConfig:
     alpha_loss_opacity_only: bool = True  # Detach position, rotation, scales, and beta for alpha loss.
     alpha_loss_beta_gradients: bool = True  # Ignored when alpha_loss_opacity_only is enabled.
     alpha_loss_black_background: bool = False  # Infer zero target coverage for black RGB pixels.
-    use_opacity_masks: bool = False  # Read explicit training coverage from dataset_path/opacity_masks.
+    use_opacity_masks: bool = False  # Use explicit coverage targets (PNG emitter masks or ORB coverage arrays).
     intra_slab_depth_weight: float = 0.0
 
     # Pruning and topology maintenance
@@ -284,23 +285,24 @@ class OptimizationConfig:
     densification_stats_skip_interval_start: bool = False  # Only collect stats during the last half of the densification interval
 
     # Densification: gradient signal
-    # Auxiliary relative half-MSE statistics; parameter updates retain the RGB loss.
+    # Known lighting divides the score by the squared weighted geometric mean of flux and P75 ratios.
     densification_image_space: bool = True  # Use normalized [-1,1] image translation coordinates.
     densification_full_gradient_norm: bool = False  # Use the full 3D norm for world-space scoring.
-    densification_relative_error: bool = True
-    densification_radiance_floor: float = 0.1  # linear RGB radiance units
+    densification_relative_error: bool = False  # Optional per-pixel weighting in unscaled mode.
+    densification_radiance_floor: float = 0.1  # Used only with per-pixel weighting.
     densification_full_position: bool = False  # False uses the local footprint derivative for cloning.
     densification_fixed_radiance: bool = False  # Hold outgoing radiance fixed only when scoring footprints.
     densification_downweight_normal_gradients: bool = False  # Multiply the score by tangent norm / 3D norm.
     densification_max_new_fraction: float = 1.0
+    densification_min_observation_fraction: float = 0.0
     densification_verbose: bool = False
     # Optional per-camera decision attribution in metrics.csv and NPZ snapshots.
     # Requires device training with one camera per iteration; never changes selection.
     densification_diagnostics: bool = True
 
     # Threshold units follow densification_image_space (normalized image or world).
-    densification_grad_abs_min: float = 0.0010
-    densification_grad_abs_min_final: float = 0.0010
+    densification_grad_abs_min: float = 0.00004
+    densification_grad_abs_min_final: float = 0.00004
     densification_grad_abs_min_decay_start_iteration: int = 0
     densification_grad_abs_min_decay_end_iteration: int = 0
     densification_split_scale_factor: float = 1.6  # Radius divisor for beta_footprint splitting.
@@ -367,8 +369,18 @@ class OptimizationConfig:
     # Pass the following settings by name to preserve the existing positional arguments.
     _: KW_ONLY
 
-    # Fixed calibrated area lights. Use "unscaled" for the original optimizer settings.
+    # Fit the emitter surfels against the camera silhouettes without any fixed scene geometry.
+    emitter_reconstruction: bool = False
+    # Use a fitted lamp as fixed lighting for an ordinary scene reconstruction.
+    emitter_reconstruction_output: Path | None = None
+
+    # Fixed lights and linear training targets. Use "unscaled" for preset units.
     radiance_scaling: str = "known_lighting"
+    # Relative weights within each pair. The two blends are normalized independently.
+    densification_flux_weight: float = 0.55
+    densification_p75_weight: float = 0.45
+    regularization_flux_weight: float = 0.5
+    regularization_median_weight: float = 0.5
 
     # Global quadratic patch regularizer, independent of the camera losses.
     mls_weight: float = 0.003112014732766925
@@ -400,7 +412,27 @@ class OptimizationConfig:
     def supports_mls(self) -> bool:
         return self.use_device_training_step and self.optimizer_type.lower() == "adam"
 
+    def known_lighting_weights(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Return normalized (flux, P75) and (flux, median) weights without changing the preset."""
+        def normalize(first: float, second: float, name: str) -> tuple[float, float]:
+            total = first + second
+            if first < 0 or second < 0 or not math.isfinite(total) or total <= 0:
+                raise ValueError(f"{name} weights must be finite and nonnegative with a positive sum")
+            return first / total, second / total
+
+        return (
+            normalize(self.densification_flux_weight, self.densification_p75_weight,
+                      "Densification flux and P75"),
+            normalize(self.regularization_flux_weight, self.regularization_median_weight,
+                      "Regularization flux and median"),
+        )
+
     def validate(self) -> None:
+        if self.emitter_reconstruction_output is not None:
+            if self.emitter_reconstruction:
+                raise ValueError("Cannot fit emitters and use a fixed emitter reconstruction in the same run")
+            self.learning_rate_emission = 0.0
+            self.optimize_emitter_geometry = False
         self.renderer_settings.validate(self)
         if self.normal_consistency_mode not in NORMAL_CONSISTENCY_MODES:
             raise ValueError(f"normal_consistency_mode must be one of {NORMAL_CONSISTENCY_MODES}")
@@ -418,6 +450,8 @@ class OptimizationConfig:
             raise ValueError("rebuild_bvh_interval must be a nonnegative integer")
         if type(self.metrics_flush_interval) is not int or self.metrics_flush_interval < 1:
             raise ValueError("metrics_flush_interval must be a positive integer")
+        if not 0.0 <= self.densification_min_observation_fraction <= 1.0:
+            raise ValueError("densification_min_observation_fraction must be in [0, 1]")
         if not 0.0 <= self.densification_clone_second_view_ratio <= 1.0:
             raise ValueError("densification_clone_second_view_ratio must be in [0, 1]")
         if self.densification_clone_second_view_start_iteration < 0:
@@ -432,8 +466,12 @@ class OptimizationConfig:
             raise ValueError("--rgb-asinh-scale must be finite and positive")
         if self.radiance_scaling not in ("known_lighting", "unscaled"):
             raise ValueError("radiance_scaling must be 'known_lighting' or 'unscaled'")
+        if self.radiance_scaling == "known_lighting":
+            self.known_lighting_weights()
         if self.rgb_objective == "relative_huber" and self.target_color_space != "linear":
             raise ValueError("Relative Huber requires linear RGB targets")
+        if self.rgb_relative_huber_tail not in ("linear", "sqrt"):
+            raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
         for name in ("rgb_relative_anchor", "rgb_relative_floor"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -467,6 +505,8 @@ class OptimizationConfig:
             raise ValueError("--topology-freeze-last-iterations must be non-negative")
         if not math.isfinite(self.alpha_loss_weight) or self.alpha_loss_weight < 0:
             raise ValueError("--alpha-loss-weight must be finite and nonnegative")
+        if self.emitter_reconstruction and not self.use_opacity_masks:
+            raise ValueError("Emitter reconstruction requires --use-opacity-masks for masks/<camera>.png")
         if self.use_opacity_masks:
             if self.alpha_loss_black_background:
                 raise ValueError("Explicit opacity masks cannot be combined with --alpha-loss-black-background")

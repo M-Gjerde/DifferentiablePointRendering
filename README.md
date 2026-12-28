@@ -482,7 +482,7 @@ capture of an earlier optimizer step's stochastic sample.
 
 For a linear display in the viewer, choose **Primal Render** and turn off
 **sRGB output** under **Appearance**. Disable **Blender AgX** first if enabled,
-and set **Exposure** and **Gamma** to 1. Training EXRs preserve the original
+and set **Exposure** to 0 EV and **Gamma** to 1. Training EXRs preserve the original
 float values, including those outside the display range.
 
 ### Monitor optimization metrics

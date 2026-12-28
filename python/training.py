@@ -29,7 +29,7 @@ from geometry_metrics import GeometryMetricsTrail
 from iteration_profile import profiled_step
 from mesh_subprocess import run_mesh_subprocess
 from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter, flush_training_logs
-from known_lighting import resolve_radiance
+from known_lighting import resolve_radiance, scaled_regularizer_weights
 from densification_diagnostics import DensificationDiagnostics
 from terminal_output import print_status, supports_color
 from training_progress import make_training_progress_postfix
@@ -485,6 +485,7 @@ def make_device_training_step_options(
         rgb_huber_delta: float = 0.0,
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
+        rgb_relative_huber_tail: str = "linear",
 ) -> dict[str, Any]:
     renderer_settings = config.renderer_settings
     return {
@@ -495,11 +496,13 @@ def make_device_training_step_options(
         "rgb_huber_delta": rgb_huber_delta,
         "rgb_relative_anchor": rgb_relative_anchor,
         "rgb_relative_floor": rgb_relative_floor,
+        "rgb_relative_huber_tail": rgb_relative_huber_tail,
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
         "use_log_scale": bool(config.use_log_scale),
         "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
+        "emitter_reconstruction": config.emitter_reconstruction,
         "learning_rate_position": active_learning_rates.get(
             "position",
             float(config.learning_rate_position),
@@ -613,6 +616,9 @@ def compute_iteration_gradients(
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
         densification_fixed_radiance: bool = False,
+        emitter_reconstruction: bool = False,
+        optimize_emitter_geometry: bool = False,
+        rgb_relative_huber_tail: str = "linear",
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -626,6 +632,7 @@ def compute_iteration_gradients(
             "rgb_huber_delta": rgb_huber_delta,
             "rgb_relative_anchor": rgb_relative_anchor,
             "rgb_relative_floor": rgb_relative_floor,
+            "rgb_relative_huber_tail": rgb_relative_huber_tail,
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
             "densification_relative_error": densification_relative_error,
@@ -633,6 +640,8 @@ def compute_iteration_gradients(
             "densification_full_position": densification_full_position,
             "densification_fixed_radiance": densification_fixed_radiance,
             "densification_image_space": densification_image_space,
+            "emitter_reconstruction": emitter_reconstruction,
+            "optimize_emitter_geometry": optimize_emitter_geometry,
             "alpha_loss_weight": alpha_loss_weight,
             "alpha_loss_opacity_only": alpha_loss_opacity_only,
             "alpha_loss_beta_gradients": alpha_loss_beta_gradients,
@@ -806,7 +815,24 @@ def configure_surfel_sizes(
     return extent, schedule
 
 
+def _training_surfel_groups(config: OptimizationConfig, powers: np.ndarray) -> tuple[str, ...]:
+    if not config.emitter_reconstruction and config.emitter_reconstruction_output is None:
+        return ()
+    # Emitters stay at the front when scene rows are pruned and children appended.
+    # Ranges extending into the scene would become stale as its topology changes.
+    emitters = powers.reshape(-1) > 0
+    count = int(np.count_nonzero(emitters))
+    if not count or not emitters[:count].all():
+        raise ValueError(f"Expected all emitter surfels at the start of {config.pointcloud_ply}")
+    return io_utils.read_surfel_groups(Path(config.pointcloud_ply), count)
+
+
 def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer_session=None) -> None:
+    if config.emitter_reconstruction and not getattr(pale, "SUPPORTS_EMITTER_RECONSTRUCTION", False):
+        raise RuntimeError(f"Rebuild the pale training module at {pale.__file__} for emitter reconstruction")
+    fit_emitters = config.emitter_reconstruction and config.optimize_emitter_geometry
+    if fit_emitters and config.densification_interval > 0 and not getattr(pale, "SUPPORTS_EMITTER_DENSIFICATION", False):
+        raise RuntimeError(f"Rebuild the pale training module at {pale.__file__} for emitter densification")
     mls_enabled = config.mls_weight > 0 or config.mls_diagnostics
     if mls_enabled and not getattr(pale, "SUPPORTS_QUADRATIC_MLS", False):
         raise RuntimeError("Quadratic MLS requires rebuilding the pale module")
@@ -839,10 +865,25 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         Path(config.dataset_path),
         target_color_space=config.target_color_space,
     )
-    config, radiance = resolve_radiance(config)
+    if config.emitter_reconstruction:
+        target_images = losses.emitter_loss_targets(target_images, Path(config.dataset_path) / "masks")
+        print_status(f"Emitter visible in {len(target_images)}/{len(training_camera_ids)} training views")
+        training_camera_ids = list(target_images)
+        all_camera_ids = training_camera_ids
+    config, radiance = resolve_radiance(config, target_images)
     if radiance is not None:
-        print_status(f"Known-light radiance ratio {radiance['ratio']:.8g}, "
-                     f"density floor {config.densification_radiance_floor:.8g}, "
+        if not getattr(pale, "SUPPORTS_DENSIFICATION_GRADIENT_SCALE", False):
+            raise RuntimeError(f"Rebuild the pale module for global densification scaling at {pale.__file__}")
+        print_status(f"Known-light flux ratio {radiance['ratio']:.8g}, "
+                     f"total emitted flux {radiance['emitted_flux']:.8g}, "
+                     f"target median ratio {radiance['median_ratio']:.8g}, "
+                     f"regularization ratio {radiance['regularization_ratio']:.8g} "
+                     f"(flux {radiance['regularization_flux_weight']:.4g}, "
+                     f"median {radiance['regularization_median_weight']:.4g}), "
+                     f"densification ratio {radiance['densification_ratio']:.8g} "
+                     f"(flux {radiance['densification_flux_weight']:.4g}, "
+                     f"P75 {radiance['densification_p75_weight']:.4g}), "
+                     f"densification gradient scale {radiance['densification_gradient_scale']:.8g}, "
                      f"Adam epsilon {radiance['adam_epsilon']:.8g}")
     rgb_weights = {}
     highlight_receiver_bounds = None
@@ -867,6 +908,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             print_status("No initialized emitter has positive radiance and area. Using uniform RGB weights.")
 
     highlight_weighted = bool(rgb_weights)
+    if config.emitter_reconstruction:
+        # Fit HDR radiance only on the emitter. The alpha loss still sees the
+        # full silhouette, including background pixels outside the emitter.
+        rgb_weights = {name: image[..., 3] * rgb_weights.get(name, 1.0)
+                       for name, image in target_images.items()}
     exposure = io_utils.training_exposure(Path(config.dataset_path))
     if exposure and exposure.get("ignore_saturation"):
         rgb_weights = io_utils.mask_saturated_targets(target_images, rgb_weights, exposure)
@@ -881,9 +927,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     relative = config.rgb_objective == "relative_huber"
     rgb_relative_anchor = config.rgb_relative_anchor if relative else 0.0
     rgb_relative_floor = config.rgb_relative_floor if relative else 0.0
+    rgb_relative_huber_tail = config.rgb_relative_huber_tail if relative else "linear"
     rgb_huber_delta = config.rgb_huber_delta if relative or config.rgb_objective == "huber" else 0.0
     if relative and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
         raise RuntimeError(f"Relative Huber requires a newer pale module than {pale.__file__}. Rebuild pale.")
+    if rgb_relative_huber_tail == "sqrt" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_SQRT_TAIL", False):
+        raise RuntimeError(f"Rebuild {pale.__file__} to use the square-root relative Huber tail.")
     if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
         raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if config.rgb_objective == "target":
@@ -917,6 +966,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_huber_delta": rgb_huber_delta,
         "resolved_relative_anchor": rgb_relative_anchor,
         "resolved_relative_floor": rgb_relative_floor,
+        "rgb_relative_huber_tail": rgb_relative_huber_tail if relative else None,
         "rgb_highlight_weighting": config.rgb_highlight_weighting,
         "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if highlight_weighted else None,
         "sensor_exposure": exposure,
@@ -955,7 +1005,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     rgb_description = (f"{config.rgb_objective}, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
                        f"{config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}")
     if relative:
-        rgb_description += f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}"
+        rgb_description += (f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}, "
+                            f"tail={rgb_relative_huber_tail}")
     print_status(
         "Loss terms: "
         f"rgb={rgb_description}, "
@@ -987,7 +1038,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             "statistics. Rebuild the pale module to expose "
             "get_primal_activity_stats()."
         )
-    upload_targets = losses.camera_loss_targets(
+    upload_targets = target_images if config.emitter_reconstruction else losses.camera_loss_targets(
         target_images, black_background=config.alpha_loss_black_background,
         opacity_mask_dir=Path(config.dataset_path) / "opacity_masks" if config.use_opacity_masks else None,
     )
@@ -998,6 +1049,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     del upload_targets
 
     initial_params = render.fetch_parameters(renderer)
+    surfel_groups = _training_surfel_groups(config, initial_params["power"])
     print_status(f"Fetched {initial_params['position'].shape[0]} initial points from PLY.")
 
     device = torch.device(config.device)
@@ -1118,8 +1170,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_huber_delta=rgb_huber_delta,
         rgb_relative_anchor=rgb_relative_anchor,
         rgb_relative_floor=rgb_relative_floor,
+        rgb_relative_huber_tail=rgb_relative_huber_tail,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
+        surfel_groups=surfel_groups,
         emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
         metalness=metalness,
@@ -1135,6 +1189,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     densify_after = config.densify_after if config.densify_after >= 0 else densification_interval
     prune_after = config.prune_after if config.prune_after >= 0 else prune_interval
     densification_cycle_start_iteration = resume_iteration_offset
+    density_window_steps = 0
     densification_cycle_interval = densification_interval
     densification_stats_skip_iterations = densification_stats_skip_for_interval(
         config=config,
@@ -1220,6 +1275,17 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             return renderer.get_emitter_amplitudes()
         return emitter_amplitudes.detach().cpu().numpy()
 
+    def remap_emitters(keep, sources):
+        nonlocal surfel_groups, emitter_cone_angles, emitter_amplitudes
+        # Emitter fits contain only lights, so the topology indices address
+        # both the complete point cloud and the packed emission arrays.
+        surfel_groups = io_utils.remap_surfel_groups(surfel_groups, keep, sources)
+        if emitter_cone_angles is not None:
+            emitter_cone_angles = renderer.get_emitter_cone_angles()
+        if emission_optimizer is not None:
+            emitter_amplitudes = helpers.remap_emission_optimizer(
+                emission_optimizer, emitter_amplitudes, keep, sources)
+
     if config.skip_zero_gradient_surfels:
         if not use_device_training_step:
             raise RuntimeError(
@@ -1302,6 +1368,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             densify_position_grad_denom_np=densify_position_grad_denom_np,
             trainable_surfel_mask=trainable_surfel_mask,
             densification_grad_abs_min=gradient_threshold,
+            min_observations=density_window_steps * config.densification_min_observation_fraction,
         )
 
     transport_score_during_prune_window_np = np.zeros((positions.shape[0],), dtype=np.float64)
@@ -1382,6 +1449,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_asinh_scale=rgb_asinh_scale, rgb_target_scale=rgb_target_scale,
                     rgb_huber_delta=rgb_huber_delta, rgb_relative_anchor=rgb_relative_anchor,
                     rgb_relative_floor=rgb_relative_floor,
+                    rgb_relative_huber_tail=rgb_relative_huber_tail,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                 )
             helpers.save_iteration_outputs(
@@ -1417,6 +1485,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             primitive_ages=primitive_ages_from_birth_iterations(
                 primitive_birth_iteration_np, global_iteration,
             ),
+            surfel_groups=surfel_groups,
             emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
             roughness=roughness, metalness=metalness,
         )
@@ -1444,6 +1513,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 metadata={"densification_origin":densification_origin_np,
                           "primitive_age":primitive_ages_from_birth_iterations(primitive_birth_iteration_np,global_step)}
             metadata["emitter_amplitudes"] = snapshot_emission()
+            if surfel_groups:
+                metadata["surfel_groups"] = surfel_groups
             if emitter_cone_angles is not None:
                 metadata["emitter_cone_angles"] = emitter_cone_angles
             viewer_session.publish(global_step, values, force=force,metadata=metadata)
@@ -1503,6 +1574,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     if iteration == 1:
                         viewer_session.set_activity(f"Running first optimizer step (iteration {global_iteration})")
                     if patch:
+                        # The viewer supplies base weights. Only rescale edited values.
+                        if radiance is not None:
+                            weights = scaled_regularizer_weights(patch, radiance["regularization_weight_scale"])
+                            for name, value in weights.items():
+                                setattr(config, name, value)
                         learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
                         depth_distortion_base_weight = float(config.depth_distort_weight)
                         normal_consistency_weight = float(config.normal_consistency_weight)
@@ -1513,6 +1589,15 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 topology_updates_enabled = helpers.topology_updates_allowed(
                     global_iteration, final_global_iteration, int(config.topology_freeze_last_iterations),
                 )
+                accumulate_density = topology_updates_enabled and helpers.should_accumulate_densification_statistics(
+                    global_iteration, densification_cycle_interval,
+                    densification_cycle_start_iteration, densification_stats_skip_iterations,
+                )
+                # Count steps, including zero scores. The first, resumed and
+                # skipped windows can have different lengths from the interval.
+                if accumulate_density:
+                    density_window_steps += 1
+                min_observations = density_window_steps * config.densification_min_observation_fraction
                 densification_is_due = (
                     topology_updates_enabled and densification_interval > 0
                     and next_densification_iteration is not None and global_iteration >= next_densification_iteration
@@ -1522,6 +1607,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     and global_iteration >= prune_after and global_iteration % prune_interval == 0
                 )
                 should_check_inactive_prune = should_check_prune and transport_pruning_enabled
+                # The material mask still excludes emitters. Only a dedicated
+                # emitter fit may change their topology.
+                topology_mask = trainable_surfel_mask
+                if fit_emitters and (should_check_prune or densification_is_due or not use_device_training_step):
+                    topology_mask = torch.ones_like(trainable_surfel_mask)
                 near_frustum_indices = ()
                 # Both optimizer paths use the same limits. Only resolve them on topology decisions.
                 topology_config = config
@@ -1601,10 +1691,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         if config.one_camera_per_iteration and config.scale_single_camera_gradients
                         else 1.0
                     )
-                    accumulate_density = topology_updates_enabled and helpers.should_accumulate_densification_statistics(
-                        global_iteration, densification_cycle_interval,
-                        densification_cycle_start_iteration, densification_stats_skip_iterations,
-                    )
                     device_step_options = make_device_training_step_options(
                         config=config,
                         active_learning_rates=active_learning_rates,
@@ -1615,9 +1701,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         rgb_huber_delta=rgb_huber_delta,
                         rgb_relative_anchor=rgb_relative_anchor,
                         rgb_relative_floor=rgb_relative_floor,
+                        rgb_relative_huber_tail=rgb_relative_huber_tail,
                     )
                     if radiance is not None:
                         device_step_options["adam_epsilon"] = radiance["adam_epsilon"]
+                        device_step_options["densification_gradient_scale"] = radiance["densification_gradient_scale"]
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
                         "alpha_loss_weight": active_alpha_loss_weight,
@@ -1729,16 +1817,16 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     if should_check_prune:
                         scale_prune_indices, opacity_prune_indices, indices_to_remove_list = helpers.maybe_make_prune_indices(
                             iteration=global_iteration, config=topology_config, scales=scales, opacities=opacities,
-                            trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
+                            trainable_surfel_mask=topology_mask, prune_after=prune_after,
                             prune_interval=prune_interval,
                         )
                         if near_frustum is not None:
-                            near_frustum_indices = near_frustum.indices(positions, rotations, scales, trainable_surfel_mask)
+                            near_frustum_indices = near_frustum.indices(positions, rotations, scales, topology_mask)
                             indices_to_remove_list.extend(near_frustum_indices.tolist())
 
                     if should_check_inactive_prune:
                         trainable_surfel_mask_np = (
-                            trainable_surfel_mask.detach().cpu().numpy().astype(bool).reshape(-1))
+                            topology_mask.detach().cpu().numpy().astype(bool).reshape(-1))
                         transport_prune_indices_np = helpers.transport_prune_indices(
                             transport_score_during_prune_window_np, transport_camera_samples_np,
                             len(training_camera_ids), inactive_transport_min_score, trainable_surfel_mask_np,
@@ -1754,18 +1842,21 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         densification_result = helpers.maybe_make_densification_result(
                             iteration=global_iteration, config=topology_config, positions=positions, rotations=rotations,
                             scales=scales, albedos=albedos, opacities=opacities,
-                            betas=betas, powers=powers, trainable_surfel_mask=trainable_surfel_mask,
+                            betas=betas, powers=powers, trainable_surfel_mask=topology_mask,
                             densify_position_grad_accum_np=densify_position_grad_accum_np,
                             densify_position_grad_denom_np=densify_position_grad_denom_np,
                             densify_after=densify_after,
                             densification_interval=densification_interval,
                             densification_verbose=densification_verbose,
                             densification_grad_abs_min=active_densification_grad_abs_min,
+                            min_observations=min_observations,
                             force_densification=True,
                             densification_scene_extent=training_scene_extent,
                             scheduled_prune_indices=indices_to_remove_list, camera_sum=camera_sum,
                             generator=densification_generator,
                             roughness=roughness, metalness=metalness,
+                            emitter_amplitudes=snapshot_emission() if fit_emitters else None,
+                            emitter_cone_angles=emitter_cone_angles if fit_emitters else None,
                         )
 
                     if densification_is_due and density_diagnostics:
@@ -1777,6 +1868,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             densify_position_grad_denom_np,
                             vector_sum=densify_position_grad_vector_accum_np,
                             threshold=active_densification_grad_abs_min,
+                            min_observations=min_observations,
+                            topology_mask=topology_mask,
                         )
 
                     if indices_to_remove_list or densification_result is not None:
@@ -1899,6 +1992,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                     axis=0,
                                 )
 
+                        if fit_emitters:
+                            remap_emitters(keep_mask_np, source_index_for_new_np)
                         if density_diagnostics:
                             density_diagnostics.remap(
                                 keep_mask_np, n_new_for_topology, iteration=global_iteration,
@@ -2002,6 +2097,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             densify_position_grad_denom_np=densify_position_grad_denom_np,
                             trainable_surfel_mask=trainable_surfel_mask,
                             densification_grad_abs_min=active_densification_grad_abs_min,
+                            min_observations=min_observations,
                         )
 
                     last_bvh_rebuild = update_bvh_at_densification(
@@ -2016,6 +2112,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         densify_position_grad_denom_np[:] = 0.0
                         densify_position_grad_vector_accum_np[:] = 0.0
                         densification_cycle_start_iteration = global_iteration
+                        density_window_steps = 0
                         densification_cycle_interval = densification_interval
                         densification_stats_skip_iterations = densification_stats_skip_for_interval(
                             config=config,
@@ -2080,6 +2177,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
+                            surfel_groups=surfel_groups,
                             emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
                             roughness=roughness, metalness=metalness,
                         )
@@ -2214,6 +2312,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                     snapshot_densification_position_sample_count_np,
                                 densification_position_threshold=
                                     snapshot_densification_position_threshold,
+                                surfel_groups=surfel_groups,
                                 emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
                                 roughness=roughness, metalness=metalness,
                             )
@@ -2259,6 +2358,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_huber_delta=rgb_huber_delta,
                     rgb_relative_anchor=rgb_relative_anchor,
                     rgb_relative_floor=rgb_relative_floor,
+                    rgb_relative_huber_tail=rgb_relative_huber_tail,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
@@ -2268,6 +2368,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densification_full_position=bool(config.densification_full_position),
                     densification_fixed_radiance=bool(config.densification_fixed_radiance),
                     densification_image_space=bool(config.densification_image_space),
+                    emitter_reconstruction=config.emitter_reconstruction,
+                    optimize_emitter_geometry=config.optimize_emitter_geometry,
                 )
 
                 active_camera_name = iteration_gradients.active_camera_name
@@ -2347,18 +2449,18 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     None,
                 )
                 if track_camera_window and camera_sum is None:
-                    camera_sum = np.zeros((len(positions), len(all_camera_ids)), dtype=np.float32)
+                    camera_sum = np.zeros_like(clone_signal_record_count_per_camera_np, dtype=np.float32)
                 helpers.update_densification_statistics(
                     camera_sum=camera_sum if track_camera_window else None,
                     iteration=global_iteration,
-                    densification_interval=densification_cycle_interval,
+                    densification_interval=densification_cycle_interval if topology_updates_enabled else 0,
                     densification_cycle_start_iteration=densification_cycle_start_iteration,
                     densification_stats_skip_iterations=densification_stats_skip_iterations,
                     densify_position_grad_accum_np=densify_position_grad_accum_np,
                     densify_position_grad_denom_np=densify_position_grad_denom_np,
                     densify_position_grad_vector_accum_np=densify_position_grad_vector_accum_np,
                     rotations=rotations,
-                    trainable_surfel_mask=trainable_surfel_mask,
+                    trainable_surfel_mask=topology_mask,
                     densification_image_space=bool(config.densification_image_space),
                     densify_image_grad_per_camera_np=photo_gradient_surfel_stats.get("clone_image_signal_per_camera"),
                     densify_position_grad_per_camera_np=clone_signal_per_camera_np,
@@ -2444,16 +2546,16 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 if should_check_prune:
                     scale_prune_indices, opacity_prune_indices, indices_to_remove_list = helpers.maybe_make_prune_indices(
                         iteration=global_iteration, config=topology_config, scales=scales, opacities=opacities,
-                        trainable_surfel_mask=trainable_surfel_mask, prune_after=prune_after,
+                        trainable_surfel_mask=topology_mask, prune_after=prune_after,
                         prune_interval=prune_interval,
                     )
                     if near_frustum is not None:
-                        near_frustum_indices = near_frustum.indices(positions, rotations, scales, trainable_surfel_mask)
+                        near_frustum_indices = near_frustum.indices(positions, rotations, scales, topology_mask)
                         indices_to_remove_list.extend(near_frustum_indices.tolist())
 
                 if should_check_inactive_prune:
                     trainable_surfel_mask_np = (
-                        trainable_surfel_mask.detach().cpu().numpy().astype(bool).reshape(-1))
+                        topology_mask.detach().cpu().numpy().astype(bool).reshape(-1))
                     transport_prune_indices_np = helpers.transport_prune_indices(
                         transport_score_during_prune_window_np, transport_camera_samples_np,
                         len(training_camera_ids), inactive_transport_min_score, trainable_surfel_mask_np,
@@ -2466,17 +2568,20 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densification_result = helpers.maybe_make_densification_result(
                         iteration=global_iteration, config=topology_config, positions=positions, rotations=rotations,
                         scales=scales, albedos=albedos, opacities=opacities,
-                        betas=betas, powers=powers, trainable_surfel_mask=trainable_surfel_mask,
+                        betas=betas, powers=powers, trainable_surfel_mask=topology_mask,
                         densify_position_grad_accum_np=densify_position_grad_accum_np,
                         densify_position_grad_denom_np=densify_position_grad_denom_np,
                         densify_after=densify_after,
                         densification_interval=densification_interval, densification_verbose=densification_verbose,
                         densification_grad_abs_min=active_densification_grad_abs_min,
+                        min_observations=min_observations,
                         force_densification=True,
                         densification_scene_extent=training_scene_extent,
                         scheduled_prune_indices=indices_to_remove_list, camera_sum=camera_sum,
                         generator=densification_generator,
                         roughness=roughness, metalness=metalness,
+                        emitter_amplitudes=snapshot_emission() if fit_emitters else None,
+                        emitter_cone_angles=emitter_cone_angles if fit_emitters else None,
                     )
 
                 if indices_to_remove_list or densification_result is not None:
@@ -2577,6 +2682,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 axis=0,
                             )
 
+                    if fit_emitters:
+                        remap_emitters(keep_mask_np, source_index_for_new_np)
                     positions, rotations, scales, albedos, opacities, betas, powers, roughness, metalness = (
                         helpers.refetch_parameters_as_torch(renderer, device, include_material=True)
                     )
@@ -2651,6 +2758,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         densify_position_grad_denom_np=densify_position_grad_denom_np,
                         trainable_surfel_mask=trainable_surfel_mask,
                         densification_grad_abs_min=active_densification_grad_abs_min,
+                        min_observations=min_observations,
                     )
 
                 last_bvh_rebuild = update_bvh_at_densification(
@@ -2664,6 +2772,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densify_position_grad_denom_np[:] = 0.0
                     densify_position_grad_vector_accum_np[:] = 0.0
                     densification_cycle_start_iteration = global_iteration
+                    density_window_steps = 0
                     densification_cycle_interval = densification_interval
                     densification_stats_skip_iterations = densification_stats_skip_for_interval(
                         config=config,
@@ -2699,6 +2808,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             snapshot_densification_position_sample_count_np,
                         densification_position_threshold=
                             snapshot_densification_position_threshold,
+                        surfel_groups=surfel_groups,
                         emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
                         roughness=roughness, metalness=metalness,
                     )
@@ -2821,6 +2931,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 snapshot_densification_position_sample_count_np,
                             densification_position_threshold=
                                 snapshot_densification_position_threshold,
+                            surfel_groups=surfel_groups,
                             emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
                             roughness=roughness, metalness=metalness,
                         )
@@ -2912,6 +3023,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
+            rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_weights=rgb_weights.get(camera_name),
         )
         final_rgb_loss += rgb_loss_cam
@@ -3006,6 +3118,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                           densification_position_sample_counts=
                               snapshot_densification_position_sample_count_np,
                           densification_position_threshold=snapshot_densification_position_threshold,
+                          surfel_groups=surfel_groups,
                           emitter_amplitudes=snapshot_emission(), emitter_cone_angles=emitter_cone_angles,
                           roughness=roughness, metalness=metalness)
 

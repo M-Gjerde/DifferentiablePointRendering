@@ -21,6 +21,7 @@ int main(int argc,char** argv) {
     const int width=argc>4?std::atoi(argv[4]):1680,height=argc>5?std::atoi(argv[5]):1050;
     const bool selection=argc>3 && std::string(argv[3])=="selection";
     const bool exportMesh=argc>3 && std::string(argv[3])=="export";
+    const bool emitters=argc>3 && std::string(argv[3])=="emitters";
     const bool metrics=argc>3 && std::string(argv[3])=="metrics";
     const bool progress=argc>3 && std::string(argv[3])=="progress";
     const bool history=argc>3 && std::string(argv[3])=="history";
@@ -120,6 +121,7 @@ int main(int argc,char** argv) {
             if(ImGui::BeginMenu("File"))ImGui::EndMenu();
             if(ImGui::BeginMenu("Reconstruction")) {
                 ImGui::MenuItem("Training setup");
+                ImGui::MenuItem("Emitter reconstruction");
                 training.drawRunMenuItem(false);
                 ImGui::Separator();
                 ImGui::MenuItem("Export mesh");
@@ -152,13 +154,15 @@ int main(int argc,char** argv) {
         ImGui::SeparatorText(viewer::ui::inspectorName(page));
         if(page==viewer::ui::Inspector::Reconstruction) {
             if (exportMesh && frame == 1) requestedTab = Tab::ExportMesh;
+            if (emitters && frame == 1) requestedTab = Tab::Emitters;
             std::optional<Tab> visibleTab;
             viewer::ui::reconstructionTabs(requestedTab, [&](Tab tab) {
                 visibleTab = tab;
                 if (tab == Tab::TrainingSetup) training.drawSetup(false);
+                else if (tab == Tab::Emitters) training.drawEmitterSetup();
                 else exporter.draw(true, "iter_06000_points.ply");
             });
-            if (frame >= 3) assert(visibleTab == (exportMesh ? Tab::ExportMesh : Tab::TrainingSetup));
+            if (frame >= 3) assert(visibleTab == (exportMesh ? Tab::ExportMesh : emitters ? Tab::Emitters : Tab::TrainingSetup));
             assert(!ImGui::FindWindowByName("Export mesh"));
         }
         else {

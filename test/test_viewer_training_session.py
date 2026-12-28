@@ -76,6 +76,30 @@ class ViewerSessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_patch(patch)
 
+    def test_fixed_emitters_reject_live_emission_updates_before_recording_any_changes(self):
+        self.config.emitter_reconstruction_output = self.root / "emitter_run"
+        self.config.learning_rate_emission = 0.0
+        self.session.configure(self.config)
+        self.command(1, "tune", parameters={"learning_rate_emission": 0.01, "alpha_loss_weight": 0.5})
+        self.assertEqual(self.session.boundary(self.config, 17), {})
+        self.assertIn("fixed emitter", self.session.state["command_error"])
+        self.assertEqual(self.config.learning_rate_emission, 0.0)
+        self.assertEqual(self.config.alpha_loss_weight, 0.1)
+        self.assertFalse((self.config.output_dir / "parameter_changes.jsonl").exists())
+
+        patch = {"learning_rate_emission": 0.0, "alpha_loss_weight": 0.5}
+        self.command(2, "tune", parameters=patch)
+        self.assertEqual(self.session.boundary(self.config, 18), patch)
+        self.assertEqual(self.session.state["command_error"], "")
+        self.assertEqual(self.config.alpha_loss_weight, 0.5)
+
+    def test_emitter_fit_can_still_tune_emission(self):
+        self.config.emitter_reconstruction = True
+        self.config.emitter_reconstruction_output = None
+        self.command(1, "tune", parameters={"learning_rate_emission": 0.01})
+        self.session.boundary(self.config, 17)
+        self.assertEqual(self.config.learning_rate_emission, 0.01)
+
     def test_pause_resume_and_stop_at_boundary(self):
         self.command(1, "pause")
         complete = threading.Event()

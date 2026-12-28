@@ -9,6 +9,9 @@ namespace Pale {
             uint32_t instance, count;
             float anchor, furthest, transmission, opacity;
             float nx, ny, nz;
+            // Only the first slab can have a nonzero span. It points to the
+            // terminal miss record when the gather proved the ray exhausted.
+            uint32_t completeSpan;
         };
         struct Mesh {
             uint32_t instance, count;
@@ -61,7 +64,7 @@ namespace Pale {
                                 const PointCloudLocalLayer& layer) {
         const auto n = layer.referenceNormalW;
         records->payload.slab = {instance, layer.hitCount, anchor, layer.furthestT, layer.transmission, layer.opacity,
-                                 n.x(),    n.y(),          n.z()};
+                                 n.x(),    n.y(),          n.z(),              0u};
         for (uint32_t j = 0; j < layer.hitCount; ++j) {
             const auto& hit = layer.hits[j];
             const auto p = hit.position();

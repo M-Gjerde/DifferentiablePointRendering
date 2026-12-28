@@ -75,6 +75,11 @@ int main() {
     near(position[0], 9); near(count[0], 2);
     near(position[4], 5); near(position[5], 0); // Without a mask, exclude only emitters.
     near(direction[0].z(), 15);
+    // A trainable emitter fit includes emissive rows in the same window.
+    launchAccumulateDensificationStatistics(queue, state, points, gradients, nullptr,
+                                            false, false, false, false, /*densifyEmitters=*/true);
+    read();
+    near(position[5], 5); near(count[5], 1);
     resetDensificationAccumulator(queue, state);
     read();
     near(position[0], 0); near(count[0], 0);
@@ -99,6 +104,20 @@ int main() {
     near(attributed[2], 0);
     near(position[0], attributed[0] + attributed[1]);
     near(direction[0].x(), 15.0f / 26.0f);
+
+    // A densification ratio of 1/2 produces four times the score and direction, with
+    // unchanged positive observation counts and per-camera attribution ratios.
+    resetDensificationAccumulator(queue, state);
+    launchAccumulateDensificationStatistics(queue, state, points, gradients, mask, true, true, true,
+                                           false, false, /*gradientScale=*/4.0f);
+    queue.memcpy(attributed, state.cameraSum, sizeof(attributed));
+    read();
+    near(attributed[0], 4.0f * 10.0f * (5.0f / 13.0f) / 2.0f);
+    near(attributed[1], 4.0f * 2.0f * (4.0f / 5.0f) / 2.0f);
+    near(attributed[2], 0);
+    near(position[0], attributed[0] + attributed[1]);
+    near(direction[0].x(), 4.0f * 15.0f / 26.0f);
+    near(count[0], 1); near(count[1], 0);
     ensureDensificationAccumulator(queue, state, 0);
     if (state.pointCount || state.positionSum || state.positionCount || state.cameraSum || state.directionSum)
         throw std::runtime_error("Resize to zero did not free the accumulator");

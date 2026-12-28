@@ -3,6 +3,7 @@
 #include <imgui_internal.h>
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <optional>
 
 namespace viewer {
@@ -12,9 +13,12 @@ namespace viewer {
     class ViewportModeShortcuts {
         ImGuiKeyChord modifiers_=ImGuiMod_None;
     public:
-        std::optional<std::size_t> readFrame(std::size_t current,std::size_t count) {
+        std::optional<std::size_t> readFrame(std::size_t current,std::size_t count,
+                                             const std::function<void(bool redo)>& history = {}) {
             const auto& io=ImGui::GetIO();
             const bool typing=io.WantTextInput||(io.ConfigFlags&ImGuiConfigFlags_NoKeyboard)||ImGui::GetTopMostPopupModal();
+            const bool allowHistory = history && !ImGui::IsAnyItemActive() &&
+                                      !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
             std::optional<std::size_t> requested;
             for(const auto& event:ImGui::GetCurrentContext()->InputEventsTrail) {
                 if(event.Type==ImGuiInputEventType_Focus&&!event.AppFocused.Focused) {
@@ -27,8 +31,14 @@ namespace viewer {
                     if(event.Key.Down)modifiers_|=key;else modifiers_&=~key;
                     continue;
                 }
-                if(!event.Key.Down||typing||count==0||
-                   (modifiers_&(ImGuiMod_Ctrl|ImGuiMod_Alt|ImGuiMod_Super)))continue;
+                if (!event.Key.Down || typing) continue;
+                if (allowHistory) {
+                    const ImGuiKeyChord chord = modifiers_ | key;
+                    if (chord == (ImGuiMod_Ctrl | ImGuiKey_Z)) history(false);
+                    else if (chord == (ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z) ||
+                             chord == (ImGuiMod_Ctrl | ImGuiKey_Y)) history(true);
+                }
+                if(count==0||(modifiers_&(ImGuiMod_Ctrl|ImGuiMod_Alt|ImGuiMod_Super)))continue;
                 if(key>=ImGuiKey_0&&key<=ImGuiKey_9) {
                     const auto index=key==ImGuiKey_0?9u:static_cast<std::size_t>(key-ImGuiKey_1);
                     if(index<count)requested=current=index;

@@ -310,6 +310,69 @@ def _normalize_quaternions_np(q: np.ndarray, eps: float = 1.0e-12) -> np.ndarray
     return q_normalized.astype(np.float32, copy=False)
 
 
+def read_surfel_groups(path: Path, point_count: int) -> tuple[str, ...]:
+    """Keep the viewer's groups and area flags within the emitter prefix."""
+    groups = []
+    with path.open("rb") as stream:
+        for line in stream:
+            if line.strip() == b"end_header":
+                return tuple(groups)
+            if line.startswith(b"comment normalize_emitter_area "):
+                index = line.split(maxsplit=2)[-1].strip()
+                if index.isdigit() and int(index) < point_count:
+                    groups.append(f"normalize_emitter_area {int(index)}")
+                continue
+            if not line.startswith(b"comment group "):
+                continue
+            fields = line.split(maxsplit=4)
+            if len(fields) != 5:
+                continue
+            try:
+                first, count = map(int, fields[2:4])
+            except ValueError:
+                continue
+            # Match the native PLY loader's bounds checks and keep names with spaces.
+            if first >= 0 and count > 0 and first + count <= point_count:
+                name = fields[4].strip().decode("utf-8")
+                groups.append(f"group {first} {count} {name}")
+    raise ValueError(f"Missing end_header in surfel PLY {path}")
+
+
+def remap_surfel_groups(
+        groups: tuple[str, ...], keep_mask: np.ndarray, source_indices: np.ndarray | None,
+) -> tuple[str, ...]:
+    """Carry emitter groups and area flags through pruning and child appends."""
+    if not groups:
+        return ()
+    parents = np.flatnonzero(keep_mask)
+    if source_indices is not None and source_indices.size:
+        # Child indices refer to the rows before pruning.
+        parents = np.concatenate((parents, source_indices))
+    if not parents.size:
+        return ()
+
+    names = np.full(keep_mask.size, None, dtype=object)
+    normalized = np.zeros(keep_mask.size, dtype=bool)
+    for comment in groups:
+        if comment.startswith("normalize_emitter_area "):
+            normalized[int(comment.split()[1])] = True
+        else:
+            _, first, count, name = comment.split(maxsplit=3)
+            rows = names[int(first):int(first) + int(count)]
+            # The viewer ignores later groups overlapping an existing cluster.
+            if not any(rows):
+                rows[:] = name
+
+    # Children from different groups can be interleaved. Emit one range for
+    # each contiguous run without changing the order of the checkpoint rows.
+    labels = names[parents]
+    bounds = np.r_[0, np.flatnonzero(labels[1:] != labels[:-1]) + 1, parents.size]
+    result = [f"group {start} {end - start} {labels[start]}"
+              for start, end in zip(bounds[:-1], bounds[1:]) if labels[start] is not None]
+    result.extend(f"normalize_emitter_area {index}" for index in np.flatnonzero(normalized[parents]))
+    return tuple(result)
+
+
 def save_gaussians_to_ply(
         file_path: Path,
         positions: torch.Tensor,
@@ -325,6 +388,7 @@ def save_gaussians_to_ply(
         densification_position_sample_counts: np.ndarray | None = None,
         densification_position_threshold: float | np.ndarray | None = None,
         *,
+        surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
@@ -486,7 +550,7 @@ def save_gaussians_to_ply(
         # The temporary file lives beside the destination so os.replace is atomic.
         with tempfile.NamedTemporaryFile(
                 mode="w",
-                encoding="ascii",
+                encoding="utf-8",
                 dir=file_path.parent,
                 prefix=f".{file_path.name}.",
                 suffix=".tmp",
@@ -496,6 +560,7 @@ def save_gaussians_to_ply(
             f.write("ply\n")
             f.write("format ascii 1.0\n")
             f.write("comment Quaternion surfels: position, rotation quaternion, scales, diffuse albedo, opacity\n")
+            f.writelines(f"comment {group}\n" for group in surfel_groups)
             f.write(f"element vertex {num_points}\n")
             # The native loader expects float properties even for integer metadata.
             for name in columns:
@@ -589,6 +654,19 @@ def dataset_image_directory(dataset_folder: Path) -> Path:
     return primary if primary.is_dir() else images
 
 
+def _validate_emitter_surfels(path: Path) -> None:
+    from plyfile import PlyData, PlyParseError
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing emitter surfels at {path}. Run dataset_utils/sample_emitter_surfels.py first.")
+    try:
+        powers = PlyData.read(path)["vertex"]["power"]
+    except (PlyParseError, KeyError, ValueError) as error:
+        raise ValueError(f"Expected a surfel PLY with vertex power values at {path}") from error
+    if not powers.size or not np.all(np.isfinite(powers) & (powers > 0)):
+        raise ValueError(f"Emitter reconstruction requires a nonempty PLY with power > 0 on every surfel: {path}")
+
+
 def configure_paths_from_dataset_folder(config) -> None:
     dataset_folder = resolve_existing_path(Path(config.dataset_path), "dataset folder")
 
@@ -602,7 +680,15 @@ def configure_paths_from_dataset_folder(config) -> None:
     if not config.scene_xml_is_explicit:
         config.scene_xml = str(resolve_dataset_file(dataset_folder, "scene.xml", "scene XML"))
 
-    if not config.pointcloud_ply_is_explicit:
+    if getattr(config, "emitter_reconstruction", False):
+        points = (Path(config.pointcloud_ply).expanduser().resolve() if config.pointcloud_ply_is_explicit
+                  else dataset_folder / "emitter_surfels.ply")
+        _validate_emitter_surfels(points)
+        config.pointcloud_ply = str(points)
+        masks = dataset_folder / "masks"
+        if not masks.is_dir():
+            raise FileNotFoundError(f"Missing emitter masks at {masks}. Run dataset_utils/emitter_masks.py first.")
+    elif not config.pointcloud_ply_is_explicit:
         config.pointcloud_ply = str(resolve_dataset_file(dataset_folder, "points.ply", "pointcloud PLY"))
 
     config.dataset_path = dataset_folder

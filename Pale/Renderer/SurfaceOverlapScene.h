@@ -49,11 +49,14 @@ namespace Pale {
             instanceOffsets[instanceIndex] = footprints.size();
             const auto& range = scene.pointCloudRanges.at(instance.geometryIndex);
             const auto worldFromObject = surfaceOverlapMatrix(scene.transforms.at(instance.transformIndex).objectToWorld);
-            for (std::size_t i = range.firstPoint; i < static_cast<std::size_t>(range.firstPoint) + range.pointCount; ++i) {
-                const auto& point = scene.points.at(i);
+            std::uint32_t slot = 0;
+            for (std::uint32_t i = 0; i < range.pointCount; ++i) {
+                const bool shown = slot < range.visibleCount() && range.localIndex(slot) == i;
+                if (shown) ++slot;
+                const auto& point = scene.points.at(range.firstPoint + i);
                 const SurfaceFootprint footprint{sycl2glm(point.position),
                     sycl2glm(point.tanU) * point.scale.x(), sycl2glm(point.tanV) * point.scale.y(),
-                    !point.isEmissive(), static_cast<std::uint32_t>(instanceIndex)};
+                    shown && !point.isEmissive(), static_cast<std::uint32_t>(instanceIndex)};
                 footprints.push_back(footprint.transformed(worldFromObject));
             }
         }

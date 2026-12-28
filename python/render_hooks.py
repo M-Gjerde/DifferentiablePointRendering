@@ -465,7 +465,8 @@ def add_new_points(renderer, densification_result: dict | None) -> None:
                 "opacity": opacity,
                 "beta": beta,
                 "power": power,
-                **{name: new_block[name] for name in ("roughness", "metalness") if name in new_block},
+                **{name: new_block[name] for name in ("roughness", "metalness", "emission", "emission_cone_deg")
+                   if name in new_block},
             }
         }
     )

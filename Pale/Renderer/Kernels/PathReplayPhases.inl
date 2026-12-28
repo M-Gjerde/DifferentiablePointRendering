@@ -9,11 +9,14 @@
         // The secondary segment reuses the camera words for the selected
         // weight/probability ratio and sampling probability (negative means replay).
         uint32_t primitive, instance, transform, cameraSlabsOrRatio, cameraMemberOrProbability, flags;
-        static constexpr uint32_t nullCountShift = 8, selectedCountShift = 16, selectedMemberShift = 24;
-        uint32_t selectedCount() const { return (flags >> selectedCountShift) & 255u; }
+        // One end bit per null hit followed by four small counts. The
+        // selected member is in the vertex itself and never consumes a slot.
+        static_assert(maxSegmentHits <= 8);
+        static constexpr uint32_t nullEndsShift = 8, nullCountShift = 16, selectedCountShift = 20,
+                                  selectedMemberShift = 24, spillOffsetShift = 28;
+        uint32_t selectedCount() const { return (flags >> selectedCountShift) & 15u; }
 
-        enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32,
-                               pairedNull = 64 };
+        enum Flag : uint32_t { mesh = 1, camera = 2, scattered = 4, terminal = 8, delta = 16, refracted = 32 };
         explicit RecordedBounce(const Step& s)
             : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
               source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
@@ -26,9 +29,9 @@
                                                         : std::bit_cast<uint32_t>(s.selectedProbability)),
               flags((s.hit.mesh ? mesh : 0u) | (s.ray.cameraRay ? camera : 0u) | (s.hasScatter ? scattered : 0u) |
                     (s.terminal ? terminal : 0u) | (s.scatter.delta ? delta : 0u) |
-                    (s.scatter.refracted ? refracted : 0u) | (s.pairedNull ? pairedNull : 0u) |
+                    (s.scatter.refracted ? refracted : 0u) | (s.nullEnds << nullEndsShift) |
                     (s.nullCount << nullCountShift) | (s.selectedCount << selectedCountShift) |
-                    (s.selectedMember << selectedMemberShift)) {}
+                    (s.selectedMember << selectedMemberShift) | (s.spillOffset << spillOffsetShift)) {}
         void restoreVertex(Step& s) const {
             s.hit.position = position.value();
             s.hit.normal = normal.value();
@@ -53,10 +56,11 @@
             } else {
                 s.selectedRatio = std::bit_cast<float>(cameraSlabsOrRatio);
                 s.selectedProbability = std::bit_cast<float>(cameraMemberOrProbability);
-                s.nullCount = (flags >> nullCountShift) & 255u;
+                s.nullEnds = (flags >> nullEndsShift) & 255u;
+                s.nullCount = (flags >> nullCountShift) & 15u;
                 s.selectedCount = selectedCount();
-                s.selectedMember = flags >> selectedMemberShift;
-                s.pairedNull = (flags & pairedNull) != 0;
+                s.selectedMember = (flags >> selectedMemberShift) & 15u;
+                s.spillOffset = flags >> spillOffsetShift;
             }
             s.source = source.value();
             s.continuation = continuation.value();
@@ -76,6 +80,7 @@
     struct PathTape {
         uint32_t *sorted, *sortedCounts;
         VertexSlot* vertices;
+        SegmentSpill* segmentSpill;
         uint32_t* words;
         uint32_t* counts;
         ShadowDraw* tasks;
@@ -84,6 +89,9 @@
         uint32_t* bucketCounts;
         ShadowOperand* spill;
         size_t stride;
+        bool hasShadow(const RecordedBounce& v, size_t index) const {
+            return !(v.flags & RecordedBounce::terminal) && tasks[index].index != kInvalidIndex;
+        }
         static constexpr size_t wordCount = sizeof(RecordedBounce) / sizeof(uint32_t);
         static_assert(sizeof(RecordedBounce) == wordCount * sizeof(uint32_t));
         uint32_t* address(size_t lane, unsigned depth, unsigned w) const {
@@ -112,20 +120,26 @@
         path.includeHitEmission = true;
         float3 prefix = adjoint;
         bool delta = false;
-        uint32_t count = 0;
+        uint32_t count = 0, spillOffset = 0;
         for (uint32_t d = 0; d <= settings.pathBounces; ++d) {
             Step s;
             ShadowDraw task;
             const size_t index = size_t(d) * tape.stride + lane;
-            if (d && d <= settings.maxAdjointBounces && tape.vertices && sink.scene.soleCloudInstance != kInvalidIndex)
+            if (d && d <= settings.maxAdjointBounces && tape.vertices && sink.scene.soleCloudInstance != kInvalidIndex) {
                 s.slot = tape.vertices + index;
+                s.spill = tape.segmentSpill + lane;
+                s.spillOffset = spillOffset;
+            }
             if (!advanceReplay<true, true, true>(sink, settings, lights, sample, d, delta, path, s, true, prefix,
                                                  nullptr, &task))
                 break;
-            tape.tasks[index].index = task.index;
-            if (task.index != kInvalidIndex) {
+            // A failed segment cache is never read, so its scratch can be
+            // reused by the next bounce without invalidating earlier hits.
+            if (s.slot) spillOffset = s.nextSpillOffset();
+            if (!s.terminal) tape.tasks[index].index = task.index;
+            if (!s.terminal && task.index != kInvalidIndex) {
                 tape.tasks[index] = task;
-                const auto key = task.index * cellsPerLamp + shadowCell(sink.scene, s.hit.position);
+                const auto key = shadowKey(sink.scene, task.index, s.hit.position);
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                                  sycl::access::address_space::global_space>
                     counter(tape.bucketCounts[key]);
@@ -169,7 +183,7 @@
         for (uint32_t i = count; i > 0; --i) {
             const auto v = tape.load(lane, i - 1);
             const auto idx = (i - 1) * tape.stride + lane;
-            const auto source = tape.tasks[idx].index == kInvalidIndex ? v.source.value() : tape.results[idx].source;
+            const auto source = tape.hasShadow(v, idx) ? tape.results[idx].source : v.source.value();
             for (int c = 0; c < 3; ++c) {
                 incident[i - 1][c] = float(tail[c]);
                 tail[c] = v.segment.value() * (source[c] + v.continuation.value()[c] * tail[c]);
@@ -183,7 +197,7 @@
             Step s;
             v.restore(s);
             const auto idx = d * tape.stride + lane;
-            if (tape.tasks[idx].index != kInvalidIndex) {
+            if (tape.hasShadow(v, idx)) {
                 const auto& direct = tape.results[idx];
                 s.source = direct.source;
                 if (d < settings.maxAdjointBounces) {
@@ -215,8 +229,7 @@
         for (uint32_t i = count; i > depth + 1; --i) {
             const size_t index = size_t(i - 1) * tape.stride + lane;
             const auto v = tape.load(lane, i - 1);
-            const auto source =
-                tape.tasks[index].index == kInvalidIndex ? v.source.value() : tape.results[index].source;
+            const auto source = tape.hasShadow(v, index) ? tape.results[index].source : v.source.value();
             const auto continuation = v.continuation.value();
             for (int c = 0; c < 3; ++c)
                 tail[c] = v.segment.value() * (source[c] + continuation[c] * tail[c]);
@@ -237,9 +250,11 @@
         const size_t index = size_t(depth) * tape.stride + lane;
         Step s;
         v.restore(s);
-        if constexpr (!camera)
+        if constexpr (!camera) {
             s.slot = tape.vertices + index;
-        if (tape.tasks[index].index != kInvalidIndex) {
+            s.spill = tape.segmentSpill + lane;
+        }
+        if (tape.hasShadow(v, index)) {
             const auto& direct = tape.results[index];
             s.source = direct.source;
             if (depth < settings.maxAdjointBounces) {
@@ -274,7 +289,7 @@
             s.delta = (v.flags & RecordedBounce::delta) != 0;
             s.refracted = (v.flags & RecordedBounce::refracted) != 0;
             s.barLogArea = pull.logArea;
-            if (d < settings.maxAdjointBounces && tape.tasks[index].index != kInvalidIndex)
+            if (d < settings.maxAdjointBounces && tape.hasShadow(v, index))
                 s.barRayDirection -= tape.results[index].outgoing;
             s.barRayDirection += nextDirection;
             s.barRayDirection += pull.rayScatter.value();

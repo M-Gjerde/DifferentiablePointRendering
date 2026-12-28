@@ -24,6 +24,18 @@ namespace viewer::ui {
     inline constexpr ImVec4 selection{.286f, .235f, .169f, 1};
     inline constexpr ImVec4 blue{.478f, .663f, .910f, 1};
     inline constexpr ImVec4 green{.569f, .737f, .553f, 1};
+    inline void editorTabs(bool& showImageInspector) {
+        ImGui::TextColored(accent, "%s", appName);
+        ImGui::Spacing();
+        const bool current = showImageInspector;
+        for (bool image : {false, true}) {
+            ImGui::PushStyleColor(ImGuiCol_Text, image == current ? accent : muted);
+            if (ImGui::MenuItem(image ? "Image Inspector" : "3D Viewport")) showImageInspector = image;
+            ImGui::PopStyleColor();
+        }
+        ImGui::Separator();
+    }
+
     inline void drawSpinner(ImVec2 center, float radius) {
         const float angle = static_cast<float>(ImGui::GetTime()) * 5.f;
         auto* draw = ImGui::GetWindowDrawList();
@@ -172,7 +184,7 @@ namespace viewer::ui {
             {Inspector::Selection,Icon::Select,"Selection properties"},
             {Inspector::Material,Icon::Material,"Mesh material"},
             {Inspector::Engine,Icon::Tools,"Engine · render quality, traversal and debugging"},
-            {Inspector::Reconstruction,Icon::Tune,"Reconstruction setup & mesh export"},
+            {Inspector::Reconstruction,Icon::Tune,"3D reconstruction, emitter reconstruction & mesh export"},
             {Inspector::View,Icon::View,"Viewport appearance & diagnostics"},
             {Inspector::Camera,Icon::Camera,"Viewport & calibrated cameras"},
             {Inspector::Files,Icon::Folder,"Scene files & saved snapshots"}}}) {
@@ -180,12 +192,13 @@ namespace viewer::ui {
             if(iconButton(label,symbol,selected==page)) selected=page;
         }
     }
-    enum class ReconstructionTab { TrainingSetup, ExportMesh };
+    enum class ReconstructionTab { TrainingSetup, Emitters, ExportMesh };
     template<class Draw>
     void reconstructionTabs(std::optional<ReconstructionTab>& requested, Draw draw) {
         if (!ImGui::BeginTabBar("ReconstructionTabs")) return;
-        for (const auto tab : {ReconstructionTab::TrainingSetup, ReconstructionTab::ExportMesh}) {
-            const char* label = tab == ReconstructionTab::TrainingSetup ? "Training setup" : "Export mesh";
+        for (const auto tab : {ReconstructionTab::TrainingSetup, ReconstructionTab::Emitters, ReconstructionTab::ExportMesh}) {
+            const char* label = tab == ReconstructionTab::TrainingSetup ? "Training setup" :
+                                tab == ReconstructionTab::Emitters ? "Emitters" : "Export mesh";
             if (!ImGui::BeginTabItem(label, nullptr, requested == tab ? ImGuiTabItemFlags_SetSelected : 0)) continue;
             // Keep the tabs visible and give each tool its own scroll position.
             if (ImGui::BeginChild(label)) {

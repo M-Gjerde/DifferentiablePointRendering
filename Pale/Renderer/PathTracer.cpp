@@ -37,8 +37,8 @@ namespace Pale {
             if (instance.geometryType != GeometryType::PointCloud) continue;
             const auto& range = bp.pointCloudRanges[instance.geometryIndex];
             const auto& tf = bp.transforms[instance.transformIndex];
-            for (uint32_t j = 0; j < range.pointCount; ++j) {
-                const auto& p = bp.points[range.firstPoint+j];
+            for (uint32_t j = 0; j < range.visibleCount(); ++j) {
+                const auto& p = bp.points[range.firstPoint + range.localIndex(j)];
                 if (p.metalness <= 0.f || p.opacity <= 0.f || p.isEmissive()) continue;
                 const auto u = transformDisplacement(tf.objectToWorld, p.scale.x()*p.tanU);
                 const auto v = transformDisplacement(tf.objectToWorld, p.scale.y()*p.tanV);

@@ -321,6 +321,27 @@ def rebuild_optimizer_preserving_state(
     return new_optimizer
 
 
+@torch.no_grad()
+def remap_emission_optimizer(
+        optimizer: torch.optim.Optimizer, amplitudes: torch.nn.Parameter,
+        keep: np.ndarray, sources: np.ndarray | None,
+) -> torch.nn.Parameter:
+    """Keep host emission moments for surviving rows and start children at zero."""
+    retained = torch.as_tensor(np.flatnonzero(keep), device=amplitudes.device)
+    parents = retained if sources is None else torch.cat((
+        retained, torch.as_tensor(sources, device=amplitudes.device, dtype=torch.long)))
+    updated = torch.nn.Parameter(amplitudes.index_select(0, parents))
+    state = optimizer.state.pop(amplitudes, {})
+    for key, value in state.items():
+        if torch.is_tensor(value) and value.ndim and len(value) == len(amplitudes):
+            rows = value.new_zeros((len(parents), *value.shape[1:]))
+            rows[:len(retained)] = value.index_select(0, retained)
+            state[key] = rows
+    optimizer.param_groups[0]["params"] = [updated]
+    optimizer.state[updated] = state
+    return updated
+
+
 DEVICE_ADAM_STATE_ARRAY_KEYS = (
     "position_m",
     "position_v",
@@ -939,6 +960,7 @@ def save_manual_snapshot(
         save_rgb: bool = True,
         save_rgb_denoised: bool = False,
         target_images: dict[str, np.ndarray] | None = None,
+        surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
@@ -993,6 +1015,7 @@ def save_manual_snapshot(
         opacities,
         betas,
         powers,
+        surfel_groups=surfel_groups,
         emitter_amplitudes=emitter_amplitudes,
         emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
@@ -1065,6 +1088,7 @@ def save_iteration_point_cloud_snapshot(
         densification_position_sample_counts: np.ndarray | None = None,
         densification_position_threshold: float | np.ndarray | None = None,
         *,
+        surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
@@ -1082,6 +1106,7 @@ def save_iteration_point_cloud_snapshot(
         opacities,
         betas,
         powers,
+        surfel_groups=surfel_groups,
         emitter_amplitudes=emitter_amplitudes,
         emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
@@ -1107,6 +1132,7 @@ def compute_snapshot_adjoint_images(
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
         rgb_weights: dict[str, np.ndarray] | None = None,
+        rgb_relative_huber_tail: str = "linear",
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
 
@@ -1122,6 +1148,7 @@ def compute_snapshot_adjoint_images(
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
+            rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
 
@@ -1251,7 +1278,9 @@ def compute_initial_losses_and_save_outputs(
         rgb_huber_delta: float = 0.0,
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
+        rgb_relative_huber_tail: str = "linear",
         rgb_weights: dict[str, np.ndarray] | None = None,
+        surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
         emitter_cone_angles: np.ndarray | None = None,
         roughness: torch.Tensor | None = None,
@@ -1267,6 +1296,7 @@ def compute_initial_losses_and_save_outputs(
         opacities,
         betas,
         powers,
+        surfel_groups=surfel_groups,
         emitter_amplitudes=emitter_amplitudes,
         emitter_cone_angles=emitter_cone_angles,
         roughness=roughness,
@@ -1306,6 +1336,7 @@ def compute_initial_losses_and_save_outputs(
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
+            rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
         initial_rgb_loss += rgb_loss_value
@@ -1633,8 +1664,10 @@ def position_densification_snapshot_statistics(
         densify_position_grad_denom_np: np.ndarray,
         trainable_surfel_mask: torch.Tensor,
         densification_grad_abs_min: float,
+        *,
+        min_observations: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Return window-averaged signals, sample counts, and absolute thresholds."""
+    """Floor only the averaging denominator. Preserve the actual positive-step counts."""
     accum = np.asarray(densify_position_grad_accum_np, dtype=np.float32).reshape(-1)
     denom = np.asarray(densify_position_grad_denom_np, dtype=np.float32).reshape(-1)
     if accum.shape != denom.shape or accum.size != trainable_surfel_mask.numel():
@@ -1645,7 +1678,7 @@ def position_densification_snapshot_statistics(
 
     valid = np.isfinite(denom) & (denom > 0.0)
     signal = np.zeros(accum.shape, dtype=np.float32)
-    signal[valid] = accum[valid] / denom[valid]
+    signal[valid] = accum[valid] / np.maximum(denom[valid], min_observations)
     signal = np.nan_to_num(signal, nan=0.0, posinf=0.0, neginf=0.0)
     threshold = max(float(densification_grad_abs_min), float(np.finfo(np.float32).tiny))
 
@@ -1695,10 +1728,13 @@ def maybe_make_densification_result(
         densification_scene_extent: float | None = None,
         scheduled_prune_indices: list[int] | None = None,
         *,
+        min_observations: float = 0.0,
         camera_sum: np.ndarray | None = None,
         generator: torch.Generator | None = None,
         roughness: torch.Tensor | None = None,
         metalness: torch.Tensor | None = None,
+        emitter_amplitudes: np.ndarray | None = None,
+        emitter_cone_angles: np.ndarray | None = None,
 ) -> dict | None:
     if densification_interval <= 0 or iteration < densify_after:
         return None
@@ -1730,6 +1766,7 @@ def maybe_make_densification_result(
     signals, counts, threshold = position_densification_snapshot_statistics(
         densify_position_grad_accum_np, densify_position_grad_denom_np,
         trainable_surfel_mask, densification_grad_abs_min,
+        min_observations=min_observations,
     )
     candidates = (counts > 0) & (signals >= threshold)
     candidate_count = np.count_nonzero(candidates & trainable_surfel_mask.detach().cpu().numpy().reshape(-1))
@@ -1757,6 +1794,11 @@ def maybe_make_densification_result(
             for name, values in (("roughness", roughness), ("metalness", metalness)):
                 if values is not None:
                     result["new"][name] = values.detach().index_select(0, source).cpu().numpy()
+            # Use the fitted spectrum before any pruning shifts the parent indices.
+            if emitter_amplitudes is not None:
+                result["new"]["emission"] = emitter_amplitudes[result["source_index"]]
+            if emitter_cone_angles is not None:
+                result["new"]["emission_cone_deg"] = emitter_cone_angles[result["source_index"]]
     if densification_verbose:
         # Percentiles and device-to-host counts are diagnostics, not selection work.
         quantiles = np.quantile(signals, [0, .5, .9, .95, .98, 1]) if signals.size else np.zeros(6)

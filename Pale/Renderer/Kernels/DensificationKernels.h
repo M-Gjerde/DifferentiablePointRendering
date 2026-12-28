@@ -72,7 +72,7 @@ inline sycl::event launchAccumulateDensificationStatistics(
     sycl::queue &queue, const DensificationAccumulator &acc, const Point *points,
     const PointGradients &gradients, const uint8_t *trainableMask,
     bool downweightNormal, bool imageSpace = false, bool trackCameraScores = false,
-    bool fullGradientNorm = false) {
+    bool fullGradientNorm = false, bool densifyEmitters = false, float gradientScale = 1.0f) {
     if (!points || acc.pointCount != gradients.numPoints || !acc.positionSum ||
         !gradients.cloneSignalPerPrimitivePerCamera ||
         (imageSpace && !gradients.cloneImageSignalPerPrimitivePerCamera) ||
@@ -82,7 +82,7 @@ inline sycl::event launchAccumulateDensificationStatistics(
     return queue.parallel_for<class AccumulateDensificationWindowKernel>(
         sycl::range<1>(acc.pointCount), [=](sycl::id<1> id) {
             const size_t i = id[0];
-            if (trainableMask ? trainableMask[i] == 0u : points[i].isEmissive()) return;
+            if (trainableMask ? trainableMask[i] == 0u : (!densifyEmitters && points[i].isEmissive())) return;
             auto dot3 = [](const float3 &a, const float3 &b) {
                 return a.x()*b.x() + a.y()*b.y() + a.z()*b.z();
             };
@@ -100,7 +100,9 @@ inline sycl::event launchAccumulateDensificationStatistics(
             for (size_t c = 0; c < gradients.cameraSlotCount; ++c)
                 visibleCameras += gradients.cloneSignalRecordCountPerPrimitivePerCamera[i * gradients.cameraSlotCount + c] > 0u;
             if (!visibleCameras) return;
-            const float inverseCount = 1.0f / static_cast<float>(visibleCameras);
+            // Apply the scene-wide gain once to the camera average. Keep the
+            // raw gradients for the tangent ratio and the optimizer.
+            const float scaledInverseCount = gradientScale / static_cast<float>(visibleCameras);
             for (size_t c = 0; c < gradients.cameraSlotCount; ++c) {
                 const size_t slot = i * gradients.cameraSlotCount + c;
                 const uint32_t count = gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot];
@@ -119,12 +121,12 @@ inline sycl::event launchAccumulateDensificationStatistics(
                     scoreNorm = finite(sycl::sqrt(dot3(g,g)));
                 const float contribution = scoreNorm * weight;
                 score += contribution;
-                if (trackCameraScores) acc.cameraSum[slot] += contribution * inverseCount;
+                if (trackCameraScores) acc.cameraSum[slot] += contribution * scaledInverseCount;
                 direction += g * weight;
             }
-            score = finite(score * inverseCount);
-            direction = float3{finite(direction.x()*inverseCount), finite(direction.y()*inverseCount),
-                               finite(direction.z()*inverseCount)};
+            score = finite(score * scaledInverseCount);
+            direction = float3{finite(direction.x()*scaledInverseCount), finite(direction.y()*scaledInverseCount),
+                               finite(direction.z()*scaledInverseCount)};
             // Preserve the established positive-score observation convention.
             if (score > 0.0f) {
                 acc.positionSum[i] += score;

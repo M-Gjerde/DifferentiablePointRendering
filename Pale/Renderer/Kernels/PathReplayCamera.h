@@ -105,15 +105,35 @@ namespace Pale::replay {
         if (signalCount) sink.cameraFootprintSignal(v, signals, signalCount);
     }
 
+    template <class Visit>
+    inline void visitGroupedCameraLayers(const GradientSink& sink, const PathTracerSettings& settings,
+                                         Ray ray, uint32_t cachedSlabs, Visit visit) {
+        // A draw records its slab count only when the prefix sampler reached
+        // its endpoint. The largest count covers all live draws, unless one
+        // needed a retrace (kInvalidIndex). Decide before writing gradients.
+        if (cachedSlabs != kInvalidIndex && sink.primaryHits.instances) {
+            uint32_t index = sink.primaryHits.instances[sink.pixel];
+            for (uint32_t i = 0; i < cachedSlabs; ++i) {
+                const auto* record = sink.primaryHits.records + index;
+                if (visit(readCameraSlab(record), record->payload.slab.instance)) return;
+                index += 1u + record->payload.slab.count;
+            }
+            return;
+        }
+        forward_path::walkLayers<false>(sink.scene, settings, ray, visit, [](const WorldHit&) {},
+                                        nullptr, kInvalidIndex, sink.primaryHits, sink.pixel);
+    }
+
     inline void groupedCameraAdjoint(const GradientSink& sink, const PathTracerSettings& settings,
                                      const CameraAdjointDraw* tape, uint32_t activePixels, Ray ray) {
         CameraAdjointDraw draws[cameraGroupSamples];
-        uint32_t live = 0;
+        uint32_t live = 0, cachedSlabs = 0;
         for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
             const auto& draw = tape[size_t(j) * activePixels];
             if (draw.distance > 0.f) {
                 draws[j] = draw;
                 live |= 1u << j;
+                cachedSlabs = sycl::max(cachedSlabs, draw.slabs);
             }
         }
         if (!live) return;
@@ -123,8 +143,7 @@ namespace Pale::replay {
                                                      newRng(4), newRng(5), newRng(6), newRng(7)};
         float3 ends[cameraGroupSamples]{};
         uint32_t visit = 0;
-        forward_path::walkLayers<false>(
-            sink.scene, settings, ray,
+        visitGroupedCameraLayers(sink, settings, ray, cachedSlabs,
             [&](const PointCloudLocalLayer& layer, uint32_t instance) {
                 uint32_t chosen[cameraGroupSamples]{};
                 float factors[cameraGroupSamples]{};
@@ -193,8 +212,7 @@ namespace Pale::replay {
                 ++visit;
                 live &= ~finished;
                 return !live;
-            },
-            [](const WorldHit&) {}, nullptr, kInvalidIndex, sink.primaryHits, sink.pixel);
+            });
     }
 
 } // namespace Pale::replay

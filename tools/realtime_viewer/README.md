@@ -71,44 +71,102 @@ cmake -S tools/realtime_viewer -B build-realtime \
   -DGLFW_SOURCE_DIR=/path/to/glfw
 ```
 
+## Inspect an image and save an emitter mask
+
+Drop an `.exr` or `.png` onto PBdR, choose **File → Open image...**, or pass
+one image path to `PaleRealtimeViewer`. Use **Image Inspector** and **3D Viewport**
+in the top bar to switch editors. **Esc** returns to the scene. The inspector
+keeps its image and view while you work in 3D. A running reconstruction continues.
+
+For a sequence, drop an EXR folder, pass it as the single command-line path,
+or choose **Open EXR folder...** in the inspector or the **File** menu.
+Use **Left** and **Right** or the arrows beside the frame counter to cycle
+in filename order (`frame2.exr` precedes `frame10.exr`). Both ends wrap.
+The list includes only EXRs directly in the folder, so saved PNG masks stay
+out of the sequence. Use the menu for folders that also contain 3D scene
+or reconstruction files, since those take priority on drop.
+
+Exposure, mask cutoff and preview mode carry across frames. Zoom and pan
+also carry across frames with matching dimensions. Each mask uses the
+current frame's source values and filename.
+
+- Scroll over the image or histogram to adjust display exposure by ¼ EV per
+  wheel step. **Reset** restores 0 EV (unity gain). The blue line marks display white
+  on the source luminance histogram. Both axes use logarithmic scaling.
+- **Ctrl+wheel** zooms around the pointer. Drag to pan, double-click to fit,
+  or use **1:1** for native size. Hover for the original RGB values and
+  coordinates from the top left. At 96 screen pixels per image pixel, the
+  source view also shows RGB values inside each cell.
+- Drag on the histogram to move the amber threshold or enter a value in
+  **Linear Y >=**. **M** toggles the binary preview. **Save mask as PNG...**
+  writes a single-channel, full-resolution 8-bit PNG. The suggested name is
+  `<image>_mask.png`.
+
+The cutoff starts at half the first image's peak positive luminance. Pixels with finite
+`Y = 0.2126 R + 0.7152 G + 0.0722 B` at or above the cutoff are white (255).
+All others are black (0). Exposure, zoom and alpha have no effect on the mask.
+Non-finite pixels appear magenta in the source view and are excluded from the histogram.
+
+EXRs use the data window and top-level RGB or Y channels, read directly into
+linear floats. PNGs show the original 8- or 16-bit RGB codes and use sRGB
+decoding for linear measurements. The luminance weights assume Rec. 709 primaries.
+
 ## Open a scene
 
-The viewport dropdown always offers **Surfel primitives** (teal) and **Mesh
-view** (amber). Drop a reconstruction folder to start with its surfels.
-Switch to Mesh View to load the matching export on demand. A paired
-reconstruction shares its camera and lighting across both modes.
+Meshes and surfels share one viewport, camera and light rig. Drop a triangle
+PLY onto a surfel scene to add the mesh. Click either kind of geometry in the
+viewport, or select an obscured object in the Scene Tree.
 
-Without an export, Mesh View shows the scene's existing meshes. If there are
-none, it frames a temporary 1.5-unit cube in Solid shading. Switching back restores
-the surfel camera and removes the cube and any preview lights. A standalone
-glTF without a companion point cloud opens an empty, editable workspace
-when you switch to Surfel Primitives.
+Dropping a reconstruction folder loads the cloud first. Choose
+**Load paired mesh** to add the matching export when available. Opening a paired glTF
+directly shows both. For a standalone glTF, you can add surfels in the
+viewport or drop a point cloud onto the mesh.
 
-In **Mesh View**, choose **Clay** in the shading dropdown or right-click a
-mesh and choose **Clay shading**. Warm matte lighting follows the camera and
-screen-space ambient occlusion darkens creases so you can inspect the geometry
-without its textures. **Solid** uses neutral studio lighting. **Rendered**
-uses the scene lights and materials. Clay, Solid and both normal views skip
-progressive lighting samples. The viewer remembers the last mesh shading
-choice when you switch to surfels and back.
+The viewport shading dropdown applies to the whole scene, including scenes
+with only surfels. You can also right-click anywhere in the viewport to
+choose one of the three shading modes.
+
+- **Rendered** uses the scene lights and materials. Only the **Primal Render** in this shading mode applies **Appearance → Exposure**.
+- **Solid** uses neutral studio lighting that follows the camera.
+- **Clay** uses warm matte lighting and screen-space ambient occlusion to
+  bring out creases and surface detail.
+
+Solid and Clay skip progressive lighting samples. For PLY meshes, they use
+the supplied vertex normals or the normal of each triangle if none were
+supplied. **Surface diagnostics** shows base color, roughness, metallic,
+shading and geometric normals, and emission for both meshes and surfels.
+When a mesh is present, **Mesh diagnostics** also offers UV coordinates,
+occlusion, and wireframe.
 
 Click a mesh in the viewport or Scene Tree to outline its visible silhouette
 in yellow. In **Selection**, drag the X, Y and Z fields for location, rotation
 in degrees and scale, or Ctrl-click a field to type a value. With a mesh
 selected outside walk mode, **G**, **R** and **S** choose the move, rotate
 and scale handles. Drag a handle to transform the mesh. Rotation and scale
-are relative to the imported shape and pivot around its node origin.
+initially pivot around the imported node origin.
+
+Right-click a mesh in the viewport or Scene Tree and choose **Geometry to Origin**
+to place its center of volume and pivot at world (0, 0, 0). Rotation and scale
+stay unchanged. For open or inconsistently wound meshes the viewer uses the
+area-weighted surface center and reports this in **Selection**. The action
+affects only the selected instance. The source file and surfels stay in place.
 
 Meshes with an editable material have a **Material** tab. **Show rendered
 material** switches from Solid or a diagnostic view to shaded materials.
 Instances that share a material share its edits. Mesh transforms and material
-overrides stay in memory across view switches and leave the source file unchanged.
+overrides stay in memory and leave the source file unchanged.
 Right-click a mesh to frame it, inspect its material, clear the selection or
 switch shading. Click empty space to deselect. Right-drag pans the view.
 
-In Mesh View, click a beta-surfel light's visible surface or its gold marker to
+Click the eye on the right of a **Scene Tree** row to hide or show a mesh,
+the **Surfels** cloud, a named surfel group or a light. The **Geometry** and
+**Emitters** eyes control whole categories. Hidden objects stay in the tree
+and are excluded from rendering and picking. Hiding a light also removes its
+illumination. Visibility changes leave the source files and training run untouched.
+
+Click a beta-surfel light's visible surface or its gold marker to
 edit emission and surfel properties. The **Emitters** list also selects lights
-that are outside the camera view. Both modes use the same lights.
+that are outside the camera view.
 
 To open the mesh directly, drop a `.glb`, `.gltf` or `mesh/` folder into the
 viewport, or use **File → Open mesh file…**.
@@ -123,6 +181,22 @@ Choose **File → Example scenes → Default** for a small editable setup. The f
 
 Launching the viewer opens **The Clearing** in free orbit with **Path tracing** selected. The scene contains two GGX woodland figures, a floor and two one-sided beta-surfel area lights. Its polished hematite reflects the fox. **File → Example scenes** opens that reflection in close-up, a diffuse color-bleeding scene or a two-cube Cornell box. **File → Example scenes → The Clearing** restores the woodland view and its render settings. Unsaved scene edits are preserved in an editable snapshot. **Space** returns to the free camera centered on the world origin. [Starter scene](../../Assets/Starter/README.md) · [Acceptance renders and timings](../../Assets/PathTracing/README.md)
 
+### Undo and redo scene edits
+
+In the 3D Viewport, press **Ctrl+Z** to undo and **Ctrl+Shift+Z** or **Ctrl+Y**
+to redo. The **Edit** menu offers both actions. Choose **Edit → Undo History**
+to jump to a specific step. A new edit after undo clears the redo steps.
+
+History covers adding and deleting scene objects, moving and resizing them,
+centering a mesh, changing materials, and editing emission or HDR lighting.
+A slider or gizmo drag counts as one step, even for a linked emitter cluster.
+Navigation, display settings and training updates stay out of scene history.
+While typing, the shortcuts apply to the active text field.
+
+PBdR keeps up to 32 steps in memory. Large edits can evict older steps sooner.
+Loading another scene, point cloud, mesh file or checkpoint starts a fresh
+history. Undoing edits to a reconstruction keeps you in your private snapshot.
+
 ## Inspect finite-difference checks
 
 Open **Tests → Surfel finite differences**. Choose **Run all native checks** for all 899 transport directions, the slab-crossing control, the normal-consistency beta check and the volume-to-plane experiment, or **Run selected scene** for a single fixture. Choose **normal_consistency_beta** to check the front and rear surfels independently. **Selected scene rerun options** accepts a direction name or glob, a sample budget, a seed and a step-size multiplier for investigating a discrepancy. The background process uses the viewer build’s Python and `pale.so`. The panel shows the current fixture, batch, log and result directory.
@@ -136,14 +210,133 @@ Choose **volume_to_plane** for an additional 22 fixed-membership directions, thr
 ## Start a reconstruction
 
 Open **Reconstruction → Training setup** or the sliders icon in Properties.
-**Optimization config** lists the `.yaml` and `.yml` files in the repository's
+**Optimization config** lists the ordinary scene presets in the repository's
 [`config/` folder](../../config). The list refreshes when opened and every five
 seconds. Click the refresh icon beside the dropdown to rescan immediately.
-Select a config and a dataset, then choose **Reconstruction → Start reconstruction**
-or click **Start reconstruction** in Training setup. The viewer
+Select a config and a dataset. Click **Load dataset** under **Dataset** to
+inspect the initial `points.ply`, calibrated cameras and other objects from
+`scene.xml` in the viewport. This optional preview does not start a run.
+Choose **Reconstruction → Start reconstruction** or click **Start reconstruction**
+in Training setup to begin a run. The viewer
 passes the preset with `--config`, the selected dataset with `-s`, and a fresh
 run directory under **Output root** with `-o`.
 Choose **Manual (config.py defaults)** to edit individual launch settings.
+
+### Fit an emitter from masks
+
+Open **Reconstruction → Emitter reconstruction** and choose the dataset folder.
+**Initial emitter PLY** defaults to `emitter_surfels.ply` and accepts a relative
+filename or an absolute path, including a clustered PLY. Click **Load dataset**
+to preview these surfels with just the calibrated cameras from `scene.xml`.
+The viewer leaves the original XML untouched.
+
+Click **Start emitter reconstruction** to begin fitting. The fit also needs
+linear HDR images in `images/` or `images/exposure_0ev/` and
+grayscale PNG masks in `masks/` with matching camera names.
+
+The [emitter preset](../../config/emitter_default.yaml) runs 5,000 Adam updates.
+It fits HDR color inside each mask and uses the full silhouette for alpha.
+Views with empty masks are skipped because the run uses a camera-only copy of
+the scene, which omits occluders and any reference light meshes. Depth
+distortion, normal consistency, quadratic MLS and alpha start at iteration 0.
+The optimizer updates spectral emission, position, orientation, radii, opacity
+and beta. Pruning starts at step 400 and runs every 100 steps. The first
+densification check is at step 401, then every 200 steps. Children inherit
+their parent's emission, cone angle and group name. The last 1,000 steps
+keep the surfel count fixed. These updates only affect lights during an
+emitter fit with `optimize_emitter_geometry` enabled.
+
+**Run monitor** shows progress and checkpoints. **Open output folder** takes
+you to the run containing `points_final.ply`. To launch the same preset from
+the repository's `python/` directory, use the Python environment and native
+module built for the viewer.
+
+```bash
+PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training \
+    python main.py --config ../config/emitter_default.yaml -s /path/to/dataset
+```
+
+### Use an emitter reconstruction as fixed lighting
+
+Open **Reconstruction → Training setup**, select the regular scene preset and its
+dataset, then enable **Use reconstructed emitters** under **Dataset**. Click
+**Choose emitter reconstruction…** and select a run in the same world coordinates
+as the scene. You can also paste a run folder or an emitter-only PLY path.
+**Load dataset** shows the original scene before the lighting replacement.
+Click **Start reconstruction** to see the combined scene in the live preview.
+
+The regular run uses the full scene images. It replaces mesh lights and prior
+emitter points with the fitted surfels from `points_final.ply`, falling back to
+the latest readable numbered checkpoint. The optimizer keeps their geometry,
+opacity and spectral emission fixed. The original dataset and emitter run stay
+unchanged. Continuing a scene run uses the lights in its own checkpoint.
+
+The `known_lighting` preset uses the horse rig and its 16 linear training
+images as a reference. It pools each training pixel's linear RGB RMS
+(`sqrt((R² + G² + B²)/3)`), excluding zero and nonfinite values. Changing
+the training views or exposure can change the median and 75th percentile.
+
+- The flux ratio `f` divides total luminance-weighted emitted flux by the
+  reference flux of approximately 750. Relative Huber anchor, floor and
+  delta scale by `f`. Adam epsilon scales by `f²`. Learning rates stay in
+  their original units.
+- The median ratio `m` divides the target median by 0.48388723. The
+  regularization ratio is the weighted arithmetic mean of `f` and `m`.
+  Its square, `((f + m)/2)²` by default, scales alpha, depth distortion,
+  normal consistency, intra-slab depth and MLS weights, including viewer edits.
+- The P75 ratio `p` divides the target 75th percentile by 0.64691631. The
+  densification ratio `d` is the weighted geometric mean of `f` and `p`,
+  defaulting to `f^0.55 * p^0.45`. The renderer multiplies the score by
+  `1/d²` once and disables per-pixel densification weighting.
+
+| Preset setting | CLI override | Default |
+|---|---|---:|
+| `densification_flux_weight` | `--densification-flux-weight` | 0.55 |
+| `densification_p75_weight` | `--densification-p75-weight` | 0.45 |
+| `regularization_flux_weight` | `--regularization-flux-weight` | 0.50 |
+| `regularization_median_weight` | `--regularization-median-weight` | 0.50 |
+
+Each pair is normalized independently. Use finite, nonnegative weights
+with a positive sum. For example, `55` and `45` give the same blend as
+`0.55` and `0.45`. To restore median-only regularization, use
+`--regularization-flux-weight 0 --regularization-median-weight 1`.
+
+Mesh lights emit on both sides. For fixed surfels, the flux integral accounts
+for opacity, beta, the emission cone and the camera response. It excludes
+occlusion. Doubling all lengths quadruples flux at constant radiance, so
+use consistent scene units.
+
+The run records these ratios, target statistics and effective weights in
+`radiance_scaling.json`. Resuming recomputes them from the fixed lights and
+training targets, including for runs created with earlier scaling methods.
+Camera extent still controls the separate position learning rate and
+surfel size schedules when enabled.
+
+The relative GGX presets start the threshold at `0.00004` and raise it to
+`0.00006` between steps 12,000 and 20,000.
+
+The optional `densification_min_observation_fraction` limits the influence
+of sporadic gradients on cloning and splitting. At `0.6`, a 200-step window
+divides each surfel's accumulated score by at least 120. A surfel with 176
+positive steps still uses 176. A strong gradient can qualify even with few
+observations. The default of zero restores positive-step averaging.
+
+Choose [the observation floor preset](../../config/ggx_bounded_relative_observation_floor.yaml)
+to try the 60% setting. It starts with the desk lamp dataset and the
+unmasked GGX settings. Select the same fixed emitter reconstruction when
+comparing runs. A low observation count can also mean that a real surface
+is outside many camera frames, so check coverage of thin or peripheral
+geometry when using this preset.
+
+To try the 60% setting from the repository's `python/` directory, run
+
+```bash
+PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training \
+    python main.py --config ../config/ggx_bounded_relative_observation_floor.yaml \
+    -s /path/to/dataset --emitter-reconstruction-output /path/to/emitter/run
+```
+
+### Configure a scene reconstruction
 
 Set GGX training normals and fixed radiance densification in the selected YAML
 preset. Manual runs use Python defaults for both settings. Continuing with saved
@@ -165,12 +358,10 @@ in the dropdown) to open the native directory picker. On Linux this uses
 `zenity`; press **Ctrl+L** in the picker to paste a dataset path. Custom folders
 do not need to be in the dataset library. They use the
 same validation and local ground-truth discovery, survive library refreshes, and
-are remembered after launching a reconstruction. Selecting a dataset configures
-the next reconstruction and leaves the
-currently inspected scene and camera unchanged. **Load initialized point cloud**
-below the dropdown opens that dataset's starting scene and preserves the
-previous editing workspace on disk. **Open output folder** is disabled while
-viewing the initialized point cloud. **Start reconstruction** creates a new run
+are remembered after launching a reconstruction. Selecting a dataset leaves the
+current scene and camera unchanged. **Load dataset** saves the previous editing
+workspace on disk and frames the starting scene in the viewport. **Open output
+folder** is disabled during the dataset preview. **Start reconstruction** creates a new run
 for the selected dataset and follows its live scene. The setup panel remembers
 the last selected dataset. Explicit scene, point-cloud and render-preset arguments
 continue to open the requested content.
@@ -236,10 +427,10 @@ surfel parameters and the schedules continue from the checkpoint iteration.
 Adam moments and RNG state restart.
 
 **Clear basis** returns to the ordinary inspection controls. For an unfinished
-run, **Continue with saved settings** ignores the YAML picker and trains toward
-30,000. **Mark as completed** records manual completion in the run folder.
-Reaching 30,000 also counts as completion, even when the configured target
-differs. **Reconstruction → Start new reconstruction** starts from the selected
+run, **Continue with saved settings** ignores the YAML picker. Emitter runs
+resume toward the saved target, normally 5,000. Ordinary scene runs use
+30,000 as their completion threshold. **Mark as completed** records manual
+completion in the run folder. **Reconstruction → Start new reconstruction** starts from the selected
 dataset while inspecting a run.
 
 Both CLI training and the viewer discover dataset-local `gt.ply`. Disable
@@ -326,7 +517,10 @@ are omitted from the rate chart.
   **Radiance anchor** $a$ defaults to 0.1 and **Relative floor** $f$ to 0.02.
   Known lighting scales both and the Huber threshold once. Enter values in base units.
   Use --rgb-relative-anchor and --rgb-relative-floor for CLI overrides.
-  Existing highlight weights multiply the resulting loss. Relative densification is unchanged.
+  The `ggx_bounded_relative_default.yaml` preset selects `rgb_relative_huber_tail: sqrt`.
+  This keeps the quadratic region and reduces the slope above delta.
+  Use `--rgb-relative-huber-tail linear` for standard Huber, also the default when the key is absent.
+  Existing highlight weights multiply the resulting loss.
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported
@@ -386,10 +580,10 @@ The viewport's scene-source dropdown offers these modes:
   checkpoint. Training and checkpointing continue while the view is held.
 - Once a mesh extraction finishes during training, **Load latest mesh** appears
   in the viewport toolbar, **Run monitor → Progress** and **Training setup**.
-  It opens the latest completed mesh in **Clay** and keeps it fixed as training
-  continues. Click **Back to surfels** in the same spot to resume live updates
-  or return to the frozen preview or checkpoint you were inspecting. Open the
-  mesh again to pick up a newer extraction.
+  It shows the latest completed mesh in **Clay** and hides the surfels.
+  Use the eye beside **Surfels** in the **Scene Tree** to overlay them.
+  Training continues in the background. **Remove preview mesh** restores the
+  previous view and cloud visibility. Load the mesh again for a newer extraction.
 - **Save checkpoint** in **Progress** saves the current training point cloud.
   Turn on **Include mesh + GLB** to also extract the mesh and bake a textured
   GLB. The option starts off. GGX exports include base color, roughness, and
@@ -441,8 +635,7 @@ The first weighted loss plot shows depth on the left axis and normal consistency
 on the right. Under **Geometry / density / runtime**, the plot beside
 **Primitive population** shows MLS on the left axis and alpha on the right.
 Runs without MLS show alpha alone. Each axis scales independently.
-**Cumulative pruning** sits below **Primitive population**, alongside the
-weighted intra-slab depth loss when recorded.
+**Cumulative pruning** sits below **Primitive population**.
 GT Chamfer distance, accuracy and completion
 appear after mesh evaluations, at the cadence set by `mesh_extraction_interval`
 in `config.py`; these describe the evaluated mesh, not every live update.
@@ -511,11 +704,11 @@ manager once that directory exists.
 Choose **View extracted mesh** after a textured export to inspect the result.
 
 When a reconstruction finishes, click **Load final mesh** in **Run monitor →
-Progress** or **Training setup**. The viewer keeps your camera and opens the
-mesh in **Clay**. Switch to **Surfel primitives** to compare the final point
-cloud from the same angle. The button loads `mesh/reconstruction.glb` or
-`mesh/reconstruction.gltf` and falls back to `mesh/fuse_post.ply` if the
-textured export is missing. It stays disabled when there is no final export.
+Progress** or **Training setup**. The viewer keeps your camera and shows the
+mesh in **Clay**, with its companion cloud hidden in the **Scene Tree**. The button loads
+`mesh/reconstruction.glb` or `mesh/reconstruction.gltf` and falls back to
+`mesh/fuse_post.ply` if the textured export is missing. It stays disabled
+when there is no final export.
 See [mesh extraction settings](../../python/MESH_EXTRACTION.md).
 
 Startup logs identify the window backend. Shutdown logs distinguish Escape from
@@ -530,8 +723,10 @@ For a saved figure, launch `PaleRealtimeViewer --render-preset /path/to/viewer.y
 Add `--render-png /path/to/frame.png` to capture the first scene camera without a window.
 The preset resolves `scene`, `pointcloud` and optional `blender_agx_lut` paths relative
 to the YAML file. Set `scene_camera: true` to open the calibrated view. The AgX option
-uses Blender 5.3's `AgX_Base_sRGB.cube`, the base look and the sRGB display. Exposure
-is a linear multiplier before the view transform. Under **Display → Appearance**,
+uses Blender 5.3's `AgX_Base_sRGB.cube`, the base look and the sRGB display.
+The preset's `exposure` is a linear multiplier before the view transform. Both
+viewers show exposure in stops (EV). A preset value of 1 gives 0 EV, 2 gives
++1 EV and 0.5 gives −1 EV. Under **Display → Appearance**,
 **Surfel anti-aliasing** sets the same sampling grid for depth ordering and slab
 compositing. In a preset, `aa_grid: 4` averages 16 perspective rays per pixel in
 linear light. Use `aa_grid: 2` for four rays or `aa_grid: 1` for one. Unknown preset keys are rejected.
@@ -558,11 +753,36 @@ and choose **Delete** to remove it from the editable scene. The **Surfels** row
 deletes every surfel in the cloud, including surfel emitters. Right-click a
 category heading to delete its entire contents, including items outside the current search. Deleting the active
 camera returns the viewport to free orbit at the same pose. By default, selecting a
-camera shows its matching ground truth image beside the render when available.
+camera shows its matching ground truth EXR beside the render when available.
 Turn off **Camera → Ground truth comparison** to keep the render full width as you switch cameras.
-Large surfel-emitter collections
-show the first 256 plus an explicitly selected emitter. Viewport picking remains
-available beyond that list.
+The tree lists each linked emitter cluster once, followed by up to 256 individual
+surfel lights and the selected light if it falls outside that list.
+
+### Edit an emitter cluster
+
+Select the cluster under **Emitters**, click its gold marker, or pick any
+member in the viewport. **Selection** shows the name and number of linked
+surfels. Moving **Brightness** from 100 to 120 adds 20 to every member's peak
+amplitude while keeping its color. Amplitude channels, emission cone, area
+normalization and material edits also apply to the cluster.
+
+The picked member anchors moves and rotations. Changing ellipse radii scales
+each member's footprint proportionally. Use **Cluster transform** for a
+uniform scale that changes both the footprints and the distances between them.
+Right-click the named cluster to delete the whole cluster. **Delete selected
+surfel** removes only the picked member.
+
+The viewer reads and saves PLY ranges written as
+`comment group <first> <count> <name>`. Indices start at zero. A range of two
+or more emitters links them automatically. Mixed geometry groups and ungrouped
+lights keep their individual controls. The emitter sampler groups by connected
+mesh component by default. To divide a bulb into four spatial clusters, run
+the following from the project root.
+
+```bash
+python python/dataset_utils/sample_emitter_surfels.py --dataset-path /path/to/dataset \
+    --clusters 4 --output /path/to/dataset/emitter_clusters.ply
+```
 
 The viewport reads the lighting integrator, path settings and surfel shading
 model from the saved run config for live reconstructions, saved runs and dropped
@@ -576,7 +796,7 @@ The Properties rail opens six tabs.
 - To compare highlights in **Primal Render**, select **Path tracing** and set **Surfel BSDF** to **GGX**. Toggle **Opacity-blended GGX normals** under **Engine → Render quality**. Off uses each surfel’s normal. On uses the normalized, opacity-weighted average of the shading normals in each slab. Each change restarts sampling at the current camera pose. Orbit exports follow the toggle.
 - The viewport toggle is independent of the [training preset](#start-a-reconstruction). Reopening a reconstruction restores its training mode in the viewer.
 - Both path modes support [quality presets](#path-tracing-and-hybrid-quality) and [surfel traversal limits](#surfel-traversal-limits). In **Hybrid lighting**, **Continuation samples per pixel** sets the path budget. **Direct samples per light** defaults to four per emitter for each group of up to four continuation samples. A bounce limit of **2** captures the first reflected object and the first diffuse color bleed.
-- **Reconstruction** contains **Training setup** for datasets, launch settings, hyperparameters and densification, and **Export mesh** for TSDF and optional textured glTF export.
+- **Reconstruction** contains **Training setup** for scene fitting, **Emitters** for mask-based emitter fitting and **Export mesh** for TSDF and optional textured glTF export.
 - **View** groups the display mode, diagnostic view options, screenshot capture, appearance and navigation help.
 - **Camera → Render 360° orbit** exports an MP4. With Path tracing or Hybrid lighting, choose **Use viewport settings**, **Draft**, **Preview**, **Balanced**, or **Final** under **Quality preset**. Enable **Denoise video (GPU)** to filter each frame before compositing. Exports default to viewport quality with video denoising off.
 - **Files** provides scene and snapshot loading.
@@ -602,8 +822,9 @@ Controls:
 - Right-drag or middle-drag: pan target
 - Mouse wheel in the orbit view: zoom the camera
 - Calibrated scene-camera images are centered with their aspect ratio preserved. Wheel zooms the displayed image around the pointer; right/middle-drag pans it without changing camera calibration. **Fit camera image** restores the fitted view. Left-drag switches to orbit navigation.
-- **Camera → Ground truth comparison** in the inspector splits a calibrated camera view into the current render or diagnostic on the left and the matching dataset image on the right. The comparison follows the displayed camera as you cycle through views. Pan and zoom in either pane apply to both.
-- Ground truth is matched by camera name and native image dimensions in the dataset's `images/` folder. Reconstructions use the dataset path and target color space from the saved run config when available. The reference is displayed in sRGB at unity exposure.
+- **Camera → Ground truth comparison** shows the render or diagnostic on the left and the matching EXR on the right. Scroll over the EXR or its histogram to change exposure by ¼ EV per step. The rendered image follows the EXR. **Solid**, **Clay** and all diagnostic views stay at 0 EV. **Ctrl+wheel** zooms both panes around the pointer. Drag the EXR to pan both panes and double-click it to fit. Scrolling over the render still zooms both panes.
+- **Camera → Ground truth EXR** and **Appearance → Exposure** share one setting across cameras. **Reset** returns it to 0 EV. Switching back to **Rendered** uses the current EXR exposure. Source pixel values and binary masks are independent of exposure. Mask settings carry across cameras in the same image folder. The standalone Image Inspector keeps its own settings.
+- The viewer looks for `<camera>.exr` in `images/exposure_0ev/` and then `images/` using the saved run's dataset path when available. It reads linear samples at the camera's native dimensions and ignores PNG previews. If no matching EXR can be loaded, the render stays full width. Hover over **Ground truth comparison** for the reason.
 - `Space`: center the free viewport camera on world origin
 - `\`: enter walk navigation from the current viewport or selected scene camera
 - In walk mode: mouse look, `W/A/S/D` move, `Q/E` down/up, `Shift` faster, `Alt` slower, wheel adjusts speed
@@ -855,8 +1076,9 @@ the mean ray-depth alternative is a diagnostic preview only.
 
 ### Diagnostic shortcuts
 
-The viewport and **View → Display** list the same 21 surfel views. Press
-**1–9** to select the corresponding view or **0** for view **10**.
+The viewport and **View → Display** list the same 21 numbered views. Selecting
+one returns shading to **Rendered**. Press **1–9** to select the corresponding
+view or **0** for view **10**.
 Use **+** and **-** to cycle through all 21 in order.
 
 | Section | Views in order |
@@ -892,7 +1114,7 @@ retain keyboard input while being edited.
 
 ### Normal consistency loss
 
-Choose **Losses → 16 Normal consistency loss** in the surfel viewport.
+Choose **Losses → 16 Normal consistency loss** in the viewport.
 Hover to read the raw loss at a pixel. **Display → View options** shows the
 current camera's mean, peak and number of pixels in the mean. The color
 maximum stays fixed as you move the camera. Lower it to reveal small errors.
@@ -1303,7 +1525,7 @@ rendering modes.
 ### Linear display
 
 Select **Primal Render** and open **View → Appearance**. Disable **Blender AgX**
-if enabled, turn off **sRGB output**, and use **Gamma** and **Exposure** of 1.
+if enabled, turn off **sRGB output**, set **Gamma** to 1 and **Exposure** to 0 EV.
 The viewport still composites the background and grid. PNGs retain surface
 alpha and clip to the 8-bit display range. For exact radiance, use a training EXR.
 
@@ -1326,8 +1548,12 @@ For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
 target and $N$ is the pixel count. Target weighting multiplies this by
 $s^2/(s^2+T^2)$ per channel. Asinh uses the transformed residual and the
 derivative of the transform at $P$. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
-Relative Huber uses $w\,\mathrm{clip}(w(P-T),-\delta,\delta)/(3N)$.
-Relative densification weights follow $P$.
+Relative Huber uses $w\,\mathrm{clip}(z,-\delta,\delta)/(3N)$ with $z=w(P-T)$.
+With the `sqrt` tail and $|z|>\delta$, the channel loss is
+$\delta^2(2\sqrt{|z|/\delta}-1.5)$ and the source above is multiplied by
+$\sqrt{\delta/|z|}$. Both the loss and its slope are continuous at the threshold.
+The tail choice leaves the regularizer weights unchanged.
+In `unscaled` mode, optional relative densification weights follow $P$.
 
 PRB measures and replays independent paths with this source held fixed.
 There is no differentiation through OIDN or spatial filtering of the signed

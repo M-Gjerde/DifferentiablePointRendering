@@ -313,6 +313,7 @@ class PythonRenderer
         float rgbHuberDelta = 0.0f;
         float rgbRelativeAnchor = 0.0f;
         float rgbRelativeFloor = 0.0f;
+        bool sqrtRelativeHuberTail = false;
         bool denoiseForward = false;
         bool denoiseAdjointSource = false;
         float alphaLossWeight = 0.0f;
@@ -324,9 +325,11 @@ class PythonRenderer
         bool densificationFixedRadiance = false;
         bool densificationImageSpace = false;
         bool densificationFullGradientNorm = false;
+        bool densifyEmitters = false;
         bool accumulateDensification = false;
         bool trackDensificationCameras = false;
         bool downweightNormal = false;
+        float densificationGradientScale = 1.0f;
         float densificationRadianceFloor = 0.01f;
     };
 
@@ -346,6 +349,7 @@ class PythonRenderer
         bool skipZeroGradientSurfels = false;
         bool useLogScale = true;
         bool optimizeEmitterGeometry = false;
+        bool emitterReconstruction = false;
         float learningRatePosition = 0.0f;
         float learningRateRotation = 0.0f;
         float learningRateScale = 0.0f;
@@ -885,6 +889,7 @@ public:
         py::dict sceneCounts;
         sceneCounts["point_count"] = sceneGpu.pointCount;
         sceneCounts["light_count"] = sceneGpu.lightCount;
+        sceneCounts["shadow_group_count"] = sceneGpu.shadowGroupCount;
         sceneCounts["blas_node_count"] = sceneGpu.blasNodeCount;
         sceneCounts["tlas_node_count"] = sceneGpu.tlasNodeCount;
         py::dict result;
@@ -3320,7 +3325,8 @@ public:
             Pale::ensureDensificationCameraSums(queue, densificationAccumulator, gradients.cameraSlotCount);
         Pale::launchAccumulateDensificationStatistics(queue, densificationAccumulator,
             sceneGpu.points, gradients, nullptr, options.downweightNormal, options.densificationImageSpace,
-            options.trackDensificationCameras, options.densificationFullGradientNorm);
+            options.trackDensificationCameras, options.densificationFullGradientNorm, options.densifyEmitters,
+            options.densificationGradientScale);
     }
 
     py::dict get_primal_activity_stats()
@@ -3889,6 +3895,7 @@ public:
         checkVectorShape(opacityInfo, newPointCount, "opacity");
         checkVectorShape(betaInfo, newPointCount, "beta");
         const auto emission = readEmission(newDict, newPointCount);
+        const auto coneDegrees = readOptionalSurfelMaterial(newDict, "emission_cone_deg", newPointCount, 0.f, 180.f);
         auto roughnesses = readOptionalSurfelMaterial(newDict, "roughness", newPointCount);
         auto metalnesses = readOptionalSurfelMaterial(newDict, "metalness", newPointCount);
         const auto transmissions = readOptionalSurfelMaterial(newDict, "transmission", newPointCount);
@@ -3930,8 +3937,10 @@ public:
         reserveAttribute(pointGeometry.betas);
         reserveAttribute(pointGeometry.powers);
         reserveAttribute(pointGeometry.emission);
-        if (!pointGeometry.emissionConeDegrees.empty())
+        if (!pointGeometry.emissionConeDegrees.empty() || !coneDegrees.empty())
             pointGeometry.emissionConeDegrees.resize(newTotalPointCount, 180.f);
+        if (!coneDegrees.empty())
+            std::copy(coneDegrees.begin(), coneDegrees.end(), pointGeometry.emissionConeDegrees.begin() + currentPointCount);
         pointGeometry.roughnesses.resize(currentPointCount, Pale::kDefaultSurfelRoughness);
         pointGeometry.metalnesses.resize(currentPointCount, Pale::kDefaultSurfelMetalness);
         if (!pointGeometry.densificationOrigins.empty())
@@ -4500,6 +4509,8 @@ private:
                 options.optimizer + "'");
         }
         auto& mls = options.mls;
+        options.emitterReconstruction = get_b(optionsDictionary, "emitter_reconstruction", false);
+        mls.includeEmitters = options.emitterReconstruction;
         mls.weight = get_f(optionsDictionary, "mls_weight", 0.f);
         mls.diagnostics = get_b(optionsDictionary, "mls_diagnostics", false);
         if (!std::isfinite(mls.weight) || mls.weight < 0.f)
@@ -4597,6 +4608,12 @@ private:
                   std::isfinite(options.rgbRelativeAnchor / options.rgbRelativeFloor)))
                 throw std::invalid_argument("Relative Huber requires positive finite delta, anchor and floor");
         }
+        const auto tail = get_s(optionsDictionary, "rgb_relative_huber_tail", "linear");
+        if (tail != "linear" && tail != "sqrt")
+            throw std::invalid_argument("rgb_relative_huber_tail must be 'linear' or 'sqrt'");
+        options.sqrtRelativeHuberTail = tail == "sqrt";
+        if (options.sqrtRelativeHuberTail && options.rgbRelativeAnchor == 0.f)
+            throw std::invalid_argument("The sqrt tail requires relative Huber");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossBetaGradients = get_b(optionsDictionary, "alpha_loss_beta_gradients", true);
@@ -4604,6 +4621,13 @@ private:
         if (!std::isfinite(options.alphaLossWeight) || options.alphaLossWeight < 0.0f)
             throw std::invalid_argument("alpha_loss_weight must be finite and nonnegative");
         options.relativeDensification = get_b(optionsDictionary, "densification_relative_error", false);
+        options.densificationGradientScale = get_f(optionsDictionary, "densification_gradient_scale", 1.0f);
+        if (!std::isfinite(options.densificationGradientScale) || options.densificationGradientScale <= 0.0f)
+            throw std::invalid_argument("densification_gradient_scale must be finite and positive");
+        if (options.relativeDensification && options.densificationGradientScale != 1.0f)
+            throw std::invalid_argument("Choose either per-pixel or global densification weighting");
+        options.densifyEmitters = get_b(optionsDictionary, "emitter_reconstruction", false) &&
+                                  get_b(optionsDictionary, "optimize_emitter_geometry", false);
         options.accumulateDensification = get_b(optionsDictionary, "accumulate_densification_stats", false);
         options.trackDensificationCameras = get_b(optionsDictionary, "track_densification_cameras", false);
         options.downweightNormal = get_b(optionsDictionary, "densification_downweight_normal_gradients", false);
@@ -5050,6 +5074,7 @@ private:
                 skipZeroGradientSurfels = options.skipZeroGradientSurfels,
                 useLogScale = options.useLogScale,
                 optimizeEmitterGeometry = options.optimizeEmitterGeometry,
+                emitterReconstruction = options.emitterReconstruction,
                 beta1 = options.beta1,
                 beta2 = options.beta2,
                 epsilon = options.epsilon,
@@ -5418,6 +5443,24 @@ private:
                     }
                 }
 
+                // In an emitter reconstruction the mask supervises the footprint
+                // and opacity. Keep scattering fixed and reserve the albedo
+                // moments for the emission amplitudes above.
+                if (point.isEmissive() && !emitterReconstruction) return;
+                const float opacityUpdate = adamUpdate(
+                    optimizerOpacityGradient,
+                    opacityM[primitiveIndex],
+                    opacityV[primitiveIndex],
+                    lrOpacity);
+                point.opacity = clampValue(cleanParameter(point.opacity, 0.0f) - opacityUpdate, 0.0f, 1.0f);
+
+                const float betaUpdate = adamUpdate(
+                    cleanGradient(betaGradient * cameraBatchScale),
+                    betaM[primitiveIndex],
+                    betaV[primitiveIndex],
+                    lrBeta);
+                point.beta = clampValue(cleanParameter(point.beta, Pale::kBetaMax) - betaUpdate, Pale::kBetaMin, Pale::kBetaMax);
+
                 if (point.isEmissive()) return;
                 const float albedoUpdateX = adamUpdate(
                     cleanGradient(albedoGradient.x() * cameraBatchScale),
@@ -5437,20 +5480,6 @@ private:
                 point.albedo.x() = clampValue(cleanParameter(point.albedo.x(), 0.0f) - albedoUpdateX, 0.0f, 1.0f);
                 point.albedo.y() = clampValue(cleanParameter(point.albedo.y(), 0.0f) - albedoUpdateY, 0.0f, 1.0f);
                 point.albedo.z() = clampValue(cleanParameter(point.albedo.z(), 0.0f) - albedoUpdateZ, 0.0f, 1.0f);
-
-                const float opacityUpdate = adamUpdate(
-                    optimizerOpacityGradient,
-                    opacityM[primitiveIndex],
-                    opacityV[primitiveIndex],
-                    lrOpacity);
-                point.opacity = clampValue(cleanParameter(point.opacity, 0.0f) - opacityUpdate, 0.0f, 1.0f);
-
-                const float betaUpdate = adamUpdate(
-                    cleanGradient(betaGradient * cameraBatchScale),
-                    betaM[primitiveIndex],
-                    betaV[primitiveIndex],
-                    lrBeta);
-                point.beta = clampValue(cleanParameter(point.beta, Pale::kBetaMax) - betaUpdate, Pale::kBetaMin, Pale::kBetaMax);
 
                 if (lrRoughness > 0.0f)
                 {
@@ -6152,6 +6181,7 @@ private:
         sensor.densificationFullPosition = options.densificationFullPosition;
         sensor.densificationFixedRadiance = options.densificationFixedRadiance;
         sensor.densificationImageSpace = options.densificationImageSpace;
+        sensor.densifyEmitters = options.densifyEmitters;
         const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
 
         // Estimate the camera source at OIDN(raw), then replay independent
@@ -6179,6 +6209,7 @@ private:
                 floorSquared, rgbAsinhScale = options.rgbAsinhScale,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
                 anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
+                sqrtTail = options.sqrtRelativeHuberTail,
                 writeAdjoints](std::uint32_t pixelIndex)
             {
                 const auto raw = framebuffer[pixelIndex];
@@ -6214,9 +6245,14 @@ private:
                 const float diffR = residual(rendered.x(), reference.x());
                 const float diffG = residual(rendered.y(), reference.y());
                 const float diffB = residual(rendered.z(), reference.z());
-                auto channelLoss = [rgbHuberDelta](float diff) {
-                    if (rgbHuberDelta > 0.0f && sycl::fabs(diff) > rgbHuberDelta)
-                        return rgbHuberDelta * (sycl::fabs(diff) - 0.5f * rgbHuberDelta);
+                auto channelLoss = [rgbHuberDelta, sqrtTail](float diff) {
+                    const float magnitude = sycl::fabs(diff);
+                    if (rgbHuberDelta > 0.0f && magnitude > rgbHuberDelta) {
+                        // Match both the quadratic's value and its slope at delta.
+                        if (sqrtTail)
+                            return rgbHuberDelta * (2.f * sycl::sqrt(rgbHuberDelta * magnitude) - 1.5f * rgbHuberDelta);
+                        return rgbHuberDelta * (magnitude - 0.5f * rgbHuberDelta);
+                    }
                     return 0.5f * diff * diff;
                 };
                 const float rgbContribution =
@@ -6254,8 +6290,12 @@ private:
 
                 auto source = [&](float value, float target, float forwardResidual) {
                     const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
-                    if (rgbHuberDelta > 0.0f)
-                        return relativeWeight * sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta) * rgbNormalization;
+                    if (rgbHuberDelta > 0.0f) {
+                        float slope = sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta);
+                        if (sqrtTail && sycl::fabs(diff) > rgbHuberDelta)
+                            slope *= sycl::sqrt(rgbHuberDelta / sycl::fabs(diff));
+                        return relativeWeight * slope * rgbNormalization;
+                    }
                     return diff * pullback(value, target) * rgbNormalization;
                 };
                 framebuffer[pixelIndex] = Pale::float4{
@@ -6360,8 +6400,11 @@ PYBIND11_MODULE(pale, m)
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
     m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
     m.attr("SUPPORTS_QUADRATIC_MLS") = true;
+    m.attr("SUPPORTS_EMITTER_RECONSTRUCTION") = true;
+    m.attr("SUPPORTS_EMITTER_DENSIFICATION") = true;
     m.attr("SUPPORTS_MLS_RADIUS_SCALE") = true;
     m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
+    m.attr("SUPPORTS_DENSIFICATION_GRADIENT_SCALE") = true;
     m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
     m.attr("SUPPORTS_ALPHA_LOSS_BETA_GRADIENTS") = true;
     m.attr("SUPPORTS_SINGLE_CAMERA_BUFFERS") = true;
@@ -6369,6 +6412,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_TARGET_WEIGHTED_RGB") = true;
     m.attr("SUPPORTS_HUBER_RGB") = true;
     m.attr("SUPPORTS_RELATIVE_HUBER_RGB") = true;
+    m.attr("SUPPORTS_RELATIVE_HUBER_SQRT_TAIL") = true;
     m.attr("SUPPORTS_RGB_PIXEL_WEIGHTS") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;

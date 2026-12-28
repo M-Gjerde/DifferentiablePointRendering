@@ -208,31 +208,33 @@ adjoint sample counts when sampling noise affects the comparison.
 Visibility boundaries and changes in layer membership can invalidate a
 finite-difference stencil.
 
-## Relative densification
+## Densification scores
 
-Training defaults to `densification_relative_error=True`. The auxiliary source
-is `(rendered - target) / (3 * pixel_count * B_squared)` in linear RGB, with
-`B_squared = stop_gradient((sum(rendered**2) + sum(target**2))/6 + radiance_floor**2)`.
-The floor defaults to `0.01` and is configurable with
-`--densification-radiance-floor`. It deliberately limits gain invariance near black.
-The optimizer retains its original RGB objective and regularizer gradients.
+The `known_lighting` presets use the RGB objective's footprint gradient.
+For a uniform lighting change by a factor `s`, both the relative Huber
+image adjoint and the derivative of radiance with respect to geometry
+scale by `s`. The reducer multiplies each step's score by `1/d²` once. Here
+`d` is the weighted geometric mean of the flux ratio `f` and the target 75th
+percentile ratio `p`, both relative to horse. The default is `d = f^0.55 * p^0.45`.
+For uniform changes to light and targets, `f = p = s` gives `1/s²` for any
+normalized weights. This score normalization leaves optimizer gradients
+untouched. Regularization uses the squared weighted arithmetic mean of `f`
+and the median ratio `m`, defaulting to `((f + m)/2)²`. Both percentiles
+pool finite, positive linear RGB RMS values over training pixels.
 
-With half-MSE, each pixel's existing gradient contributions are weighted before
-surfel/camera accumulation, so no additional adjoint traversal is needed.
-This bypasses the mean-albedo boost. The scalar score retains
-its tangent projection and camera/iteration averaging; the split direction
-uses the parent tangent plane for beta-footprint sampling.
+The window score is the sum of step scores divided by
+`max(positive_steps, densification_min_observation_fraction * accumulated_steps)`.
+Zero positive steps always gives zero. The fraction defaults to zero.
+Skipped steps do not count toward the floor. The saved per-camera counts
+remain the measured counts, and each diagnostics NPZ records the denominator
+floor as `min_observations`.
 
-Relative mode uses all implemented position derivatives by default, including
-camera and shadow attenuation, while retaining the shared anchor's stop-gradient.
-`--no-densification-full-position` instead weights the existing local footprint
-signal. `--no-densification-relative-error` restores the albedo-compensated
-photometric statistic. Existing absolute split thresholds are not converted;
-they need calibration in the new statistic's units.
-
-`test_relative_densification.py` compares against an explicitly constructed,
-frozen relative source, tests common radiometric gains, checks optimizer
-isolation, and verifies that albedo compensation is replaced.
+In `unscaled` mode, `--densification-relative-error` optionally multiplies
+each pixel's contribution by
+`1 / ((sum(rendered**2) + sum(target**2))/6 + radiance_floor**2)`
+before accumulating gradients. This factor stays fixed during differentiation.
+Set the floor with `--densification-radiance-floor`. The `known_lighting`
+mode disables this per-pixel weighting even for older saved presets.
 
 ### Depth distortion
 
