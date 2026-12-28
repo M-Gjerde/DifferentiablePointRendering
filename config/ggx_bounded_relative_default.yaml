@@ -13,8 +13,8 @@ target_color_space: linear
 radiance_scaling: known_lighting
 densification_flux_weight: 0.7  # Geometric mean with the target P75 ratio.
 densification_p75_weight: 0.3
-regularization_flux_weight: 0.60
-regularization_median_weight: 0.40
+regularization_flux_weight: 0.55
+regularization_median_weight: 0.45
 rgb_objective: relative_huber
 rgb_asinh_scale: 5  # Inactive with the Huber objective.
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
@@ -57,7 +57,7 @@ lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.01
+normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.03
