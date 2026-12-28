@@ -59,65 +59,88 @@ int main() {
         queue.memcpy(direction.data(), state.directionSum, n * sizeof(float3));
         queue.wait_and_throw();
     };
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, mask, false);
+    auto *visibility = sycl::malloc_shared<uint32_t>(cameras, queue);
+    visibility[0] = 0b110111; // All except surfel 3.
+    visibility[1] = 0b000111; // Surfel 1 has no replay record in this camera.
+    visibility[2] = 0;
+    counts[2] = 1; // Even a nonzero signal outside the forward mask is excluded.
+    auto accumulate = [&](const uint8_t *trainable, bool downweight, bool imageSpace = false,
+                          bool absolute = false, float gain = 1.f, bool emitters = false) {
+        for (uint32_t c = 0; c < cameras; ++c) {
+            SensorGPU sensor{};
+            sensor.cameraSlotIndex = c;
+            sensor.visibleSurfels.words = visibility + c;
+            sensor.densifyEmitters = emitters;
+            sensor.densificationImageSpace = imageSpace;
+            sensor.densificationAbsGradient = absolute;
+            launchAccumulateDensificationStatistics(queue, state, points, gradients, sensor, trainable,
+                                                   downweight, state.cameraSum != nullptr, gain);
+        }
+    };
+    accumulate(mask, false);
     read();
-    near(position[0], 4.5f); near(count[0], 1);
-    near(direction[0].x(), 1.5f); near(direction[0].y(), 0); near(direction[0].z(), 7.5f);
-    near(position[1], 0); near(count[1], 0); near(direction[1].z(), 2);
-    near(position[2], 1); near(count[2], 1); near(Pale::length(direction[2]), 0);
+    near(position[0], 9); near(count[0], 2);
+    near(direction[0].x(), 3); near(direction[0].y(), 0); near(direction[0].z(), 15);
+    near(position[1], 0); near(count[1], 2); near(direction[1].z(), 2);
+    near(position[2], 2); near(count[2], 2); near(Pale::length(direction[2]), 0);
     for (std::size_t i = 3; i < n; ++i) {
         near(position[i], 0); near(count[i], 0);
         near(Pale::length(direction[i]), 0);
     }
     ensureDensificationAccumulator(queue, state, n); // Same size preserves history.
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, nullptr, false);
+    accumulate(nullptr, false);
     read();
-    near(position[0], 9); near(count[0], 2);
-    near(position[4], 5); near(position[5], 0); // Without a mask, exclude only emitters.
-    near(direction[0].z(), 15);
+    near(position[0], 18); near(count[0], 4);
+    near(position[4], 5); near(position[5], 0); near(count[5], 0);
+    near(direction[0].z(), 30);
     // A trainable emitter fit includes emissive rows in the same window.
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, nullptr,
-                                            false, false, false, false, /*densifyEmitters=*/true);
+    accumulate(nullptr, false, false, false, 1.f, /*emitters=*/true);
     read();
     near(position[5], 5); near(count[5], 1);
     resetDensificationAccumulator(queue, state);
     read();
     near(position[0], 0); near(count[0], 0);
     near(Pale::length(direction[0]), 0);
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, mask, true);
+    accumulate(mask, true);
     read();
-    near(position[0], (25.0f / 13.0f + 16.0f / 5.0f) / 2.0f);
-    near(direction[0].x(), 15.0f / 26.0f);
-    near(direction[0].y(), (20.0f / 13.0f - 16.0f / 5.0f) / 2.0f);
-    near(direction[0].z(), (60.0f / 13.0f + 12.0f / 5.0f) / 2.0f);
-    near(count[0], 1); near(Pale::length(direction[1]), 0);
+    near(position[0], 25.0f / 13.0f + 16.0f / 5.0f);
+    near(direction[0].x(), 15.0f / 13.0f);
+    near(direction[0].y(), 20.0f / 13.0f - 16.0f / 5.0f);
+    near(direction[0].z(), 60.0f / 13.0f + 12.0f / 5.0f);
+    near(count[0], 2); near(Pale::length(direction[1]), 0);
 
-    // Image-space scoring still uses the world-space signal for normal downweighting.
-    resetDensificationAccumulator(queue, state);
+    // Signed scoring still honors the configured tangent ratio and scene gain.
     ensureDensificationCameraSums(queue, state, cameras);
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, mask, true, true, true);
     float attributed[cameras];
-    queue.memcpy(attributed, state.cameraSum, sizeof(attributed));
-    read();
-    near(attributed[0], 10.0f * (5.0f / 13.0f) / 2.0f);
-    near(attributed[1], 2.0f * (4.0f / 5.0f) / 2.0f);
-    near(attributed[2], 0);
-    near(position[0], attributed[0] + attributed[1]);
-    near(direction[0].x(), 15.0f / 26.0f);
+    for (float gain : {1.f, 4.f}) {
+        resetDensificationAccumulator(queue, state);
+        accumulate(mask, true, true, false, gain);
+        queue.memcpy(attributed, state.cameraSum, sizeof(attributed));
+        read();
+        near(attributed[0], gain * 10.0f * (5.0f / 13.0f));
+        near(attributed[1], gain * 2.0f * (4.0f / 5.0f));
+        near(attributed[2], 0);
+        near(position[0], attributed[0] + attributed[1]);
+        near(direction[0].x(), gain * 15.0f / 13.0f);
+        near(count[0], 2); near(count[1], 2);
+    }
 
-    // A densification ratio of 1/2 produces four times the score and direction, with
-    // unchanged positive observation counts and per-camera attribution ratios.
+    // AbsGrad retains the entire image score for tilted, normal-only and
+    // cancelled world gradients. Multiple pixels still give one observation.
     resetDensificationAccumulator(queue, state);
-    launchAccumulateDensificationStatistics(queue, state, points, gradients, mask, true, true, true,
-                                           false, false, /*gradientScale=*/4.0f);
+    constexpr size_t cancelledSlot = 3 * cameras;
+    visibility[0] |= 1u << 3;
+    counts[cancelledSlot] = 2;
+    image[cancelledSlot] = float3{3, 4, 0};
+    image[cameras] = float3{3, 4, 0};
+    accumulate(mask, true, true, true);
     queue.memcpy(attributed, state.cameraSum, sizeof(attributed));
     read();
-    near(attributed[0], 4.0f * 10.0f * (5.0f / 13.0f) / 2.0f);
-    near(attributed[1], 4.0f * 2.0f * (4.0f / 5.0f) / 2.0f);
-    near(attributed[2], 0);
-    near(position[0], attributed[0] + attributed[1]);
-    near(direction[0].x(), 4.0f * 15.0f / 26.0f);
-    near(count[0], 1); near(count[1], 0);
+    near(attributed[0], 10); near(attributed[1], 2); near(attributed[2], 0);
+    near(position[0], 12); near(count[0], 2);
+    near(position[1], 5); near(count[1], 2); near(direction[1].z(), 2);
+    near(position[3], 5); near(count[3], 1); near(Pale::length(direction[3]), 0);
+
     ensureDensificationAccumulator(queue, state, 0);
     if (state.pointCount || state.positionSum || state.positionCount || state.cameraSum || state.directionSum)
         throw std::runtime_error("Resize to zero did not free the accumulator");
@@ -128,6 +151,6 @@ int main() {
     freeDensificationAccumulator(queue, state);
     freeDensificationAccumulator(queue, state); // Cleanup is idempotent.
     sycl::free(points, queue); sycl::free(signals, queue); sycl::free(counts, queue);
-    sycl::free(image, queue); sycl::free(mask, queue);
+    sycl::free(visibility, queue); sycl::free(image, queue); sycl::free(mask, queue);
     std::cout << "Densification kernel regressions passed\n";
 }

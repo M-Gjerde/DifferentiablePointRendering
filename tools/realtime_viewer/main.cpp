@@ -2155,7 +2155,6 @@ namespace {
 
     void destroySensor(sycl::queue queue, Pale::SensorGPU& sensor) {
         freeDevicePtr(queue, sensor.framebuffer);
-        freeDevicePtr(queue, sensor.relativeDensificationWeightBuffer);
         freeDevicePtr(queue, sensor.outputFramebuffer);
         freeDevicePtr(queue, sensor.ldrFramebuffer);
         freeDevicePtr(queue, sensor.depthDistortionBuffer);
@@ -5995,6 +5994,13 @@ int main(int argc, char** argv) {
             if (viewImageMode != ViewImageMode::Rendered || !rawRenderPixels) return;
             if (displayedTransform.setExposureEV(exposureEV)) updateDisplayTexture();
         };
+        const auto navigationWheel = [&] {
+            const auto shading = previewWork.busy() && !liveViewportWork ? busyGltf.channel : settings.meshDisplay;
+            if (!viewer::consumeExposureWheel(io, viewer::usesViewportExposure(viewImageMode, shading), exposureEV))
+                return io.MouseWheel;
+            refreshViewportExposure();
+            return 0.f;
+        };
         const auto setupRenderSensor = [&queue](Pale::SensorGPU& target, bool& allocated, bool& dirty,
                                                 const Pale::CameraGPU& camera, const viewer::DisplayTransform& display,
                                                 bool mesh) {
@@ -6210,7 +6216,7 @@ int main(int argc, char** argv) {
             const ImVec2 delta{static_cast<float>(cursorX - walkCursorX), static_cast<float>(cursorY - walkCursorY)};
             walkCursorX = cursorX;
             walkCursorY = cursorY;
-            walkSpeed = std::clamp(walkSpeed * std::exp(io.MouseWheel * 0.2f), 0.01f, 1000.0f);
+            walkSpeed = std::clamp(walkSpeed * std::exp(navigationWheel() * 0.2f), 0.01f, 1000.0f);
             const glm::vec3 direction{
                 static_cast<float>(ImGui::IsKeyDown(ImGuiKey_D)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_A)),
                 static_cast<float>(ImGui::IsKeyDown(ImGuiKey_W)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_S)),
@@ -7099,9 +7105,9 @@ int main(int argc, char** argv) {
             refreshViewportExposure();
             return {render, &datasetReference, active};
         };
-        const auto navigateCameraImage = [&](const ComparisonLayout& layout, bool pan) {
+        const auto navigateCameraImage = [&](const ComparisonLayout& layout, bool pan, float wheel) {
             if (pan) cameraImageView.drag(io.MouseDelta);
-            if (io.MouseWheel != 0) layout.zoomAt(cameraImageView, io.MousePos, io.MouseWheel);
+            if (wheel != 0) layout.zoomAt(cameraImageView, io.MousePos, wheel);
         };
         const auto drawViewportToolRail=[&](ImVec2 canvas) {
             const auto after=ImGui::GetCursorScreenPos();ImGui::SetCursorScreenPos(ImVec2(canvas.x+8,canvas.y+42));ImGui::BeginGroup();
@@ -7339,7 +7345,7 @@ int main(int argc, char** argv) {
             cachedSceneGroups=makeSceneGroups();cachedSceneName=sceneTreeName();
             cachedTreeRevision = sceneRevision;
             queuedOrbit=orbit;busyBounds=displayedBounds;busyCamera=displayedCamera;busyCameraSource=displayedCameraSource;
-            busyImage = busyCameraSource == CameraSource::SceneXml && displayedTransform.exposureEnabled && rawRenderPixels
+            busyImage = displayedTransform.exposureEnabled && rawRenderPixels
                 ? renderedImage() : RenderedImage{};
             busyNavigationSource = cameraSource;
             if (const auto* camera = sceneNavigationCamera()) busySceneCamera = *camera;
@@ -8761,15 +8767,16 @@ int main(int argc, char** argv) {
                     !hoveredMarker && !gizmoCapturing && !io.WantTextInput && !walkNavigationActive && !ImGui::GetTopMostPopupModal()) {
                     const bool orbitInput=ImGui::IsMouseDragging(ImGuiMouseButton_Left);
                     const bool panInput=ImGui::IsMouseDragging(ImGuiMouseButton_Right)||ImGui::IsMouseDragging(ImGuiMouseButton_Middle);
+                    const float wheel = navigationWheel();
                     if(navigationSource==CameraSource::SceneXml&&!orbitInput) {
-                        navigateCameraImage(layout, panInput);
-                    } else if(orbitInput||panInput||io.MouseWheel!=0) {
+                        navigateCameraImage(layout, panInput, wheel);
+                    } else if(orbitInput||panInput||wheel!=0) {
                         interactionPreview.record(PreviewEdit::Camera);
                         if(navigationSource==CameraSource::SceneXml&&busySceneCamera)
                             queuedOrbit=makeOrbitCameraFromSceneCamera(*busySceneCamera,busyBounds,queuedOrbit);
                         if(orbitInput)queuedOrbit.orbit(io.MouseDelta);
                         if(panInput)queuedOrbit.pan(io.MouseDelta);
-                        if(io.MouseWheel!=0)queuedOrbit.zoom(io.MouseWheel);
+                        if(wheel!=0)queuedOrbit.zoom(wheel);
                         queuedOrbitChanged=true;
                         queuedCameraSource=CameraSource::Viewport;
                     }
@@ -9748,11 +9755,10 @@ int main(int argc, char** argv) {
                     }
                     if (viewImageMode == ViewImageMode::DepthDistortion) {
                         ImGui::TextWrapped("Preview uses unit loss weight. Colors rescale to each frame.");
-                        int distortionDepthMode = settings.depthDistortionWorldSpace ? (settings.depthDistortionSquared ? 1 : 0) : 2;
-                        const char* distortionDepthModes[] = {"World distance (absolute)", "World distance (squared)", "Normalized depth (squared)"};
-                        if (ImGui::Combo("Depth distortion", &distortionDepthMode, distortionDepthModes, 3)) {
-                            settings.depthDistortionWorldSpace = distortionDepthMode != 2;
-                            settings.depthDistortionSquared = distortionDepthMode == 1;
+                        int distortionDepthMode = settings.depthDistortionWorldSpace ? 0 : 1;
+                        const char* distortionDepthModes[] = {"World distance (absolute)", "Normalized depth (squared)"};
+                        if (ImGui::Combo("Depth distortion", &distortionDepthMode, distortionDepthModes, 2)) {
+                            settings.depthDistortionWorldSpace = distortionDepthMode == 0;
                             renderRequested = true;
                         }
                     }
@@ -10782,7 +10788,8 @@ int main(int argc, char** argv) {
                     ImGui::Text("Walk speed: %.2f units/s", walkSpeed);
                 }
                 ImGui::TextWrapped("1-9, 0: select display mode. +/-: cycle display modes.");
-                ImGui::TextWrapped("Drag to orbit; right or middle drag to pan; scroll to zoom.");
+                ImGui::TextWrapped("Drag to orbit, right or middle drag to pan, and scroll to zoom.");
+                ImGui::TextWrapped("Shift+scroll over the rendered image adjusts exposure by ¼ EV per step.");
             }
 
             }
@@ -11113,16 +11120,16 @@ int main(int argc, char** argv) {
                         ImGui::IsMouseDragging(ImGuiMouseButton_Middle) ||
                         ImGui::IsMouseDragging(ImGuiMouseButton_Right);
                     const bool mouseMoved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
-                    const bool zooming = io.MouseWheel != 0.0f;
+                    const float wheel = navigationWheel();
                     if(calibrated && cameraSource == CameraSource::SceneXml && !orbitDragging) {
-                        navigateCameraImage(layout, panDragging);
+                        navigateCameraImage(layout, panDragging, wheel);
                     } else if (calibrated || cameraSource == CameraSource::Viewport) {
                         if (calibrated && cameraSource == CameraSource::SceneXml) {
                             orbit = makeOrbitCameraFromSceneCamera(displayedCamera, displayedBounds, orbit);
                             cameraSource = CameraSource::Viewport;
                             renderRequested = true;
                         }
-                        if (orbitDragging || panDragging || zooming) interactionPreview.record(PreviewEdit::Camera);
+                        if (orbitDragging || panDragging || wheel != 0.f) interactionPreview.record(PreviewEdit::Camera);
                         if (orbitDragging && mouseMoved) {
                             orbit.orbit(io.MouseDelta);
                             cameraDirty = true;
@@ -11131,8 +11138,8 @@ int main(int argc, char** argv) {
                             orbit.pan(io.MouseDelta);
                             cameraDirty = true;
                         }
-                        if (zooming) {
-                            orbit.zoom(io.MouseWheel);
+                        if (wheel != 0.f) {
+                            orbit.zoom(wheel);
                             cameraDirty = true;
                         }
                     }

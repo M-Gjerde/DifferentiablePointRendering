@@ -1,4 +1,5 @@
 #pragma once
+#include "LinearCompositing.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
@@ -7,6 +8,13 @@
 #include <optional>
 
 namespace viewer {
+    // Consume the wheel even at the EV limits so it cannot also move the camera.
+    [[nodiscard]] inline bool consumeExposureWheel(const ImGuiIO& io, bool enabled, float& exposureEV) {
+        if (!enabled || io.KeyMods != ImGuiMod_Shift || io.MouseWheel == 0.f || io.WantTextInput) return false;
+        scrollExposure(exposureEV, io.MouseWheel);
+        return true;
+    }
+
     // Consume actual press events in order, on both idle and rendering frames.
     // Looking at held keys or scanning 1..0 by priority loses fast sequences
     // such as 1, 2, 1. Relative shortcuts start from the latest queued choice.

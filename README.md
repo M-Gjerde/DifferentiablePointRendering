@@ -187,7 +187,7 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
-The current [GGX preset](config/ggx_default.yaml) and Python defaults enable
+The current [GGX preset](config/ggx_bounded_relative_default.yaml) and Python defaults enable
 [quadratic MLS](docs/quadratic_mls.md) after step 7,000 and reach full weight
 at step 20,000. Pass `--mls-weight 0` to run a comparison without MLS,
 including when using a historical flat YAML preset.
@@ -202,14 +202,8 @@ cutoff for cloning and splitting rises from `0.00030` to `0.000315` between
 steps 10,000 and 20,000. [Delayed refinement](#delayed-densification-refinement)
 schedules the size limits separately. The second-view clone ratio is `0.40`.
 
-The preset uses eight forward and eight adjoint samples, per-surfel shading
-normals and a highlight bound fraction of `0.0175` with a `0.03` weight floor.
-Fixed-radiance densification is off. To test blended shading, enable
-`--ggx-slab-shading-normal`. With blending active, `--densification-fixed-radiance`
-scores footprint changes at fixed outgoing radiance.
-The [bounded highlight preset](config/ggx_bounded_highlights.yaml)
-assumes a black background and known receiver bounds. The shared preset
-needs neither assumption.
+The preset uses eight forward and eight adjoint samples and per-surfel
+shading normals. To test blended shading, enable `--ggx-slab-shading-normal`.
 
 To test grazing-angle grouping with the GGX preset, add
 `--local-layer-depth-mode normal_distance --local-layer-min-view-cosine 0.25`.
@@ -251,9 +245,10 @@ independent replay budget. `emitter_samples` controls direct samples per
 emitter in the primary gather. The equivalent CLI options are
 `--forward-spp`, `--adjoint-spp`, `--emitter-samples` and `--renderer-seed`.
 
-In `OptimizationConfig`, `depth_distort_world_space` and `depth_distort_squared`
-control the depth-distortion term. `normal_from_depth_use_mean_depth` selects
-mean depth for the normal consistency term. Its default is median depth.
+In `OptimizationConfig`, `depth_distort_world_space` selects absolute
+camera-forward depth differences in scene units. Setting it to `false`
+selects squared NDC depth differences. Normal consistency uses median
+depth unless `normal_from_depth_use_mean_depth` is enabled.
 
 Training refits the BVH after geometry updates. At densification checks,
 `rebuild_bvh_interval` specifies the minimum number of updates since the last
@@ -268,7 +263,7 @@ sequences can differ from earlier runs.
 
 ### Delayed densification refinement
 
-The [GGX preset](config/ggx_default.yaml) enables delayed refinement. Other
+The [GGX preset](config/ggx_bounded_relative_default.yaml) enables delayed refinement. Other
 presets can enable it with `--densification-delayed-refinement`. Splitting,
 cloning and pruning start on their usual schedules. By default, the minimum
 radius for split children decreases smoothly over the middle third of training.
@@ -450,8 +445,8 @@ See the [mesh extraction guide](python/MESH_EXTRACTION.md) for export options.
 
 With `one_camera_per_iteration: true`, the trainer reuses one set of image and
 adjoint buffers sized for the largest view. It uploads the targets and optional
-highlight weights once and keeps them on the GPU. For 60 views at 1600 × 1600,
-the float32 RGBA targets and weights occupy about 2.86 GiB. Switching views
+RGB masks once and keeps them on the GPU. For 60 views at 1600 × 1600, the
+float32 RGBA targets occupy about 2.29 GiB, or 2.86 GiB with masks. Switching views
 preserves each camera's pose, resolution and densification statistics.
 
 Initial and final evaluation, snapshots and mesh extraction process one view

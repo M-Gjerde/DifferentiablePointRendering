@@ -22,6 +22,7 @@ GRADIENTS = ("position", "rotation", "scale", "opacity", "beta", "albedo",
 
 def capture(args):
     import pale
+    from config_checkpoint import saved_renderer_settings
     from losses import camera_loss_targets
     from run_config import load_run_config
     from training_helpers import load_target_images
@@ -29,9 +30,9 @@ def capture(args):
     run, output = args.run.resolve(), args.output.resolve()
     cfg = load_run_config(run)
     opt = cfg["optimization_config"]
-    if opt["rgb_objective"] != "relative_huber" or opt["rgb_highlight_weighting"]:
-        raise ValueError("Expected relative Huber with uniform pixel weights")
-    settings = dict(cfg["renderer_settings"], single_camera_buffers=True)
+    if opt["rgb_objective"] != "relative_huber":
+        raise ValueError("Expected relative Huber")
+    settings = dict(saved_renderer_settings(cfg), single_camera_buffers=True)
     dataset = Path(cfg["dataset_path"]).resolve()
     points = run / "points" / f"iter_{args.iteration:05d}_points.ply"
     weights = json.loads((run / "radiance_scaling.json").read_text())["effective"]

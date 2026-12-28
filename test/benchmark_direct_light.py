@@ -1,6 +1,6 @@
 """Compare rebuilt modules on a frozen scene, with counters and logging disabled.
 
-Run separately for each build using PYTHONPATH. The optional reference archive
+Put each build directory and python/ on PYTHONPATH. The optional reference archive
 checks images, gradients, and per-camera statistics against the original build.
 """
 
@@ -14,6 +14,9 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import pale
+
+from config_checkpoint import saved_renderer_settings
+from run_config import read_run_config
 
 
 def main():
@@ -30,8 +33,8 @@ def main():
     points = args.points.resolve()
     output = args.output.resolve()
     reference = args.reference.resolve() if args.reference else None
-    settings = json.loads(args.run_config.read_text())["renderer_settings"]
-    settings.update(logging=5, seed=42, adjoint_passes=args.spp,
+    settings = saved_renderer_settings(read_run_config(args.run_config))
+    settings.update(logging=5, renderer_seed=42, adjoint_spp=args.spp,
                     share_local_layer_direct_lighting=False)
     original_directory = Path.cwd()
     arrays = {}
@@ -54,16 +57,15 @@ def main():
             arrays[f"{camera}/rgb"] = image.copy()
             targets[camera] = np.ascontiguousarray(0.7 * image + 0.01, dtype=np.float32)
         renderer.upload_training_targets(targets)
-        options = {"densification_relative_error": True, "densification_full_position": True}
         # Warm every camera before timing; this also compiles the exact kernels.
         for camera in cameras:
             for _ in range(3):
-                renderer.render_rgb_loss_backward([camera], options)
+                renderer.render_rgb_loss_backward([camera])
         for camera in cameras:
             samples = []
             for _ in range(args.repeats):
                 start = time.perf_counter()
-                gradients, result = renderer.render_rgb_loss_backward([camera], options)
+                gradients, result = renderer.render_rgb_loss_backward([camera])
                 samples.append(1000 * (time.perf_counter() - start))
             for key, value in gradients.items():
                 arrays[f"{camera}/gradient/{key}"] = np.asarray(value).copy()

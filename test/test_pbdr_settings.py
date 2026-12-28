@@ -34,6 +34,74 @@ def parse(*args):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_absolute_gradient_opt_in_and_restore(self):
+        baseline = parse()
+        cfg = parse("--densification-abs-gradient")
+        self.assertFalse(baseline.densification_abs_gradient)
+        self.assertEqual(asdict(cfg), dict(asdict(baseline), densification_abs_gradient=True))
+        with TemporaryDirectory() as tmp:
+            save_run_config(Path(tmp), cfg, "test")
+            saved = ["--config", str(Path(tmp) / RUN_CONFIG_FILENAME)]
+            self.assertTrue(parse(*saved).densification_abs_gradient)
+            self.assertFalse(parse(*saved, "--no-densification-abs-gradient").densification_abs_gradient)
+            (Path(tmp) / "points_final.ply").write_text("ply\n")
+            self.assertTrue(parse("--checkpoint", tmp, "--iterations", "31000").densification_abs_gradient)
+        cfg.densification_image_space = False
+        with self.assertRaisesRegex(ValueError, "requires --densification-image-space"):
+            cfg.validate()
+        cfg.densification_image_space = True
+        cfg.renderer_settings.adjoint_spp = 9
+        with self.assertRaisesRegex(ValueError, "grouped path replay"):
+            cfg.validate()
+
+    def test_absolute_gradient_yaml_toggle(self):
+        with TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "densification.yaml"
+            args = ["--config", str(preset)]
+            for enabled in (True, False):
+                preset.write_text(
+                    f"densification_absgrad: {str(enabled).lower()}\n"
+                    "densification_grad_abs_min: 0.00010\n"
+                    "densification_grad_abs_min_final: 0.00015\n"
+                )
+                cfg = parse(*args)
+                self.assertIs(cfg.densification_abs_gradient, enabled)
+                self.assertEqual((cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final),
+                                 (0.00010, 0.00015))
+                flag = "--no-densification-absgrad" if enabled else "--densification-absgrad"
+                self.assertEqual(asdict(parse(*args, flag)), dict(asdict(cfg), densification_abs_gradient=not enabled))
+
+            preset.write_text("densification_absgrad: true\ndensification_abs_gradient: false\n")
+            with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
+                parse(*args)
+            self.assertIn("specify only one", errors.getvalue())
+
+    def test_absolute_gradient_uses_visible_views_regardless_of_signed_direction(self):
+        import torch
+        from training_helpers import position_densification_snapshot_statistics, update_densification_statistics
+
+        # A cancelled direction and a purely normal direction both retain the
+        # full AbsGrad score. Camera 1 sees only the first surfel, with zero loss.
+        scores = np.zeros((2, 1), np.float32)
+        counts = np.zeros_like(scores)
+        directions = np.zeros((2, 3), np.float32)
+        camera_sum = np.zeros((2, 2), np.float32)
+        mask = torch.ones(2, dtype=torch.bool)
+        update_densification_statistics(
+            1, 200, 0, 0, scores, counts, directions,
+            torch.tensor([[1., 0., 0., 0.]] * 2), mask,
+            np.array([[[0., 0., 0.], [0., 0., 0.]], [[0., 0., -1.], [1., 0., 0.]]]),
+            np.array([[True, True], [True, False]]), camera_sum=camera_sum,
+            densification_downweight_normal_gradients=True, densification_image_space=True,
+            densification_abs_gradient=True, densify_image_grad_per_camera_np=np.array(
+                [[[3., 4., 0.], [0., 0., 0.]], [[3., 4., 0.], [6., 8., 0.]]]))
+        np.testing.assert_array_equal(scores[:, 0], [5., 5.])
+        np.testing.assert_array_equal(counts[:, 0], [2., 1.])
+        np.testing.assert_array_equal(camera_sum, [[5., 0.], [5., 0.]])
+        np.testing.assert_array_equal(directions, [[0., 0., 0.], [0., 0., -1.]])
+        mean, _, _ = position_densification_snapshot_statistics(scores, counts, mask, 1.)
+        np.testing.assert_array_equal(mean, [2.5, 5.])
+
     def test_explicit_opacity_masks_only_set_coverage(self):
         from losses import camera_loss_targets
 
@@ -87,31 +155,6 @@ class ConfigurationTests(unittest.TestCase):
             self.assertTrue(parse(*resume, "--alpha-loss-beta-gradients").alpha_loss_beta_gradients)
             self.assertFalse(parse(*resume, "--no-use-opacity-masks").use_opacity_masks)
 
-    def test_highlight_receiver_bounds_are_opt_in_and_checked(self):
-        from losses import highlight_receiver_bounds
-
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
-        args = ["--config", str(preset)]
-        self.assertFalse(parse(*args).rgb_highlight_use_initialization_bounds)
-        cfg = parse(*args, "--rgb-highlight-use-initialization-bounds")
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            save_run_config(path, cfg, "test")
-            (path / "points_final.ply").write_text("ply\n")
-            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
-            self.assertTrue(parse(*resume).rgb_highlight_use_initialization_bounds)
-            self.assertFalse(parse(*resume, "--no-rgb-highlight-use-initialization-bounds")
-                             .rgb_highlight_use_initialization_bounds)
-            with self.assertRaisesRegex(ValueError, "initialization.json"):
-                highlight_receiver_bounds(path)
-            box = path / "initialization.json"
-            for hi in ([1., 1.], [1., 1., -1.], [1., float("inf"), 1.]):
-                box.write_text(json.dumps({"settings": {"bounds_min": [0., 0., 0.], "bounds_max": hi}}))
-                with self.assertRaisesRegex(ValueError, "bounds_min"):
-                    highlight_receiver_bounds(path)
-            box.write_text(json.dumps({"settings": {"bounds_min": [-1, -2, -3], "bounds_max": [4, 5, 6]}}))
-            self.assertEqual(highlight_receiver_bounds(path), [[-1, -2, -3], [4, 5, 6]])
-
     def test_black_background_only_changes_implicit_coverage(self):
         from losses import camera_loss_targets
 
@@ -128,7 +171,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(images["rgb"].shape, (1, 4, 3))
 
     def test_black_background_training_preset_and_checkpoint(self):
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml"
         args = ["--config", str(preset)]
         self.assertFalse(parse(*args).alpha_loss_black_background)
         cfg = parse(*args, "--alpha-loss-black-background")
@@ -144,35 +187,8 @@ class ConfigurationTests(unittest.TestCase):
             (Path(tmp) / RUN_CONFIG_FILENAME).write_text(yaml.safe_dump(old))
             self.assertFalse(parse(*resume).alpha_loss_black_background)
 
-    def test_fixed_radiance_training_override_and_restore(self):
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
-        args = ["--config", str(preset)]
-        cfg = parse(*args, "--densification-fixed-radiance")
-        baseline = parse(*args)
-        self.assertFalse(OptimizationConfig().densification_fixed_radiance)
-        self.assertFalse(baseline.densification_fixed_radiance)
-        self.assertEqual(asdict(cfg), dict(asdict(baseline), densification_fixed_radiance=True))
-        with TemporaryDirectory() as tmp:
-            save_run_config(Path(tmp), cfg, "test")
-            saved = ["--config", str(Path(tmp) / RUN_CONFIG_FILENAME)]
-            self.assertTrue(parse(*saved).densification_fixed_radiance)
-            self.assertFalse(parse(*saved, "--no-densification-fixed-radiance").densification_fixed_radiance)
-            (Path(tmp) / "points_final.ply").write_text("ply\n")
-            resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
-            self.assertTrue(parse(*resume).densification_fixed_radiance)
-            old = load_run_config(Path(tmp))
-            del old["optimization_config"]["densification_fixed_radiance"]
-            (Path(tmp) / RUN_CONFIG_FILENAME).write_text(yaml.safe_dump(old))
-            self.assertFalse(parse(*resume).densification_fixed_radiance)
-            self.assertTrue(parse(*resume, "--densification-fixed-radiance").densification_fixed_radiance)
-        cfg.densification_image_space = False
-        cfg.validate()
-        cfg.densification_full_position = True
-        with self.assertRaisesRegex(ValueError, "densification-fixed-radiance"):
-            cfg.validate()
-
     def test_slab_normal_training_override_and_restore(self):
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml"
         cfg = parse("--config", str(preset), "--ggx-slab-shading-normal")
         original = parse("--config", str(preset))
         self.assertFalse(RendererSettingsConfig().ggx_slab_shading_normal)
@@ -207,7 +223,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_traversal_limits_and_saved_config(self):
         presets = Path(__file__).resolve().parents[1] / "config"
-        for args in ([], ["--config", str(presets / "ggx_default.yaml")],
+        for args in ([], ["--config", str(presets / "ggx_bounded_relative_default.yaml")],
                      ["--config", str(presets / "lambertian_default.yaml")]):
             defaults = parse(*args).renderer_settings
             self.assertFalse(defaults.share_local_layer_direct_lighting)
@@ -226,7 +242,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_bundled_viewer_traversal_matches_ggx_training(self):
         root = Path(__file__).resolve().parents[1]
-        ggx = parse("--config", str(root / "config/ggx_default.yaml")).renderer_settings
+        ggx = parse("--config", str(root / "config/ggx_bounded_relative_default.yaml")).renderer_settings
         assets = root / "Assets"
         for path in (assets / "Starter/viewer.yaml", *sorted((assets / "PathTracing").glob("*/viewer.yaml"))):
             with self.subTest(preset=path):
@@ -235,24 +251,37 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(preset["max_local_surfel_hits"], ggx.max_local_surfel_hits)
                 self.assertFalse(preset.get("share_local_layer_direct_lighting", False))
 
+    def test_position_schedule_keeps_material_and_radius_rates_constant(self):
+        from optimizers import create_learning_rate_schedules, update_optimizer_learning_rates
+
+        cfg = parse("--lr-pos", "0.1", "--lr-scale", "0.02", "--lr-emission", "0.03",
+                    "--position-lr-scene-scale", "--position-lr-decay", "--position-lr-scale-final", "0.01",
+                    "--lr-decay-max-steps", "10")
+        schedules = create_learning_rate_schedules(cfg, position_scene_scale=2.)
+        optimizer = Mock(param_groups=[{"name": name} for name in ("position", "scale", "rotation", "albedo")])
+        for step, expected in ((0, .2), (5, .02), (10, .002), (20, .002)):
+            rates = update_optimizer_learning_rates(optimizer, schedules, step)
+            self.assertAlmostEqual(rates["position"], expected)
+            for name in ("scale", "rotation", "albedo", "emission"):
+                self.assertEqual(rates[name], getattr(cfg, "learning_rate_" + name))
+
     def test_ggx_shared_training_schedule(self):
         from training import next_densification_iteration_after
         from training_helpers import scheduled_densification_grad_abs_min
 
-        preset = Path(__file__).resolve().parents[1] / "config/ggx_default.yaml"
+        preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml"
         cfg = parse("--config", str(preset))
         self.assertTrue(cfg.use_position_lr_scene_scale)
-        self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.00018, .0075))
-        self.assertEqual((cfg.rgb_highlight_bound_fraction, cfg.rgb_highlight_floor), (.0175, .03))
+        self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.0009, .0075))
         self.assertEqual(cfg.densification_clone_second_view_ratio, .4)
         self.assertIsNone(cfg.prune_near_frustum)
         self.assertTrue(cfg.densification_delayed_refinement)
         self.assertTrue(cfg.densification_use_cloning)
         self.assertEqual(next_densification_iteration_after(0, cfg.densify_after, cfg.densification_interval), 401)
         self.assertEqual((cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final),
-                         (.00030, .000315))
-        for step, expected in ((0, .00030), (10000, .00030), (15000, .0003096966991411),
-                               (20000, .000315), (cfg.iterations, .000315)):
+                         (.00004, .00006))
+        for step, expected in ((0, .00004), (12000, .00004), (16000, .0000529289321881),
+                               (20000, .00006), (cfg.iterations, .00006)):
             with self.subTest(step=step):
                 self.assertAlmostEqual(scheduled_densification_grad_abs_min(
                     cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final, step,
@@ -262,10 +291,10 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_ggx_surface_defaults_and_export_overrides(self):
         presets = Path(__file__).resolve().parents[1] / "config"
-        args = ["--config", str(presets / "ggx_default.yaml")]
+        args = ["--config", str(presets / "ggx_bounded_relative_default.yaml")]
         cfg = parse(*args)
         self.assertEqual((cfg.normal_consistency_mode, cfg.normal_consistency_weight,
-                          cfg.normal_consistency_start_iteration), ("pgsr", .001, 2000))
+                          cfg.normal_consistency_start_iteration), ("pgsr", .01, 2000))
         self.assertFalse(cfg.normal_from_depth_use_mean_depth)
         self.assertEqual(cfg.mesh_extraction_depth_key, "front_depth")
         self.assertTrue(cfg.mesh_export_learned_normals)
@@ -289,11 +318,11 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_mesh_scoring_defaults(self):
         preset_dir = Path(__file__).resolve().parents[1] / "config"
-        for preset in (None, "ggx_default.yaml", "lambertian_default.yaml"):
+        for preset in (None, "ggx_bounded_relative_default.yaml", "lambertian_default.yaml"):
             with self.subTest(preset=preset):
                 args = ["--config", str(preset_dir / preset)] if preset else []
                 cfg = parse(*args)
-                self.assertEqual(cfg.mesh_extraction_interval, 1000 if preset == "ggx_default.yaml" else 0)
+                self.assertEqual(cfg.mesh_extraction_interval, 2000 if preset == "ggx_bounded_relative_default.yaml" else 0)
                 self.assertEqual((cfg.mesh_min_free_vram_gib, cfg.mesh_vram_wait_seconds, cfg.mesh_oom_retries),
                                  (5.0, 600.0, 2))
                 self.assertTrue(cfg.save_final_mesh)
@@ -314,47 +343,6 @@ class ConfigurationTests(unittest.TestCase):
                             ("--mesh-oom-retries", "-1")):
             with self.subTest(flag=flag, value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse(flag, value)
-
-    def test_rgb_highlight_weights_follow_camera_bounds_and_config(self):
-        from losses import compute_rgb_highlight_weights
-
-        preset_dir = Path(__file__).resolve().parents[1] / "config"
-        for bsdf, weighting in (("ggx", True), ("lambertian", False)):
-            with self.subTest(bsdf=bsdf):
-                config = parse("--config", str(preset_dir / f"{bsdf}_default.yaml"))
-                self.assertEqual(config.rgb_highlight_weighting, weighting)
-
-        floor = parse("--rgb-highlight-floor", "0").rgb_highlight_floor
-        self.assertEqual(floor, 0.0)
-        with TemporaryDirectory() as tmp:
-            preset = Path(tmp) / "settings.yaml"
-            preset.write_text("rgb_highlight_weighting: true\nrgb_highlight_floor: 0.02\nrgb_highlight_bound_fraction: 0.2\n")
-            config = parse("--config", str(preset))
-            self.assertTrue(config.rgb_highlight_weighting)
-            self.assertEqual(config.rgb_highlight_floor, 0.02)
-            self.assertEqual(config.rgb_highlight_bound_fraction, 0.2)
-            self.assertFalse(parse("--config", str(preset), "--no-rgb-highlight-weighting").rgb_highlight_weighting)
-            self.assertEqual(parse("--config", str(preset), "--rgb-highlight-floor", "0.1").rgb_highlight_floor, 0.1)
-            self.assertEqual(parse("--config", str(preset), "--rgb-highlight-bound-fraction", "1").rgb_highlight_bound_fraction, 1.)
-        for invalid in ("-0.1", "1.1", "nan"):
-            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                parse("--rgb-highlight-floor", invalid)
-        for invalid in ("0", "nan", "1.1"):
-            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                parse("--rgb-highlight-bound-fraction", invalid)
-
-        # Same RGB in both cameras. The second sample exercises the asymptote and alpha is ignored.
-        image = np.repeat(np.array([[[1.99], [1.e20]]]), 4, axis=-1)
-        image[..., 3] = 0.
-        bounds = {"B": np.array([[1.99, 0.99]]), "A": np.array([[0.99, 0.49]])}
-        weights = compute_rgb_highlight_weights({"A": image, "B": image}, bounds, floor)
-        np.testing.assert_allclose(weights["A"], [[0.5, 0.0]])
-        np.testing.assert_allclose(weights["B"], [[16./17., 0.0]])
-        with_floor = compute_rgb_highlight_weights({"A": image}, bounds, 0.005)
-        np.testing.assert_allclose(with_floor["A"], [[0.5025, 0.005]])
-        self.assertEqual(compute_rgb_highlight_weights({"A": image}, {}, floor), {})
-        with self.assertRaisesRegex(ValueError, "Missing.*'C'"):
-            compute_rgb_highlight_weights({"C": image}, bounds, floor)
 
     def test_relative_huber_source_and_gain(self):
         from losses import compute_l2_loss, compute_l2_grad
@@ -419,7 +407,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, .1)
         ggx_path = str(Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml")
         ggx = parse("--config", ggx_path)
-        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta, ggx.rgb_highlight_floor), ("relative_huber", .08, .03))
+        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta), ("relative_huber", .08))
         self.assertEqual(ggx.rgb_relative_huber_tail, "sqrt")
         self.assertEqual(parse("--rgb-objective", "relative_huber").rgb_relative_huber_tail, "linear")
         override = parse("--config", ggx_path, "--rgb-relative-huber-tail", "linear")
@@ -539,6 +527,19 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(restored.output_dir, run)
             self.assertIsNone(restored.viewer_session)
 
+    def test_unknown_fields_are_ignored_only_in_run_snapshots(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "preset.yaml"
+            settings = {"iterations": 123, "obsolete_setting": True}
+            path.write_text(yaml.safe_dump({"optimization_config": settings, "renderer_config": {"photons": 10}}))
+            restored = parse("--config", str(path))
+            self.assertEqual(restored.iterations, 123)
+            self.assertNotIn("obsolete_setting", asdict(restored))
+            self.assertNotIn("photons", asdict(restored.renderer_settings))
+            path.write_text(yaml.safe_dump(settings))
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse("--config", str(path))
+
     def test_preset_paths_expand_home_and_accept_launch_overrides(self):
         with TemporaryDirectory() as tmp:
             preset = Path(tmp) / "paths.yaml"
@@ -600,9 +601,9 @@ class ConfigurationTests(unittest.TestCase):
                              [0.75, 1., 1., 10., 20., 30., 0.125, 1., 3.])
 
     def test_regularizers_and_rebuild_schedule_belong_to_optimization(self):
-        expected = dict(depth_distort_world_space=False, depth_distort_squared=False,
+        expected = dict(depth_distort_world_space=False,
                         normal_from_depth_use_mean_depth=True, rebuild_bvh_interval=75)
-        cfg = parse("--no-depth-distort-world-space", "--no-depth-distort-squared",
+        cfg = parse("--no-depth-distort-world-space",
                     "--normal-from-depth-use-mean-depth", "--rebuild-bvh-interval", "75")
         self.assertEqual({key: getattr(cfg, key) for key in expected}, expected)
         self.assertFalse(expected.keys() & asdict(cfg.renderer_settings).keys())
@@ -616,9 +617,9 @@ class ConfigurationTests(unittest.TestCase):
             run = dict(renderer_config=expected, scene_xml="scene.xml", dataset_path=tmp)
             (Path(tmp) / "run_config.json").write_text(json.dumps(run))
             (Path(tmp) / "points_final.ply").write_text("ply\n")
-            restored = parse("--checkpoint", tmp, "--depth-distort-squared")
+            restored = parse("--checkpoint", tmp, "--depth-distort-world-space")
             self.assertEqual({key: getattr(restored, key) for key in expected},
-                             expected | {"depth_distort_squared": True})
+                             expected | {"depth_distort_world_space": True})
 
     def test_normal_consistency_mode(self):
         key, flag = "normal_consistency_mode", "--normal-consistency-mode"
@@ -682,12 +683,12 @@ class ConfigurationTests(unittest.TestCase):
     def test_presets_and_independent_sample_budgets(self):
         self.assertEqual(parse().renderer_settings.integrator, "path_tracing")
         presets = Path(__file__).resolve().parents[1] / "config"
-        for name in ("ggx_default.yaml", "lambertian_default.yaml"):
+        for name in ("ggx_bounded_relative_default.yaml", "lambertian_default.yaml"):
             cfg = parse("--config", str(presets / name))
             settings = cfg.renderer_settings.as_dict(cfg)
             self.assertEqual((settings["path_samples"], settings["adjoint_spp"]), (8, 8))
             self.assertEqual(cfg.rebuild_bvh_interval, 0)
-            if name == "ggx_default.yaml":
+            if name == "ggx_bounded_relative_default.yaml":
                 self.assertEqual((settings["path_bounces"], settings["adjoint_bounces"]), (3, 3))
         for mode in ("hybrid", "direct", "path_tracing"):
             cfg = parse("--integrator", mode, "--forward-spp", "3", "--adjoint-quality", "final",
@@ -779,6 +780,162 @@ def write_scene(root, old_ply=False, second_receiver=False, *, lamp_surfels=1, b
 
 
 class RendererTests(unittest.TestCase):
+    def test_adam_updates_log_radii_and_carries_momentum_across_masked_views(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp))
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(
+                logging=5, path_samples=2, adjoint_spp=2, renderer_seed=137))
+            try:
+                renderer.set_point_scale(.5, 0, 0)
+                renderer.set_point_scale(.75, 1, 0)
+                radius = renderer.get_point_parameters()["scale"][0].copy()
+                target = np.zeros_like(renderer.render_forward("camera")["camera"]["raw"])
+                renderer.upload_training_targets({"camera": target})
+                gradients, _ = renderer.render_rgb_loss_backward(["camera"])
+                grad = radius * gradients["scale"][0]
+                self.assertGreater(np.linalg.norm(grad), 0.)
+                options = dict(learning_rate_scale=.02, adam_beta1=.5, adam_beta2=.75, adam_epsilon=.01)
+                renderer.apply_device_training_step(options)
+                state = renderer.capture_device_adam_state()
+                np.testing.assert_allclose(state["scale_m"][0], .5 * grad, rtol=1e-5)
+                np.testing.assert_allclose(state["scale_v"][0], .25 * grad**2, rtol=1e-5)
+                renderer.sync_point_parameters_from_gpu()
+                expected = radius * np.exp(-.02 * grad / (np.abs(grad) + .01))
+                np.testing.assert_allclose(renderer.get_point_parameters()["scale"][0], expected, rtol=1e-6)
+
+                mask = np.zeros(target.shape[:2], dtype=np.float32)
+                renderer.upload_training_targets({"camera": target}, rgb_weights={"camera": mask})
+                renderer.render_training_step(["camera"], options)
+                next_state = renderer.capture_device_adam_state()
+                np.testing.assert_allclose(next_state["scale_m"][0], .5 * state["scale_m"][0])
+                np.testing.assert_allclose(next_state["scale_v"][0], .75 * state["scale_v"][0])
+            finally:
+                del renderer
+
+    def test_absolute_gradient_reduces_pixels_and_preserves_signed_adam(self):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp), second_receiver=True)
+            settings = dict(integrator="path_tracing", surfel_bsdf="ggx", logging=5,
+                            path_samples=8, adjoint_spp=8, path_bounces=3, renderer_seed=137,
+                            adjoint_short_path_cache=True, adjoint_shadow_footprint_samples=0)
+            options = dict(densification_image_space=True, alpha_loss_weight=0.)
+            key = "clone_image_signal_per_camera"
+            r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            try:
+                # The two diagonal pixels pull the footprint in opposite directions.
+                # Isolate each pixel with an identical path sample sequence.
+                raw = r.render_forward()["camera"]["raw"].copy()
+                signals = []
+                pixels = [(0, 0), (4, 4)]
+                for subset in (pixels[:1], pixels[1:], pixels):
+                    target = raw.copy()
+                    for y, x in subset:
+                        target[y, x, :3] += 1.
+                    r.upload_training_targets({"camera": target})
+                    _, result = r.render_rgb_loss_backward(["camera"], options)
+                    signals.append(result["gradient_stats"][key].copy())
+                _, result = r.render_rgb_loss_backward(["camera"], dict(options, densification_abs_gradient=True))
+                absolute = result["gradient_stats"][key]
+                np.testing.assert_allclose(signals[2], signals[0] + signals[1], rtol=2e-4, atol=1e-8)
+                np.testing.assert_allclose(absolute, np.abs(signals[0]) + np.abs(signals[1]), rtol=2e-4, atol=1e-8)
+                self.assertTrue(np.all(absolute[0, 0, :2] > np.abs(signals[2][0, 0, :2])))
+                np.testing.assert_array_equal(absolute[-1], 0.)  # fixed light
+                with self.assertRaisesRegex(ValueError, "densification_image_space"):
+                    r.render_rgb_loss_backward(["camera"], dict(densification_abs_gradient=True))
+            finally:
+                del r
+
+            def step(enabled):
+                renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+                try:
+                    renderer.upload_training_targets({"camera": target})
+                    renderer.render_training_step(["camera"], dict(
+                        options, learning_rate_position=.001, densification_abs_gradient=enabled,
+                        densification_downweight_normal_gradients=enabled,
+                        accumulate_densification_stats=True, track_densification_cameras=True))
+                    return (renderer.capture_device_adam_state(), renderer.get_densification_stats(),
+                            renderer.get_densification_camera_sums())
+                finally:
+                    del renderer
+
+            signed, rectified = step(False), step(True)
+            self.assertGreater(np.linalg.norm(signed[0]["position_m"]), 0.)
+            for name in signed[0]:
+                np.testing.assert_allclose(signed[0][name], rectified[0][name], rtol=2e-4, atol=1e-9, err_msg=name)
+            np.testing.assert_allclose(rectified[2], np.linalg.norm(absolute, axis=-1), rtol=2e-4, atol=1e-8)
+            np.testing.assert_allclose(signed[1]["direction_sum"], rectified[1]["direction_sum"], atol=1e-8)
+            self.assertGreater(rectified[2][0, 0], signed[2][0, 0])
+
+    def test_densification_counts_each_visible_camera_even_without_replay(self):
+        import pale
+        import xml.etree.ElementTree as ET
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            write_scene(root)
+            scene = ET.fromstring(SCENE)
+            for name in ("masked", "miss"):
+                sensor = ET.fromstring(SCENE).find("sensor")
+                sensor.set("id", name)
+                if name == "miss":
+                    sensor.find("transform/lookat").attrib.update(origin="10,0,2", target="10,0,0")
+                scene.append(sensor)
+            ET.ElementTree(scene).write(root / "scene.xml")
+            settings = dict(integrator="path_tracing", logging=5, path_samples=2, adjoint_spp=2,
+                            path_bounces=2, adjoint_shadow_footprint_samples=0,
+                            adjoint_short_path_cache=True, enable_primal_activity_tracking=False)
+            options = dict(densification_image_space=True, densification_abs_gradient=True,
+                           densification_downweight_normal_gradients=True, return_gradient_stats=True,
+                           accumulate_densification_stats=True, track_densification_cameras=True)
+            r = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            try:
+                names = r.get_camera_names()
+                frames = r.render_forward()
+                targets = {name: np.zeros_like(frame["raw"]) for name, frame in frames.items()}
+                weights = {name: np.full((5, 5), name != "masked", dtype=np.float32) for name in names}
+                r.upload_training_targets(targets, rgb_weights=weights)
+                # Reuse the same films in separate backward calls. Other
+                # rendered cameras must not leak into the selected subset.
+                for name in ("miss", "masked", "camera"):
+                    r.render_rgb_backward_from_current_forward([name], options)
+                    expected = {"miss": 0, "masked": 1, "camera": 2}[name]
+                    np.testing.assert_array_equal(r.get_densification_stats()["position_count"].ravel(),
+                                                  [expected, 0])
+                separate = r.get_densification_stats()
+                r.reset_densification_stats()
+                stats = r.render_training_step(names, options)["gradient_stats"]
+                np.testing.assert_array_equal(stats["camera_surface_visible"][0],
+                                              [name != "miss" for name in names])
+                self.assertEqual(stats["clone_signal_record_count_per_camera"][0, names.index("masked")], 0)
+                score = np.linalg.norm(stats["clone_image_signal_per_camera"][0, names.index("camera")])
+                self.assertGreater(score, 0)
+                combined = r.get_densification_stats()
+                np.testing.assert_array_equal(combined["position_count"].ravel(), [2, 0])
+                np.testing.assert_allclose(combined["position_sum"].ravel(), [score, 0], rtol=2e-5)
+                np.testing.assert_allclose(r.get_densification_camera_sums()[0],
+                                           [score if name == "camera" else 0 for name in names], rtol=2e-5)
+                for key in combined:
+                    np.testing.assert_allclose(combined[key], separate[key], rtol=2e-5, atol=1e-8)
+            finally:
+                del r
+
+            # The one-camera preset reuses a single film. A miss must clear
+            # the previous camera's visibility even with no replay records.
+            shared = pale.Renderer(tmp, "scene.xml", "points.ply", settings | {"single_camera_buffers": True})
+            try:
+                shared.upload_training_targets(targets, rgb_weights=weights)
+                for name, count in (("masked", 1), ("miss", 1), ("masked", 2)):
+                    shared.render_rgb_training_step([name], options)
+                    window = shared.get_densification_stats()
+                    np.testing.assert_array_equal(window["position_count"].ravel(), [count, 0])
+                    np.testing.assert_array_equal(window["position_sum"], 0.)
+            finally:
+                del shared
+
     def test_many_surfel_lights_preserve_sampled_endpoints(self):
         import pale
         from losses import compute_l2_grad
@@ -898,7 +1055,7 @@ class RendererTests(unittest.TestCase):
                 full.upload_training_targets(targets)
                 shared.upload_training_targets(targets)
                 options = dict(alpha_loss_weight=.2, use_normal_consistency=True,
-                               normal_consistency_weight=.01, densification_relative_error=True,
+                               normal_consistency_weight=.01,
                                accumulate_densification_stats=True, track_densification_cameras=True,
                                densification_image_space=True)
                 expected = full.evaluate_loss_from_current_forward(names, options)
@@ -1049,55 +1206,6 @@ class RendererTests(unittest.TestCase):
             (root / "scene.xml").write_text(SCENE.replace('id="camera"', f'id="{name}"'), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Camera ID exceeds 127 bytes"):
                 pale.Renderer(tmp, "scene.xml", "points.ply", dict(logging=5))
-
-    def test_direct_diffuse_bound_from_initialized_mesh_and_surfel_emitters(self):
-        import pale
-
-        with TemporaryDirectory() as tmp, chdir(tmp):
-            root = Path(tmp)
-            write_scene(root)
-            (root / "square.obj").write_text("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3\nf 1 3 4\n")
-            mesh = """<shape type="obj" id="square">
-                <string name="filename" value="square.obj"/>
-                <transform name="to_world"><translate x="1" z="1"/><scale x="0.1" y="0.2"/></transform>
-                <emitter type="area"><rgb name="radiance" value="10,20,30"/></emitter></shape>"""
-            (root / "scene.xml").write_text(SCENE.replace('value="24"', 'value="2"').replace("</scene>", mesh + "</scene>"))
-            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", dict(
-                integrator="path_tracing", logging=5, emitter_response_matrix=np.eye(3).tolist()))
-            try:
-                bound = renderer.get_rgb_highlight_reference_luminance()["camera"]
-                fraction = .05
-                reference = renderer.get_rgb_highlight_reference_luminance(fraction)["camera"]
-                self.assertEqual(bound.shape, (5, 5))
-                luma = np.array([.2126, .7152, .0722])
-                mesh_y, surfel_y = luma @ [10, 20, 30], luma @ [40, 30, 20]
-                # Centre ray misses both lights. The two rays to its right pass through their centres.
-                r = np.hypot(.1, .2)
-                self.assertAlmostEqual(bound[2, 2], mesh_y * .08 / (np.pi * (1.-r)**2)
-                                       + surfel_y * .01 / .4**2, places=5)
-                self.assertAlmostEqual(bound[2, 3], mesh_y * .08 / (np.pi * (.5/np.hypot(1.,.5)-r)**2)
-                                       + surfel_y, places=5)
-                self.assertAlmostEqual(bound[2, 4], mesh_y + surfel_y * .01 / (.5/np.sqrt(2.)-.1)**2, places=5)
-                self.assertAlmostEqual(reference[2, 2], fraction * bound[2, 2], places=5)
-                self.assertAlmostEqual(reference[2, 3], fraction * (bound[2, 3] - surfel_y) + surfel_y, places=5)
-                self.assertAlmostEqual(reference[2, 4], fraction * (bound[2, 4] - mesh_y) + mesh_y, places=5)
-                # The closest admissible centre-ray receiver is at z=0.1.
-                # Lamp visibility is still evaluated along the entire ray.
-                get_ref = renderer.get_rgb_highlight_reference_luminance
-                limited = get_ref(fraction, receiver_bounds=[[-3, -3, -.1], [3, 3, .1]])["camera"]
-                expected = mesh_y * .08 / (np.pi * (np.hypot(1., .9) - r)**2)
-                expected += surfel_y * .01 / (np.hypot(.5, .9) - .1)**2
-                self.assertAlmostEqual(limited[2, 2], fraction * expected, places=5)
-                self.assertLess(limited[2, 2], reference[2, 2])
-                self.assertGreaterEqual(limited[2, 3], surfel_y - 1.e-5)
-                self.assertGreaterEqual(limited[2, 4], mesh_y - 1.e-5)
-                self.assertTrue(np.all(limited <= reference + 1.e-12))
-                missed = get_ref(fraction, [[3, 3, 3], [4, 4, 4]])["camera"]
-                np.testing.assert_array_equal(missed, reference)
-                with self.assertRaisesRegex(ValueError, "Receiver bounds"):
-                    get_ref(fraction, [[0, 0, 0], [1, 0, 1]])
-            finally:
-                del renderer
 
     def test_rgb_pixel_weights_scale_the_camera_source_for_all_ggx_parameters(self):
         import pale
@@ -1370,7 +1478,7 @@ class OidnTrainingTests(unittest.TestCase):
                     raw_loss = compute_l2_loss(raw[..., :3], target[..., :3])
                     alpha = raw[..., 3] - target[..., 3]
                     relative = dict(rgb_huber_delta=.1, rgb_relative_anchor=.1, rgb_relative_floor=.02)
-                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_asinh_scale": .2}, {"rgb_huber_delta": .2},
+                    modes = ({}, {"rgb_target_scale": .2}, {"rgb_huber_delta": .2},
                              relative, dict(relative, rgb_relative_huber_tail="sqrt"))
                     for invalid in (dict(relative, rgb_relative_huber_tail="unknown"),
                                     dict(rgb_huber_delta=.1, rgb_relative_huber_tail="sqrt")):

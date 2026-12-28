@@ -8,27 +8,19 @@ iterations: 5000
 one_camera_per_iteration: true
 camera_sampling_mode: round_robin
 camera_sampling_seed: 0
-scale_single_camera_gradients: false
 target_color_space: linear
 # Fit the emitter in the original HDR radiance units.
 radiance_scaling: unscaled
 rgb_objective: relative_huber
-rgb_asinh_scale: 5  # Inactive with the Huber objective.
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
 # Dark-pixel weight is bounded by the anchor divided by the floor.
 rgb_huber_delta: 0.08
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
-rgb_highlight_weighting: false
-rgb_highlight_bound_fraction: 0.07
-rgb_highlight_use_initialization_bounds: false  # A room can extend beyond the initial points.
-rgb_highlight_floor: 0.03
 
 # Fit emission and geometry while keeping scattering fixed.
 optimizer_type: adam
 use_device_training_step: true
-skip_zero_gradient_surfels: false
-use_log_scale: true
 learning_rate: 1
 learning_rate_position: 0.00018
 use_position_lr_scene_scale: true
@@ -41,9 +33,6 @@ learning_rate_roughness: 0
 learning_rate_metalness: 0
 learning_rate_emission: 0.1
 optimize_emitter_geometry: true
-use_global_lr_decay: false
-global_lr_scale_init: 1
-global_lr_scale_final: 0.5
 use_position_lr_decay: true
 position_lr_decay_exponential: true
 position_lr_scale_init: 1
@@ -59,7 +48,6 @@ normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.04
 depth_distort_start_iteration: 0
 depth_distort_world_space: true
-depth_distort_squared: false
 alpha_loss_weight: 0.1
 alpha_loss_start_iteration: 0
 alpha_loss_absolute: true
@@ -108,11 +96,6 @@ rebuild_bvh_interval: 0
 densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
-densification_full_gradient_norm: false
-densification_relative_error: true
-densification_radiance_floor: 0.15
-densification_full_position: false
-densification_fixed_radiance: false  # Score footprint changes at fixed radiance. Is automatically disabled when blended normals is also disabled.
 densification_downweight_normal_gradients: true
 densification_max_new_fraction: 1
 densification_diagnostics: true

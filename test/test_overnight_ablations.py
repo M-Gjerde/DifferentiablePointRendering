@@ -33,15 +33,11 @@ class OvernightAblationsTests(unittest.TestCase):
         suite.resolve_learning_rates(base)
         operational = {"assets_root", "dataset_path", "output_dir", "output_dir_is_explicit",
                        "ground_truth", "enable_metrics", "enable_image_preview"}
-        for variant, expected in (
-            ("workbench_no_radiance", {"densification_relative_error", "densification_radiance_bias_strength"}),
-            ("horse_no_intra_slab", {"intra_slab_depth_weight"}),
-        ):
-            config = suite.make_config(Path("/dataset"), Path("/output"), Path("/gt"), variant, "both")
-            changed = {key for key, value in asdict(config).items() if value != asdict(base)[key]}
-            self.assertEqual(changed - operational, expected)
-            self.assertGreater(config.depth_distort_weight, 0)
-            self.assertGreater(config.normal_consistency_weight, 0)
+        config = suite.make_config(Path("/dataset"), Path("/output"), Path("/gt"), "horse_no_intra_slab", "both")
+        changed = {key for key, value in asdict(config).items() if value != asdict(base)[key]}
+        self.assertEqual(changed - operational, {"intra_slab_depth_weight"})
+        self.assertGreater(config.depth_distort_weight, 0)
+        self.assertGreater(config.normal_consistency_weight, 0)
 
     def test_final_iteration_only_and_no_training_psnr_substitution(self):
         with tempfile.TemporaryDirectory() as directory:

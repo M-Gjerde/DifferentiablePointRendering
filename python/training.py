@@ -474,13 +474,11 @@ def mls_step_options(config: OptimizationConfig, iteration: int, topology_change
 def make_device_training_step_options(
         config: OptimizationConfig,
         active_learning_rates: dict[str, float],
-        camera_batch_scale: float,
         return_gradient_stats: bool = False,
         accumulate_densification_stats: bool = False,
         include_depth_distortion: bool = False,
         include_normal_consistency: bool = False,
         include_intra_slab_depth: bool = False,
-        rgb_asinh_scale: float = 0.0,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
         rgb_relative_anchor: float = 0.0,
@@ -491,7 +489,6 @@ def make_device_training_step_options(
     return {
         "optimizer": config.optimizer_type,
         "minimum_roughness": renderer_settings.minimum_roughness,
-        "rgb_asinh_scale": rgb_asinh_scale,
         "rgb_target_scale": rgb_target_scale,
         "rgb_huber_delta": rgb_huber_delta,
         "rgb_relative_anchor": rgb_relative_anchor,
@@ -499,8 +496,6 @@ def make_device_training_step_options(
         "rgb_relative_huber_tail": rgb_relative_huber_tail,
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
-        "skip_zero_gradient_surfels": bool(config.skip_zero_gradient_surfels),
-        "use_log_scale": bool(config.use_log_scale),
         "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
         "emitter_reconstruction": config.emitter_reconstruction,
         "learning_rate_position": active_learning_rates.get(
@@ -530,21 +525,15 @@ def make_device_training_step_options(
         "learning_rate_emission": active_learning_rates.get("emission", config.learning_rate_emission),
         "learning_rate_roughness": active_learning_rates.get("roughness", config.learning_rate_roughness),
         "learning_rate_metalness": active_learning_rates.get("metalness", config.learning_rate_metalness),
-        "camera_batch_scale": camera_batch_scale,
         "return_gradient_stats": return_gradient_stats,
         "accumulate_densification_stats": accumulate_densification_stats,
         "densification_downweight_normal_gradients": bool(config.densification_downweight_normal_gradients),
-        "densification_relative_error": bool(config.densification_relative_error and
-                                              (return_gradient_stats or accumulate_densification_stats)),
-        "densification_radiance_floor": float(config.densification_radiance_floor),
         "alpha_loss_weight": float(config.alpha_loss_weight),
         "alpha_loss_opacity_only": bool(config.alpha_loss_opacity_only),
         "alpha_loss_beta_gradients": bool(config.alpha_loss_beta_gradients),
         "alpha_loss_absolute": bool(config.alpha_loss_absolute),
-        "densification_full_position": bool(config.densification_full_position),
-        "densification_fixed_radiance": bool(config.densification_fixed_radiance),
         "densification_image_space": bool(config.densification_image_space),
-        "densification_full_gradient_norm": bool(config.densification_full_gradient_norm),
+        "densification_abs_gradient": bool(config.densification_abs_gradient),
         "include_depth_distortion": include_depth_distortion,
         "include_normal_consistency": include_normal_consistency,
         "include_intra_slab_depth": include_intra_slab_depth,
@@ -597,17 +586,11 @@ def compute_iteration_gradients(
         active_depth_distortion_weight: float,
         normal_consistency_weight: float,
         intra_slab_depth_weight: float,
-        densification_relative_error: bool = False,
-        densification_radiance_floor: float = 0.01,
-        # False retains the local footprint-translation clone signal; True replaces
-        # it with the complete position gradient, including transport derivatives.
-        densification_full_position: bool = False,
         densification_image_space: bool = False,
         alpha_loss_weight: float = 0.0,
         alpha_loss_opacity_only: bool = False,
         alpha_loss_beta_gradients: bool = True,
         alpha_loss_absolute: bool = False,
-        rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         denoise_adjoint_source: bool = False,
@@ -615,10 +598,10 @@ def compute_iteration_gradients(
         rgb_huber_delta: float = 0.0,
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
-        densification_fixed_radiance: bool = False,
         emitter_reconstruction: bool = False,
         optimize_emitter_geometry: bool = False,
         rgb_relative_huber_tail: str = "linear",
+        densification_abs_gradient: bool = False,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -627,7 +610,6 @@ def compute_iteration_gradients(
     photo_gradients, adjoint_images = renderer.render_rgb_loss_backward(
         list(active_training_camera_ids),
         {
-            "rgb_asinh_scale": rgb_asinh_scale,
             "rgb_target_scale": rgb_target_scale,
             "rgb_huber_delta": rgb_huber_delta,
             "rgb_relative_anchor": rgb_relative_anchor,
@@ -635,11 +617,8 @@ def compute_iteration_gradients(
             "rgb_relative_huber_tail": rgb_relative_huber_tail,
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
-            "densification_relative_error": densification_relative_error,
-            "densification_radiance_floor": densification_radiance_floor,
-            "densification_full_position": densification_full_position,
-            "densification_fixed_radiance": densification_fixed_radiance,
             "densification_image_space": densification_image_space,
+            "densification_abs_gradient": densification_abs_gradient,
             "emitter_reconstruction": emitter_reconstruction,
             "optimize_emitter_geometry": optimize_emitter_geometry,
             "alpha_loss_weight": alpha_loss_weight,
@@ -848,8 +827,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         or getattr(pale, "IMAGE_SPACE_DENSIFICATION_COORDINATES", None) != "ndc"
     ):
         raise RuntimeError("Normalized image-space densification requires rebuilding the pale module")
-    if config.densification_fixed_radiance and not getattr(pale, "SUPPORTS_FIXED_RADIANCE_DENSIFICATION", False):
-        raise RuntimeError(f"Fixed-radiance densification requires rebuilding the pale module at {pale.__file__}")
+    if config.densification_abs_gradient and not getattr(pale, "SUPPORTS_ABS_GRADIENT_DENSIFICATION", False):
+        raise RuntimeError("Absolute image-space densification requires rebuilding the pale module")
+    if config.densification_interval > 0 and not getattr(pale, "SUPPORTS_VISIBLE_VIEW_DENSIFICATION", False):
+        raise RuntimeError(f"Visible-view densification requires rebuilding the pale module at {pale.__file__}")
     if (config.mls_weight or config.mls_diagnostics) and config.mls_radius_scale != 1.0 and not getattr(
             pale, "SUPPORTS_MLS_RADIUS_SCALE", False):
         raise RuntimeError(f"Changing the MLS radius requires rebuilding the pale module at {pale.__file__}")
@@ -886,33 +867,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                      f"densification gradient scale {radiance['densification_gradient_scale']:.8g}, "
                      f"Adam epsilon {radiance['adam_epsilon']:.8g}")
     rgb_weights = {}
-    highlight_receiver_bounds = None
-    if config.rgb_highlight_weighting:
-        if not hasattr(renderer, "get_rgb_highlight_reference_luminance"):
-            raise RuntimeError(f"RGB highlight weighting requires rebuilding the pale module at {pale.__file__}")
-        options = {}
-        if config.rgb_highlight_use_initialization_bounds:
-            if not getattr(pale, "SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS", False):
-                raise RuntimeError(f"Bounded highlight weighting requires rebuilding the pale module at {pale.__file__}")
-            highlight_receiver_bounds = losses.highlight_receiver_bounds(Path(config.dataset_path))
-            options["receiver_bounds"] = highlight_receiver_bounds
-            print_status(f"Limiting the diffuse lighting reference to {highlight_receiver_bounds}.")
-        rgb_weights = losses.compute_rgb_highlight_weights(
-            target_images, renderer.get_rgb_highlight_reference_luminance(config.rgb_highlight_bound_fraction, **options),
-            config.rgb_highlight_floor, offset=radiance["highlight_offset"] if radiance else 0.01,
-        )
-        if rgb_weights:
-            print_status(f"Computed RGB highlight weights from initialized emitters for {len(rgb_weights)} cameras "
-                         f"(bound fraction {config.rgb_highlight_bound_fraction:g}, floor {config.rgb_highlight_floor:g}).")
-        else:
-            print_status("No initialized emitter has positive radiance and area. Using uniform RGB weights.")
-
-    highlight_weighted = bool(rgb_weights)
     if config.emitter_reconstruction:
         # Fit HDR radiance only on the emitter. The alpha loss still sees the
         # full silhouette, including background pixels outside the emitter.
-        rgb_weights = {name: image[..., 3] * rgb_weights.get(name, 1.0)
-                       for name, image in target_images.items()}
+        rgb_weights = {name: image[..., 3] for name, image in target_images.items()}
     exposure = io_utils.training_exposure(Path(config.dataset_path))
     if exposure and exposure.get("ignore_saturation"):
         rgb_weights = io_utils.mask_saturated_targets(target_images, rgb_weights, exposure)
@@ -920,10 +878,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         total = sum(w.size for w in rgb_weights.values())
         print_status(f"Linear sensor gain {exposure['multiplier']:g}. Excluded {masked}/{total} RGB pixels ({masked/total:.2%}).")
 
-    rgb_asinh_scale = losses.resolve_rgb_asinh_scale(
-        target_images.values(), config.rgb_objective, config.rgb_asinh_scale,
-    )
-    rgb_target_scale = 0.0
+    rgb_target_scale = 5.0 if config.rgb_objective == "target" else 0.0
     relative = config.rgb_objective == "relative_huber"
     rgb_relative_anchor = config.rgb_relative_anchor if relative else 0.0
     rgb_relative_floor = config.rgb_relative_floor if relative else 0.0
@@ -935,10 +890,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         raise RuntimeError(f"Rebuild {pale.__file__} to use the square-root relative Huber tail.")
     if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
         raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
-    if config.rgb_objective == "target":
-        if not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
-            raise RuntimeError(f"Fixed-target HDR requires a newer pale module than {pale.__file__}. Rebuild pale.")
-        rgb_target_scale, rgb_asinh_scale = rgb_asinh_scale, 0.0
+    if rgb_target_scale and not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
+        raise RuntimeError(f"Fixed-target HDR requires a newer pale module than {pale.__file__}. Rebuild pale.")
     needs_denoiser = (renderer_settings.denoise_forward or renderer_settings.denoise_adjoint_source
                       or config.save_snapshot_rgb_denoised)
     if needs_denoiser and not getattr(pale, "SUPPORTS_OIDN_TRAINING", False):
@@ -948,7 +901,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         )
     if renderer_settings.ggx_slab_shading_normal and not getattr(pale, "SUPPORTS_GGX_SLAB_SHADING_NORMAL", False):
         raise RuntimeError(f"Rebuild {pale.__file__} to enable opacity-blended GGX normal gradients.")
-    if (rgb_asinh_scale or renderer_settings.stable_ggx or renderer_settings.minimum_roughness != 0.01) and not getattr(pale, "SUPPORTS_HDR_TRAINING", False):
+    if (renderer_settings.stable_ggx or renderer_settings.minimum_roughness != 0.01) and not getattr(pale, "SUPPORTS_HDR_TRAINING", False):
         raise RuntimeError(
             f"The pale module loaded from {pale.__file__} lacks the configured HDR and GGX training support. "
             "Use a current pale build."
@@ -961,21 +914,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "denoiser": "oidn_rt_hdr" if needs_denoiser else None,
-        "resolved_asinh_scale": rgb_asinh_scale,
         "resolved_target_scale": rgb_target_scale,
         "resolved_huber_delta": rgb_huber_delta,
         "resolved_relative_anchor": rgb_relative_anchor,
         "resolved_relative_floor": rgb_relative_floor,
         "rgb_relative_huber_tail": rgb_relative_huber_tail if relative else None,
-        "rgb_highlight_weighting": config.rgb_highlight_weighting,
-        "rgb_highlight_source": "initial_emitter_direct_diffuse_bound" if highlight_weighted else None,
         "sensor_exposure": exposure,
-        "rgb_highlight_floor": config.rgb_highlight_floor,
-        "rgb_highlight_bound_fraction": config.rgb_highlight_bound_fraction,
-        "rgb_highlight_receiver_bounds": highlight_receiver_bounds,
-        "scale_source": ("linear" if config.rgb_objective == "linear" else
-                         "rgb_huber_delta" if rgb_huber_delta else
-                         "explicit" if config.rgb_asinh_scale is not None else "positive_training_luminance_p75"),
+        "scale_source": "rgb_huber_delta" if rgb_huber_delta else "fixed" if rgb_target_scale else "linear",
     }, indent=2))
 
     depth_distortion_base_weight = float(config.depth_distort_weight)
@@ -1003,7 +948,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     use_intra_slab_depth = intra_slab_depth_weight != 0.0
 
     rgb_description = (f"{config.rgb_objective}, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
-                       f"{config.rgb_objective} half-MSE, hdr_scale={max(rgb_asinh_scale, rgb_target_scale):.8g}")
+                       f"{config.rgb_objective} half-MSE")
     if relative:
         rgb_description += (f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}, "
                             f"tail={rgb_relative_huber_tail}")
@@ -1099,7 +1044,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         print_status(f"Geometry metrics trail: {geometry_metrics.path}")
     mesh_checkpoint_worker = MeshCheckpointWorker(config, geometry_metrics)
 
-    optimizer = optimizers.create_masked_optimizer(
+    optimizer = optimizers.create_optimizer(
         config, positions, rotation_delta, scales, albedos, opacities, betas, powers,
         roughness=roughness, metalness=metalness,
     )
@@ -1165,7 +1110,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         alpha_loss_weight=initial_alpha_loss_weight,
         alpha_loss_absolute=config.alpha_loss_absolute,
         rgb_weights=rgb_weights,
-        rgb_asinh_scale=rgb_asinh_scale,
         rgb_target_scale=rgb_target_scale,
         rgb_huber_delta=rgb_huber_delta,
         rgb_relative_anchor=rgb_relative_anchor,
@@ -1189,7 +1133,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     densify_after = config.densify_after if config.densify_after >= 0 else densification_interval
     prune_after = config.prune_after if config.prune_after >= 0 else prune_interval
     densification_cycle_start_iteration = resume_iteration_offset
-    density_window_steps = 0
+    density_window_views = 0
     densification_cycle_interval = densification_interval
     densification_stats_skip_iterations = densification_stats_skip_for_interval(
         config=config,
@@ -1257,16 +1201,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         raise RuntimeError("Radiance scaling requires device Adam")
     if mls_enabled and not use_device_training_step:
         raise RuntimeError("Quadratic MLS requires the fused device Adam training step")
-    if use_device_training_step and config.densification_full_gradient_norm and not getattr(
-        pale, "SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION", False
-    ):
-        raise RuntimeError("Full 3D densification scoring on device requires rebuilding the pale module")
     emission_optimizer = None
     if not use_device_training_step and emitter_amplitudes.numel():
         if config.optimizer_type.lower() == "sgd":
             emission_optimizer = torch.optim.SGD([emitter_amplitudes], lr=config.learning_rate_emission, momentum=0.8)
-        elif isinstance(optimizer, optimizers.MaskedAdam):
-            emission_optimizer = optimizers.MaskedAdam([{"params": [emitter_amplitudes], "lr": config.learning_rate_emission}])
         else:
             emission_optimizer = torch.optim.Adam([emitter_amplitudes], lr=config.learning_rate_emission)
 
@@ -1286,45 +1224,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             emitter_amplitudes = helpers.remap_emission_optimizer(
                 emission_optimizer, emitter_amplitudes, keep, sources)
 
-    if config.skip_zero_gradient_surfels:
-        if not use_device_training_step:
-            raise RuntimeError(
-                "--skip-zero-gradient-surfels requires the device training path with "
-                "--optimizer adam; refusing to fall back to dense host Adam."
-            )
-        supports_skipping = getattr(renderer, "supports_zero_gradient_surfel_skipping", None)
-        if not callable(supports_skipping) or not supports_skipping():
-            raise RuntimeError(
-                "The loaded pale module does not support zero-gradient surfel skipping. "
-                "Rebuild and load the updated C++ binding."
-            )
     if use_device_training_step:
-        supports_optional_log_scale = getattr(renderer, "supports_optional_log_scale", None)
-        if not callable(supports_optional_log_scale) or not supports_optional_log_scale():
-            raise RuntimeError(
-                "The loaded pale module does not support optional log-scale optimization. "
-                "Rebuild and load the updated C++ binding."
-            )
-        if config.use_log_scale:
-            scale_parameterization = "logarithmic rho=log(s)"
-        else:
-            scale_parameterization = "linear physical radius"
-        print_status(f"[scale-optimization] Device scale parameterization: {scale_parameterization}.")
         print_status("[device-training-step] Enabled device-resident optimizer path.")
-        print_status(
-            f"[device-training-step] skip_zero_gradient_surfels={config.skip_zero_gradient_surfels}; "
-            "global Adam bias correction retained."
-        )
     elif config.use_device_training_step:
         print_status(
             "[device-training-step] Disabled: "
             + "; ".join(device_training_disabled_reasons)
-        )
-
-    if not use_device_training_step:
-        print_status(
-            "[scale-optimization] Host optimizer unchanged; "
-            "--log-scale/--no-log-scale control only the device optimizer."
         )
 
     track_clone_cameras = (config.densification_use_cloning and config.densification_clone_second_view_ratio > 0
@@ -1368,7 +1273,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             densify_position_grad_denom_np=densify_position_grad_denom_np,
             trainable_surfel_mask=trainable_surfel_mask,
             densification_grad_abs_min=gradient_threshold,
-            min_observations=density_window_steps * config.densification_min_observation_fraction,
+            min_observations=density_window_views * config.densification_min_observation_fraction,
         )
 
     transport_score_during_prune_window_np = np.zeros((positions.shape[0],), dtype=np.float64)
@@ -1446,7 +1351,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 adjoints = helpers.compute_snapshot_adjoint_images(
                     renderer=renderer, forward_out=images, target_images=target_images,
                     rgb_weights=rgb_weights, camera_ids=[camera_name],
-                    rgb_asinh_scale=rgb_asinh_scale, rgb_target_scale=rgb_target_scale,
+                    rgb_target_scale=rgb_target_scale,
                     rgb_huber_delta=rgb_huber_delta, rgb_relative_anchor=rgb_relative_anchor,
                     rgb_relative_floor=rgb_relative_floor,
                     rgb_relative_huber_tail=rgb_relative_huber_tail,
@@ -1593,11 +1498,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     global_iteration, densification_cycle_interval,
                     densification_cycle_start_iteration, densification_stats_skip_iterations,
                 )
-                # Count steps, including zero scores. The first, resumed and
-                # skipped windows can have different lengths from the interval.
-                if accumulate_density:
-                    density_window_steps += 1
-                min_observations = density_window_steps * config.densification_min_observation_fraction
                 densification_is_due = (
                     topology_updates_enabled and densification_interval > 0
                     and next_densification_iteration is not None and global_iteration >= next_densification_iteration
@@ -1650,6 +1550,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     iteration=global_iteration,
                     config=config,
                 )
+                # The optional floor is a fraction of all sampled views in the
+                # window, in the same units as each surfel's visibility count.
+                if accumulate_density:
+                    density_window_views += len(active_training_camera_ids)
+                min_observations = density_window_views * config.densification_min_observation_fraction
 
                 active_alpha_loss_weight = helpers.scheduled_regularizer_weight(
                     config.alpha_loss_weight,
@@ -1686,17 +1591,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         active_training_camera_ids,
                         config.one_camera_per_iteration,
                     )
-                    camera_batch_scale = (
-                        float(len(training_camera_ids)) / float(len(active_training_camera_ids))
-                        if config.one_camera_per_iteration and config.scale_single_camera_gradients
-                        else 1.0
-                    )
                     device_step_options = make_device_training_step_options(
                         config=config,
                         active_learning_rates=active_learning_rates,
-                        camera_batch_scale=camera_batch_scale,
                         accumulate_densification_stats=accumulate_density,
-                        rgb_asinh_scale=rgb_asinh_scale,
                         rgb_target_scale=rgb_target_scale,
                         rgb_huber_delta=rgb_huber_delta,
                         rgb_relative_anchor=rgb_relative_anchor,
@@ -2060,7 +1958,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         # metadata after pruning changes the canonical rows.
                         density_window_downloaded = True
 
-                        optimizer = optimizers.create_masked_optimizer(
+                        optimizer = optimizers.create_optimizer(
                             config,
                             positions,
                             rotation_delta,
@@ -2112,7 +2010,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         densify_position_grad_denom_np[:] = 0.0
                         densify_position_grad_vector_accum_np[:] = 0.0
                         densification_cycle_start_iteration = global_iteration
-                        density_window_steps = 0
+                        density_window_views = 0
                         densification_cycle_interval = densification_interval
                         densification_stats_skip_iterations = densification_stats_skip_for_interval(
                             config=config,
@@ -2351,9 +2249,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     normal_consistency_weight=active_normal_consistency_weight,
                     normal_consistency_mode=config.normal_consistency_mode,
                     intra_slab_depth_weight=intra_slab_depth_weight,
-                    densification_relative_error=bool(config.densification_relative_error and densification_interval > 0),
-                    densification_radiance_floor=float(config.densification_radiance_floor),
-                    rgb_asinh_scale=rgb_asinh_scale,
                     rgb_target_scale=rgb_target_scale,
                     rgb_huber_delta=rgb_huber_delta,
                     rgb_relative_anchor=rgb_relative_anchor,
@@ -2365,9 +2260,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     alpha_loss_opacity_only=bool(config.alpha_loss_opacity_only),
                     alpha_loss_beta_gradients=bool(config.alpha_loss_beta_gradients),
                     alpha_loss_absolute=bool(config.alpha_loss_absolute),
-                    densification_full_position=bool(config.densification_full_position),
-                    densification_fixed_radiance=bool(config.densification_fixed_radiance),
                     densification_image_space=bool(config.densification_image_space),
+                    densification_abs_gradient=bool(config.densification_abs_gradient),
                     emitter_reconstruction=config.emitter_reconstruction,
                     optimize_emitter_geometry=config.optimize_emitter_geometry,
                 )
@@ -2395,35 +2289,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 visited_training_camera_ids_this_cycle.update(active_training_camera_ids)
                 camera_cycle_complete = (len(visited_training_camera_ids_this_cycle) == len(training_camera_ids))
 
-                camera_batch_scale = (
-                    float(len(training_camera_ids)) / float(len(active_training_camera_ids))
-                    if config.one_camera_per_iteration and config.scale_single_camera_gradients
-                    else 1.0
-                )
-
-                if camera_batch_scale != 1.0:
-                    photo_gradients = helpers.scale_gradient_dict(photo_gradients, camera_batch_scale)
-                    depth_regularizer_gradients = helpers.scale_gradient_dict(
-                        depth_regularizer_gradients,
-                        camera_batch_scale,
-                    )
-                    normal_regularizer_gradients = helpers.scale_gradient_dict(
-                        normal_regularizer_gradients,
-                        camera_batch_scale,
-                    )
-                    intra_slab_depth_gradients = helpers.scale_gradient_dict(
-                        intra_slab_depth_gradients,
-                        camera_batch_scale,
-                    )
-                    surface_regularizer_gradients = helpers.scale_gradient_dict(
-                        surface_regularizer_gradients,
-                        camera_batch_scale,
-                    )
-                    total_gradients = helpers.sum_gradient_dicts(
-                        photo_gradients,
-                        surface_regularizer_gradients,
-                    )
-
                 (grad_position_np, grad_rotation_np, grad_scales_np, grad_albedos_np, grad_opacities_np,
                  grad_betas_np,) = helpers.extract_total_gradient_arrays(total_gradients)
 
@@ -2444,12 +2309,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         f"Gradient shape mismatch for position: expected {tuple(positions.shape)}, got {grad_position_np.shape}")
 
                 clone_signal_per_camera_np = photo_gradient_surfel_stats.get("clone_signal_per_camera", None)
-                clone_signal_record_count_per_camera_np = photo_gradient_surfel_stats.get(
-                    "clone_signal_record_count_per_camera",
-                    None,
-                )
+                camera_surface_visible_np = photo_gradient_surfel_stats.get("camera_surface_visible")
                 if track_camera_window and camera_sum is None:
-                    camera_sum = np.zeros_like(clone_signal_record_count_per_camera_np, dtype=np.float32)
+                    camera_sum = np.zeros_like(camera_surface_visible_np, dtype=np.float32)
                 helpers.update_densification_statistics(
                     camera_sum=camera_sum if track_camera_window else None,
                     iteration=global_iteration,
@@ -2462,11 +2324,11 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rotations=rotations,
                     trainable_surfel_mask=topology_mask,
                     densification_image_space=bool(config.densification_image_space),
+                    densification_abs_gradient=bool(config.densification_abs_gradient),
                     densify_image_grad_per_camera_np=photo_gradient_surfel_stats.get("clone_image_signal_per_camera"),
                     densify_position_grad_per_camera_np=clone_signal_per_camera_np,
-                    densify_position_grad_per_camera_count_np=clone_signal_record_count_per_camera_np,
+                    camera_surface_visible_np=camera_surface_visible_np,
                     densification_downweight_normal_gradients=densification_downweight_normal_gradients,
-                    densification_full_gradient_norm=config.densification_full_gradient_norm,
                 )
 
                 optimizer.zero_grad(set_to_none=True)
@@ -2499,9 +2361,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     emission_optimizer.param_groups[0]["lr"] = active_learning_rates["emission"]
                     emission_optimizer.zero_grad(set_to_none=True)
                     emitter_amplitudes.grad = torch.as_tensor(total_gradients["emission"], device=device)[~trainable_surfel_mask]
-                    if isinstance(emission_optimizer, optimizers.MaskedAdam):
-                        emitter_amplitudes.surfelMask = emitter_amplitudes.grad.ne(0).any(dim=1)
-                        emitter_amplitudes.updateMask = emitter_amplitudes.surfelMask[:, None]
                     emission_optimizer.step()
                     with torch.no_grad():
                         emitter_amplitudes.clamp_(min=0)
@@ -2772,7 +2631,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     densify_position_grad_denom_np[:] = 0.0
                     densify_position_grad_vector_accum_np[:] = 0.0
                     densification_cycle_start_iteration = global_iteration
-                    density_window_steps = 0
+                    density_window_views = 0
                     densification_cycle_interval = densification_interval
                     densification_stats_skip_iterations = densification_stats_skip_for_interval(
                         config=config,
@@ -3018,7 +2877,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_loss_cam = losses.compute_l2_loss(
             denoised_rgb if denoised_rgb is not None else img_linear_np,
             tgt_np[..., :3],
-            rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,

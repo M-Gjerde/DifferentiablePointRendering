@@ -186,11 +186,6 @@ def print_run_configuration(
         ("emitter_reconstruction", config.emitter_reconstruction),
         ("emitter_reconstruction_output", config.emitter_reconstruction_output),
         (
-            "global_lr_decay",
-            f"{config.use_global_lr_decay} "
-            f"({config.global_lr_scale_init} -> {config.global_lr_scale_final})",
-        ),
-        (
             "position_lr_decay",
             f"{config.use_position_lr_decay} "
             f"({config.position_lr_scale_init} -> {config.position_lr_scale_final})",
@@ -198,18 +193,13 @@ def print_run_configuration(
         ("lr_decay_timeline", f"start={config.lr_decay_start_iteration}, steps={config.lr_decay_max_steps}"),
         ("depth_distort_weight", config.depth_distort_weight),
         ("depth_distort_world_space", config.depth_distort_world_space),
-        ("depth_distort_squared", config.depth_distort_squared),
         ("normal_from_depth_use_mean_depth", config.normal_from_depth_use_mean_depth),
         ("median_depth_retain_last_hit", renderer_settings.median_depth_retain_last_hit),
         ("surface_depth_use_slab_consensus", renderer_settings.surface_depth_use_slab_consensus),
         ("densification_interval", config.densification_interval),
         ("rebuild_bvh_interval", config.rebuild_bvh_interval),
-        ("densification_relative_error", config.densification_relative_error),
-        ("densification_radiance_floor", config.densification_radiance_floor),
-        ("densification_full_position", config.densification_full_position),
-        ("densification_fixed_radiance", config.densification_fixed_radiance),
         ("densification_image_space", config.densification_image_space),
-        ("densification_full_gradient_norm", config.densification_full_gradient_norm),
+        ("densification_abs_gradient", config.densification_abs_gradient),
         ("densification_score_coordinates", "normalized_image" if config.densification_image_space else "world"),
         ("densify_grad_abs_min", config.densification_grad_abs_min),
         ("densify_grad_abs_min_final", config.densification_grad_abs_min_final),

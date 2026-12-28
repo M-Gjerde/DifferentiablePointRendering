@@ -4,7 +4,6 @@
 coordinate of projected footprint translation for the cloning/splitting threshold.
 Each image axis spans `[-1, 1]`. Set it to `False` (or
 pass `--no-densification-image-space`) for the previous world-space tangent score.
-It requires `densification_full_position = False`.
 
 For each camera-visible footprint contribution, let `g` be its world-space
 translation derivative, `z_hit` its positive camera depth, and `r`/`d` the camera
@@ -22,29 +21,63 @@ only be an approximation. Focal lengths use pixels and follow the renderer's
 pinhole/fov camera conventions. The width/2 and height/2 factors convert pixel
 derivatives to normalized-coordinate derivatives before the per-camera reduction.
 
-The relative-error pixel weight, when enabled, multiplies both world and image
-signals before reduction. Signed image contributions are summed per surfel per
-camera; their 2D magnitudes are then averaged across contributing cameras and
-across the existing densification window. Optional normal-gradient downweighting
-still uses the original world-space signal. Split placement independently samples
-the parent's beta footprint in its current tangent plane. Optional clones copy their parent
-in place as described below. Photometric/regularizer optimizer
-gradients, including orientation gradients, are unaffected.
+Each camera sums signed or absolute image components per surfel. The window
+accumulates the 2D magnitudes of these sums and divides once by the number of
+visible camera observations. A view counts once when at least one primary ray
+reaches a slab containing the surfel before opacity termination. This includes
+zero-gradient observations, even when RGB replay produces no record. Invisible
+views contribute nothing. Sampling the same camera again adds a new observation.
+Batching views together gives the same weighting as separate steps.
+
+The optional `densification_min_observation_fraction` floors the denominator
+at that fraction of all sampled views in the window. It leaves the measured
+visibility counts unchanged. Split placement independently samples the parent's
+beta footprint in its current tangent plane.
 
 Raw diagnostics expose `clone_image_signal_per_camera` as `(N, C, 3)` with zero
 third component; `clone_signal_per_camera` remains world-space. Window
-`position_sum` uses the selected scoring mode. Existing world-space norm and
-coherence diagnostics retain their original meaning.
+`position_sum` uses the selected scoring mode and `position_count` counts
+visible views. The boolean `camera_surface_visible` array has shape `(N, C)`.
+`clone_signal_record_count_per_camera` still reports replay records.
 
-The threshold has different units from both world-space and the earlier pixel
-implementation. The implementation preserves the configured threshold; it does
-not claim that the same number as 2DGS selects equivalent surfels. It retains hit
-depth rather than 2DGS's center-depth construction, as well as this renderer's loss
-and relative-error weighting. At fixed field of view, resizing image dimensions
-and focal lengths together leaves the coordinate mapping unchanged. With the
-mean-normalized image loss, scores should therefore be approximately resolution
-independent; resampling, new detail, visibility and Monte Carlo noise can still
-change measured scores.
+### Optional absolute pixel gradients
+
+The [default GGX preset](../config/ggx_bounded_relative_default.yaml) enables
+the componentwise reduction from [AbsGS](https://arxiv.org/abs/2404.10484).
+Its threshold ramps from 0.00004 to 0.00006 between steps 12,000 and 20,000.
+Set `densification_absgrad: false` in YAML or pass `--no-densification-absgrad`
+to restore signed scoring with the same thresholds. Pass `--densification-absgrad`
+to enable it for a single run. Saved runs use the equivalent setting
+`densification_abs_gradient`, also accepted in presets.
+
+For each surfel in each view, let `g[p]` be the projected translation gradient
+after combining the Monte Carlo draws of pixel `p`. The two scores before
+normal downweighting are
+
+```
+signed     norm([sum_p g[p].x,      sum_p g[p].y])
+absolute   norm([sum_p abs(g[p].x), sum_p abs(g[p].y)])
+```
+
+In absolute mode the image diagnostic contains the two nonnegative sums.
+AbsGrad always uses the full image score, including for a purely normal
+or cancelled world gradient. Only signed scoring honors
+`densification_downweight_normal_gradients`, which multiplies the score by
+the tangent fraction of the signed world gradient. Adam always receives
+signed parameter gradients.
+
+This option requires image-space scoring and grouped camera replay with
+cached path tracing, at most three bounces, at most eight adjoint samples
+per pixel and no shadow footprint samples. Presets that omit the option
+inherit the signed Python default.
+The same threshold can select more parents under the absolute rule.
+
+The normalized threshold uses different units from the world-space and earlier
+pixel thresholds. Scores use hit depth and the training loss. At fixed field
+of view, scaling image dimensions and focal lengths together leaves the
+coordinate mapping unchanged. With a mean-normalized image loss, scores
+should therefore be approximately resolution independent. Resampling, new
+detail, visibility and Monte Carlo noise can still change measured scores.
 
 Raw `clone_image_signal_per_camera` values now use normalized coordinates. The
 native module exports `IMAGE_SPACE_DENSIFICATION_COORDINATES = "ndc"`, checked at
@@ -57,8 +90,8 @@ its own axis factor before taking the norm; there is no single conversion factor
 for arbitrary vector directions.
 
 Initial threshold calibration (2026-10-28): frozen work_3 plant, workbench and
-restaurant_19 checkpoints at 5K/10K, three training cameras, relative-error floor
-0.05, 4 samples plus a 16-sample repeat at 5K. These 500x500 images give an exact
+restaurant_19 checkpoints at 5K/10K, three training cameras,
+4 samples plus a 16-sample repeat at 5K. These 500x500 images give an exact
 250x conversion of the earlier pixel-space scores. Thresholds matching candidate
 counts at the previous world-space threshold 0.0002 were:
 

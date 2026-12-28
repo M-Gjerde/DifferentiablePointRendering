@@ -58,9 +58,9 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
             + "0 0 -1.2 1 0 0 0 1 1 0.5 0.5 0.5 0.5 0 0 0\n"
         )
         settings = {
-            "logging": 5, "photons": 16, "bounces": 1, "forward_passes": 1,
-            "adjoint_bounces": 1, "adjoint_passes": 1,
-            "depth_distort_weight": 1.0, "point_hit_batch_size": batch_size,
+            "logging": 5, "path_samples": 1, "path_bounces": 1, "adjoint_spp": 1,
+            "depth_distort_weight": 1.0, "depth_distort_world_space": True,
+            "point_hit_batch_size": batch_size,
             "local_layer_depth_epsilon": 0.05, "max_splat_events_per_ray": 8,
             "max_local_surfel_hits": 8,
         }
@@ -78,7 +78,7 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
         source = np.zeros((4, 4), dtype=np.float32)
         source[2, 2] = 1.0
         return self.renderer.render_surface_regularizers_backward(
-            [self.camera], {self.camera: source}, {}, {}, {}, {}
+            [self.camera], {self.camera: source}, {}, {}, {}
         )["depth_distortion"]
 
     def finite_difference(self, setter, value, epsilon=1e-3):
@@ -89,7 +89,7 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
         setter(value)
         return (plus - minus) / (2 * epsilon)
 
-    def test_world_space_default_gap_scaling_and_camera_distance(self):
+    def test_world_space_gap_scaling_and_camera_distance(self):
         for batch_size in (1, 6):
             with self.subTest(batch_size=batch_size):
                 renderer = self.make_renderer(batch_size)
@@ -125,10 +125,10 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
         self.assertGreater(abs(numerical), 1e-4)
         self.assertAlmostEqual(analytic, numerical, delta=2e-5)
 
-    def test_explicit_ndc_option_still_has_matching_absolute_loss_and_gradient(self):
+    def test_ndc_loss_and_gradient(self):
         renderer = self.make_renderer(depth_distort_world_space=False)
-        # Difference in NDC at depths 1 and 1.2, multiplied by 0.4*0.3.
-        self.assertAlmostEqual(self.loss(), 0.00400080016, delta=2e-7)
+        gap = (1000. * .2 / (1000. - .2)) * (1. - 1. / 1.2)
+        self.assertAlmostEqual(self.loss(), .4 * .3 * gap**2, delta=2e-8)
         analytic = float(np.asarray(self.gradient()["position"])[1, 2])
         numerical = self.finite_difference(lambda z: renderer.set_point_translation(z, 2, 1), -1.2)
         self.assertAlmostEqual(analytic, numerical, delta=2e-5)

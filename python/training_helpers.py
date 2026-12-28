@@ -255,7 +255,7 @@ def rebuild_optimizer_preserving_state(
         source_index_for_new_np: np.ndarray | None = None,
         copy_source_state_to_new: bool = True,
 ) -> torch.optim.Optimizer:
-    new_optimizer = optimizers.create_masked_optimizer(
+    new_optimizer = optimizers.create_optimizer(
         config,
         new_params["position"],
         new_params["rotation"],
@@ -396,8 +396,6 @@ def migrate_device_adam_state_snapshot(
     migrated: dict[str, Any] = {
         "point_count": new_n,
         "step": int(snapshot.get("step", 0)),
-        # Legacy device snapshots predate these fields and use pure log-space moments.
-        "use_log_scale": bool(snapshot.get("use_log_scale", True)),
     }
     state_keys = (*DEVICE_ADAM_STATE_ARRAY_KEYS,
                   *(key for key in DEVICE_ADAM_MATERIAL_STATE_KEYS if key in snapshot))
@@ -619,10 +617,6 @@ def position_gradient_norm_stats_or_zero(
 
     grad_position = np.asarray(gradient_dict["position"], dtype=np.float32, order="C")
     return gradient_l2_norm(grad_position), max_point_norm(grad_position)
-
-
-def scale_gradient_dict(gradient_dict: dict[str, np.ndarray], scale: float) -> dict[str, np.ndarray]:
-    return {name: gradient * scale for name, gradient in gradient_dict.items()}
 
 
 def scheduled_regularizer_weight(
@@ -1125,7 +1119,6 @@ def compute_snapshot_adjoint_images(
         forward_out: dict[str, dict],
         target_images: dict[str, np.ndarray],
         camera_ids: list[str],
-        rgb_asinh_scale: float = 0.0,
         denoise_adjoint_source: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
@@ -1143,7 +1136,7 @@ def compute_snapshot_adjoint_images(
         current_rgb_np = render.get_forward_linear_rgb(forward_out, camera_name)
         target_rgb_np = target_images[camera_name]
         loss_grad_images[camera_name] = losses.compute_l2_grad(
-            current_rgb_np, target_rgb_np[..., :3], rgb_asinh_scale, denoise_adjoint_source=denoise_adjoint_source,
+            current_rgb_np, target_rgb_np[..., :3], denoise_adjoint_source=denoise_adjoint_source,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,
@@ -1272,7 +1265,6 @@ def compute_initial_losses_and_save_outputs(
         normal_consistency_mode: str = "pgsr",
         save_rgb: bool = True,
         save_rgb_denoised: bool = False,
-        rgb_asinh_scale: float = 0.0,
         denoise_forward: bool = False,
         rgb_target_scale: float = 0.0,
         rgb_huber_delta: float = 0.0,
@@ -1331,7 +1323,6 @@ def compute_initial_losses_and_save_outputs(
         rgb_loss_value = losses.compute_l2_loss(
             denoised_rgb if denoised_rgb is not None else img_linear_np,
             tgt_np[..., :3],
-            rgb_asinh_scale,
             rgb_target_scale=rgb_target_scale,
             rgb_huber_delta=rgb_huber_delta,
             rgb_relative_anchor=rgb_relative_anchor,
@@ -1589,24 +1580,24 @@ def update_densification_statistics(
         rotations: torch.Tensor,
         trainable_surfel_mask: torch.Tensor,
         densify_position_grad_per_camera_np: np.ndarray,
-        densify_position_grad_per_camera_count_np: np.ndarray,
+        camera_surface_visible_np: np.ndarray,
         densification_downweight_normal_gradients: bool = False,
         densification_image_space: bool = False,
         densify_image_grad_per_camera_np: np.ndarray | None = None,
         camera_sum: np.ndarray | None = None,
-        densification_full_gradient_norm: bool = False,
+        densification_abs_gradient: bool = False,
 ) -> None:
     if not should_accumulate_densification_statistics(
             iteration, densification_interval, densification_cycle_start_iteration,
             densification_stats_skip_iterations):
         return
     gradients = np.asarray(densify_position_grad_per_camera_np, dtype=np.float32)
-    counts = np.asarray(densify_position_grad_per_camera_count_np, dtype=np.uint32)
+    visible = np.asarray(camera_surface_visible_np, dtype=bool)
     if gradients.ndim != 3 or gradients.shape[2] != 3:
         raise RuntimeError("Densification gradients must have shape (N, C, 3)")
     point_count, camera_count, _ = gradients.shape
-    if counts.shape != (point_count, camera_count):
-        raise RuntimeError("Densification camera counts must have shape (N, C)")
+    if visible.shape != (point_count, camera_count):
+        raise RuntimeError("Densification camera visibility must have shape (N, C)")
     if (densify_position_grad_accum_np.shape != (point_count, 1)
             or densify_position_grad_denom_np.shape != (point_count, 1)
             or densify_position_grad_vector_accum_np.shape != (point_count, 3)):
@@ -1615,17 +1606,16 @@ def update_densification_statistics(
     if trainable.shape != (point_count,):
         raise RuntimeError("Densification mask must match the current point count")
 
-    visible = counts > 0
-    denominator = np.maximum(visible.sum(axis=1), 1).astype(np.float32)
+    # Each forward observation counts once, including views with no replay
+    # record. Divide by the total only when taking a window snapshot.
     weights = visible.astype(np.float32)
-    if densification_downweight_normal_gradients or (
-        not densification_image_space and not densification_full_gradient_norm
-    ):
+    downweight = densification_downweight_normal_gradients and not densification_abs_gradient
+    if downweight or not densification_image_space:
         tu, tv, normal = density.quaternion_to_tangent_frame_torch(rotations.detach())
         gu = np.einsum("nci,ni->nc", gradients, tu.cpu().numpy())
         gv = np.einsum("nci,ni->nc", gradients, tv.cpu().numpy())
         tangent_norm = np.nan_to_num(np.sqrt(gu*gu + gv*gv), nan=0., posinf=0., neginf=0.)
-        if densification_downweight_normal_gradients:
+        if downweight:
             gn = np.einsum("nci,ni->nc", gradients, normal.cpu().numpy())
             total_norm = np.sqrt(tangent_norm*tangent_norm + gn*gn)
             weights *= np.nan_to_num(tangent_norm / np.maximum(total_norm, 1.e-12),
@@ -1636,23 +1626,18 @@ def update_densification_statistics(
             raise RuntimeError("Image-space gradient statistics must have shape (N, C, 3)")
         score_norm = np.nan_to_num(np.linalg.norm(image_gradients[..., :2], axis=2),
                                   nan=0., posinf=0., neginf=0.)
-    elif densification_full_gradient_norm:
-        score_norm = np.nan_to_num(np.linalg.norm(gradients, axis=2), nan=0., posinf=0., neginf=0.)
     else:
         score_norm = tangent_norm
     camera_scores = score_norm * weights
     if camera_sum is not None:
         if camera_sum.shape != camera_scores.shape:
             raise ValueError("Densification camera sums must match the scene camera slots")
-        camera_sum[trainable] += camera_scores[trainable] / denominator[trainable, None]
-    signal = np.nan_to_num(camera_scores.sum(axis=1) / denominator,
-                           nan=0., posinf=0., neginf=0.)
-    selected = trainable & (signal > 0)
-    densify_position_grad_accum_np[selected, 0] += signal[selected]
-    densify_position_grad_denom_np[selected, 0] += 1
+        camera_sum[trainable] += camera_scores[trainable]
+    densify_position_grad_accum_np[trainable, 0] += camera_scores.sum(axis=1)[trainable]
+    densify_position_grad_denom_np[trainable, 0] += visible.sum(axis=1)[trainable]
 
     # Retain signed world-space sums for diagnostics, independent of split placement.
-    direction = np.nan_to_num(np.einsum("nci,nc->ni", gradients, weights) / denominator[:, None],
+    direction = np.nan_to_num(np.einsum("nci,nc->ni", gradients, weights),
                               nan=0., posinf=0., neginf=0.)
     direction_norm = np.linalg.norm(direction, axis=1)
     selected = trainable & np.isfinite(direction_norm) & (direction_norm > 0)
@@ -1667,7 +1652,7 @@ def position_densification_snapshot_statistics(
         *,
         min_observations: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Floor only the averaging denominator. Preserve the actual positive-step counts."""
+    """Floor only the averaging denominator. Preserve the actual visible-view counts."""
     accum = np.asarray(densify_position_grad_accum_np, dtype=np.float32).reshape(-1)
     denom = np.asarray(densify_position_grad_denom_np, dtype=np.float32).reshape(-1)
     if accum.shape != denom.shape or accum.size != trainable_surfel_mask.numel():

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 import math
 
 import numpy as np
@@ -59,8 +59,7 @@ class _LogScaleStepMixin:
                 # roundoff at the physical endpoints.
                 unchanged = param == log_scale
                 param.clamp_(math.log(1e-6), math.log(5.0)).exp_().clamp_(1e-6, 5.0)
-                # Preserve masked/frozen entries exactly (including zero radii
-                # on point lights), rather than introducing log/exp roundoff.
+                # Avoid log/exp roundoff for unchanged radii, including point lights.
                 param.copy_(torch.where(unchanged, original, param))
             for param, physical_gradient in gradients:
                 param.grad = physical_gradient
@@ -76,152 +75,7 @@ class LogScaleSGD(_LogScaleStepMixin, torch.optim.SGD):
     pass
 
 
-class MaskedAdam(torch.optim.Optimizer):
-    """
-    Adam that supports per-surfel masked updates.
-
-    Expected attributes on each Parameter before step():
-      - param.updateMask: bool tensor broadcastable to param.grad shape
-      - param.surfelMask: bool tensor of shape (N,) (one bool per surfel/row)
-
-    Behavior:
-      - Only rows with surfelMask=True have their Adam moments updated.
-      - Only entries with updateMask=True are updated in the parameter tensor.
-      - Per-surfel bias correction uses a per-surfel step counter (shape (N,)).
-    """
-
-    def __init__(
-        self,
-        params: Iterable,
-        lr: float = 1e-3,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.0,
-    ) -> None:
-        if lr <= 0.0:
-            raise ValueError(f"Invalid lr: {lr}")
-        if eps <= 0.0:
-            raise ValueError(f"Invalid eps: {eps}")
-        beta1, beta2 = betas
-        if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
-            raise ValueError(f"Invalid betas: {betas}")
-
-        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
-        super().__init__(params, defaults)
-
-    @torch.no_grad()
-    def step(self, closure: callable | None = None):
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
-        for group in self.param_groups:
-            lr: float = group["lr"]
-            beta1, beta2 = group["betas"]
-            eps: float = group["eps"]
-            weight_decay: float = group["weight_decay"]
-
-            for param in group["params"]:
-                if param.grad is None:
-                    continue
-
-                grad = param.grad
-                if grad.is_sparse:
-                    raise RuntimeError("MaskedAdam expects dense gradients (got sparse).")
-
-                update_mask = getattr(param, "updateMask", None)
-                surfel_mask = getattr(param, "surfelMask", None)
-
-                # If no mask provided, behave like standard Adam (single global step)
-                if update_mask is None or surfel_mask is None:
-                    state = self.state[param]
-                    if len(state) == 0:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(param)
-                        state["exp_avg_sq"] = torch.zeros_like(param)
-
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-                    state["step"] += 1
-                    step = state["step"]
-
-                    if weight_decay != 0.0:
-                        grad = grad.add(param, alpha=weight_decay)
-
-                    exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
-
-                    bias_correction1 = 1.0 - (beta1 ** step)
-                    bias_correction2 = 1.0 - (beta2 ** step)
-
-                    denom = (exp_avg_sq.sqrt() / (bias_correction2 ** 0.5)).add_(eps)
-                    step_size = lr / bias_correction1
-                    param.addcdiv_(exp_avg, denom, value=-step_size)
-                    continue
-
-                # Masked mode (per-surfel steps)
-                state = self.state[param]
-                if len(state) == 0:
-                    state["exp_avg"] = torch.zeros_like(param)
-                    state["exp_avg_sq"] = torch.zeros_like(param)
-                    # One step counter per surfel (row)
-                    state["surfel_step"] = torch.zeros(
-                        (surfel_mask.shape[0],),
-                        device=param.device,
-                        dtype=torch.int64,
-                    )
-
-                exp_avg = state["exp_avg"]
-                exp_avg_sq = state["exp_avg_sq"]
-                surfel_step = state["surfel_step"]  # (N,)
-
-                # Weight decay only where we update
-                if weight_decay != 0.0:
-                    grad = torch.where(update_mask, grad + weight_decay * param, grad)
-
-                # Update moments only where masked-in
-                exp_avg.copy_(torch.where(update_mask, exp_avg * beta1 + (1.0 - beta1) * grad, exp_avg))
-                exp_avg_sq.copy_(torch.where(update_mask, exp_avg_sq * beta2 + (1.0 - beta2) * (grad * grad), exp_avg_sq))
-
-                # Increment per-surfel step only for surfels being updated
-                surfel_step.add_(surfel_mask.to(torch.int64))
-
-                # Bias correction per surfel, then broadcast to parameter shape
-                # (N,) -> (N,1) or (N,1,1,...) to match param dims
-                if grad.ndim == 1:
-                    t = surfel_step.to(torch.float32)  # (N,)
-                    bias_correction1 = 1.0 - torch.pow(torch.tensor(beta1, device=param.device), t)
-                    bias_correction2 = 1.0 - torch.pow(torch.tensor(beta2, device=param.device), t)
-
-                    denom = (exp_avg_sq.sqrt() / bias_correction2.sqrt()).add_(eps)
-                    step_size = lr / bias_correction1.clamp_min(1e-12)
-
-                    update = step_size * (exp_avg / denom)
-                    param.copy_(torch.where(update_mask, param - update, param))
-                else:
-                    expand_shape = (surfel_step.shape[0],) + (1,) * (grad.ndim - 1)
-                    t = surfel_step.view(expand_shape).to(torch.float32)
-
-                    beta1_t = torch.pow(torch.tensor(beta1, device=param.device), t)
-                    beta2_t = torch.pow(torch.tensor(beta2, device=param.device), t)
-                    bias_correction1 = 1.0 - beta1_t
-                    bias_correction2 = 1.0 - beta2_t
-
-                    denom = (exp_avg_sq.sqrt() / bias_correction2.sqrt()).add_(eps)
-                    step_size = lr / bias_correction1.clamp_min(1e-12)
-
-                    update = step_size * (exp_avg / denom)
-                    param.copy_(torch.where(update_mask, param - update, param))
-
-        return loss
-
-
-class LogScaleMaskedAdam(_LogScaleStepMixin, MaskedAdam):
-    pass
-
-
-def create_masked_optimizer(
+def create_optimizer(
     config: OptimizationConfig,
     positions: torch.nn.Parameter,
     rotation: torch.nn.Parameter,
@@ -234,10 +88,7 @@ def create_masked_optimizer(
     roughness: torch.nn.Parameter | None = None,
     metalness: torch.nn.Parameter | None = None,
 ) -> torch.optim.Optimizer:
-    """Build an optimizer whose scale learning rate acts on log radii.
-
-    Callers supply physical radii and physical-radius gradients as before.
-    """
+    """Optimize log radii using physical radii and their gradients from the renderer."""
     opt_type = config.optimizer_type.lower()
 
     param_groups = [
@@ -259,9 +110,8 @@ def create_masked_optimizer(
         return LogScaleSGD(param_groups, momentum=0.8)
     if opt_type == "adam":
         return LogScaleAdam(param_groups)
-    if opt_type in ("masked_adam", "nullgrad_adam", "sparse_adam"):
-        return LogScaleMaskedAdam(param_groups)
     raise ValueError(f"Unknown optimizer_type: {config.optimizer_type}")
+
 
 def make_constant_scale_func() -> Callable[[int], float]:
     def schedule(_: int) -> float:
@@ -357,20 +207,8 @@ def create_learning_rate_schedules(config: OptimizationConfig, position_scene_sc
         "metalness": get_required_learning_rate(config, "learning_rate_metalness"),
     }
 
-    decay_start_iteration = int(getattr(config, "lr_decay_start_iteration", 0))
     if getattr(config, "use_position_lr_scene_scale", False):
         base_learning_rates["position"] *= position_scene_scale
-    decay_max_steps = int(getattr(config, "lr_decay_max_steps", 0))
-
-    if bool(getattr(config, "use_global_lr_decay", False)):
-        global_lr_scale_func = make_exponential_scale_func(
-            scale_init=float(getattr(config, "global_lr_scale_init", 1.0)),
-            scale_final=float(getattr(config, "global_lr_scale_final", 1.0)),
-            start_iteration=decay_start_iteration,
-            max_steps=decay_max_steps,
-        )
-    else:
-        global_lr_scale_func = make_constant_scale_func()
 
     if bool(getattr(config, "use_position_lr_decay", False)):
         position_schedule_factory = (
@@ -381,15 +219,14 @@ def create_learning_rate_schedules(config: OptimizationConfig, position_scene_sc
         position_lr_scale_func = position_schedule_factory(
             scale_init=float(getattr(config, "position_lr_scale_init", 1.0)),
             scale_final=float(getattr(config, "position_lr_scale_final", 1.0)),
-            start_iteration=decay_start_iteration,
-            max_steps=decay_max_steps,
+            start_iteration=config.lr_decay_start_iteration,
+            max_steps=config.lr_decay_max_steps,
         )
     else:
         position_lr_scale_func = make_constant_scale_func()
 
     return {
         "base_learning_rates": base_learning_rates,
-        "global_lr_scale_func": global_lr_scale_func,
         "parameter_lr_scale_funcs": {
             "position": position_lr_scale_func,
         },
@@ -402,17 +239,9 @@ def update_optimizer_learning_rates(
         iteration: int,
 ) -> dict[str, float]:
     base_learning_rates = learning_rate_schedules.get("base_learning_rates", {})
-    global_lr_scale_func = learning_rate_schedules.get("global_lr_scale_func", make_constant_scale_func())
     parameter_lr_scale_funcs = learning_rate_schedules.get("parameter_lr_scale_funcs", {})
 
-    if not callable(global_lr_scale_func):
-        raise RuntimeError("global_lr_scale_func must be callable.")
-
-    global_lr_scale = float(global_lr_scale_func(iteration))
-    active_learning_rates: dict[str, float] = {
-        "global_lr_scale": global_lr_scale,
-        "emission": base_learning_rates.get("emission", 0.0) * global_lr_scale,
-    }
+    active_learning_rates: dict[str, float] = {"emission": base_learning_rates.get("emission", 0.0)}
 
     for parameter_group in optimizer.param_groups:
         group_name = parameter_group.get("name", None)
@@ -428,13 +257,9 @@ def update_optimizer_learning_rates(
             raise RuntimeError(f"No base learning rate registered for parameter group '{group_name}'.")
 
         base_learning_rate = float(base_learning_rates[group_name])
-        parameter_lr_scale_func = parameter_lr_scale_funcs.get(group_name, make_constant_scale_func())
-
-        if not callable(parameter_lr_scale_func):
-            raise RuntimeError(f"LR scale function for parameter group '{group_name}' must be callable.")
-
-        parameter_lr_scale = float(parameter_lr_scale_func(iteration))
-        learning_rate = base_learning_rate * global_lr_scale * parameter_lr_scale
+        parameter_lr_scale_func = parameter_lr_scale_funcs.get(group_name)
+        parameter_lr_scale = float(parameter_lr_scale_func(iteration)) if parameter_lr_scale_func else 1.0
+        learning_rate = base_learning_rate * parameter_lr_scale
 
         parameter_group["lr"] = learning_rate
         active_learning_rates[group_name] = learning_rate

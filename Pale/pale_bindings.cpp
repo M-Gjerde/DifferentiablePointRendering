@@ -21,11 +21,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cfloat>
 #include <cstdint>
 #include <memory>
 #include <filesystem>
-#include <numbers>
 #include <entt/entt.hpp>
 #include <cmath>
 #include <cstring>
@@ -202,97 +200,6 @@ static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, py::object 
 }
 #endif
 
-using HighlightBounds = std::array<std::array<double, 3>, 2>;
-
-// Restrict possible diffuse receivers to the part of the ray inside the
-// initialization volume. Keep the original full ray for a box miss.
-static std::pair<double, double> diffuseReceiverInterval(
-    const glm::dvec3& origin, const glm::dvec3& direction,
-    const std::optional<HighlightBounds>& box)
-{
-    constexpr std::pair<double, double> full{0., DBL_MAX};
-    if (!box) return full;
-    auto [start, end] = full;
-    for (int k = 0; k < 3; ++k) {
-        const double lo = (*box)[0][k], hi = (*box)[1][k];
-        if (direction[k] == 0.) {
-            if (origin[k] < lo || origin[k] > hi) return full;
-            continue;
-        }
-        const double a = (lo - origin[k]) / direction[k];
-        const double b = (hi - origin[k]) / direction[k];
-        start = std::max(start, std::min(a, b));
-        end = std::min(end, std::max(a, b));
-        if (start > end) return full;
-    }
-    return {start, end};
-}
-
-struct DiffuseBoundEmitter
-{
-    glm::dvec3 center{};
-    double radius = 0.0;
-    double areaOverPi = 0.0;
-    double luminance = 0.0;
-    bool cameraVisible = true;
-
-    double referenceLuminance(const glm::dvec3& origin, const glm::dvec3& direction, double diffuseFraction,
-                              std::pair<double, double> receivers) const
-    {
-        const auto offset = center - origin;
-        const double t = std::max(0.0, glm::dot(offset, direction));
-        double distance = std::max(0.0, glm::length(offset - t * direction) - radius);
-        // A visible light can be outside the receiver volume.
-        if (cameraVisible && distance == 0.0) return luminance;
-        const double receiver = std::clamp(t, receivers.first, receivers.second);
-        if (receiver != t)
-            distance = std::max(0.0, glm::length(offset - receiver * direction) - radius);
-        // The projected solid angle is at most pi and at most area / distance^2.
-        return diffuseFraction * luminance * (areaOverPi / std::max(areaOverPi, distance * distance));
-    }
-};
-
-static DiffuseBoundEmitter diffuseBoundEmitter(const Pale::SceneBuild::BuildProducts& scene,
-                                               const Pale::GPULightRecord& light,
-                                               const Pale::spectrum::Response& response)
-{
-    const auto& transform = scene.transforms.at(light.transformIndex);
-    DiffuseBoundEmitter emitter;
-    Pale::float3 rgb;
-    if (light.lightType == Pale::LightType::Mesh) {
-        const auto& range = scene.meshRanges.at(light.geometryIndex);
-        const auto worldVertex = [&](uint32_t i) -> glm::dvec3 {
-            return Pale::sycl2glm(Pale::toWorldPoint(scene.vertices[range.firstVert + i].pos, transform));
-        };
-        auto lower = worldVertex(0), upper = lower;
-        for (uint32_t i = 1; i < range.vertCount; ++i) {
-            const auto v = worldVertex(i);
-            lower = glm::min(lower, v);
-            upper = glm::max(upper, v);
-        }
-        emitter.center = 0.5 * (lower + upper);
-        for (uint32_t i = 0; i < range.vertCount; ++i)
-            emitter.radius = std::max(emitter.radius, glm::length(worldVertex(i) - emitter.center));
-        emitter.areaOverPi = light.totalAreaWorld / std::numbers::pi;
-        rgb = light.radiance;
-    } else {
-        const auto& p = scene.points.at(light.primitiveIndex);
-        if (p.opacity <= 0.f || p.minEmissionCosine >= 1.f) return emitter;
-        const auto axis = [&](const Pale::float3& v) -> glm::dvec3 {
-            return Pale::sycl2glm(Pale::transformDisplacement(transform.objectToWorld, v));
-        };
-        const auto u = axis(p.scale.x() * p.tanU), v = axis(p.scale.y() * p.tanV);
-        emitter.center = Pale::sycl2glm(Pale::toWorldPoint(p.position, transform));
-        // Largest singular value of the two world-space axes encloses the full ellipse.
-        const double uu = glm::dot(u, u), vv = glm::dot(v, v);
-        emitter.radius = std::sqrt(0.5 * (uu + vv + std::hypot(uu - vv, 2.0 * glm::dot(u, v))));
-        emitter.areaOverPi = glm::length(glm::cross(u, v));
-        rgb = Pale::projectEmission(response, p.emission);
-    }
-    emitter.luminance = 0.2126 * rgb.x() + 0.7152 * rgb.y() + 0.0722 * rgb.z();
-    return emitter;
-}
-
 class PythonRenderer
 {
     struct TrainingTargetDevice
@@ -308,7 +215,6 @@ class PythonRenderer
 
     struct RgbLossOptions
     {
-        float rgbAsinhScale = 0.0f;
         float rgbTargetScale = 0.0f;
         float rgbHuberDelta = 0.0f;
         float rgbRelativeAnchor = 0.0f;
@@ -320,17 +226,13 @@ class PythonRenderer
         bool alphaLossOpacityOnly = false;
         bool alphaLossBetaGradients = true;
         bool alphaLossAbsolute = false;
-        bool relativeDensification = false;
-        bool densificationFullPosition = true;
-        bool densificationFixedRadiance = false;
         bool densificationImageSpace = false;
-        bool densificationFullGradientNorm = false;
+        bool densificationAbsGradient = false;
         bool densifyEmitters = false;
         bool accumulateDensification = false;
         bool trackDensificationCameras = false;
         bool downweightNormal = false;
         float densificationGradientScale = 1.0f;
-        float densificationRadianceFloor = 0.01f;
     };
 
 
@@ -346,8 +248,6 @@ class PythonRenderer
         Pale::Mls::Options mls{};
         float minimumRoughness = Pale::kMinimumGgxRoughness;
         std::string optimizer = "adam";
-        bool skipZeroGradientSurfels = false;
-        bool useLogScale = true;
         bool optimizeEmitterGeometry = false;
         bool emitterReconstruction = false;
         float learningRatePosition = 0.0f;
@@ -359,7 +259,6 @@ class PythonRenderer
         float learningRateBeta = 0.0f;
         float learningRateRoughness = 0.0f;
         float learningRateMetalness = 0.0f;
-        float cameraBatchScale = 1.0f;
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float epsilon = 1.0e-8f;
@@ -369,7 +268,6 @@ class PythonRenderer
     {
         std::size_t pointCount = 0;
         std::uint32_t step = 0;
-        bool useLogScale = true;
 
         Pale::float3* positionM = nullptr;
         Pale::float3* positionV = nullptr;
@@ -463,8 +361,6 @@ public:
                 read("depth_distort_weight", m_settings.depthDistortionWeight);
             m_settings.depthDistortionWorldSpace =
                 read("depth_distort_world_space", m_settings.depthDistortionWorldSpace);
-            m_settings.depthDistortionSquared =
-                read("depth_distort_squared", m_settings.depthDistortionSquared);
             m_settings.normalConsistencyWeight =
                 read("normal_consistency_weight", m_settings.normalConsistencyWeight);
             defaultNormalConsistencyMode =
@@ -977,7 +873,7 @@ public:
             sensor.frontDepthBuffer = frontDepth
                 ? Pale::ensureFrontDepthBuffer(queue, bufferOwner(sensor.cameraSlotIndex)) : nullptr;
         }
-        pathTracer->renderForward(selectedSensors);
+        renderForwardWithVisibility(selectedSensors);
 
         struct HostImage
         {
@@ -1329,7 +1225,7 @@ public:
 
         {
             py::gil_scoped_release release;
-            const auto primaryHits = pathTracer->renderForward(selectedBatch.sensors);
+            const auto primaryHits = renderForwardWithVisibility(selectedBatch.sensors);
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
@@ -1371,7 +1267,7 @@ public:
         adjointImages["rgb_loss_values"] = std::move(rgbLossValues);
         adjointImages["l2_loss_values"] = std::move(l2LossValues);
         adjointImages["alpha_loss_values"] = std::move(alphaLossValues);
-        adjointImages["gradient_stats"] = makeGradientStatsDictionary(gradients);
+        adjointImages["gradient_stats"] = makeGradientStatsDictionary(gradients, selectedBatch.sensors);
 
         return py::make_tuple(makeGradientDictionary(gradients), adjointImages);
     }
@@ -1393,7 +1289,7 @@ public:
         {
             py::gil_scoped_release release;
 
-            const auto primaryHits = pathTracer->renderForward(selectedBatch.sensors);
+            const auto primaryHits = renderForwardWithVisibility(selectedBatch.sensors);
 
             for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
             {
@@ -1409,7 +1305,7 @@ public:
                 selectedBatch.sensors,
                 gradients,
                 selectedBatch.debugImages.data(), true, true, primaryHits);
-            accumulateDensificationStats(syclQueue, rgbLossOptions);
+            accumulateDensificationStats(syclQueue, rgbLossOptions, selectedBatch.sensors);
 
             ensureDeviceTrainingState(gradients.numPoints, syclQueue);
             // Adam may execute even if a later allocation, refit or readback throws.
@@ -1449,7 +1345,7 @@ public:
         result["optimizer_step"] = static_cast<std::uint64_t>(deviceTrainingState.step);
         if (returnGradientStats)
         {
-            result["gradient_stats"] = makeGradientStatsDictionary(gradients);
+            result["gradient_stats"] = makeGradientStatsDictionary(gradients, selectedBatch.sensors);
         }
         return result;
     }
@@ -1484,7 +1380,7 @@ public:
                 selectedBatch.sensors,
                 gradients,
                 selectedBatch.debugImages.data());
-            accumulateDensificationStats(syclQueue, rgbLossOptions);
+            accumulateDensificationStats(syclQueue, rgbLossOptions, selectedBatch.sensors);
         }
 
         py::dict lossValues;
@@ -1514,7 +1410,7 @@ public:
         result["point_count"] = static_cast<std::uint64_t>(gradients.numPoints);
         if (returnGradientStats)
         {
-            result["gradient_stats"] = makeGradientStatsDictionary(gradients);
+            result["gradient_stats"] = makeGradientStatsDictionary(gradients, selectedBatch.sensors);
         }
         return result;
     }
@@ -1597,7 +1493,7 @@ public:
         try
         {
             py::gil_scoped_release release;
-            const auto primaryHits = pathTracer->renderForward(batch.sensors, false);
+            const auto primaryHits = renderForwardWithVisibility(batch.sensors, false);
             {
                 Pale::ScopedTimer timer("Training: loss and cotangents");
                 if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
@@ -1616,7 +1512,7 @@ public:
                                        returnGradientStats, primaryHits);
             {
                 Pale::ScopedTimer timer("Training: densification statistics");
-                accumulateDensificationStats(queue, rgbOptions);
+                accumulateDensificationStats(queue, rgbOptions, batch.sensors);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
             if (hasRegularizers)
@@ -1625,7 +1521,7 @@ public:
                     intraSlabDepthGradients, batch.debugImages.data(), false);
             ensureDeviceTrainingState(gradients.numPoints, queue);
             if (options.mls.active())
-                Pale::Mls::enqueue(queue, mlsWorkspace, sceneGpu, gradients, options.cameraBatchScale, options.mls);
+                Pale::Mls::enqueue(queue, mlsWorkspace, sceneGpu, gradients, options.mls);
             // Adam may execute even if a later allocation, refit or readback throws.
             // A conservative dirty flag keeps subsequent host synchronization safe.
             devicePointParametersDirty = true;
@@ -1675,7 +1571,7 @@ public:
         }
         // No finite cotangent is discarded based on its magnitude.
         result["cotangent_culling_discarded_mass"] = 0.0f;
-        if (returnGradientStats) result["gradient_stats"] = makeGradientStatsDictionary(gradients);
+        if (returnGradientStats) result["gradient_stats"] = makeGradientStatsDictionary(gradients, batch.sensors);
         return result;
     }
 
@@ -1691,7 +1587,7 @@ public:
         try
         {
             py::gil_scoped_release release;
-            pathTracer->renderForward(batch.sensors, false);
+            renderForwardWithVisibility(batch.sensors, false);
             enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, options);
             enqueueSurfaceRegularizerLogging(queue, logging);
             queue.wait_and_throw();
@@ -2188,7 +2084,7 @@ public:
             adjointImagesDictionary["debug"] = std::move(debugPerCameraDict);
         }
 
-        adjointImagesDictionary["gradient_stats"] = makeGradientStatsDictionary(gradients);
+        adjointImagesDictionary["gradient_stats"] = makeGradientStatsDictionary(gradients, availableAdjointSensors);
         return py::make_tuple(makeGradientDictionary(gradients), adjointImagesDictionary);
     }
 
@@ -2332,7 +2228,8 @@ public:
         return gradientDictionary;
     }
 
-    py::dict makeGradientStatsDictionary(Pale::PointGradients& sourceGradients)
+    py::dict makeGradientStatsDictionary(Pale::PointGradients& sourceGradients,
+                                         const std::vector<Pale::SensorGPU>& sensors)
     {
         auto syclQueue = deviceSelector->getQueue();
         const std::size_t pointCount = sourceGradients.numPoints;
@@ -2527,6 +2424,21 @@ public:
             cloneImageSignalPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
         gradientStatsDictionary["clone_signal_record_count_per_camera"] =
             makeUintCameraArray(cloneSignalRecordCountPerPrimitivePerCameraHost, pointCount, cameraSlotCount);
+
+        // Keep visibility distinct from replay record counts, which can be
+        // zero on a visible surface. Only expose views in this backward pass.
+        py::array_t<bool> visible({pointCount, cameraSlotCount});
+        std::fill_n(visible.mutable_data(), primitiveCameraCount, false);
+        std::vector<uint32_t> words(Pale::SurfelVisibility::wordCount(pointCount));
+        for (const auto& sensor : sensors) {
+            if (!sensor.visibleSurfels.words || words.empty()) continue;
+            syclQueue.memcpy(words.data(), sensor.visibleSurfels.words, words.size() * sizeof(uint32_t)).wait();
+            const Pale::SurfelVisibility mask{words.data()};
+            auto* data = visible.mutable_data();
+            for (size_t i = 0; i < pointCount; ++i)
+                data[i * cameraSlotCount + sensor.cameraSlotIndex] = mask.contains(i);
+        }
+        gradientStatsDictionary["camera_surface_visible"] = std::move(visible);
         return gradientStatsDictionary;
     }
 
@@ -2847,7 +2759,6 @@ public:
         py::dict state;
         state["point_count"] = static_cast<std::uint64_t>(0u);
         state["step"] = static_cast<std::uint64_t>(0u);
-        state["use_log_scale"] = deviceTrainingState.useLogScale;
 
         if (!isDeviceTrainingStateAllocated())
         {
@@ -2923,8 +2834,6 @@ public:
             static_cast<std::size_t>(get_u64(state, "point_count", 0u));
         const std::uint32_t step =
             static_cast<std::uint32_t>(get_u64(state, "step", 0u));
-        // Snapshots from the previous implementation used pure log-space scale moments.
-        const bool useLogScale = get_b(state, "use_log_scale", true);
 
         if (pointCount == 0u)
         {
@@ -2990,7 +2899,6 @@ public:
             syclQueue.wait_and_throw();
         }
         deviceTrainingState.step = step;
-        deviceTrainingState.useLogScale = useLogScale;
     }
 
     py::dict get_surface_overlap_stats(const std::vector<std::string>& cameraNames)
@@ -3324,16 +3232,38 @@ public:
         catch (...) { queue.wait(); throw; }
     }
 
-    void accumulateDensificationStats(sycl::queue queue, const RgbLossOptions& options)
+    // A standalone forward can be followed by RGB backward on a subset of
+    // the cameras. Keep visibility beside each film until that film is reused.
+    Pale::PrimaryHitCache renderForwardWithVisibility(std::vector<Pale::SensorGPU>& sensors,
+                                                       bool waitForCompletion = true)
+    {
+        auto queue = deviceSelector->getQueue();
+        const size_t words = Pale::SurfelVisibility::wordCount(sceneGpu.pointCount);
+        if (words) {
+            for (auto& sensor : sensors) {
+                auto& mask = bufferOwner(sensor.cameraSlotIndex).visibleSurfels;
+                if (!mask.words) {
+                    mask.words = sycl::malloc_device<uint32_t>(words, queue);
+                    if (!mask.words) throw std::bad_alloc();
+                }
+                queue.fill(mask.words, 0u, words);
+                sensor.visibleSurfels = mask;
+            }
+        }
+        return pathTracer->renderForward(sensors, waitForCompletion);
+    }
+
+    void accumulateDensificationStats(sycl::queue queue, const RgbLossOptions& options,
+                                      const std::vector<Pale::SensorGPU>& sensors)
     {
         if (!options.accumulateDensification || sceneGpu.pointCount == 0u) return;
         Pale::ensureDensificationAccumulator(queue, densificationAccumulator, sceneGpu.pointCount);
         if (options.trackDensificationCameras)
             Pale::ensureDensificationCameraSums(queue, densificationAccumulator, gradients.cameraSlotCount);
-        Pale::launchAccumulateDensificationStatistics(queue, densificationAccumulator,
-            sceneGpu.points, gradients, nullptr, options.downweightNormal, options.densificationImageSpace,
-            options.trackDensificationCameras, options.densificationFullGradientNorm, options.densifyEmitters,
-            options.densificationGradientScale);
+        for (const auto& sensor : sensors)
+            Pale::launchAccumulateDensificationStatistics(queue, densificationAccumulator,
+                sceneGpu.points, gradients, sensor, nullptr, options.downweightNormal,
+                options.trackDensificationCameras, options.densificationGradientScale);
     }
 
     py::dict get_primal_activity_stats()
@@ -3626,6 +3556,10 @@ public:
 
         auto densityQueue = deviceSelector->getQueue();
         Pale::freeDensificationAccumulator(densityQueue, densificationAccumulator);
+        for (auto& sensor : sensorBuffers) {
+            if (sensor.visibleSurfels.words) sycl::free(sensor.visibleSurfels.words, densityQueue);
+            sensor.visibleSurfels = {};
+        }
         Pale::freePrimalActivityStats(
             deviceSelector->getQueue(), primalActivityStats);
         Pale::freeDebugImagesForScene(deviceSelector->getQueue(), debugImages.data(), debugImages.size());
@@ -4016,55 +3950,6 @@ public:
                 names.emplace_back(camera.name);
         }
         return names;
-    }
-
-    py::dict get_rgb_highlight_reference_luminance(
-        double diffuseFraction, const std::optional<HighlightBounds>& receiverBounds)
-    {
-        if (!(diffuseFraction > 0.0 && diffuseFraction <= 1.0))
-            throw std::invalid_argument("Diffuse bound fraction must be in (0, 1]");
-        if (receiverBounds) {
-            for (int i = 0; i < 3; ++i) {
-                const double lo = (*receiverBounds)[0][i], hi = (*receiverBounds)[1][i];
-                if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi))
-                    throw std::invalid_argument("Receiver bounds must be finite with min < max on each axis");
-            }
-        }
-        syncPointParametersFromGpuIfDirty();
-        std::vector<DiffuseBoundEmitter> emitters;
-        for (const auto& instance : buildProducts.instances) {
-            for (uint32_t j = 0; j < instance.lightCount; ++j) {
-                const auto& light = buildProducts.lights[instance.firstLight + j];
-                auto emitter = diffuseBoundEmitter(buildProducts, light, m_settings.emitterResponse);
-                emitter.cameraVisible = instance.cameraVisible;
-                if (emitter.areaOverPi > 0.0 && emitter.luminance > 0.0)
-                    emitters.push_back(emitter);
-            }
-        }
-        py::dict maps;
-        if (emitters.empty()) return maps;
-        for (const auto& sensor : buildProducts.cameras()) {
-            if (!sensor.useForAdjointPass) continue;
-            py::array_t<double> image({sensor.height, sensor.width});
-            auto bounds = image.mutable_unchecked<2>();
-            {
-                py::gil_scoped_release release;
-                for (uint32_t y = 0; y < sensor.height; ++y) {
-                    for (uint32_t x = 0; x < sensor.width; ++x) {
-                        const auto ray = Pale::makePrimaryRayFromPixelJitteredFov(sensor, x, y, 0.f, 0.f);
-                        const glm::dvec3 origin = Pale::sycl2glm(ray.origin);
-                        const auto direction = glm::normalize(glm::dvec3(Pale::sycl2glm(ray.direction)));
-                        const auto receivers = diffuseReceiverInterval(origin, direction, receiverBounds);
-                        double sum = 0.0;
-                        for (const auto& emitter : emitters)
-                            sum += emitter.referenceLuminance(origin, direction, diffuseFraction, receivers);
-                        bounds(y, x) = sum;
-                    }
-                }
-            }
-            maps[py::str(sensor.name)] = std::move(image);
-        }
-        return maps;
     }
 
     void set_point_opacity(float newOpacity, int index)
@@ -4543,19 +4428,12 @@ private:
             mls.candidates = k;
             mls.interval = interval;
         }
-        options.skipZeroGradientSurfels = get_b(optionsDictionary, "skip_zero_gradient_surfels",
-                                                options.skipZeroGradientSurfels);
-        if (options.skipZeroGradientSurfels && options.optimizer != "adam")
-        {
-            throw std::invalid_argument("skip_zero_gradient_surfels requires optimizer=adam");
-        }
         options.learningRatePosition =
             get_f(optionsDictionary, "learning_rate_position", options.learningRatePosition);
         options.learningRateRotation =
             get_f(optionsDictionary, "learning_rate_rotation", options.learningRateRotation);
         options.learningRateScale =
             get_f(optionsDictionary, "learning_rate_scale", options.learningRateScale);
-        options.useLogScale = get_b(optionsDictionary, "use_log_scale", options.useLogScale);
         options.optimizeEmitterGeometry = get_b(optionsDictionary, "optimize_emitter_geometry", false);
         options.learningRateEmission = get_f(optionsDictionary, "learning_rate_emission", 0.f);
         if (!std::isfinite(options.learningRateEmission) || options.learningRateEmission < 0)
@@ -4581,8 +4459,6 @@ private:
         {
             throw std::invalid_argument("Roughness and metalness optimization requires surfel_bsdf='ggx'");
         }
-        options.cameraBatchScale =
-            get_f(optionsDictionary, "camera_batch_scale", options.cameraBatchScale);
         options.beta1 = get_f(optionsDictionary, "adam_beta1", options.beta1);
         options.beta2 = get_f(optionsDictionary, "adam_beta2", options.beta2);
         options.epsilon = get_f(optionsDictionary, "adam_epsilon", options.epsilon);
@@ -4592,20 +4468,16 @@ private:
     static RgbLossOptions parseRgbLossOptions(const py::dict& optionsDictionary)
     {
         RgbLossOptions options;
-        options.rgbAsinhScale = get_f(optionsDictionary, "rgb_asinh_scale", 0.0f);
         options.denoiseForward = get_b(optionsDictionary, "denoise_forward", false);
         // Older callers only supplied denoise_forward. Training always passes both.
         options.denoiseAdjointSource = get_b(optionsDictionary, "denoise_adjoint_source", options.denoiseForward);
-        if (!std::isfinite(options.rgbAsinhScale) || options.rgbAsinhScale < 0.0f)
-            throw std::invalid_argument("rgb_asinh_scale must be finite and nonnegative");
         options.rgbTargetScale = get_f(optionsDictionary, "rgb_target_scale", 0.0f);
-        if (!std::isfinite(options.rgbTargetScale) || options.rgbTargetScale < 0.0f ||
-            (options.rgbAsinhScale > 0.0f && options.rgbTargetScale > 0.0f))
-            throw std::invalid_argument("rgb_target_scale must be finite, nonnegative and exclusive with asinh");
+        if (!std::isfinite(options.rgbTargetScale) || options.rgbTargetScale < 0.0f)
+            throw std::invalid_argument("rgb_target_scale must be finite and nonnegative");
         options.rgbHuberDelta = get_f(optionsDictionary, "rgb_huber_delta", 0.0f);
         if (!std::isfinite(options.rgbHuberDelta) || options.rgbHuberDelta < 0.0f ||
-            (options.rgbHuberDelta > 0.0f && (options.rgbAsinhScale > 0.0f || options.rgbTargetScale > 0.0f)))
-            throw std::invalid_argument("rgb_huber_delta must be finite, nonnegative and exclusive with other RGB scales");
+            (options.rgbHuberDelta > 0.0f && options.rgbTargetScale > 0.0f))
+            throw std::invalid_argument("rgb_huber_delta must be finite, nonnegative and exclusive with rgb_target_scale");
         options.rgbRelativeAnchor = get_f(optionsDictionary, "rgb_relative_anchor", 0.0f);
         options.rgbRelativeFloor = get_f(optionsDictionary, "rgb_relative_floor", 0.0f);
         if (options.rgbRelativeAnchor != 0.f || options.rgbRelativeFloor != 0.f) {
@@ -4627,37 +4499,18 @@ private:
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
         if (!std::isfinite(options.alphaLossWeight) || options.alphaLossWeight < 0.0f)
             throw std::invalid_argument("alpha_loss_weight must be finite and nonnegative");
-        options.relativeDensification = get_b(optionsDictionary, "densification_relative_error", false);
         options.densificationGradientScale = get_f(optionsDictionary, "densification_gradient_scale", 1.0f);
         if (!std::isfinite(options.densificationGradientScale) || options.densificationGradientScale <= 0.0f)
             throw std::invalid_argument("densification_gradient_scale must be finite and positive");
-        if (options.relativeDensification && options.densificationGradientScale != 1.0f)
-            throw std::invalid_argument("Choose either per-pixel or global densification weighting");
         options.densifyEmitters = get_b(optionsDictionary, "emitter_reconstruction", false) &&
                                   get_b(optionsDictionary, "optimize_emitter_geometry", false);
         options.accumulateDensification = get_b(optionsDictionary, "accumulate_densification_stats", false);
         options.trackDensificationCameras = get_b(optionsDictionary, "track_densification_cameras", false);
         options.downweightNormal = get_b(optionsDictionary, "densification_downweight_normal_gradients", false);
         options.densificationImageSpace = get_b(optionsDictionary, "densification_image_space", false);
-        options.densificationFullGradientNorm = get_b(optionsDictionary, "densification_full_gradient_norm", false);
-        if (options.densificationImageSpace && options.densificationFullGradientNorm)
-            throw std::invalid_argument("Full 3D densification scoring requires world space (densification_image_space=false)");
-        options.densificationFixedRadiance = get_b(optionsDictionary, "densification_fixed_radiance", false);
-        options.densificationFullPosition = get_b(optionsDictionary, "densification_full_position",
-                                                   !options.densificationImageSpace && !options.densificationFixedRadiance);
-        if (options.densificationFixedRadiance && options.densificationFullPosition)
-            throw std::invalid_argument("Fixed-radiance densification requires footprint-only gradients (densification_full_position=false)");
-        if (options.densificationImageSpace && options.densificationFullPosition)
-            throw std::invalid_argument("Image-space densification requires footprint-only gradients (densification_full_position=false)");
-        options.densificationRadianceFloor = get_f(
-            optionsDictionary, "densification_radiance_floor", options.densificationRadianceFloor);
-        const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
-        if (!std::isfinite(options.densificationRadianceFloor) ||
-            options.densificationRadianceFloor <= 0.0f || !std::isfinite(floorSquared) || floorSquared <= 0.0f)
-        {
-            throw std::runtime_error("densification_radiance_floor and its square must be finite and positive");
-        }
-
+        options.densificationAbsGradient = get_b(optionsDictionary, "densification_abs_gradient", false);
+        if (options.densificationAbsGradient && !options.densificationImageSpace)
+            throw std::invalid_argument("Absolute densification gradients require densification_image_space=true");
         return options;
     }
 
@@ -4891,7 +4744,6 @@ private:
         releasePointer(deviceTrainingState.metalnessV);
         deviceTrainingState.pointCount = 0;
         deviceTrainingState.step = 0;
-        deviceTrainingState.useLogScale = true;
     }
 
     void ensureDeviceTrainingState(std::size_t pointCount, sycl::queue queue)
@@ -5008,16 +4860,6 @@ private:
         validateOptionalGradientSource(normalGradients, "normalConsistencyGradients");
         validateOptionalGradientSource(intraSlabGradients, "intraSlabDepthGradients");
 
-        // A scale-parameterization change invalidates the existing scale moments.
-        const bool scaleParameterizationChanged =
-            deviceTrainingState.useLogScale != options.useLogScale;
-        if (deviceTrainingState.step != 0u && scaleParameterizationChanged)
-        {
-            throw std::invalid_argument(
-                "Changing use_log_scale requires a fresh device optimizer state. "
-                "Create a new renderer or call upload_device_adam_state({}) before continuing.");
-        }
-        deviceTrainingState.useLogScale = options.useLogScale;
         const bool useAdam = options.optimizer == "adam";
         if (!options.mls.active()) mlsWorkspace.invalidate();
         const std::uint32_t adamStep = ++deviceTrainingState.step;
@@ -5078,8 +4920,6 @@ private:
                 metalnessM = deviceTrainingState.metalnessM,
                 metalnessV = deviceTrainingState.metalnessV,
                 useAdam,
-                skipZeroGradientSurfels = options.skipZeroGradientSurfels,
-                useLogScale = options.useLogScale,
                 optimizeEmitterGeometry = options.optimizeEmitterGeometry,
                 emitterReconstruction = options.emitterReconstruction,
                 beta1 = options.beta1,
@@ -5096,8 +4936,7 @@ private:
                 lrBeta = options.learningRateBeta,
                 lrRoughness = options.learningRateRoughness,
                 minimumRoughness = options.minimumRoughness,
-                lrMetalness = options.learningRateMetalness,
-                cameraBatchScale = options.cameraBatchScale](sycl::id<1> itemId)
+                lrMetalness = options.learningRateMetalness](sycl::id<1> itemId)
             {
                 const std::uint32_t primitiveIndex = static_cast<std::uint32_t>(itemId[0]);
                 Pale::Point& point = points[primitiveIndex];
@@ -5156,7 +4995,7 @@ private:
                     // available for the three emission amplitudes.
                     if (lrEmission > 0) {
                         for (int k = 0; k < 3; ++k) {
-                            const float g = cleanGradient(gradEmission[primitiveIndex][k] * cameraBatchScale);
+                            const float g = cleanGradient(gradEmission[primitiveIndex][k]);
                             const float update = adamUpdate(g, albedoM[primitiveIndex][k], albedoV[primitiveIndex][k], lrEmission);
                             point.emission[k] = sycl::fmax(0.f, point.emission[k] - update);
                         }
@@ -5231,12 +5070,12 @@ private:
                     depthGradPosition,
                     normalGradPosition,
                     intraSlabGradPosition,
-                    gradPosition[primitiveIndex]) * cameraBatchScale;
+                    gradPosition[primitiveIndex]);
                 Pale::float3 rotationGradient = sumFloat3Gradient(
                     depthGradRotation,
                     normalGradRotation,
                     intraSlabGradRotation,
-                    gradRotation[primitiveIndex]) * cameraBatchScale;
+                    gradRotation[primitiveIndex]);
                 // The global mean is independent of camera count and path length.
                 if (mlsWeight > 0.f) {
                     positionGradient += mlsPosition[primitiveIndex] * mlsWeight;
@@ -5270,23 +5109,22 @@ private:
                     normalGradOpacity,
                     intraSlabGradOpacity,
                     gradOpacity[primitiveIndex]);
-                const float optimizerOpacityGradient = cleanGradient(opacityGradient * cameraBatchScale);
                 const float betaGradient = sumFloatGradient(
                     depthGradBeta,
                     normalGradBeta,
                     intraSlabGradBeta,
                     gradBeta[primitiveIndex]);
                 const float roughnessGradient = lrRoughness > 0.0f
-                    ? cleanGradient(gradRoughness[primitiveIndex] * cameraBatchScale) : 0.0f;
+                    ? cleanGradient(gradRoughness[primitiveIndex]) : 0.0f;
                 const float metalnessGradient = lrMetalness > 0.0f
-                    ? cleanGradient(gradMetalness[primitiveIndex] * cameraBatchScale) : 0.0f;
+                    ? cleanGradient(gradMetalness[primitiveIndex]) : 0.0f;
                 // Project legacy values below the lobe floor even if the current gradient is zero.
                 if (!point.isEmissive() && lrRoughness > 0.0f && point.roughness < minimumRoughness)
                 {
                     point.roughness = minimumRoughness;
                 }
 
-                // Scene storage remains in physical radii in every optimization mode.
+                // Store physical radii in the scene and optimize their logarithms.
                 constexpr float minSurfelScale = 1.0e-6f;
                 constexpr float maxSurfelScale = 5.0f;
                 const float physicalScaleX = clampValue(
@@ -5294,44 +5132,8 @@ private:
                 const float physicalScaleY = clampValue(
                     cleanParameter(point.scale.y(), minSurfelScale), minSurfelScale, maxSurfelScale);
                 // Log radii use dL/drho = s * dL/ds.
-                const float scaleGradientMultiplierX =
-                    useLogScale ? physicalScaleX : 1.0f;
-                const float scaleGradientMultiplierY =
-                    useLogScale ? physicalScaleY : 1.0f;
-                const float optimizerScaleGradientX = cleanGradient(
-                    scaleGradientX * cameraBatchScale * scaleGradientMultiplierX);
-                const float optimizerScaleGradientY = cleanGradient(
-                    scaleGradientY * cameraBatchScale * scaleGradientMultiplierY);
-                // Whole-surfel gating: zero components of an active surfel still use Adam.
-                if (skipZeroGradientSurfels)
-                {
-                    auto hasGradientComponent = [&](float gradientValue) -> bool
-                    {
-                        return cleanGradient(gradientValue) != 0.0f;
-                    };
-                    auto hasVectorGradient = [&](const Pale::float3& gradientValue) -> bool
-                    {
-                        return hasGradientComponent(gradientValue.x()) ||
-                            hasGradientComponent(gradientValue.y()) ||
-                            hasGradientComponent(gradientValue.z());
-                    };
-                    // Use exactly the same cleaned scale gradients as the optimizer.
-                    const bool hasPositionGradient = lrPosition != 0.0f && hasVectorGradient(positionGradient);
-                    const bool hasRotationGradient = lrRotation != 0.0f && hasVectorGradient(rotationGradient);
-                    const bool hasScaleGradient = lrScale != 0.0f && (optimizerScaleGradientX != 0.0f || optimizerScaleGradientY != 0.0f);
-                    const bool hasAlbedoGradient = lrAlbedo != 0.0f && hasVectorGradient(albedoGradient * cameraBatchScale);
-                    const bool hasOpacityGradient = lrOpacity != 0.0f && hasGradientComponent(
-                        optimizerOpacityGradient);
-                    const bool hasBetaGradient = lrBeta != 0.0f &&
-                        hasGradientComponent(betaGradient * cameraBatchScale);
-                    if (!(hasPositionGradient || hasRotationGradient || hasScaleGradient || hasAlbedoGradient ||
-                        hasOpacityGradient || hasBetaGradient || roughnessGradient != 0.0f ||
-                        metalnessGradient != 0.0f))
-                    {
-                        // Skip moment decay, momentum displacement, and further projection.
-                        return;
-                    }
-                }
+                const float optimizerScaleGradientX = cleanGradient(scaleGradientX * physicalScaleX);
+                const float optimizerScaleGradientY = cleanGradient(scaleGradientY * physicalScaleY);
 
                 const float positionUpdateX = adamUpdate(
                     cleanGradient(positionGradient.x()),
@@ -5426,28 +5228,14 @@ private:
                 const float scaleUpdateY = adamUpdate(optimizerScaleGradientY, scaleM[primitiveIndex].y(), scaleV[primitiveIndex].y(), lrScale);
                 if (lrScale != 0.0f)
                 {
-                    if (useLogScale)
-                    {
-                        const float minLogScale = sycl::log(minSurfelScale);
-                        const float maxLogScale = sycl::log(maxSurfelScale);
-                        const float scaleX = physicalScaleX;
-                        const float scaleY = physicalScaleY;
-                        point.scale.x() = clampValue(
-                            sycl::exp(clampValue(
-                                sycl::log(scaleX) - scaleUpdateX, minLogScale, maxLogScale)),
-                            minSurfelScale, maxSurfelScale);
-                        point.scale.y() = clampValue(
-                            sycl::exp(clampValue(
-                                sycl::log(scaleY) - scaleUpdateY, minLogScale, maxLogScale)),
-                            minSurfelScale, maxSurfelScale);
-                    }
-                    else
-                    {
-                        point.scale.x() = clampValue(
-                            physicalScaleX - scaleUpdateX, minSurfelScale, maxSurfelScale);
-                        point.scale.y() = clampValue(
-                            physicalScaleY - scaleUpdateY, minSurfelScale, maxSurfelScale);
-                    }
+                    const float minLogScale = sycl::log(minSurfelScale);
+                    const float maxLogScale = sycl::log(maxSurfelScale);
+                    point.scale.x() = clampValue(
+                        sycl::exp(clampValue(sycl::log(physicalScaleX) - scaleUpdateX, minLogScale, maxLogScale)),
+                        minSurfelScale, maxSurfelScale);
+                    point.scale.y() = clampValue(
+                        sycl::exp(clampValue(sycl::log(physicalScaleY) - scaleUpdateY, minLogScale, maxLogScale)),
+                        minSurfelScale, maxSurfelScale);
                 }
 
                 // In an emitter reconstruction the mask supervises the footprint
@@ -5455,14 +5243,14 @@ private:
                 // moments for the emission amplitudes above.
                 if (point.isEmissive() && !emitterReconstruction) return;
                 const float opacityUpdate = adamUpdate(
-                    optimizerOpacityGradient,
+                    cleanGradient(opacityGradient),
                     opacityM[primitiveIndex],
                     opacityV[primitiveIndex],
                     lrOpacity);
                 point.opacity = clampValue(cleanParameter(point.opacity, 0.0f) - opacityUpdate, 0.0f, 1.0f);
 
                 const float betaUpdate = adamUpdate(
-                    cleanGradient(betaGradient * cameraBatchScale),
+                    cleanGradient(betaGradient),
                     betaM[primitiveIndex],
                     betaV[primitiveIndex],
                     lrBeta);
@@ -5470,17 +5258,17 @@ private:
 
                 if (point.isEmissive()) return;
                 const float albedoUpdateX = adamUpdate(
-                    cleanGradient(albedoGradient.x() * cameraBatchScale),
+                    cleanGradient(albedoGradient.x()),
                     albedoM[primitiveIndex].x(),
                     albedoV[primitiveIndex].x(),
                     lrAlbedo);
                 const float albedoUpdateY = adamUpdate(
-                    cleanGradient(albedoGradient.y() * cameraBatchScale),
+                    cleanGradient(albedoGradient.y()),
                     albedoM[primitiveIndex].y(),
                     albedoV[primitiveIndex].y(),
                     lrAlbedo);
                 const float albedoUpdateZ = adamUpdate(
-                    cleanGradient(albedoGradient.z() * cameraBatchScale),
+                    cleanGradient(albedoGradient.z()),
                     albedoM[primitiveIndex].z(),
                     albedoV[primitiveIndex].z(),
                     lrAlbedo);
@@ -6136,15 +5924,6 @@ private:
         surfaceRegularizerScratch = {capacity, sums, counts};
     }
 
-    static float relativeDensificationWeight(
-        const Pale::float4& rendered, const Pale::float4& target, float floorSquared)
-    {
-        const float meanSquaredRadiance = (
-            rendered.x() * rendered.x() + rendered.y() * rendered.y() + rendered.z() * rendered.z() +
-            target.x() * target.x() + target.y() * target.y() + target.z() * target.z()) / 6.0f;
-        return 1.0f / (meanSquaredRadiance + floorSquared);
-    }
-
     void launchRgbLossAdjointKernel(sycl::queue queue,
                                     Pale::SensorGPU& sensor,
                                     TrainingTargetDevice& target,
@@ -6173,23 +5952,9 @@ private:
                                           ? 1.0f / (static_cast<float>(pixelCount) * 3.0f)
                                           : 0.0f;
 
-        // Selected batches copy SensorGPU by value: allocate on the owner so
-        // the buffer survives subsequent batches and is freed with that sensor.
-        auto& owner = bufferOwner(sensor.cameraSlotIndex);
-        if (writeAdjoints && options.relativeDensification && !owner.relativeDensificationWeightBuffer && pixelCount > 0u)
-        {
-            const size_t capacity = size_t(owner.width) * owner.height;
-            owner.relativeDensificationWeightBuffer = sycl::malloc_device<float>(capacity, queue);
-            if (!owner.relativeDensificationWeightBuffer) throw std::bad_alloc();
-        }
-        sensor.relativeDensificationWeightBuffer = owner.relativeDensificationWeightBuffer;
-
-        sensor.relativeDensification = options.relativeDensification;
-        sensor.densificationFullPosition = options.densificationFullPosition;
-        sensor.densificationFixedRadiance = options.densificationFixedRadiance;
         sensor.densificationImageSpace = options.densificationImageSpace;
+        sensor.densificationAbsGradient = options.densificationAbsGradient;
         sensor.densifyEmitters = options.densifyEmitters;
-        const float floorSquared = options.densificationRadianceFloor * options.densificationRadianceFloor;
 
         // Estimate the camera source at OIDN(raw), then replay independent
         // paths through the renderer. There is no denoiser Jacobian.
@@ -6207,13 +5972,11 @@ private:
         const auto evaluatePixel =
             [framebuffer = sensor.framebuffer, denoisedRgb,
                 denoiseForward = options.denoiseForward, denoiseSource = options.denoiseAdjointSource,
-                densificationWeights = sensor.relativeDensificationWeightBuffer,
                 targetRgba = target.rgba, rgbWeights = target.rgbWeights,
                 camera = sensor.camera, coverageSettings, coverageScene, primaryHits,
                 alphaLossWeight = options.alphaLossWeight,
                 alphaLossAbsolute = options.alphaLossAbsolute,
-                invElementCount, relativeDensification = options.relativeDensification,
-                floorSquared, rgbAsinhScale = options.rgbAsinhScale,
+                invElementCount,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
                 anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
                 sqrtTail = options.sqrtRelativeHuberTail,
@@ -6240,14 +6003,8 @@ private:
                 auto weight = [rgbTargetScale](float value) {
                     return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
                 };
-                auto residual = [rgbAsinhScale, weight, relativeWeight](float prediction, float reference) {
-                    if (rgbAsinhScale == 0.0f) return relativeWeight * weight(reference) * (prediction - reference);
-                    return rgbAsinhScale * (sycl::asinh(prediction / rgbAsinhScale) -
-                                            sycl::asinh(reference / rgbAsinhScale));
-                };
-                auto pullback = [rgbAsinhScale, weight](float prediction, float reference) {
-                    if (rgbAsinhScale == 0.0f) return weight(reference);
-                    return rgbAsinhScale / sycl::hypot(prediction, rgbAsinhScale);
+                auto residual = [weight, relativeWeight](float prediction, float reference) {
+                    return relativeWeight * weight(reference) * (prediction - reference);
                 };
                 const float diffR = residual(rendered.x(), reference.x());
                 const float diffG = residual(rendered.y(), reference.y());
@@ -6291,10 +6048,6 @@ private:
 
                 if (!writeAdjoints) return loss;
                 const auto prediction = denoiseSource ? denoised : raw;
-                if (densificationWeights)
-                    densificationWeights[pixelIndex] = relativeDensification
-                        ? relativeDensificationWeight(prediction, reference, floorSquared) : 0.0f;
-
                 auto source = [&](float value, float target, float forwardResidual) {
                     const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
                     if (rgbHuberDelta > 0.0f) {
@@ -6303,7 +6056,7 @@ private:
                             slope *= sycl::sqrt(rgbHuberDelta / sycl::fabs(diff));
                         return relativeWeight * slope * rgbNormalization;
                     }
-                    return diff * pullback(value, target) * rgbNormalization;
+                    return diff * weight(target) * rgbNormalization;
                 };
                 framebuffer[pixelIndex] = Pale::float4{
                     source(prediction.x(), reference.x(), diffR),
@@ -6405,14 +6158,13 @@ PYBIND11_MODULE(pale, m)
 
     m.attr("IMAGE_SPACE_DENSIFICATION") = true;
     m.attr("IMAGE_SPACE_DENSIFICATION_COORDINATES") = "ndc";
-    m.attr("SUPPORTS_FULL_GRADIENT_NORM_DENSIFICATION") = true;
+    m.attr("SUPPORTS_ABS_GRADIENT_DENSIFICATION") = true;
+    m.attr("SUPPORTS_VISIBLE_VIEW_DENSIFICATION") = true;
     m.attr("SUPPORTS_QUADRATIC_MLS") = true;
     m.attr("SUPPORTS_EMITTER_RECONSTRUCTION") = true;
     m.attr("SUPPORTS_EMITTER_DENSIFICATION") = true;
     m.attr("SUPPORTS_MLS_RADIUS_SCALE") = true;
-    m.attr("SUPPORTS_FIXED_RADIANCE_DENSIFICATION") = true;
     m.attr("SUPPORTS_DENSIFICATION_GRADIENT_SCALE") = true;
-    m.attr("SUPPORTS_HIGHLIGHT_RECEIVER_BOUNDS") = true;
     m.attr("SUPPORTS_ALPHA_LOSS_BETA_GRADIENTS") = true;
     m.attr("SUPPORTS_SINGLE_CAMERA_BUFFERS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;
@@ -6448,8 +6200,7 @@ PYBIND11_MODULE(pale, m)
              py::arg("sceneXml") = "cbox_custom.xml",
              py::arg("pointCloudFile") = "initial.ply",
              py::arg("settings") = py::dict()
-        ).def("supports_zero_gradient_surfel_skipping", [](const PythonRenderer &) -> bool { return true; })
-        .def("supports_optional_log_scale", [](const PythonRenderer&) -> bool { return true; })
+        )
         .def("set_traversal_sampling_options", &PythonRenderer::set_traversal_sampling_options,
              py::arg("options"),
              "Synchronize and set max_splat_events_per_ray, max_local_surfel_hits or adjoint_spp. "
@@ -6510,9 +6261,6 @@ PYBIND11_MODULE(pale, m)
              &PythonRenderer::apply_device_training_step,
              py::arg("options") = py::dict())
         .def("get_training_camera_names", &PythonRenderer::getTrainingCameras)
-        .def("get_rgb_highlight_reference_luminance", &PythonRenderer::get_rgb_highlight_reference_luminance,
-             py::arg("diffuse_fraction") = 1.0, py::arg("receiver_bounds") = py::none(),
-             "Per-ray white diffuse reference from initialized lights. Optional receiver bounds are (min, max) in world space.")
         .def("get_camera_names", &PythonRenderer::getCameraNames)
         .def("render_backward", &PythonRenderer::render_backward, py::arg("targetRgb32f"))
         .def("get_emitter_amplitudes", &PythonRenderer::get_emitter_amplitudes)

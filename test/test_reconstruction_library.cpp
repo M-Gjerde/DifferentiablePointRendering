@@ -5,8 +5,7 @@
 
 namespace {
     void assertNoSlabOverrides(const std::vector<std::string>& args) {
-        for (auto flag : {"--ggx-slab-shading-normal", "--no-ggx-slab-shading-normal",
-                          "--densification-fixed-radiance", "--no-densification-fixed-radiance"})
+        for (auto flag : {"--ggx-slab-shading-normal", "--no-ggx-slab-shading-normal"})
             assert(std::find(args.begin(), args.end(), flag) == args.end());
     }
 

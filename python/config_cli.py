@@ -14,6 +14,7 @@ ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
 MAX_SPLAT_EVENTS_PER_RAY = 64
 MAX_LOCAL_SURFEL_HITS = 32
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
+RGB_OBJECTIVES = ("linear", "target", "huber", "relative_huber")
 NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs")
 MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
 
@@ -78,7 +79,6 @@ def _add_sampling_arguments(parser) -> None:
                           help="Use one training view per update. All views require --no-densification-diagnostics.")
     sampling.add_argument("--camera-sampling-mode", choices=["round_robin", "random"], help="Cycle in order or shuffle each cycle.")
     sampling.add_argument("--camera-sampling-seed", type=int, help="Seed for shuffled view order.")
-    _add_boolean_argument(sampling, "--scale-single-camera-gradients", help="Scale single-view gradients by the view count.")
 
 
 def _add_inputs_arguments(parser, config) -> None:
@@ -164,45 +164,27 @@ def _add_optimizer_arguments(parser, config) -> None:
         ("metalness", "metalness"),
     ):
         optimizer.add_argument(f"--lr-{suffix}", dest=f"learning_rate_{field_name}", type=float)
-    _add_boolean_argument(
-        optimizer, "--log-scale", dest="use_log_scale",
-        help=(
-            "Device optimizer: optimize log radii (default). "
-            "--no-log-scale uses additive physical-radius updates. "
-            "Retune --lr-scale when switching; host optimizer is unchanged."
-        ),
-    )
-    _add_boolean_argument(optimizer, "--global-lr-decay", dest="use_global_lr_decay")
     _add_boolean_argument(optimizer, "--position-lr-decay", dest="use_position_lr_decay")
     _add_boolean_argument(optimizer, "--position-lr-scene-scale", dest="use_position_lr_scene_scale")
     _add_boolean_argument(
         optimizer, "--position-lr-decay-exponential",
         help="Use exponential position LR decay; --no-position-lr-decay-exponential selects linear.",
     )
-    _add_boolean_argument(
-        optimizer,
-        "--skip-zero-gradient-surfels",
-        help="Device Adam: preserve a surfel and its moments when all enabled parameter gradients are zero; retain global bias correction.",
-    )
     _add_boolean_argument(optimizer, "--optimize-emitter-geometry",
                           help="Refine existing emitter positions, rotations and radii at their respective learning rates.")
     _add_typed_fields(
         optimizer,
         float,
-        "global_lr_scale_init",
-        "global_lr_scale_final",
         "position_lr_scale_init",
         "position_lr_scale_final",
     )
     optimizer.add_argument(
         "--lr-decay-start-iteration",
-        "--global-lr-start-iteration",
         dest="lr_decay_start_iteration",
         type=int,
     )
     optimizer.add_argument(
         "--lr-decay-max-steps",
-        "--global-lr-max-steps",
         dest="lr_decay_max_steps",
         type=int,
     )
@@ -216,9 +198,8 @@ def _add_optimizer_arguments(parser, config) -> None:
 
 def _add_objective_arguments(parser, config) -> None:
     objective = parser.add_argument_group("objective and regularizers")
-    objective.add_argument("--rgb-objective", choices=("asinh", "linear", "target", "huber", "relative_huber"),
-                           help="Asinh compresses highlight residuals. Target weights linear residuals "
-                                "using the asinh slope at the reference. Linear uses radiance half-MSE. "
+    objective.add_argument("--rgb-objective", choices=RGB_OBJECTIVES,
+                           help="Linear uses radiance half-MSE. Target weights it per channel by 25 / (25 + target²). "
                                 "Relative Huber multiplies RGB residuals by anchor / hypot(target RMS, floor) before Huber.")
     objective.add_argument("--radiance-scaling", choices=("known_lighting", "unscaled"),
                            help="Known lighting uses emitted flux for RGB and independent normalized weight pairs "
@@ -240,19 +221,6 @@ def _add_objective_arguments(parser, config) -> None:
     objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),
                            help="Above delta, relative Huber uses a constant slope (linear) or a slope "
                                 "that falls with the inverse square root of the normalized error (sqrt).")
-    _add_boolean_argument(objective, "--rgb-highlight-weighting",
-                          help="Weight each pixel's RGB loss and adjoint using its target luminance "
-                               "and the initialized emitters' direct diffuse bound.")
-    objective.add_argument("--rgb-highlight-floor", type=float,
-                           help="Minimum RGB adjoint weight for bright highlights throughout the run.")
-    objective.add_argument("--rgb-highlight-bound-fraction", type=float,
-                           help="Fraction of the direct white diffuse bound used as the brightness reference. "
-                                "Smaller values dampen fainter highlights. Use 1 for the full bound.")
-    _add_boolean_argument(objective, "--rgb-highlight-use-initialization-bounds",
-                          help="Limit the diffuse lighting bound along each training ray to the volume in "
-                               "initialization.json. Use only if this box contains the reconstructed surfaces.")
-    objective.add_argument("--rgb-asinh-scale", type=float,
-                           help="Positive radiance scale. By default use training luminance percentile 75.")
     _add_boolean_argument(
         objective, "--alpha-loss-absolute",
         help="Use absolute alpha error instead of half squared error (zero gradient at an exact match).",
@@ -304,11 +272,7 @@ def _add_objective_arguments(parser, config) -> None:
     _add_boolean_argument(
         objective,
         "--depth-distort-world-space",
-        help="Use camera-forward depth differences in scene units instead of 2DGS squared NDC differences; retune --depth-distort-weight when switching.",
-    )
-    _add_boolean_argument(
-        objective, "--depth-distort-squared",
-        help="Square world-space depth differences (NDC always uses squared differences).",
+        help="Use absolute camera-forward depth differences in scene units. Disable for squared NDC differences.",
     )
     _add_boolean_argument(
         objective,
@@ -385,42 +349,27 @@ def _add_densification_arguments(parser) -> None:
 
     densification_signal = parser.add_argument_group("densification: gradient signal")
     _add_boolean_argument(
-        densification_signal, "--densification-relative-error",
-        help="Use a per-pixel radiance denominator for unscaled training. Known lighting always uses global scaling.",
-    )
-    _add_boolean_argument(
         densification_signal, "--densification-image-space",
         help="Threshold the footprint translation gradient in normalized [-1,1] image coordinates; disable for world-space scoring.",
     )
     _add_boolean_argument(
-        densification_signal, "--densification-full-gradient-norm",
-        help="Use the full 3D gradient norm for world-space scoring. By default, use the tangent-plane norm.",
-    )
-    _add_boolean_argument(
-        densification_signal, "--densification-full-position",
-        help="Include all position derivatives in relative statistics; disable to retain the local footprint signal.",
-    )
-    _add_boolean_argument(
-        densification_signal, "--densification-fixed-radiance",
-        help="Score camera footprints with outgoing radiance held fixed. Keep all shading gradients for optimization.",
-    )
-    densification_signal.add_argument(
-        "--densification-radiance-floor", type=float,
-        help="Positive linear-RGB floor for per-pixel densification weighting in unscaled mode.",
+        densification_signal, "--densification-abs-gradient", "--densification-absgrad",
+        help="Sum absolute x and y footprint gradients across pixels for densification only. "
+             "Requires grouped path replay with at most 8 adjoint samples and 3 bounces.",
     )
     _add_boolean_argument(
         densification_signal,
         "--densification-downweight-normal-gradients",
         help=(
-            "Multiply the densification score by the ratio of tangent-plane norm "
-            "to full 3D norm. Disabled by default."
+            "Multiply signed densification scores by the ratio of tangent-plane norm "
+            "to full 3D norm. Ignored for AbsGrad."
         ),
     )
 
     densification_selection = parser.add_argument_group("densification: candidate selection")
     densification_selection.add_argument(
         "--densification-min-observation-fraction", type=float,
-        help="Floor the score denominator at this fraction of accumulated steps (0 to disable).",
+        help="Floor the visible-view denominator at this fraction of sampled views (0 to disable).",
     )
     _add_typed_fields(
         densification_selection,

@@ -130,6 +130,55 @@ class MedianDepthTest(unittest.TestCase):
                               median_depth_retain_last_hit=False)
             self.assertAlmostEqual(float(out["median_depth"][2, 2]), 1., places=5)
 
+    def test_ninth_hit_regularizer_gradients_match_finite_differences(self):
+        # Hit 9 crosses 50% coverage. It is closer than RayEpsilon to hit 8,
+        # so restarting at the end of the core batch would lose it.
+        path = self.root / "points.ply"
+        header = path.read_text().split("end_header")[0].replace("element vertex 2", "element vertex 9")
+        depths = (1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 1.8000005)
+        path.write_text(header + "end_header\n" + "".join(
+            f"0 0 {-z} 1 0 0 0 .1 .1 .5 .5 .5 .08 0 0 0\n" for z in depths))
+        options = dict(use_depth_distortion=True, depth_distortion_weight=1.,
+                       use_normal_consistency=True, normal_consistency_weight=1.,
+                       normal_consistency_mode="pgsr")
+        # With a budget of eight, the ninth hit belongs to the lighting
+        # slab but must contribute to neither regularizer.
+        for batch, limit in ((8, 16), (1, 16), (8, 8)):
+            with self.subTest(batch=batch, limit=limit):
+                image = self.render(batch, max_splat_events_per_ray=limit, max_local_surfel_hits=20,
+                                    point_hit_batch_lookahead=True, local_layer_depth_epsilon=.005,
+                                    depth_distort_world_space=True, median_depth_retain_last_hit=False)
+                self.assertAlmostEqual(float(image["visible_normal"][2, 2, 3]), 1 - .92**min(limit, 9), places=6)
+                r = self.renderer
+                r.upload_training_targets({"camera": image["raw"]})
+                # Only the central ray hits the discs. Tilting the last disc
+                # changes its normal while keeping its depth and coverage fixed.
+                r.set_point_rotation_degrees(12., 1, 8)
+                r.render_forward_surface_regularizer_loss_and_adjoint(["camera"], options)
+                grads = r.render_surface_regularizers_backward_from_current_adjoint(["camera"], True)
+
+                def difference(setter, value, step, key):
+                    setter(value + step)
+                    plus = r.render_forward_surface_regularizer_loss_and_adjoint(["camera"], options)[key]
+                    setter(value - step)
+                    minus = r.render_forward_surface_regularizer_loss_and_adjoint(["camera"], options)[key]
+                    setter(value)
+                    return (plus - minus) / (2 * step)
+
+                opacity = difference(lambda x: r.set_point_opacity(x, 8), .08, .001,
+                                     "total_depth_distortion_loss_weighted")
+                # The renderer reports derivatives per radian.
+                rotation = difference(lambda x: r.set_point_rotation_degrees(np.rad2deg(x), 1, 8),
+                                      np.deg2rad(12.), np.deg2rad(.1), "total_normal_loss_weighted")
+                if limit >= 9:
+                    self.assertGreater(abs(opacity), 1e-3)
+                    self.assertGreater(abs(rotation), 1e-3)
+                else:
+                    np.testing.assert_allclose([opacity, rotation], 0., atol=1e-7)
+                np.testing.assert_allclose(
+                    [grads["depth_distortion"]["opacity"][8], grads["normal_consistency"]["rotation"][8, 1]],
+                    [opacity, rotation], rtol=2e-3, atol=1e-6)
+
     def write_layers(self, layers, members, opacity, *, light=False, backlight=False):
         # The central ray intersects every disc through its center. Members
         # fit in one slab, with a large gap to the next slab.

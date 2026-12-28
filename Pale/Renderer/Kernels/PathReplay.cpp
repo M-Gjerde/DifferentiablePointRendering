@@ -1489,7 +1489,7 @@ namespace Pale {
         // three 655,360-path batches, then the grouped pullback frees the
         // draw buffer for the next tile on the in-order queue.
         const bool groupCamera = shortReplay && settings.adjointSamplesPerPixel <= replay::cameraGroupSamples &&
-                                 (activeIds || bucketLights);
+                                 (activeIds || bucketLights || sensor.densificationAbsGradient);
         constexpr uint32_t pathBatch = 655360u;
         const uint32_t tilePixels = groupCamera
             ? std::min(activePixels, 3u * pathBatch / replay::cameraGroupSamples) : activePixels;
@@ -1538,6 +1538,11 @@ namespace Pale {
         if (groupCamera && !cameraDraws)
             cameraDraws = static_cast<replay::CameraAdjointDraw*>(
                 pkg.replayWorkspace->acquire(pkg.queue, slots * sizeof(replay::CameraAdjointDraw)));
+        // Taking absolute values per Monte Carlo draw would score sampling noise
+        // even when a pixel's net footprint derivative is zero.
+        if (sensor.densificationAbsGradient && activePixels && !cameraDraws)
+            throw std::invalid_argument("Absolute image gradients require grouped camera replay "
+                                        "(cached path tracing, <=3 bounces, <=8 adjoint spp, no shadow rim draws)");
         auto launch = [&]<bool shortPath, bool pathWithoutRims, bool directOnly = false,
                           bool withRims = !pathWithoutRims, bool skipPrimaryGather = pathWithoutRims>(
                               uint32_t firstPixel = 0u, uint32_t tile = 0u) {

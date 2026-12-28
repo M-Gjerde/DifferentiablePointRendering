@@ -279,33 +279,6 @@ class DirectLightGradientsTest(unittest.TestCase):
                         absolute_tolerance + 0.06 * max(abs(analytic), abs(numerical)),
                     )
 
-    def test_relative_densification_preserves_photometric_gradients(self):
-        renderer = self.make_renderer(lights=12, share_local_layer_direct_lighting=False)
-        rgb = fd_common._render_rgb(renderer, "camera")
-        target = np.ascontiguousarray(0.7 * rgb + 0.01, dtype=np.float32)
-        renderer.upload_training_targets({"camera": target})
-        photo, _ = renderer.render_rgb_loss_backward(["camera"])
-        relative, outputs = renderer.render_rgb_loss_backward(
-            ["camera"], {"densification_relative_error": True,
-                         "densification_full_position": True,
-                         "densification_radiance_floor": 0.01}
-        )
-        for key in photo:
-            if key != "clone_signal":
-                np.testing.assert_allclose(
-                    relative[key], photo[key], rtol=3e-4, atol=2e-7, err_msg=key
-                )
-        clone_signal = np.asarray(outputs["gradient_stats"]["clone_signal_per_camera"]).copy()
-        # Independently seed the full adjoint with the frozen relative-MSE
-        # cotangent. It must match the auxiliary per-pixel accumulation.
-        weight = 1.0 / ((np.sum(rgb * rgb + target * target, axis=2) / 6.0) + 0.01**2)
-        source = np.ascontiguousarray((rgb - target) * weight[..., None] / rgb.size)
-        fd_common._render_rgb(renderer, "camera")
-        expected, _ = renderer.render_backward({"camera": source})
-        np.testing.assert_allclose(
-            clone_signal[:, 0, :], expected["position"], rtol=5e-4, atol=2e-6
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

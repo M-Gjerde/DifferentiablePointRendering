@@ -7,7 +7,7 @@ from dataclasses import KW_ONLY, dataclass, field, fields
 from pathlib import Path
 
 from config_cli import (
-    ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, MESH_DEPTH_KEYS, NORMAL_CONSISTENCY_MODES,
+    ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, MESH_DEPTH_KEYS, NORMAL_CONSISTENCY_MODES, RGB_OBJECTIVES,
     MAX_LOCAL_SURFEL_HITS, MAX_SPLAT_EVENTS_PER_RAY, build_parser, parse_overrides,
 )
 
@@ -159,7 +159,7 @@ NATIVE_RENDERER_FIELDS = tuple(
     key for key in RENDERER_FIELDS if key not in ("minimum_roughness", "denoise_forward", "denoise_adjoint_source")
 )
 REGULARIZER_FIELDS = (
-    "depth_distort_weight", "depth_distort_world_space", "depth_distort_squared",
+    "depth_distort_weight", "depth_distort_world_space",
     "normal_consistency_mode", "normal_consistency_weight", "normal_from_depth_use_mean_depth",
     "intra_slab_depth_weight",
 )
@@ -176,7 +176,6 @@ class OptimizationConfig:
     one_camera_per_iteration: bool = True
     camera_sampling_mode: str = "round_robin"  # "round_robin" visits in order. "random" shuffles each cycle.
     camera_sampling_seed: int = 0  # Seed for the shuffled camera order.
-    scale_single_camera_gradients: bool = False  # Multiply a single view's gradient by the camera count.
 
     # Inputs and run location
     assets_root: Path = Path("../Assets")
@@ -184,20 +183,11 @@ class OptimizationConfig:
     pointcloud_ply: str = "initial.ply"
     dataset_path: Path = Path("./Output/target")
     target_color_space: str = "linear"
-    rgb_objective: str = "linear"  # linear, asinh, target (fixed reference weights), huber, or relative_huber.
-    # None (JSON null) sets the scale to the 75th percentile of positive linear luminance
-    # across the training images. rgb_objective.json records the resolved scale for the active objective.
-    rgb_asinh_scale: float | None = None
+    rgb_objective: str = "linear"
     rgb_huber_delta: float = 0.1  # Threshold after any reference normalization.
     rgb_relative_huber_tail: str = "linear"  # Above delta for relative_huber only.
     rgb_relative_anchor: float = 0.1  # Global radiance anchor for full relative Huber.
     rgb_relative_floor: float = 0.02  # Smooth floor on reference RMS radiance.
-    # Weight every RGB camera adjoint once using target luminance and the initial lights' direct diffuse bound.
-    rgb_highlight_weighting: bool = True
-    rgb_highlight_floor: float = 0.001
-    # Smaller fractions of the white diffuse bound attenuate less intense highlights.
-    rgb_highlight_bound_fraction: float = 0.025
-    rgb_highlight_use_initialization_bounds: bool = False
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 
@@ -207,9 +197,6 @@ class OptimizationConfig:
     optimizer_type: str = "adam"
     use_device_training_step: bool = True
     profile_iterations: bool = False
-    skip_zero_gradient_surfels: bool = False  # Skip updates for surfels with zero gradient.
-    # Device optimizer only: False selects additive physical-radius updates.
-    use_log_scale: bool = True
 
     # Optimizer: base learning rates
     # Uniform multiplier applied to every component learning rate below.
@@ -227,23 +214,17 @@ class OptimizationConfig:
     learning_rate_emission: float = 0.0
     optimize_emitter_geometry: bool = False
 
-    # Optimizer: learning-rate schedules
-    # All parameter groups receive the optional exponential global scale;
-    # position optionally receives a second scale with selectable decay shape.
-    use_global_lr_decay: bool = False
-    global_lr_scale_init: float = 1.0
-    global_lr_scale_final: float = 1.0
+    # Position learning-rate schedule
     use_position_lr_decay: bool = True
     position_lr_decay_exponential: bool = True  # Use exponential position decay. False selects linear decay.
     position_lr_scale_init: float = 1.0
     position_lr_scale_final: float = 0.01
     lr_decay_start_iteration: int = 0
-    lr_decay_max_steps: int = 30_000  # Decay duration independent of training length; hold final scales afterward.
+    lr_decay_max_steps: int = 30_000  # Hold the final position rate after this many decay steps.
 
     # Surface regularizers and camera coverage
     depth_distort_weight: float = 0.05
     depth_distort_world_space: bool = True  # Use camera-forward depth in scene units. False selects 2DGS NDC.
-    depth_distort_squared: bool = True  # Square world-space depth differences. NDC is always squared.
     depth_distort_start_iteration: int = 2_000
     normal_consistency_mode: str = "2dgs"
     normal_consistency_weight: float = 0.002
@@ -287,12 +268,8 @@ class OptimizationConfig:
     # Densification: gradient signal
     # Known lighting divides the score by the squared weighted geometric mean of flux and P75 ratios.
     densification_image_space: bool = True  # Use normalized [-1,1] image translation coordinates.
-    densification_full_gradient_norm: bool = False  # Use the full 3D norm for world-space scoring.
-    densification_relative_error: bool = False  # Optional per-pixel weighting in unscaled mode.
-    densification_radiance_floor: float = 0.1  # Used only with per-pixel weighting.
-    densification_full_position: bool = False  # False uses the local footprint derivative for cloning.
-    densification_fixed_radiance: bool = False  # Hold outgoing radiance fixed only when scoring footprints.
-    densification_downweight_normal_gradients: bool = False  # Multiply the score by tangent norm / 3D norm.
+    densification_abs_gradient: bool = False  # Rectify x and y per pixel before camera reduction.
+    densification_downweight_normal_gradients: bool = False  # Signed scores only. Ignored for AbsGrad.
     densification_max_new_fraction: float = 1.0
     densification_min_observation_fraction: float = 0.0
     densification_verbose: bool = False
@@ -462,8 +439,8 @@ class OptimizationConfig:
         if not isinstance(self.camera_sampling_seed, int) or self.camera_sampling_seed < 0:
             raise ValueError("camera_sampling_seed must be a nonnegative integer")
 
-        if self.rgb_asinh_scale is not None and (not math.isfinite(self.rgb_asinh_scale) or self.rgb_asinh_scale <= 0):
-            raise ValueError("--rgb-asinh-scale must be finite and positive")
+        if self.rgb_objective not in RGB_OBJECTIVES:
+            raise ValueError(f"rgb_objective must be one of {RGB_OBJECTIVES}")
         if self.radiance_scaling not in ("known_lighting", "unscaled"):
             raise ValueError("radiance_scaling must be 'known_lighting' or 'unscaled'")
         if self.radiance_scaling == "known_lighting":
@@ -478,10 +455,6 @@ class OptimizationConfig:
                 raise ValueError(f"--{name.replace('_', '-')} must be finite and positive")
         if not math.isfinite(self.rgb_huber_delta) or self.rgb_huber_delta <= 0:
             raise ValueError("--rgb-huber-delta must be finite and positive")
-        if not 0.0 <= self.rgb_highlight_floor <= 1.0:
-            raise ValueError("--rgb-highlight-floor must be in [0, 1]")
-        if not 0.0 < self.rgb_highlight_bound_fraction <= 1.0:
-            raise ValueError("--rgb-highlight-bound-fraction must be in (0, 1]")
         if self.densification_seed is not None and not 0 <= self.densification_seed < 2**64:
             raise ValueError("--densification-seed must be an unsigned 64-bit integer")
         if not math.isfinite(self.min_surfel_opacity) or not 0.0 <= self.min_surfel_opacity <= 1.0:
@@ -530,15 +503,15 @@ class OptimizationConfig:
                              "Use --mls-weight 0 --no-mls-diagnostics to disable it.")
         if self.mls_diagnostics and self.alpha_loss_weight and not self.alpha_loss_opacity_only:
             raise ValueError("MLS RGB calibration requires alpha geometry gradients disabled")
-        if not math.isfinite(self.densification_radiance_floor) or self.densification_radiance_floor <= 0:
-            raise ValueError("--densification-radiance-floor must be finite and positive")
-
-        if self.densification_image_space and self.densification_full_position:
-            raise ValueError("--densification-image-space requires --no-densification-full-position")
-        if self.densification_fixed_radiance and self.densification_full_position:
-            raise ValueError("--densification-fixed-radiance requires --no-densification-full-position")
-        if self.densification_image_space and self.densification_full_gradient_norm:
-            raise ValueError("--densification-full-gradient-norm requires --no-densification-image-space")
+        if self.densification_abs_gradient and not self.densification_image_space:
+            raise ValueError("--densification-abs-gradient requires --densification-image-space")
+        rs = self.renderer_settings
+        if self.densification_abs_gradient and (
+            rs.integrator != "path_tracing" or not rs.adjoint_short_path_cache
+            or rs.path_bounces > 3 or rs.adjoint_spp > 8 or rs.adjoint_shadow_footprint_samples
+        ):
+            raise ValueError("--densification-abs-gradient requires grouped path replay "
+                             "(cached path tracing, <=3 bounces, <=8 adjoint spp, no shadow rim draws)")
         if not math.isfinite(self.densification_clone_scale_fraction) or self.densification_clone_scale_fraction <= 0:
             raise ValueError("--densification-clone-scale-fraction must be finite and positive")
 

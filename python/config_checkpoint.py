@@ -27,11 +27,10 @@ _CHECKPOINT_DEFAULTS = {
     "denoise_forward": False, "save_snapshot_rgb_denoised": False, "rgb_objective": "linear",
     "rgb_relative_huber_tail": "linear",
     "minimum_roughness": 0.01, "stable_ggx": False, "ggx_slab_shading_normal": False,
-    "densification_split_method": "beta_footprint", "densification_fixed_radiance": False,
+    "densification_split_method": "beta_footprint",
     "alpha_loss_black_background": False,
     "use_opacity_masks": False,
     "alpha_loss_beta_gradients": True,
-    "rgb_highlight_use_initialization_bounds": False,
     "radiance_scaling": "unscaled",
     "mls_weight": 0.0,
 }

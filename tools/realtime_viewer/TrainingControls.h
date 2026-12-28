@@ -280,7 +280,6 @@ namespace viewer {
                 std::pair{"Max new fraction", "densification_max_new_fraction"},
                 std::pair{"Position threshold", "densification_grad_abs_min"},
                 std::pair{"Final threshold", "densification_grad_abs_min_final"},
-                std::pair{"Fixed radiance", "densification_fixed_radiance"},
                 std::pair{"Clone small surfels", "densification_use_cloning"},
                 std::pair{"Delayed refinement", "densification_delayed_refinement"},
                 std::pair{"Min surfel area", "min_surfel_area"},
@@ -298,7 +297,6 @@ namespace viewer {
                                     name == "densification_clone_scale_fraction"))
                         ImGui::TextUnformatted("Scheduled");
                     else if (value.IsScalar()) ImGui::TextUnformatted(value.Scalar().c_str());
-                    else if (name == "densification_fixed_radiance") ImGui::TextUnformatted("false");
                     else ImGui::TextUnformatted("Unavailable");
                 }
                 ImGui::EndTable();
@@ -450,7 +448,7 @@ namespace viewer {
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
-        enum { DefaultObjective, Linear, Asinh, Target, Huber, RelativeHuber };
+        enum { DefaultObjective, Linear, Target, Huber, RelativeHuber };
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
@@ -485,7 +483,7 @@ namespace viewer {
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
             if (objective != DefaultObjective) {
-                constexpr std::array objectives{"", "linear", "asinh", "target", "huber", "relative_huber"};
+                constexpr std::array objectives{"", "linear", "target", "huber", "relative_huber"};
                 args.insert(args.end(), {"--rgb-objective", objectives.at(objective)});
                 if ((objective == Huber || objective == RelativeHuber) && huberDelta[0])
                     args.insert(args.end(), {"--rgb-huber-delta", huberDelta.data()});
@@ -584,9 +582,8 @@ namespace viewer {
                     return false;
                 });
             }
-            choices("RGB objective", objective, "Python default\0Linear\0Asinh\0Target-weighted\0Huber\0Relative Huber\0",
+            choices("RGB objective", objective, "Python default\0Linear\0Target-weighted\0Huber\0Relative Huber\0",
                     "Target weighting uses fixed HDR weights from the original reference.\n"
-                    "Asinh compresses the prediction and reference before taking their difference.\n"
                     "Huber limits each channel's gradient on large radiance errors.\n"
                     "Relative Huber scales the RGB residual by anchor / hypot(target RMS, floor) before clipping.");
             if (objective == Huber || objective == RelativeHuber) {
@@ -685,8 +682,6 @@ namespace viewer {
             const bool filtered = metadata.IsMap() && metadata["denoise_forward"].as<bool>(false);
             const bool oidn = filtered && metadata["denoiser"].as<std::string>("") == "oidn_rt_hdr";
             const bool legacy = filtered && !oidn;
-            if (objective == "asinh") label = oidn ? "OIDN asinh half-MSE" :
-                legacy ? "Filtered asinh half-MSE" : "Asinh half-MSE";
             if (objective == "linear") label = oidn ? "OIDN linear half-MSE" :
                 legacy ? "Filtered linear half-MSE" : "Linear half-MSE";
             if (objective == "target") label = oidn ? "OIDN weighted half-MSE" :

@@ -81,6 +81,10 @@ def load_yaml_overrides(path, config, parser):
         saved = "optimization_config" in document and "renderer_config" in document
         if saved:
             document = _saved_run_preset(document)
+        if "densification_absgrad" in document:
+            if "densification_abs_gradient" in document:
+                raise ValueError("specify only one of densification_absgrad and densification_abs_gradient")
+            document["densification_abs_gradient"] = document.pop("densification_absgrad")
         if saved or "prune_near_frustum" in document:
             document["prune_near_frustum"] = saved_near_frustum_threshold(document)
         renderer = document.pop("renderer_settings", {})
@@ -94,6 +98,9 @@ def load_yaml_overrides(path, config, parser):
             names = {field.name for field in fields(settings)}
             for name, value in values.items():
                 if name not in names:
+                    if saved:
+                        # Historical run snapshots can include settings the trainer no longer uses.
+                        continue
                     raise ValueError(f"unknown setting {prefix}{name}")
                 try:
                     converted = _typed_value(value, annotations[name])

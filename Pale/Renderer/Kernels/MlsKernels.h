@@ -111,7 +111,7 @@ inline void scatter(unsigned i, Buffers b, Options options) {
 // DeviceSelector's in-order queue orders all passes, including the valid count
 // before scatter and scatter before Adam. Profiling alone inserts extra waits.
 inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& scene,
-                    const PointGradients& rgb, float cameraScale, Options options) {
+                    const PointGradients& rgb, Options options) {
     state.ensure(q, scene.pointCount, options.candidates);
     const auto b = state.buffers;
     const auto* points = scene.points;
@@ -196,7 +196,7 @@ inline void enqueue(sycl::queue& q, Workspace& state, const GPUSceneBuffers& sce
         q.parallel_for<class Calibration>(rows, [=](sycl::id<1> id) {
             const unsigned i = id[0];
             if (!options.includeEmitters && points[i].isEmissive()) return;
-            const float3 gp = position[i] * cameraScale, gr = rotation[i] * cameraScale;
+            const float3 gp = position[i], gr = rotation[i];
             const float p2 = dot(gp,gp), r2 = dot(gr,gr);
             if (!(p2 + r2 > 0.f) || !sycl::isfinite(p2 + r2)) return;
             atomicAddUint32(b.stats->active, 1u);

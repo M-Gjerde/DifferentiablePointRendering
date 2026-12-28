@@ -143,8 +143,7 @@ def resolve_radiance(config, target_images):
     if (config.rgb_objective not in ("linear", "huber", "relative_huber") or config.target_color_space != "linear"
             or not config.use_device_training_step or config.optimizer_type != "adam"
             or config.learning_rate_emission != 0 or config.optimize_emitter_geometry
-            or not config.densification_image_space
-            or config.densification_full_gradient_norm or config.densification_fixed_radiance):
+            or not config.densification_image_space):
         raise ValueError("Known lighting requires fixed lamps, linear RGB with Huber, relative Huber or L2, device Adam "
                          "and image-space densification. Otherwise use --radiance-scaling unscaled.")
     try:
@@ -185,9 +184,6 @@ def resolve_radiance(config, target_images):
     fields.update(scaled_regularizer_weights(vars(config), regularization_scale))
     if any(v != 0 and not f.tiny <= abs(v) <= f.max for v in fields.values()):
         raise ValueError("Scaled training settings outside the supported float32 range")
-    # Older saved presets enabled the local radiance denominator. Applying
-    # both would weight dark pixels twice and change the score units.
-    fields["densification_relative_error"] = False
     effective = replace(config, **fields)
     effective.validate()
     return effective, {
@@ -213,6 +209,5 @@ def resolve_radiance(config, target_images):
         "densification_ratio": densification_ratio,
         "adam_epsilon": 1e-8 * (ratio * ratio),
         "densification_gradient_scale": 1.0 / densification_squared,
-        "highlight_offset": 0.01 * ratio,
         "effective": fields,
     }

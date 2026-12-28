@@ -161,7 +161,7 @@ PYTHONPATH="$PWD/cmake-build-pybind:$PWD/python" \
 `test_renderer_correctness.py` creates temporary scenes and checks calibrated
 rectangular cameras against closed-form direct illumination, full beta-profile
 support across BVH rebuilds/refits, many-light opacity gradients, offset shadow
-ray position/rotation derivatives, stale forward buffers, and masked Adam state
+ray position/rotation derivatives, stale forward buffers, and Adam state
 migration after pruning/cloning. Set `ACPP_VISIBILITY_MASK=omp` and a writable
 `ACPP_APPDB_DIR` to use AdaptiveCpp's CPU backend without a GPU.
 
@@ -222,41 +222,28 @@ untouched. Regularization uses the squared weighted arithmetic mean of `f`
 and the median ratio `m`, defaulting to `((f + m)/2)²`. Both percentiles
 pool finite, positive linear RGB RMS values over training pixels.
 
-The window score is the sum of step scores divided by
-`max(positive_steps, densification_min_observation_fraction * accumulated_steps)`.
-Zero positive steps always gives zero. The fraction defaults to zero.
-Skipped steps do not count toward the floor. The saved per-camera counts
-remain the measured counts, and each diagnostics NPZ records the denominator
-floor as `min_observations`.
-
-In `unscaled` mode, `--densification-relative-error` optionally multiplies
-each pixel's contribution by
-`1 / ((sum(rendered**2) + sum(target**2))/6 + radiance_floor**2)`
-before accumulating gradients. This factor stays fixed during differentiation.
-Set the floor with `--densification-radiance-floor`. The `known_lighting`
-mode disables this per-pixel weighting even for older saved presets.
+The window score is the sum of per-view scores divided by
+`max(visible_views, densification_min_observation_fraction * sampled_views)`.
+Each camera that reaches the surfel counts once per observation, including
+views with zero gradient. A surfel with no visible views scores zero.
+The fraction defaults to zero. Skipped steps do not count toward the floor.
+Saved counts measure visibility and each diagnostics NPZ records the floor
+as `min_observations`. AbsGrad ignores normal-direction downweighting.
 
 ### Depth distortion
 
-`depth_distort_world_space=True` uses camera-forward depth differences
-(absolute by default; squared with `depth_distort_squared=True`)
-in scene units: `sum_{i<j} w_i*w_j*abs(z_i-z_j)` or
-`sum_{i<j} w_i*w_j*(z_i-z_j)**2`. Setting world-space to `False` uses
-squared NDC inverse-depth differences. Match the mode and retune
+With `depth_distort_world_space=True` the loss sums absolute camera-forward
+depth differences in scene units, `sum_{i<j} w_i*w_j*abs(z_i-z_j)`. Setting
+it to `False` uses squared NDC inverse-depth differences. Retune
 `depth_distort_weight` when switching between these losses.
 
 The absolute world-space depth derivative uses the sign of each pair's difference,
-with a zero subgradient at coincident depths. The squared derivative uses twice
+with a zero subgradient at coincident depths. The NDC derivative uses twice
 the signed difference. Backward differentiates compositing
 weights for position, rotation, scale, opacity, and beta, including the effect
 of each alpha on the transmittance of later hits.
 
-`test/test_world_space_distortion.py` checks camera-distance behavior, the NDC
-near plane, and finite-difference position, opacity, and off-center beta
-gradients in both modes. It also checks loss weighting, pixel normalization,
-near-opaque foregrounds, and eight low-opacity layers. Run from `python/` with
-the rebuilt module first on `PYTHONPATH`:
-
-```bash
-PYTHONPATH=/path/to/build python -m unittest test.test_world_space_distortion -v
-```
+The [depth distortion tests](../../test/test_absolute_depth_distortion.py)
+check camera-distance invariance in world space, coincident hits and
+off-center footprint derivatives. They compare position gradients in both
+coordinate systems with finite differences.

@@ -10,6 +10,21 @@ namespace Pale {
         float4 normal{0.f};
     };
 
+    // One bit per surfel reached by the deterministic camera pass. The mask
+    // belongs to the film so a later backward pass can select any rendered view.
+    struct SurfelVisibility {
+        uint32_t *words = nullptr;
+
+        static constexpr size_t wordCount(size_t points) { return (points + 31u) / 32u; }
+        bool contains(size_t i) const { return (words[i / 32u] & (1u << (i % 32u))) != 0u; }
+
+        void mark(uint32_t i) const {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space> word(words[i / 32u]);
+            word.fetch_or(1u << (i % 32u));
+        }
+    };
+
     struct SensorGPU {
         CameraGPU camera; // camera parameters
         float4 *framebuffer = nullptr; // RAW framebuffer
@@ -17,14 +32,10 @@ namespace Pale {
         bool alphaLossOpacityOnly = false; // Detach footprint/intersection geometry for the alpha term only.
         bool alphaLossBetaGradients = true; // Applies only when the alpha loss differentiates geometry.
         bool computeIntraSlabDepth = true; // Fused training can omit unused per-layer diagnostics.
-        // Frozen per-pixel multiplier for auxiliary densification, independent
-        // of framebuffer alpha/adjoints. Allocated lazily by the owning sensor.
-        float *relativeDensificationWeightBuffer = nullptr;
-        bool relativeDensification = false;
-        bool densificationFullPosition = true;
-        bool densificationFixedRadiance = false; // Score camera compositing at fixed outgoing radiance.
         bool densificationImageSpace = false;
+        bool densificationAbsGradient = false; // Sum absolute NDC components across pixels.
         bool densifyEmitters = false;
+        SurfelVisibility visibleSurfels{};
         uint32_t width{}, height{};
         uint32_t cameraSlotIndex; // original scene.xml camera index
 
@@ -84,7 +95,7 @@ namespace Pale {
         float3 *gradPositionPerPrimitivePerCamera = nullptr;
         uint32_t *gradPositionRecordCountPerPrimitivePerCamera = nullptr;
         float3 *cloneSignalPerPrimitivePerCamera = nullptr;
-        // Loss derivative per normalized [-1,1] image translation (x, y, 0).
+        // Signed or componentwise absolute pixel derivatives of NDC translation (x, y, 0).
         float3 *cloneImageSignalPerPrimitivePerCamera = nullptr;
         uint32_t *cloneSignalRecordCountPerPrimitivePerCamera = nullptr;
 

@@ -187,7 +187,7 @@ export namespace Pale {
                 buffer = nullptr;
             };
             free(sensor.framebuffer);
-            free(sensor.relativeDensificationWeightBuffer);
+            free(sensor.visibleSurfels.words);
             free(sensor.outputFramebuffer);
             free(sensor.ldrFramebuffer);
             free(sensor.depthDistortionBuffer);

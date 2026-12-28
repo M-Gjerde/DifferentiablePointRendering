@@ -38,36 +38,26 @@ namespace Pale::replay {
             return debugGradientSelects(firstDebug, lastDebug, id);
         }
 
-        void cloneSignal(uint32_t id, float3 worldGradient, float2 imageGradient = {}, uint32_t count = 1u) const {
+        void cameraFootprintSignal(const Vertex& v, float3 translation, uint32_t count = 1u) const {
+            const uint32_t id = v.primitive;
             if (!gradients.cloneSignal || cameraSlot >= gradients.cameraSlotCount ||
                 (!sensor.densifyEmitters && scene.points[id].isEmissive()))
                 return;
-            const float weight = sensor.relativeDensification && sensor.relativeDensificationWeightBuffer
-                                     ? sensor.relativeDensificationWeightBuffer[pixel]
-                                     : 1.f;
             const size_t slot = size_t(id) * gradients.cameraSlotCount + cameraSlot;
-            atomicAddFloat3(gradients.cloneSignal[id], weight * worldGradient);
-            atomicAddFloat3(gradients.cloneSignalPerPrimitivePerCamera[slot], weight * worldGradient);
+            atomicAddFloat3(gradients.cloneSignal[id], translation);
+            atomicAddFloat3(gradients.cloneSignalPerPrimitivePerCamera[slot], translation);
             if (sensor.densificationImageSpace) {
-                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].x(),
-                               weight * imageGradient.x());
-                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].y(),
-                               weight * imageGradient.y());
+                auto imageGradient = footprintTranslationGradientNdc(translation, v.position, sensor.camera);
+                // Grouped replay has already summed the samples of this pixel.
+                // Rectify only the projected footprint, never the Adam or direction buffers.
+                if (sensor.densificationAbsGradient)
+                    imageGradient = {sycl::fabs(imageGradient.x()), sycl::fabs(imageGradient.y())};
+                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].x(), imageGradient.x());
+                atomicAddFloat(gradients.cloneImageSignalPerPrimitivePerCamera[slot].y(), imageGradient.y());
             }
             atomicAddUint32(gradients.cloneSignalRecordCountPerPrimitivePerCamera[slot], count);
         }
-        void cameraFootprintSignal(const Vertex& v, float3 translation, uint32_t count = 1u) const {
-            if (sensor.relativeDensification && sensor.densificationFullPosition) return;
-            const auto image = sensor.densificationImageSpace
-                ? footprintTranslationGradientNdc(translation, v.position, sensor.camera) : float2{};
-            cloneSignal(v.primitive, translation, image, count);
-        }
-        void geometry(uint32_t id, float3 position, float3 rotation, float2 scale,
-                      uint32_t transform = kInvalidIndex) const {
-            geometrySum(id, position, rotation, scale, transform, 1u, position != float3{});
-        }
-        void geometrySum(uint32_t id, float3 position, float3 rotation, float2 scale,
-                         uint32_t transform, uint32_t count, uint32_t nonzeroPositions) const {
+        void geometry(uint32_t id, float3 position, float3 rotation, float2 scale, uint32_t count = 1u) const {
             atomicAddFloat3(gradients.gradPosition[id], position);
             atomicAddFloat3(gradients.gradRotation[id], rotation);
             atomicAddFloat2(gradients.gradScale[id], scale);
@@ -75,13 +65,6 @@ namespace Pale::replay {
                 const size_t slot = id * gradients.cameraSlotCount + cameraSlot;
                 atomicAddFloat3(gradients.gradPositionPerPrimitivePerCamera[slot], position);
                 atomicAddUint32(gradients.gradPositionRecordCountPerPrimitivePerCamera[slot], count);
-            }
-            if (sensor.relativeDensification && sensor.densificationFullPosition && nonzeroPositions) {
-                const auto world =
-                    transform == kInvalidIndex
-                        ? position
-                        : transpose(linearPart(scene.transforms[transform].worldToObject)) * position;
-                cloneSignal(id, world, {}, nonzeroPositions);
             }
             if (debug.framebufferPosX && selected(id)) {
                 atomicAddFloat(debug.framebufferPosX[pixel], position.x());
@@ -144,7 +127,7 @@ namespace Pale::replay {
         const auto rotation = computeLocalRotationGradientFromTangentGradients(
             p.tanU, p.tanV, p.scale.x() * barU, p.scale.y() * barV);
         sink.geometry(v.primitive, transpose(A) * bar.position, rotation,
-                      {dot(p.tanU, barU), dot(p.tanV, barV)}, v.transform);
+                      {dot(p.tanU, barU), dot(p.tanV, barV)});
     }
 
     // A hit on a given ray satisfies n.(x-C) = 0. Return the part due to motion of
@@ -185,7 +168,7 @@ namespace Pale::replay {
         const auto centerForce = -(transpose(linearPart(tf.objectToWorld)) * free);
         const auto rotation = computeLocalRotationGradientFromTangentGradients(
             p.tanU, p.tanV, (u * p.scale.x()) * centerForce, (w * p.scale.y()) * centerForce);
-        sink.geometry(v.primitive, centerForce, rotation, {-ru * u, -rv * w}, v.transform);
+        sink.geometry(v.primitive, centerForce, rotation, {-ru * u, -rv * w});
         // The plane and footprint translation terms together give -free in world space.
         if (cameraFootprint) sink.cameraFootprintSignal(v, -free);
         if (distance > 0.f) {
@@ -286,11 +269,9 @@ namespace Pale::replay {
             float column[kMaxLocalSurfelHits];
             computeNormalizedSlabWeightDerivativeColumn(layer.alphaEff, layer.hitCount, i, norm, column);
             const float barAlpha = dot(barSum, slabSumColumn(layer, oriented, column));
-            // This replay separates shading from the ordinary layer weights.
-            // Always differentiate shading for training, even when scoring only compositing.
             footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance), barAlpha,
                              i == fixedMember, ray.origin, ray.direction, distance, start, end,
-                             ray.cameraRay && !sink.sensor.densificationFixedRadiance);
+                             ray.cameraRay);
         }
     }
 

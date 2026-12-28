@@ -287,7 +287,7 @@ the training views or exposure can change the median and 75th percentile.
 - The P75 ratio `p` divides the target 75th percentile by 0.64691631. The
   densification ratio `d` is the weighted geometric mean of `f` and `p`,
   defaulting to `f^0.55 * p^0.45`. The renderer multiplies the score by
-  `1/d²` once and disables per-pixel densification weighting.
+  `1/d²` once.
 
 | Preset setting | CLI override | Default |
 |---|---|---:|
@@ -338,17 +338,9 @@ PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training \
 
 ### Configure a scene reconstruction
 
-Set GGX training normals and fixed radiance densification in the selected YAML
-preset. Manual runs use Python defaults for both settings. Continuing with saved
-settings preserves the run's values.
-
-- Under `renderer_settings`, set `ggx_slab_shading_normal: true` to blend normals
-  by opacity within each slab during GGX path tracing. Set it to `false` for
-  per-surfel normals.
-- Set `densification_fixed_radiance: true` at the top level to hold outgoing
-  radiance fixed when scoring splits and clones. Camera coverage, slab weights
-  and transmission still count. The optimizer keeps the full GGX shading
-  gradient. This mode requires `densification_full_position: false`.
+In the selected YAML preset, set `ggx_slab_shading_normal: true` under
+`renderer_settings` to blend normals by opacity within each slab during GGX
+path tracing. The default `false` uses per-surfel normals.
 
 The dataset dropdown discovers complete datasets directly beneath
 `~/ValeDrive/phd/pbdr/datasets/pbdr_synthetic`. A complete entry has `images/`,
@@ -508,7 +500,6 @@ are omitted from the rate chart.
   fixed and select 1, 2, etc. under **Adjoint bounces**. A shorter adjoint still
   traces the full incident light but omits derivatives at later vertices.
 - **RGB objective → Linear** uses the mean half-squared linear RGB error.
-  **Asinh** compresses high radiances before taking the difference.
   **Target-weighted** uses fixed weights from the original reference.
   **Huber** uses half-squared error up to **Huber delta** and grows linearly beyond it.
   Set the positive threshold in linear radiance units with --rgb-huber-delta (default 0.1).
@@ -520,7 +511,6 @@ are omitted from the rate chart.
   The `ggx_bounded_relative_default.yaml` preset selects `rgb_relative_huber_tail: sqrt`.
   This keeps the quadratic region and reduces the slope above delta.
   Use `--rgb-relative-huber-tail linear` for standard Huber, also the default when the key is absent.
-  Existing highlight weights multiply the resulting loss.
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported
@@ -821,8 +811,9 @@ Controls:
 - The viewport docking tab bar starts hidden; its docking menu can reveal it
 - Right-drag or middle-drag: pan target
 - Mouse wheel in the orbit view: zoom the camera
+- **Shift+wheel** over the rendered image adjusts **Appearance → Exposure** by ¼ EV per step. Scroll up to brighten or down to darken. This works in orbit, scene camera and walk views when **Primal Render** uses **Rendered** shading.
 - Calibrated scene-camera images are centered with their aspect ratio preserved. Wheel zooms the displayed image around the pointer; right/middle-drag pans it without changing camera calibration. **Fit camera image** restores the fitted view. Left-drag switches to orbit navigation.
-- **Camera → Ground truth comparison** shows the render or diagnostic on the left and the matching EXR on the right. Scroll over the EXR or its histogram to change exposure by ¼ EV per step. The rendered image follows the EXR. **Solid**, **Clay** and all diagnostic views stay at 0 EV. **Ctrl+wheel** zooms both panes around the pointer. Drag the EXR to pan both panes and double-click it to fit. Scrolling over the render still zooms both panes.
+- **Camera → Ground truth comparison** shows the render or diagnostic on the left and the matching EXR on the right. Scroll over the EXR or its histogram to change exposure by ¼ EV per step. The rendered image follows the EXR. **Solid**, **Clay** and all diagnostic views stay at 0 EV. **Ctrl+wheel** zooms both panes around the pointer. Drag the EXR to pan both panes and double-click it to fit. Plain scrolling over the render zooms both panes.
 - **Camera → Ground truth EXR** and **Appearance → Exposure** share one setting across cameras. **Reset** returns it to 0 EV. Switching back to **Rendered** uses the current EXR exposure. Source pixel values and binary masks are independent of exposure. Mask settings carry across cameras in the same image folder. The standalone Image Inspector keeps its own settings.
 - The viewer looks for `<camera>.exr` in `images/exposure_0ev/` and then `images/` using the saved run's dataset path when available. It reads linear samples at the camera's native dimensions and ignores PNG previews. If no matching EXR can be loaded, the render stays full width. Hover over **Ground truth comparison** for the reason.
 - `Space`: center the free viewport camera on world origin
@@ -1245,11 +1236,9 @@ Switching views recomputes the selected map.
 ### Depth-distortion previews
 
 Under **Display → View options → Depth distortion**, choose
-**World distance (absolute)**, **World distance (squared)**, or **Normalized depth (squared)**.
-World modes use camera-forward depth in scene units. Match the training run's
-`depth_distort_world_space` and `depth_distort_squared` settings.
-Enable squared world-space training with `--depth-distort-world-space --depth-distort-squared`;
-absolute remains the default. Retune `--depth-distort-weight` when switching.
+**World distance (absolute)** for camera-forward depth in scene units or
+**Normalized depth (squared)** for NDC. Match the training run's
+`depth_distort_world_space` setting. Retune `--depth-distort-weight` when switching.
 The loss image shows raw per-pixel distortion in the selected mode.
 Colors rescale each frame, so equal colors across frames can represent different loss values.
 
@@ -1546,14 +1535,12 @@ The target never enters the filter. Only PNG export converts to display RGB.
 source. When both are on, the training step shares a single OIDN result.
 For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
 target and $N$ is the pixel count. Target weighting multiplies this by
-$s^2/(s^2+T^2)$ per channel. Asinh uses the transformed residual and the
-derivative of the transform at $P$. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
+$25/(25+T^2)$ per channel. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
 Relative Huber uses $w\,\mathrm{clip}(z,-\delta,\delta)/(3N)$ with $z=w(P-T)$.
 With the `sqrt` tail and $|z|>\delta$, the channel loss is
 $\delta^2(2\sqrt{|z|/\delta}-1.5)$ and the source above is multiplied by
 $\sqrt{\delta/|z|}$. Both the loss and its slope are continuous at the threshold.
 The tail choice leaves the regularizer weights unchanged.
-In `unscaled` mode, optional relative densification weights follow $P$.
 
 PRB measures and replays independent paths with this source held fixed.
 There is no differentiation through OIDN or spatial filtering of the signed

@@ -23,10 +23,6 @@ namespace viewer {
             camera.zoomTo(focus, canvas.min, canvas.size, next);
         }
 
-        void scrollExposure(float& exposureEV, float wheel) {
-            exposureEV = std::clamp(exposureEV + wheel * .25f, -maxExposureEV, maxExposureEV);
-        }
-
         // Report original PNG code values and unexposed EXR samples.
         void sampleText(char (&text)[32], const InspectorImage& image, std::size_t i, int c, bool compact) {
             const float value = image.rgb[i][c];

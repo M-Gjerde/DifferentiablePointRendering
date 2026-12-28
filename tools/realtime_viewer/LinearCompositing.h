@@ -11,6 +11,10 @@
 namespace viewer {
     inline constexpr float maxExposureEV = 64.f;
 
+    inline void scrollExposure(float& exposureEV, float wheel) {
+        exposureEV = std::clamp(exposureEV + wheel * .25f, -maxExposureEV, maxExposureEV);
+    }
+
     inline float exposureGain(float ev) {
         return std::exp2(ev);
     }

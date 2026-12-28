@@ -36,7 +36,7 @@ class DensificationDiagnostics:
         (self.output_dir / 'schema.json').write_text(json.dumps({
             'cameras': self.camera_names,
             'dark': 'max linear albedo < 0.1',
-            'score_sum': 'Sum over group of camera window sum / max(positive steps, min_observations)',
+            'score_sum': 'Sum over group of camera window sum / max(visible views, min_observations)',
             'dominant_count': 'Number of positive-score surfels whose largest contribution is this camera',
             'timing': 'Populated only at densification decisions, before topology mutation; blanks otherwise',
             'snapshots': 'Canonical pre-topology row indices, exact selected parent indices, per-camera sums/counts',

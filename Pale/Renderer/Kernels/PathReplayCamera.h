@@ -60,49 +60,35 @@ namespace Pale::replay {
         const auto toCenterForce = transpose(linearPart(tf.objectToWorld));
         const float cosine = dot(v.normal, ray.direction);
         const float depth = dot(v.position - ray.origin, ray.direction);
-        struct Footprint { float ru, rv; float3 free; };
-        const auto footprint = [&](float a) {
-            const float factor = -2.f * a * alpha * exponent / base;
-            const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
-            const auto force = toWorldForce * (ru * p.tanU + rv * p.tanV);
-            return Footprint{ru, rv, cross(ray.direction, cross(force, v.normal)) / cosine};
-        };
-        // All draws here share a pixel, surfel, chart and densification weight.
-        // Sum geometry locally before the atomics. Keep the original record
-        // counts even when nonzero translations cancel, and separate ray ends.
+        // Sum all draws for this pixel and surfel before writing geometry and
+        // footprint gradients. Keep the record count even when the sum cancels.
         float3 centers{}, rotations{}, signals{};
         float2 scales{};
-        uint32_t geometryCount = 0, signalCount = 0, nonzeroPositions = 0;
+        uint32_t count = 0;
         for (uint32_t j = 0; j < cameraGroupSamples; ++j) {
             float a = compositing[j];
             if (shaded & (1u << j))
                 a += dot(slabChange, draws[j].barSlabSum);
-            // Compositing and shading can cancel. Keep both seeds independently
-            // so that a zero training gradient can still produce a split signal.
-            const float score = sink.sensor.densificationFixedRadiance ? compositing[j] : a;
-            if (a == 0.f && score == 0.f) continue;
-            if (a != 0.f) sink.opacity(v.primitive, a * v.profile, a * alpha * exponent * logBase);
+            if (a == 0.f) continue;
+            sink.opacity(v.primitive, a * v.profile, a * alpha * exponent * logBase);
             if ((u == 0.f && w == 0.f) || cosine == 0.f) continue;
-            const auto [ru, rv, free] = footprint(a);
-            if (a != 0.f) {
-                const auto center = -(toCenterForce * free);
-                const auto rotation = computeLocalRotationGradientFromTangentGradients(
-                    p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
-                centers += center;
-                rotations += rotation;
-                scales += float2{-ru * u, -rv * w};
-                ++geometryCount;
-                nonzeroPositions += center != float3{};
-                ends[j] += (depth / draws[j].distance) * free;
-            }
-            if (score != 0.f) {
-                signals += score == a ? -free : -footprint(score).free;
-                ++signalCount;
-            }
+            const float factor = -2.f * a * alpha * exponent / base;
+            const float ru = factor * u / p.scale.x(), rv = factor * w / p.scale.y();
+            const auto force = toWorldForce * (ru * p.tanU + rv * p.tanV);
+            const auto free = cross(ray.direction, cross(force, v.normal)) / cosine;
+            const auto center = -(toCenterForce * free);
+            centers += center;
+            rotations += computeLocalRotationGradientFromTangentGradients(
+                p.tanU, p.tanV, (u * p.scale.x()) * center, (w * p.scale.y()) * center);
+            scales += float2{-ru * u, -rv * w};
+            signals -= free;
+            ends[j] += (depth / draws[j].distance) * free;
+            ++count;
         }
-        if (geometryCount)
-            sink.geometrySum(v.primitive, centers, rotations, scales, v.transform, geometryCount, nonzeroPositions);
-        if (signalCount) sink.cameraFootprintSignal(v, signals, signalCount);
+        if (count) {
+            sink.geometry(v.primitive, centers, rotations, scales, count);
+            sink.cameraFootprintSignal(v, signals, count);
+        }
     }
 
     template <class Visit>

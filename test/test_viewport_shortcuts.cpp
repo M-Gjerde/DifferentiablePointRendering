@@ -63,6 +63,30 @@ namespace {
         frame(false);
         for (std::size_t i = 0; i < modes; ++i)
             assert(viewer::viewImageModeIndex(viewer::kViewImageModes[i].mode) == i);
+
+        float exposureEV = 0.f;
+        const auto scroll = [&](float wheel, bool enabled = true) {
+            io.AddMouseWheelEvent(0, wheel);
+            ImGui::NewFrame();
+            const bool consumed = viewer::consumeExposureWheel(io, enabled, exposureEV);
+            ImGui::Render();
+            return consumed;
+        };
+        assert(!scroll(1) && exposureEV == 0.f);
+        io.AddKeyEvent(ImGuiMod_Shift, true); drain(false);
+        assert(scroll(1) && exposureEV == .25f);
+        assert(scroll(-2) && exposureEV == -.25f);
+        assert(scroll(.5f) && exposureEV == -.125f);
+        assert(!scroll(1, false) && exposureEV == -.125f);
+        assert(scroll(1000) && exposureEV == viewer::maxExposureEV);
+        assert(scroll(1) && exposureEV == viewer::maxExposureEV);
+        assert(scroll(-1000) && exposureEV == -viewer::maxExposureEV);
+        io.AddKeyEvent(ImGuiMod_Ctrl, true); drain(false);
+        assert(!scroll(1) && exposureEV == -viewer::maxExposureEV);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        io.AddKeyEvent(ImGuiMod_Shift, false); drain(false);
+        assert(!scroll(1) && exposureEV == -viewer::maxExposureEV);
+
         tap(ImGuiKey_4);drain(false);
         assert(viewer::kViewImageModes[renderingMode].mode == viewer::ViewImageMode::AdjointDerivative);
         tap(ImGuiKey_Minus);drain(false);

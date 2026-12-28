@@ -7,6 +7,7 @@
 #include "Core/ScopedTimer.h"
 #include "CameraCoverage.h"
 #include "CameraPixelList.h"
+#include "CameraSurfaceTraversal.h"
 #include "SelectedLayerDepth.h"
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "spdlog/fmt/bundled/base.h"
@@ -581,19 +582,11 @@ namespace Pale {
                 settings.intraSlabDepthRegularizerWeight != 0.0f;
         const bool normalFromDepthUseMeanDepth = settings.normalFromDepthUseMeanDepth;
         const uint32_t maxSurfaceHits = rendererDebugMaxSplatEventsPerRay(settings);
-        const uint32_t maxLocalSurfelHits = rendererDebugMaxLocalSurfelHits(settings);
-        const uint32_t pointHitBatchSize = rendererDebugPointHitBatchSize(settings);
-        const uint32_t pointHitBatchLookaheadCapacity =
-                rendererDebugPointHitBatchLookaheadCapacity(settings);
+        const bool canUsePointHitBatches = useBatchedCameraTraversal(scene, settings);
         const float localLayerDepthEpsilon = rendererDebugLocalLayerDepthEpsilon(settings);
-        const float localLayerNormalCosineThreshold =
-                rendererDebugLocalLayerNormalCosineThreshold(settings);
         const AdjointKernelDispatch dispatch("Surface regularizers");
         sycl::event kernelEvent8 = queue.parallel_for<class SurfaceRegularizersBackwardKernel>(
             sycl::range<1>(pixelCount), [=](sycl::id<1> tid) {
-                constexpr float kAlphaEpsilon = 1.0e-8f;
-
-
                 const uint32_t pixelIndex = cameraPixelIndex(tid[0], imageWidth, imageHeight);
                 const uint32_t pixelX = pixelIndex % imageWidth;
                 const uint32_t pixelY = pixelIndex / imageWidth;
@@ -630,11 +623,6 @@ namespace Pale {
                 float transmittance = 1.0f;
                 float accumulatedWeight = 0.0f;
                 float accumulatedWeightedDepth = 0.0f;
-                Ray regularizerRay = originalRay;
-                uint32_t directPointInstanceIndex = kInvalidIndex;
-                const bool canUsePointHitBatches =
-                        pointHitBatchSize > 1u &&
-                        tryGetSinglePointCloudInstance(scene, directPointInstanceIndex);
 
                 auto recordRegularizerHit =
                     [&](const LocalSurfelLayerHit &surfaceHit) -> bool {
@@ -645,11 +633,11 @@ namespace Pale {
                     const Point &surfel = scene.points[primitiveIndex];
                     const float2 uv = surfaceHit.uv();
                     const float alphaGeom = surfaceHit.alphaGeom;
-                    if (alphaGeom <= kAlphaEpsilon) {
+                    if (alphaGeom <= kSurfaceAlphaEpsilon) {
                         return true;
                     }
                     const float alphaEffective = alphaGeom * surfel.opacity;
-                    if (alphaEffective <= kAlphaEpsilon && !useIntraSlabDepth) {
+                    if (alphaEffective <= kSurfaceAlphaEpsilon) {
                         return true;
                     }
                     const float depth = dot(surfaceHit.position() - sensor.camera.pos, sensor.camera.forward);
@@ -679,100 +667,156 @@ namespace Pale {
                     // is not reached, retain the last valid candidate for either
                     // forward fallback. Invalid forward depths receive no adjoint.
                     // ---------------------------------------------------------
-                    // Other regularizers may retain zero-opacity records;
-                    // those cannot become the forward depth fallback.
-                    const bool positiveMedianCandidate = alphaEffective > kAlphaEpsilon;
-                    if (positiveMedianCandidate &&
-                        (medianHitIndex == kInvalidIndex || accumulatedWeight < settings.medianDepthThreshold)) {
+                    if (medianHitIndex == kInvalidIndex || accumulatedWeight < settings.medianDepthThreshold) {
                         medianHitIndex = hitCount;
                     }
                     accumulatedWeight += compositeWeight;
                     accumulatedWeightedDepth += compositeWeight * depth;
                     ++hitCount;
                     transmittance *= 1.0f - alphaEffective;
-                    return transmittance > kAlphaEpsilon;
+                    return transmittance > kSurfaceAlphaEpsilon;
                 };
 
+                // =============================================================
+                // INTRA-SLAB DEPTH CONCENTRATION
+                //
+                // Differentiate each physical slab once during camera replay.
+                //
+                //     L_Q = 1/|Q| sum_i
+                //           (n_i . (stop_gradient(x_Q) - p_i) / h)^2,
+                //
+                // where x_Q is the least-squares common point on the camera
+                // ray. Membership and x_Q are discrete/stop-gradient. Every
+                // member receives position/rotation derivatives;
+                // opacity/profile weights do not enter the loss.
+                // =============================================================
+                auto accumulateIntraSlabMemberGradient =
+                    [&](const LocalSurfelLayerHit &memberHit,
+                        const float3 &consensusPositionW,
+                        float barSignedPlaneDistance) {
+                    const uint32_t primitiveIndex = memberHit.primitiveIndex;
+                    if (primitiveIndex == kInvalidIndex || primitiveIndex >= pointCount ||
+                        sycl::fabs(barSignedPlaneDistance) <= 1.0e-20f) {
+                        return;
+                    }
+
+                    const Point &surfel = scene.points[primitiveIndex];
+                    const float3 tangentU = surfel.tanU;
+                    const float3 tangentV = surfel.tanV;
+                    const float3 normalRaw = cross(tangentU, tangentV);
+                    const float normalRawLengthSquared = dot(normalRaw, normalRaw);
+                    if (normalRawLengthSquared <= 1.0e-16f) {
+                        return;
+                    }
+
+                    const float normalRawLength = sycl::sqrt(normalRawLengthSquared);
+                    const float3 memberNormalW = normalRaw / normalRawLength;
+                    const float3 consensusOffsetW = consensusPositionW - surfel.position;
+
+                    const float3 positionGradient =
+                            -barSignedPlaneDistance * memberNormalW;
+                    const float3 barMemberNormalW =
+                            barSignedPlaneDistance * consensusOffsetW;
+                    const float3 barNormalRaw =
+                            (barMemberNormalW -
+                             memberNormalW * dot(memberNormalW, barMemberNormalW)) /
+                            normalRawLength;
+                    const float3 tangentUGradient = cross(tangentV, barNormalRaw);
+                    const float3 tangentVGradient = cross(barNormalRaw, tangentU);
+
+                    atomicAddFloat3(
+                        intraSlabDepthGradients.gradPosition[primitiveIndex],
+                        positionGradient);
+                    const float3 rotationGradient = computeLocalRotationGradientFromTangentGradients(
+                        tangentU, tangentV, tangentUGradient, tangentVGradient);
+                    atomicAddFloat3(intraSlabDepthGradients.gradRotation[primitiveIndex], rotationGradient);
+
+                    if (writeDebugImages) {
+                        SurfelGradientRecord debugRecord{};
+                        debugRecord.primitiveIndex = primitiveIndex;
+                        debugRecord.gradPositionX = positionGradient.x();
+                        debugRecord.gradPositionY = positionGradient.y();
+                        debugRecord.gradPositionZ = positionGradient.z();
+                        debugRecord.gradRotationX = rotationGradient.x();
+                        debugRecord.gradRotationY = rotationGradient.y();
+                        debugRecord.gradRotationZ = rotationGradient.z();
+                        accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
+                    }
+                };
+
+                auto accumulateIntraSlabLayerGradient =
+                    [&](const PointCloudLocalLayer &localLayer) {
+                    if (localLayer.hitCount <= 1u) {
+                        return;
+                    }
+
+                    const PointCloudLocalLayerConsensus slabConsensus =
+                            computePointCloudLocalLayerConsensus(
+                                localLayer,
+                                originalRay,
+                                scene);
+                    if (slabConsensus.valid == 0u) {
+                        return;
+                    }
+
+                    const float inverseMemberCount =
+                            1.0f / static_cast<float>(localLayer.hitCount);
+                    const float inverseSlabThicknessSquared =
+                            1.0f / (localLayerDepthEpsilon * localLayerDepthEpsilon);
+                    for (uint32_t localHitIndex = 0u;
+                         localHitIndex < localLayer.hitCount;
+                         ++localHitIndex) {
+                        const LocalSurfelLayerHit &localHit = localLayer.hits[localHitIndex];
+                        const Point &memberSurfel = scene.points[localHit.primitiveIndex];
+                        const float3 normalRaw = cross(memberSurfel.tanU, memberSurfel.tanV);
+                        const float normalRawLengthSquared = dot(normalRaw, normalRaw);
+                        if (normalRawLengthSquared <= 1.0e-16f) {
+                            continue;
+                        }
+                        const float3 memberNormalW =
+                                normalRaw / sycl::sqrt(normalRawLengthSquared);
+                        const float signedPlaneDistance =
+                                dot(memberNormalW,
+                                    slabConsensus.pointW - memberSurfel.position);
+                        const float barSignedPlaneDistance =
+                                2.0f * intraSlabDepthAdjoint * signedPlaneDistance *
+                                inverseMemberCount * inverseSlabThicknessSquared;
+                        accumulateIntraSlabMemberGradient(
+                            localHit,
+                            slabConsensus.pointW,
+                            barSignedPlaneDistance);
+                    }
+                };
+
+                // A slab can span the core batch boundary. Collect its complete
+                // ordered surface interval before the next ray advance, even
+                // when only the depth or normal loss is enabled.
+                uint32_t examined = 0u;
+                bool traceHits = useDepthDistortion || useNormalConsistency;
+                float slabTransmittance = 1.f;
+                const auto visitLayer = [&](const Ray &, const CameraSurfaceLayer &layer) {
+                    layer.visitHits(maxSurfaceHits, examined, traceHits, recordRegularizerHit);
+                    if (useIntraSlabDepth) accumulateIntraSlabLayerGradient(layer.slab);
+                    slabTransmittance *= layer.slab.transmission;
+                    return slabTransmittance > 0.f &&
+                           (useIntraSlabDepth || (traceHits && examined < maxSurfaceHits));
+                };
+                const auto query = [](bool, uint32_t) {};
+                const auto stopAtMesh = [](const WorldHit &, const InstanceRecord &) { return false; };
+                // Membership and transmission are sufficient for replay. Skip
+                // the symmetric lighting weights and keep individual alphas.
                 if (canUsePointHitBatches) {
-                    for (uint32_t traversalIndex = 0u;
-                         traversalIndex < maxSurfaceHits && hitCount < kMaxSplatEventsPerRay;) {
-                        LocalSurfelLayerHit pointHits[kMaxPointHitBatch];
-                        uint32_t pointInstanceIndex = kInvalidIndex;
-                        const uint32_t remainingTraversalBudget = maxSurfaceHits - traversalIndex;
-                        const uint32_t batchCapacity =
-                                pointHitBatchSize < remainingTraversalBudget
-                                    ? pointHitBatchSize
-                                    : remainingTraversalBudget;
-                        const uint32_t batchHitCount = collectScenePointHitsDirect(
-                            regularizerRay,
-                            scene,
-                            RayEpsilon,
-                            std::numeric_limits<float>::infinity(),
-                            pointHits,
-                            batchCapacity,
-                            pointInstanceIndex);
-
-                        if (batchHitCount == 0u) {
-                            break;
-                        }
-
-                        float furthestConsumedT = 0.0f;
-                        bool keepTracingRegularizer = true;
-                        for (uint32_t batchIndex = 0u;
-                             batchIndex < batchHitCount &&
-                             traversalIndex < maxSurfaceHits &&
-                             hitCount < kMaxSplatEventsPerRay;
-                             ++batchIndex) {
-                            const LocalSurfelLayerHit &surfaceHit = pointHits[batchIndex];
-                            furthestConsumedT = sycl::fmax(furthestConsumedT, surfaceHit.tWorld);
-                            keepTracingRegularizer = recordRegularizerHit(surfaceHit);
-                            ++traversalIndex;
-                            if (!keepTracingRegularizer) {
-                                break;
-                            }
-                        }
-
-                        if (furthestConsumedT <= 0.0f) {
-                            break;
-                        }
-
-                        advanceRayPast(regularizerRay, furthestConsumedT, RayEpsilon);
-                        if (!keepTracingRegularizer || batchHitCount < batchCapacity) {
-                            break;
-                        }
-                    }
+                    traceCameraSurfaces<true, false>(originalRay, scene, settings, query, visitLayer, stopAtMesh);
                 } else {
-                    for (uint32_t traversalIndex = 0u;
-                         traversalIndex < maxSurfaceHits && hitCount < kMaxSplatEventsPerRay;
-                         ++traversalIndex) {
-                        WorldHit worldHit{};
-                        intersectScene(regularizerRay, &worldHit, scene);
-                        if (!worldHit.hit) { break; }
-                        buildIntersectionNormal(scene, worldHit);
-                        const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
-                        if (instance.geometryType != GeometryType::PointCloud) {
-                            break;
-                        }
-
-                        LocalSurfelLayerHit surfaceHit{};
-                        surfaceHit.tWorld = worldHit.t;
-                        surfaceHit.primitiveIndex = worldHit.primitiveIndex;
-                        surfaceHit.alphaGeom = worldHit.alphaGeom;
-                        surfaceHit.setPosition(worldHit.hitPositionW);
-                        surfaceHit.setUV(phiInverse(worldHit.hitPositionW, scene.points[worldHit.primitiveIndex]));
-
-                        const bool keepTracingRegularizer = recordRegularizerHit(surfaceHit);
-                        advanceRayPast(regularizerRay, worldHit.t);
-                        if (!keepTracingRegularizer) { break; }
-                    }
+                    traceCameraSurfaces<false, false>(originalRay, scene, settings, query, visitLayer, stopAtMesh);
                 }
-                if (hitCount == 0u && !useIntraSlabDepth) { return; }
+                if (hitCount == 0u) return;
                 const bool usedConsensus = useNormalConsistency && useSelectedDepth && !normalFromDepthUseMeanDepth
                         && settings.surfaceDepthUseSlabConsensus && medianHitIndex != kInvalidIndex
                         && propagateSelectedLayerDepth(scene, settings, sensor.camera, originalRay,
                             hits[medianHitIndex].primitiveIndex, hits[medianHitIndex].depth,
                             selectedDepthAdjoint, normalGradients, debugImage, pixelIndex);
-                const float selectedMeanDepth = accumulatedWeight > kAlphaEpsilon
+                const float selectedMeanDepth = accumulatedWeight > kSurfaceAlphaEpsilon
                                                     ? accumulatedWeightedDepth / accumulatedWeight
                                                     : 0.0f;
                 // =============================================================
@@ -783,7 +827,7 @@ namespace Pale {
                 // Depth distortion:
                 //
                 //   Gamma = sum_{i<j} w_i w_j penalty(m_i-m_j)
-                //   World mode: absolute or squared camera-forward depth differences.
+                //   World mode: absolute camera-forward depth differences.
                 //   NDC mode: squared differences, as in 2DGS.
                 //
                 // Normal:
@@ -822,14 +866,14 @@ namespace Pale {
                             const SurfaceRegularizerHitRecord &upperHit = hitIsUpper ? hit : hits[otherIndex];
                             const float ndcDepthDelta = upperHit.ndcDepth - lowerHit.ndcDepth;
                             const float absoluteDepthDelta = sycl::fabs(ndcDepthDelta);
-                            const float pairPenalty = settings.depthDistortionWorldSpace && !settings.depthDistortionSquared
+                            const float pairPenalty = settings.depthDistortionWorldSpace
                                 ? absoluteDepthDelta : ndcDepthDelta * ndcDepthDelta;
                             // Choose the zero subgradient at coincident depths.
                             const float depthDeltaSign = ndcDepthDelta > 0.0f ? 1.0f :
                                 (ndcDepthDelta < 0.0f ? -1.0f : 0.0f);
                             const float depthPairWeight =
                                     lowerHit.compositeWeight * upperHit.compositeWeight * depthDistortionAdjoint *
-                                    (settings.depthDistortionWorldSpace && !settings.depthDistortionSquared ? 1.0f : 2.0f * absoluteDepthDelta);
+                                    (settings.depthDistortionWorldSpace ? 1.0f : 2.0f * absoluteDepthDelta);
 
                             if (hitIsUpper) {
                                 barDepthDepth += depthPairWeight * depthDeltaSign * depthToNdcDerivative;
@@ -855,7 +899,7 @@ namespace Pale {
                             barWeightNormal = dot(visibleNormalAdjoint, float3{hit.nx, hit.ny, hit.nz});
                             barOrientedNormal = hit.compositeWeight * visibleNormalAdjoint;
                         }
-                        if (useSelectedDepth && normalFromDepthUseMeanDepth && accumulatedWeight > kAlphaEpsilon) {
+                        if (useSelectedDepth && normalFromDepthUseMeanDepth && accumulatedWeight > kSurfaceAlphaEpsilon) {
                             const float invAccumulatedWeight = 1.0f / accumulatedWeight;
                             barDepthNormal += hit.compositeWeight * invAccumulatedWeight * selectedDepthAdjoint;
                             barWeightNormal += (hit.depth - selectedMeanDepth) * invAccumulatedWeight *
@@ -928,7 +972,7 @@ namespace Pale {
                         atomicAddFloat3(normalGradients.gradRotation[hit.primitiveIndex], normalRotationGradient);
                         atomicAddFloat2(normalGradients.gradScale[hit.primitiveIndex],
                                         float2{normalGradient.scaleU, normalGradient.scaleV});
-                        //atomicAddFloat(normalGradients.gradOpacity[hit.primitiveIndex], normalGradient.opacity);
+                        atomicAddFloat(normalGradients.gradOpacity[hit.primitiveIndex], normalGradient.opacity);
                         //atomicAddFloat(normalGradients.gradBeta[hit.primitiveIndex], normalGradient.beta);
                     }
                     // =========================================================
@@ -954,210 +998,6 @@ namespace Pale {
                         debugRecord.gradEta = appliedDepthOpacity;
                         debugRecord.gradBeta = appliedDepthBeta;
                         accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
-                    }
-                }
-
-                // =============================================================
-                // INTRA-SLAB DEPTH CONCENTRATION
-                //
-                // Rebuild the same local slabs as the forward renderer and
-                // reverse
-                //
-                //     L_Q = 1/|Q| sum_i
-                //           (n_i . (stop_gradient(x_Q) - p_i) / h)^2,
-                //
-                // where x_Q is the least-squares common point on the camera
-                // ray. Membership and x_Q are discrete/stop-gradient. Every
-                // member receives position/rotation derivatives;
-                // opacity/profile weights do not enter the loss.
-                // =============================================================
-                if (useIntraSlabDepth) {
-                    auto accumulateIntraSlabMemberGradient =
-                        [&](const LocalSurfelLayerHit &memberHit,
-                            const float3 &consensusPositionW,
-                            float barSignedPlaneDistance) {
-                        const uint32_t primitiveIndex = memberHit.primitiveIndex;
-                        if (primitiveIndex == kInvalidIndex || primitiveIndex >= pointCount ||
-                            sycl::fabs(barSignedPlaneDistance) <= 1.0e-20f) {
-                            return;
-                        }
-
-                        const Point &surfel = scene.points[primitiveIndex];
-                        const float3 tangentU = surfel.tanU;
-                        const float3 tangentV = surfel.tanV;
-                        const float3 normalRaw = cross(tangentU, tangentV);
-                        const float normalRawLengthSquared = dot(normalRaw, normalRaw);
-                        if (normalRawLengthSquared <= 1.0e-16f) {
-                            return;
-                        }
-
-                        const float normalRawLength = sycl::sqrt(normalRawLengthSquared);
-                        const float3 memberNormalW = normalRaw / normalRawLength;
-                        const float3 consensusOffsetW = consensusPositionW - surfel.position;
-
-                        const float3 positionGradient =
-                                -barSignedPlaneDistance * memberNormalW;
-                        const float3 barMemberNormalW =
-                                barSignedPlaneDistance * consensusOffsetW;
-                        const float3 barNormalRaw =
-                                (barMemberNormalW -
-                                 memberNormalW * dot(memberNormalW, barMemberNormalW)) /
-                                normalRawLength;
-                        const float3 tangentUGradient = cross(tangentV, barNormalRaw);
-                        const float3 tangentVGradient = cross(barNormalRaw, tangentU);
-
-                        atomicAddFloat3(
-                            intraSlabDepthGradients.gradPosition[primitiveIndex],
-                            positionGradient);
-                        const float3 rotationGradient = computeLocalRotationGradientFromTangentGradients(
-                            tangentU, tangentV, tangentUGradient, tangentVGradient);
-                        atomicAddFloat3(intraSlabDepthGradients.gradRotation[primitiveIndex], rotationGradient);
-
-                        if (writeDebugImages) {
-                            SurfelGradientRecord debugRecord{};
-                            debugRecord.primitiveIndex = primitiveIndex;
-                            debugRecord.gradPositionX = positionGradient.x();
-                            debugRecord.gradPositionY = positionGradient.y();
-                            debugRecord.gradPositionZ = positionGradient.z();
-                            debugRecord.gradRotationX = rotationGradient.x();
-                            debugRecord.gradRotationY = rotationGradient.y();
-                            debugRecord.gradRotationZ = rotationGradient.z();
-                            accumulateDebugGradientIfSelected(debugImage, settings, pixelIndex, debugRecord);
-                        }
-                    };
-
-                    auto accumulateIntraSlabLayerGradient =
-                        [&](const PointCloudLocalLayer &localLayer) {
-                        if (localLayer.hitCount <= 1u) {
-                            return;
-                        }
-
-                        const PointCloudLocalLayerConsensus slabConsensus =
-                                computePointCloudLocalLayerConsensus(
-                                    localLayer,
-                                    originalRay,
-                                    scene);
-                        if (slabConsensus.valid == 0u) {
-                            return;
-                        }
-
-                        const float inverseMemberCount =
-                                1.0f / static_cast<float>(localLayer.hitCount);
-                        const float inverseSlabThicknessSquared =
-                                1.0f / (localLayerDepthEpsilon * localLayerDepthEpsilon);
-                        for (uint32_t localHitIndex = 0u;
-                             localHitIndex < localLayer.hitCount;
-                             ++localHitIndex) {
-                            const LocalSurfelLayerHit &localHit = localLayer.hits[localHitIndex];
-                            const Point &memberSurfel = scene.points[localHit.primitiveIndex];
-                            const float3 normalRaw = cross(memberSurfel.tanU, memberSurfel.tanV);
-                            const float normalRawLengthSquared = dot(normalRaw, normalRaw);
-                            if (normalRawLengthSquared <= 1.0e-16f) {
-                                continue;
-                            }
-                            const float3 memberNormalW =
-                                    normalRaw / sycl::sqrt(normalRawLengthSquared);
-                            const float signedPlaneDistance =
-                                    dot(memberNormalW,
-                                        slabConsensus.pointW - memberSurfel.position);
-                            const float barSignedPlaneDistance =
-                                    2.0f * intraSlabDepthAdjoint * signedPlaneDistance *
-                                    inverseMemberCount * inverseSlabThicknessSquared;
-                            accumulateIntraSlabMemberGradient(
-                                localHit,
-                                slabConsensus.pointW,
-                                barSignedPlaneDistance);
-                        }
-                    };
-
-                    Ray slabRay = originalRay;
-                    float slabRenderingTransmittance = 1.0f;
-                    if (canUsePointHitBatches) {
-                        for (uint32_t traversalIndex = 0u;
-                             traversalIndex < maxSurfaceHits;) {
-                            LocalSurfelLayerHit pointHits[kMaxPointHitBatchWithLookahead];
-                            uint32_t pointInstanceIndex = kInvalidIndex;
-                            const uint32_t hitCount = collectScenePointHitsDirect(
-                                slabRay,
-                                scene,
-                                RayEpsilon,
-                                std::numeric_limits<float>::infinity(),
-                                pointHits,
-                                pointHitBatchLookaheadCapacity,
-                                pointInstanceIndex);
-                            if (hitCount == 0u) {
-                                break;
-                            }
-
-                            const uint32_t coreHitCount =
-                                    hitCount < pointHitBatchSize ? hitCount : pointHitBatchSize;
-                            uint32_t hitCursor = 0u;
-                            float furthestConsumedT = 0.0f;
-                            while (hitCursor < coreHitCount && traversalIndex < maxSurfaceHits) {
-                                const uint32_t oldHitCursor = hitCursor;
-                                const LocalSurfelLayerHit &anchorHit = pointHits[hitCursor];
-                                const PointCloudLocalLayer localLayer = buildPointCloudLocalLayerFromHits(
-                                    slabRay,
-                                    anchorHit,
-                                    pointHits + hitCursor,
-                                    hitCount - hitCursor,
-                                    scene,
-                                    localLayerDepthEpsilon,
-                                    maxLocalSurfelHits,
-                                    localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepth);
-                                accumulateIntraSlabLayerGradient(localLayer);
-                                ++traversalIndex;
-                                furthestConsumedT = sycl::fmax(furthestConsumedT, localLayer.furthestT);
-                                slabRenderingTransmittance *= localLayer.transmission;
-
-                                while (hitCursor < hitCount &&
-                                       pointHits[hitCursor].tWorld <= localLayer.furthestT + RayEpsilon) {
-                                    ++hitCursor;
-                                }
-                                if (hitCursor == oldHitCursor) {
-                                    ++hitCursor;
-                                }
-                                if (slabRenderingTransmittance <= kAlphaEpsilon) {
-                                    break;
-                                }
-                            }
-
-                            const bool consumedAllFetchedHits = hitCursor >= hitCount;
-                            if (furthestConsumedT <= 0.0f) {
-                                break;
-                            }
-                            advanceRayPast(slabRay, furthestConsumedT, RayEpsilon);
-                            if (slabRenderingTransmittance <= kAlphaEpsilon ||
-                                (consumedAllFetchedHits && hitCount < pointHitBatchLookaheadCapacity)) {
-                                break;
-                            }
-                        }
-                    } else {
-                        for (uint32_t traversalIndex = 0u;
-                             traversalIndex < maxSurfaceHits;
-                             ++traversalIndex) {
-                            WorldHit worldHit{};
-                            intersectScene(slabRay, &worldHit, scene);
-                            if (!worldHit.hit) {
-                                break;
-                            }
-                            buildIntersectionNormal(scene, worldHit);
-                            const InstanceRecord &instance = scene.instances[worldHit.instanceIndex];
-                            if (instance.geometryType != GeometryType::PointCloud) {
-                                break;
-                            }
-
-                            const PointCloudLocalLayer localLayer = collectPointCloudLocalLayer(
-                                slabRay,
-                                worldHit,
-                                instance,
-                                scene,
-                                localLayerDepthEpsilon,
-                                maxLocalSurfelHits,
-                                localLayerNormalCosineThreshold, settings.rendererDebugLocalLayerDepth);
-                            accumulateIntraSlabLayerGradient(localLayer);
-                            advanceRayPast(slabRay, localLayer.furthestT, RayEpsilon);
-                        }
                     }
                 }
 
