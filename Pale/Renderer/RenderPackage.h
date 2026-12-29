@@ -62,11 +62,19 @@ namespace Pale {
 
         float*  medianDepthBuffer;        // scalar visualization depth
         float*  meanDepthBuffer;        // scalar visualization depth
+        // Optional PGSR depth for normal consistency. Keep all extraction depths independent.
+        float* planeDepthBuffer = nullptr;
+        const float* normalDepth(bool useMean) const {
+            return planeDepthBuffer ? planeDepthBuffer : (useMean ? meanDepthBuffer : medianDepthBuffer);
+        }
         float4* medianWorldPositionBuffer;        // xyz = world-space median point, w = valid
         float4* visibleNormalBuffer;        // xyz = world-space normal, w = accumulated opacity (0 if invalid)
         float4* normalFromDepthBuffer;       // xyz = normal, w = valid
 
         float * medianDepthAdjointBuffer;
+        // Per-submission flags. A paired view only replays its plane-depth seed.
+        bool hasPlaneDepthSeed = false;
+        bool planeDepthOnly = false;
         float4 * visibleNormalAdjointBuffer;
         float4 * normalFromDepthAdjointBuffer;
         // Optional viewer output from the deterministic camera coverage pass.

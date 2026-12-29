@@ -21,6 +21,7 @@ from tqdm import tqdm
 import density_control as density
 import io_utils
 import losses
+import multi_view
 import optimizers
 import render_hooks as render
 import training_helpers as helpers
@@ -602,6 +603,7 @@ def compute_iteration_gradients(
         optimize_emitter_geometry: bool = False,
         rgb_relative_huber_tail: str = "linear",
         densification_abs_gradient: bool = False,
+        target_images: dict[str, np.ndarray] | None = None,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -668,6 +670,7 @@ def compute_iteration_gradients(
 
             regularizer_loss_state = helpers.compute_surface_regularizer_losses_and_adjoints(
                 forward_out=forward_out,
+                target_images=target_images,
                 training_camera_ids=list(active_training_camera_ids),
                 depth_distortion_weight=active_depth_distortion_weight,
                 normal_consistency_weight=normal_consistency_weight,
@@ -780,6 +783,7 @@ def configure_surfel_sizes(
         "scene_extent": extent,
         "clone_max_scale": clone_max_scale,
         "split_method": config.densification_split_method,
+        "ev_split_reduce_opacity": config.densification_ev_split_reduce_opacity,
         "densification_scale_min": config.densification_scale_min,
         "min_surfel_area": config.min_surfel_area,
         "inactive_transport_min_score": config.inactive_transport_min_score,
@@ -1201,6 +1205,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         raise RuntimeError("Radiance scaling requires device Adam")
     if mls_enabled and not use_device_training_step:
         raise RuntimeError("Quadratic MLS requires the fused device Adam training step")
+    if config.multi_view_geo_weight and not use_device_training_step:
+        raise RuntimeError("Multi-view geometry requires the fused device Adam training step")
+    neighbors = multi_view.training_neighbors(config, training_camera_ids)
+    if neighbors:
+        print_status(f"Multi-view geometry enabled for {sum(map(bool, neighbors.values()))}/{len(neighbors)} "
+                     f"training views from iteration {config.multi_view_geo_start_iteration}, "
+                     f"effective weight {config.multi_view_geo_weight:.8g}")
     emission_optimizer = None
     if not use_device_training_step and emitter_amplitudes.numel():
         if config.optimizer_type.lower() == "sgd":
@@ -1446,7 +1457,13 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     ) as profile_file, (
         (config.output_dir / "mls.jsonl").open("w", buffering=131072 if flush_every > 1 else 1)
         if mls_enabled else nullcontext()
-    ) as mls_file:
+    ) as mls_file, (
+        (config.output_dir / "multiview.csv").open("w", newline="", buffering=131072 if flush_every > 1 else 1)
+        if neighbors else nullcontext()
+    ) as multi_view_file:
+        if multi_view_file is not None:
+            multi_view_writer = csv.writer(multi_view_file)
+            multi_view_writer.writerow(multi_view.LOG_COLUMNS)
         csv_writer = csv.writer(csv_file)
         mls_topology_changed = True
         mls_columns = ("loss_mls_raw", "loss_mls_weighted", "mls_valid", "mls_rebuilt") if mls_enabled else ()
@@ -1617,6 +1634,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     })
                     if mls_enabled:
                         device_step_options.update(mls_step_options(config, global_iteration, mls_topology_changed))
+                    if neighbors:
+                        device_step_options.update(multi_view.step_options(
+                            config, neighbors, active_camera_name, global_iteration, active_normal_consistency_weight,
+                        ))
                     # RGB backward records density statistics in the generating
                     # tangent frame before regularizers and Adam change geometry.
                     density_before = (
@@ -1649,6 +1670,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     )
                     # Only camera terms belong in the rolling cache. Add the current
                     # global objective once, after averaging the cached camera values.
+                    if "multi_view_neighbor" in device_step_options:
+                        averaged_loss_state["total_loss_value"] += multi_view.log_step(
+                            multi_view_writer, global_iteration, active_camera_name, device_step_options, adjoint_images,
+                        )
                     mls_values = []
                     if mls_file is not None:
                         if "mls_weight" in device_step_options:
@@ -2164,6 +2189,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         ] + mls_values + (density_diagnostics.values if density_diagnostics else [])
                     )
                     flush_training_logs(csv_file, mls_file, iteration, flush_every, config.iterations)
+                    if multi_view_file is not None and iteration % flush_every == 0:
+                        multi_view_file.flush()
                     if viewer_session:
                         if should_save_point_cloud:
                             viewer_session.state["saved_iteration"] = global_iteration
@@ -2236,6 +2263,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
 
                 iteration_gradients = compute_iteration_gradients(
                     renderer=renderer,
+                    target_images=target_images,
                     active_training_camera_ids=active_training_camera_ids,
                     latest_loss_values_by_camera=latest_loss_values_by_camera,
                     training_camera_ids=training_camera_ids,
@@ -2909,6 +2937,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             normal_loss_cam_raw, _, _ = helpers.compute_normal_consistency_loss_and_adjoints(
                 visible_normal, normal_from_depth, 1.0, final_images[camera_name]["world_to_camera_rotation"],
                 normal_consistency_mode=config.normal_consistency_mode,
+                target_rgb=tgt_np,
             )
             normal_loss_cam_weighted = final_normal_consistency_weight * normal_loss_cam_raw
 
@@ -2944,6 +2973,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             final_total_loss += intra_slab_depth_cam_weighted
 
     final_total_loss += final_alpha_loss
+    if neighbors:
+        print_status("Initial and final image summaries exclude paired geometry. See multiview.csv for paired steps.")
     helpers.print_loss_summary("Initial", *initial_loss_tuple)
     helpers.print_loss_summary(
         "Final",

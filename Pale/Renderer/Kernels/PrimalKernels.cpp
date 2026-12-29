@@ -7,6 +7,7 @@
 #include "CameraPixelList.h"
 #include "CameraSurfaceTraversal.h"
 #include "FrontDepth.h"
+#include "PlaneDepth.h"
 #include "SelectedLayerDepth.h"
 #include "KernelHelpers.h"
 #include "SharedHeightForward.h"
@@ -47,6 +48,7 @@ namespace Pale {
             float transmittance = 1.0f;
             float weight = 0.0f;
             float weightedDepth = 0.0f;
+            PlaneDepth plane;
             float3 weightedNormal{0.0f};
             float intraSlabDepthLoss = 0.0f;
             float intraSlabRayDepthLoss = 0.0f;
@@ -161,6 +163,8 @@ namespace Pale {
             float3 orientedNormalW = normalize(surfelChartNormal(surfel, transform));
             if (dot(orientedNormalW, -originalRay.direction) < 0.0f) { orientedNormalW = -orientedNormalW; }
             surface.weightedNormal += compositeWeight * orientedNormalW;
+            if (inputs.sensor.planeDepthBuffer)
+                surface.plane.add(compositeWeight, -dot(orientedNormalW, originalRay.direction), depth);
 
             surface.transmittance *= 1.0f - alpha;
             return surface.transmittance > kSurfaceAlphaEpsilon;
@@ -612,6 +616,8 @@ namespace Pale {
                 s.weightedDepth += coverage * depth;
                 if (inputs.sensor.frontDepthBuffer) s.frontDepth.observe(s.weight, depth);
                 s.weightedNormal += coverage * surface.normal;
+                if (inputs.sensor.planeDepthBuffer)
+                    s.plane.add(coverage, sycl::fabs(dot(surface.normal, pixel.originalRay.direction)), depth);
                 if (!s.medianFound) {
                     s.medianDepth = depth;
                     s.medianWorldPosition = hit.hitPositionW;
@@ -746,6 +752,8 @@ namespace Pale {
                     surface.intraSlabDepthActiveSlabCount;
             if (sensor.frontDepthBuffer)
                 sensor.frontDepthBuffer[pixelIndex] = surface.frontDepth.resolve(surface.weight);
+            if (sensor.planeDepthBuffer)
+                sensor.planeDepthBuffer[pixelIndex] = surface.plane.depth();
             if (surface.weight > 1.0e-6f) {
                 sensor.meanDepthBuffer[pixelIndex] = surface.weightedDepth / surface.weight;
             } else {
@@ -938,11 +946,10 @@ namespace Pale {
         const uint32_t idxR = y * imageWidth + (x + 1u);
         const uint32_t idxU = (y - 1u) * imageWidth + x;
         const uint32_t idxD = (y + 1u) * imageWidth + x;
-        const float zC = useMeanDepth ? sensor.meanDepthBuffer[pixelIndex] : sensor.medianDepthBuffer[pixelIndex];
-        const float zL = useMeanDepth ? sensor.meanDepthBuffer[idxL] : sensor.medianDepthBuffer[idxL];
-        const float zR = useMeanDepth ? sensor.meanDepthBuffer[idxR] : sensor.medianDepthBuffer[idxR];
-        const float zU = useMeanDepth ? sensor.meanDepthBuffer[idxU] : sensor.medianDepthBuffer[idxU];
-        const float zD = useMeanDepth ? sensor.meanDepthBuffer[idxD] : sensor.medianDepthBuffer[idxD];
+        const auto* depth = sensor.normalDepth(useMeanDepth);
+        const float zC = depth[pixelIndex];
+        const float zL = depth[idxL], zR = depth[idxR];
+        const float zU = depth[idxU], zD = depth[idxD];
         if (zC <= 0.0f || zL <= 0.0f || zR <= 0.0f || zU <= 0.0f || zD <= 0.0f) {
             sensor.normalFromDepthBuffer[pixelIndex] = float4{0.0f, 0.0f, 0.0f, 0.0f};
             return;

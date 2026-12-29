@@ -109,6 +109,7 @@ densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 
 densification_split_method: ev_split
+densification_ev_split_reduce_opacity: true  # Set false to keep the parent's peak opacity on both children.
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
 densification_clone_second_view_ratio: 0.4

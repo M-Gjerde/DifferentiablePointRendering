@@ -15,7 +15,7 @@ MAX_SPLAT_EVENTS_PER_RAY = 64
 MAX_LOCAL_SURFEL_HITS = 32
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
 RGB_OBJECTIVES = ("linear", "target", "huber", "relative_huber")
-NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs")
+NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs", "pgsr_plane")
 MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
 
 
@@ -250,6 +250,16 @@ def _add_objective_arguments(parser, config) -> None:
         "alpha_loss_weight",
         "intra_slab_depth_weight",
     )
+    objective.add_argument("--multi-view-geo-weight", type=float,
+                           help="PGSR geometric consistency weight in the same units as normal consistency (0 disables).")
+    objective.add_argument("--multi-view-geo-start-iteration", type=int,
+                           help="First global iteration for paired depth reprojection (7001).")
+    objective.add_argument("--multi-view-pixel-noise-th", type=float,
+                           help="Reject round-trip errors at or above this distance in pixels (1).")
+    objective.add_argument("--multi-view-num", type=int, help="Maximum number of neighbors per training camera (8).")
+    objective.add_argument("--multi-view-max-angle", type=float, help="Forward direction angle limit in degrees (30).")
+    objective.add_argument("--multi-view-min-dis", type=float, help="Minimum camera baseline in scene units (0.01).")
+    objective.add_argument("--multi-view-max-dis", type=float, help="Maximum camera baseline in scene units (1.5).")
     objective.add_argument("--mls-weight", type=float,
                            help=f"Peak quadratic MLS weight (default {config.mls_weight}). Use 0 to disable the loss.")
     objective.add_argument("--mls-start-iteration", type=int,
@@ -268,7 +278,8 @@ def _add_objective_arguments(parser, config) -> None:
     objective.add_argument("--depth-distort-start-iteration", type=int)
     objective.add_argument("--normal-consistency-start-iteration", type=int)
     objective.add_argument("--normal-consistency-mode", choices=NORMAL_CONSISTENCY_MODES,
-                           help="Use PGSR camera-space L1 or 2DGS opacity-weighted normal alignment.")
+                           help="pgsr uses camera-space L1, pgsr_plane adds blended plane depth and "
+                                "image edge weighting, 2dgs uses opacity-weighted normal alignment.")
     _add_boolean_argument(
         objective,
         "--depth-distort-world-space",
@@ -277,7 +288,7 @@ def _add_objective_arguments(parser, config) -> None:
     _add_boolean_argument(
         objective,
         "--normal-from-depth-use-mean-depth",
-        help="Use mean depth for the normal consistency term. The default is median depth.",
+        help="Use mean depth instead of median for the pgsr or 2dgs normal term.",
     )
 
 
@@ -394,6 +405,11 @@ def _add_densification_arguments(parser) -> None:
         "--densification-split-method", choices=DENSIFICATION_SPLIT_METHODS,
         help="Use ev_split (default) to match opacity moments on each half of the parent "
              "or beta_footprint to sample two independent children.",
+    )
+    _add_boolean_argument(
+        densification_split, "--densification-ev-split-reduce-opacity",
+        help="Reduce peak opacity to conserve opacity mass in ev_split (default on). "
+             "Disable to give both children the parent's peak opacity.",
     )
     densification_split.add_argument(
         "--densification-split-scale-factor", type=float,

@@ -202,6 +202,7 @@ export namespace Pale {
             free(sensor.visiblePrimitiveIndexBuffer);
             free(sensor.medianPrimitiveIndexBuffer);
             free(sensor.meanDepthBuffer);
+            free(sensor.planeDepthBuffer);
             free(sensor.medianDepthAdjointBuffer);
             free(sensor.medianWorldPositionBuffer);
             free(sensor.visibleNormalBuffer);

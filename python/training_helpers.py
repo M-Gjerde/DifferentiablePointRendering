@@ -736,6 +736,20 @@ def cloning_max_scale_for_config(config: OptimizationConfig, scene_extent: float
     return boundary
 
 
+def pgsr_normal_image_weights(target_rgb: np.ndarray) -> np.ndarray:
+    """Fixed single-view PGSR weights from the input photograph, independent of geometry."""
+    rgb = np.asarray(target_rgb, dtype=np.float32)[..., :3]
+    weights = np.zeros(rgb.shape[:2], dtype=np.float32)
+    if min(weights.shape) < 3:
+        return weights
+    dx = np.abs(rgb[1:-1, 2:] - rgb[1:-1, :-2]).mean(axis=-1)
+    dy = np.abs(rgb[2:, 1:-1] - rgb[:-2, 1:-1]).mean(axis=-1)
+    gradient = np.maximum(dx, dy)
+    low, high = gradient.min(), gradient.max()
+    weights[1:-1, 1:-1] = ((high - gradient) / (high - low)) ** 2 if high > low else 1.0
+    return weights
+
+
 def compute_normal_consistency_loss_and_adjoints(
         visible_normal_rgba: np.ndarray,
         depth_normal_rgba: np.ndarray,
@@ -743,6 +757,7 @@ def compute_normal_consistency_loss_and_adjoints(
         world_to_camera_rotation: np.ndarray | None = None,
         *,
         normal_consistency_mode: str = "pgsr",
+        target_rgb: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Compute normal consistency and its normal adjoints in the input axes."""
     vis_rgba = np.asarray(visible_normal_rgba, dtype=np.float32, order="C")
@@ -766,7 +781,7 @@ def compute_normal_consistency_loss_and_adjoints(
         visible_adjoint[mask] = weighted_scale * dep_valid
         depth_adjoint[mask] = weighted_scale * vis_valid
         return loss, visible_adjoint, depth_adjoint
-    if normal_consistency_mode != "pgsr":
+    if normal_consistency_mode not in ("pgsr", "pgsr_plane"):
         raise ValueError(f"Unknown normal_consistency_mode {normal_consistency_mode!r}")
     # Missing depth stencils have zero target. The visible normal still receives
     # a gradient there. Opacity scales the target with its gradient stopped.
@@ -776,8 +791,13 @@ def compute_normal_consistency_loss_and_adjoints(
         rotation = np.asarray(world_to_camera_rotation, dtype=np.float32)
         residual = residual @ rotation.T
     scale = float(weight) / max(opacity.size, 1)
-    loss = float(np.abs(residual).sum(dtype=np.float64) * scale)
-    visible_adjoint = np.sign(residual) * scale
+    pixel_weight = 1.0
+    if normal_consistency_mode == "pgsr_plane":
+        if target_rgb is None or target_rgb.shape[:2] != opacity.shape:
+            raise ValueError("pgsr_plane requires a training image matching the rendered normals")
+        pixel_weight = pgsr_normal_image_weights(target_rgb)[..., None]
+    loss = float((np.abs(residual) * pixel_weight).sum(dtype=np.float64) * scale)
+    visible_adjoint = np.sign(residual) * (scale * pixel_weight)
     if world_to_camera_rotation is not None:
         visible_adjoint = visible_adjoint @ rotation
     depth_adjoint = np.zeros_like(dep)
@@ -1348,6 +1368,7 @@ def compute_initial_losses_and_save_outputs(
                 1.0,
                 initial_images[camera_name]["world_to_camera_rotation"],
                 normal_consistency_mode=normal_consistency_mode,
+                target_rgb=tgt_np,
             )
             initial_normal_loss_raw += raw_normal_loss_value
 
@@ -1424,6 +1445,7 @@ def compute_surface_regularizer_losses_and_adjoints(
         use_intra_slab_depth: bool,
         *,
         normal_consistency_mode: str = "pgsr",
+        target_images: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = make_zero_loss_values()
     result.update({
@@ -1465,6 +1487,7 @@ def compute_surface_regularizer_losses_and_adjoints(
                     1.0,
                     forward_out[camera_name]["world_to_camera_rotation"],
                     normal_consistency_mode=normal_consistency_mode,
+                    target_rgb=target_images[camera_name] if target_images is not None else None,
                 )
             )
 
@@ -1769,6 +1792,7 @@ def maybe_make_densification_result(
             clone_view_supported=clone_supported,
             generator=generator,
             split_method=config.densification_split_method,
+            ev_split_reduce_opacity=config.densification_ev_split_reduce_opacity,
             selection_score_np=signals / threshold, trainable_surfel_mask=trainable_surfel_mask,
             grad_threshold=1.0, max_clone_fraction=config.densification_max_new_fraction,
             clone_scale_factor=config.densification_split_scale_factor,

@@ -12,6 +12,7 @@
 #include "Renderer/SurfaceOverlapScene.h"
 #include <chrono>
 #include "Renderer/Kernels/KernelHelpers.h"
+#include "Renderer/Kernels/MultiViewLoss.h"
 #include "Renderer/Kernels/CameraCoverage.h"
 #include "Renderer/Kernels/BvhRefitKernels.h"
 #include "Renderer/Kernels/DensificationKernels.h"
@@ -100,8 +101,39 @@ static inline std::string get_s(const py::dict& d, const char* k, const std::str
 static Pale::NormalConsistencyMode parseNormalConsistencyMode(const std::string& mode)
 {
     if (mode == "pgsr") return Pale::NormalConsistencyMode::Pgsr;
+    if (mode == "pgsr_plane") return Pale::NormalConsistencyMode::PgsrPlane;
     if (mode == "2dgs") return Pale::NormalConsistencyMode::TwoDgs;
-    throw std::invalid_argument("normal_consistency_mode must be pgsr or 2dgs");
+    throw std::invalid_argument("normal_consistency_mode must be pgsr, pgsr_plane or 2dgs");
+}
+
+// Detached PGSR single-view weights, computed once per training photograph.
+// The border lacks a central difference. A constant image has no edges.
+static std::vector<float> pgsrNormalWeights(const std::vector<Pale::float4>& image,
+                                            std::size_t width, std::size_t height)
+{
+    const auto difference = [](const Pale::float4& a, const Pale::float4& b) {
+        return (std::abs(a.x() - b.x()) + std::abs(a.y() - b.y()) + std::abs(a.z() - b.z())) / 3.f;
+    };
+    std::vector<float> weights(image.size(), 0.f);
+    float low = std::numeric_limits<float>::max(), high = 0.f;
+    for (std::size_t y = 1; y + 1 < height; ++y) {
+        for (std::size_t x = 1; x + 1 < width; ++x) {
+            const auto i = y * width + x;
+            const float g = std::max(difference(image[i-1], image[i+1]),
+                                     difference(image[i-width], image[i+width]));
+            weights[i] = g;
+            low = std::min(low, g);
+            high = std::max(high, g);
+        }
+    }
+    for (std::size_t y = 1; y + 1 < height; ++y) {
+        for (std::size_t x = 1; x + 1 < width; ++x) {
+            auto& w = weights[y * width + x];
+            const float flat = high > low ? (high - w) / (high - low) : 1.f;
+            w = flat * flat;
+        }
+    }
+    return weights;
 }
 
 static inline glm::quat normalizeQuaternionOrIdentity(glm::quat q)
@@ -209,6 +241,7 @@ class PythonRenderer
         std::uint32_t height = 0;
         Pale::float4* rgba = nullptr;
         float* rgbWeights = nullptr; // Optional fixed weight per pixel, shared by all three RGB channels.
+        float* normalWeights = nullptr;
         // Optimized RGB objective, weighted alpha loss and raw linear RGB half-MSE.
         float* loss = nullptr;
     };
@@ -368,6 +401,9 @@ public:
             m_settings.surfaceDepthUseSlabConsensus = read("surface_depth_use_slab_consensus", false);
             m_settings.normalFromDepthUseMeanDepth =
                 read("normal_from_depth_use_mean_depth", m_settings.normalFromDepthUseMeanDepth);
+            if (defaultNormalConsistencyMode == Pale::NormalConsistencyMode::PgsrPlane &&
+                m_settings.normalFromDepthUseMeanDepth)
+                throw std::invalid_argument("pgsr_plane and mean depth cannot both supply depth normals");
             m_settings.medianDepthThreshold =
                 read("median_depth_threshold", m_settings.medianDepthThreshold);
             if (!std::isfinite(m_settings.medianDepthThreshold) ||
@@ -501,8 +537,8 @@ public:
         const auto& films = singleCameraBuffers ? film : buildProducts;
         sensorBuffers = Pale::makeSensorsForScene(deviceSelector->getQueue(), films, true, false, false);
         if (sensorBuffers.size() != films.cameraCount()) throw std::bad_alloc();
-        // Optional forward-only diagnostic; training losses and adjoints remain unchanged.
-        if (previewRayDepth)
+        const bool planeDepth = defaultNormalConsistencyMode == Pale::NormalConsistencyMode::PgsrPlane;
+        if (previewRayDepth || planeDepth)
         {
             auto queue = deviceSelector->getQueue();
             try
@@ -510,6 +546,11 @@ public:
                 for (auto& sensor : sensorBuffers)
                 {
                     const size_t pixelCount = static_cast<size_t>(sensor.width) * sensor.height;
+                    if (planeDepth) {
+                        sensor.planeDepthBuffer = sycl::malloc_device<float>(pixelCount, queue);
+                        if (!sensor.planeDepthBuffer) throw std::bad_alloc();
+                        queue.fill(sensor.planeDepthBuffer, 0.f, pixelCount);
+                    }
                     if (previewRayDepth)
                     {
                         sensor.intraSlabRayDepthBuffer = sycl::malloc_device<float>(pixelCount, queue);
@@ -526,6 +567,8 @@ public:
                 {
                     if (sensor.intraSlabRayDepthBuffer) sycl::free(sensor.intraSlabRayDepthBuffer, queue);
                     sensor.intraSlabRayDepthBuffer = nullptr;
+                    if (sensor.planeDepthBuffer) sycl::free(sensor.planeDepthBuffer, queue);
+                    sensor.planeDepthBuffer = nullptr;
                 }
                 throw;
             }
@@ -611,6 +654,7 @@ public:
             freeSurfaceRegularizerScratch(queue);
             freeDeviceTrainingState(queue);
             mlsWorkspace.release(queue);
+            multiViewWorkspace.release(queue);
             queue.wait();
             Pale::freeSensorsForScene(queue, sensorBuffers);
             Pale::SceneUpload::freeBuffers(sceneGpu, queue);
@@ -893,6 +937,7 @@ public:
             std::vector<float> medianDepthData;
             std::vector<float> frontDepthData;
             std::vector<float> meanDepthData;
+            std::vector<float> planeDepthData;
             std::vector<float> medianWorldPositionData;
             std::vector<float> visibleNormalData;
             std::vector<float> normalFromDepthData;
@@ -946,6 +991,8 @@ public:
 
             hostImage.meanDepthData =
                 Pale::downloadFloatBuffer(queue, sensor.meanDepthBuffer, pixelCount);
+            if (sensor.planeDepthBuffer)
+                hostImage.planeDepthData = Pale::downloadFloatBuffer(queue, sensor.planeDepthBuffer, pixelCount);
 
             hostImage.medianWorldPositionData =
                 Pale::downloadFloat4Buffer(queue, sensor.medianWorldPositionBuffer, pixelCount);
@@ -1073,6 +1120,8 @@ public:
             }
             cameraResult[py::str("mean_depth")] =
                 makeScalarArray(hostImage.meanDepthData);
+            if (!hostImage.planeDepthData.empty())
+                cameraResult[py::str("plane_depth")] = makeScalarArray(hostImage.planeDepthData);
             cameraResult[py::str("median_world_position")] =
                 makeRGBAArray(hostImage.medianWorldPositionData);
 
@@ -1158,6 +1207,14 @@ public:
 
             TrainingTargetDevice& target = trainingTargets[cameraName];
             ensureTrainingTargetCapacity(target, cameraName, width, height, syclQueue);
+            if (defaultNormalConsistencyMode == Pale::NormalConsistencyMode::PgsrPlane) {
+                const auto normalWeights = pgsrNormalWeights(targetRgba, width, height);
+                if (!target.normalWeights) {
+                    target.normalWeights = sycl::malloc_device<float>(pixelCount, syclQueue);
+                    if (!target.normalWeights) throw std::bad_alloc();
+                }
+                syclQueue.memcpy(target.normalWeights, normalWeights.data(), pixelCount * sizeof(float)).wait_and_throw();
+            }
             if (weights) {
                 if (!target.rgbWeights) {
                     target.rgbWeights = sycl::malloc_device<float>(pixelCount, syclQueue);
@@ -1488,6 +1545,39 @@ public:
             sensor.computeIntraSlabDepth = regularizers.intra || sensor.intraSlabRayDepthBuffer != nullptr;
         const bool hasRegularizers = regularizers.depth || regularizers.normal || regularizers.intra;
         if (hasRegularizers) ensureSensorAdjoints(batch.sensors);
+        const float geoWeight = get_f(optionsDictionary, "multi_view_geo_weight", 0.f);
+        const float threshold = get_f(optionsDictionary, "multi_view_pixel_noise_th", 1.f);
+        if (!(geoWeight >= 0.f && std::isfinite(geoWeight)))
+            throw std::invalid_argument("multi_view_geo_weight must be finite and nonnegative");
+        Pale::MultiViewTotals geo{};
+        std::optional<Pale::MultiViewPair> pair;
+        std::vector<Pale::SensorGPU> pairedSensors;
+        std::vector<Pale::DebugImages> pairedDebug;
+        if (geoWeight > 0.f) {
+            // In rendered mode untextured fixed mesh lights occlude the ray
+            // without entering plane depth. Textured surfaces contribute depth
+            // in the primary pass and do not have a surfel adjoint.
+            if (sceneGpu.triangleCount && (sceneGpu.pbrMaterialCount ||
+                m_settings.meshDisplay != Pale::pbr::Display::Rendered))
+                throw std::invalid_argument("Multi-view geometry requires surfel depth and permits fixed mesh lights");
+            if (batch.sensors.size() != 1 || !regularizers.normal || !(regularizers.normalWeight > 0.f) ||
+                regularizers.normalMode != Pale::NormalConsistencyMode::PgsrPlane)
+                throw std::invalid_argument("Multi-view geometry requires one source and active pgsr_plane");
+            if (!(threshold > 0.f && std::isfinite(threshold)))
+                throw std::invalid_argument("multi_view_pixel_noise_th must be finite and positive");
+            if (!optionsDictionary.contains("multi_view_neighbor") ||
+                optionsDictionary["multi_view_neighbor"].cast<std::string>().empty())
+                throw std::invalid_argument("Missing multi_view_neighbor");
+            auto neighbor = selectSensorsByName(optionsDictionary["multi_view_neighbor"].cast<std::string>()).front();
+            auto source = batch.sensors.front();
+            if (neighbor.cameraSlotIndex == source.cameraSlotIndex)
+                throw std::invalid_argument("multi_view_neighbor must differ from the source");
+            pair = Pale::multiViewPair(source, neighbor);
+            multiViewWorkspace.prepare(queue, neighbor);
+            source.hasPlaneDepthSeed = true;
+            pairedSensors = {source, neighbor};
+            pairedDebug = {batch.debugImages.front(), debugImages.at(neighbor.cameraSlotIndex)};
+        }
         SurfaceRegularizerHostValues logging;
         std::vector<std::array<float, 3>> imageLosses(batch.sensors.size());
         try
@@ -1496,7 +1586,7 @@ public:
             const auto primaryHits = renderForwardWithVisibility(batch.sensors, false);
             {
                 Pale::ScopedTimer timer("Training: loss and cotangents");
-                if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, regularizers);
+                if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch, regularizers);
                 for (std::size_t i = 0; i < batch.sensors.size(); ++i)
                     launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions, true, primaryHits);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
@@ -1515,10 +1605,19 @@ public:
                 accumulateDensificationStats(queue, rgbOptions, batch.sensors);
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
             }
+            // Both plane adjoints accumulate in one regularizer pass. The
+            // neighbor never enters RGB, camera sampling, or density control.
+            if (pair) {
+                Pale::ScopedTimer timer("Training: multi-view geometry");
+                Pale::launchMultiViewPlane(queue, sceneGpu, pathTracer->getSettings(),
+                                           pairedSensors[1].camera, pairedSensors[1].planeDepthBuffer);
+                Pale::enqueueMultiViewLoss(queue, *pair, pairedSensors[0], pairedSensors[1],
+                                           threshold, geoWeight, multiViewWorkspace.totals);
+            }
             if (hasRegularizers)
                 pathTracer->renderSurfaceRegularizersBackward(
-                    batch.sensors, depthDistortionGradients, normalConsistencyGradients,
-                    intraSlabDepthGradients, batch.debugImages.data(), false);
+                    pair ? pairedSensors : batch.sensors, depthDistortionGradients, normalConsistencyGradients,
+                    intraSlabDepthGradients, pair ? pairedDebug.data() : batch.debugImages.data(), false);
             ensureDeviceTrainingState(gradients.numPoints, queue);
             if (options.mls.active())
                 Pale::Mls::enqueue(queue, mlsWorkspace, sceneGpu, gradients, options.mls);
@@ -1536,6 +1635,7 @@ public:
                 if (Pale::ScopedTimerDetail::isProfilingEnabled()) copy.wait_and_throw();
             }
             Pale::ScopedTimer readback("Training: loss readback");
+            if (pair) queue.memcpy(&geo, multiViewWorkspace.totals, sizeof(geo));
             if (hasRegularizers) enqueueSurfaceRegularizerLogging(queue, logging);
             for (std::size_t i = 0; i < batch.sensors.size(); ++i)
                 queue.memcpy(imageLosses[i].data(), batch.targets[i]->loss, sizeof(imageLosses[i]));
@@ -1561,6 +1661,12 @@ public:
         result["rgb_loss_values"] = rgbLossValues;
         result["l2_loss_values"] = l2LossValues;
         result["alpha_loss_values"] = alphaLossValues;
+        if (pair) {
+            const float raw = geo.count ? geo.loss / geo.count : 0.f;
+            result["multi_view_geo_raw"] = raw;
+            result["multi_view_geo_loss"] = geoWeight * raw;
+            result["multi_view_valid_count"] = geo.count;
+        }
         if (hasRegularizers)
             result["regularizer_loss_state"] = makeSurfaceRegularizerLossValues(batch.sensors, regularizers, logging);
         result["point_count"] = static_cast<std::uint64_t>(gradients.numPoints);
@@ -1588,7 +1694,7 @@ public:
         {
             py::gil_scoped_release release;
             renderForwardWithVisibility(batch.sensors, false);
-            enqueueSurfaceRegularizerAdjoints(queue, batch.sensors, options);
+            enqueueSurfaceRegularizerAdjoints(queue, batch, options);
             enqueueSurfaceRegularizerLogging(queue, logging);
             queue.wait_and_throw();
         }
@@ -1625,6 +1731,9 @@ public:
         o.normalMode = d.contains("normal_consistency_mode")
             ? parseNormalConsistencyMode(d["normal_consistency_mode"].cast<std::string>())
             : defaultNormalConsistencyMode;
+        if (o.normal && (o.normalMode == Pale::NormalConsistencyMode::PgsrPlane) !=
+                        (defaultNormalConsistencyMode == Pale::NormalConsistencyMode::PgsrPlane))
+            throw std::invalid_argument("Select pgsr_plane at renderer construction so the plane buffer is available");
         return o;
     }
 
@@ -1637,8 +1746,9 @@ public:
     }
 
     void enqueueSurfaceRegularizerAdjoints(sycl::queue queue,
-        const std::vector<Pale::SensorGPU>& sensors, const SurfaceRegularizerOptions& o)
+        const SelectedTrainingBatch& batch, const SurfaceRegularizerOptions& o)
     {
+        const auto& sensors = batch.sensors;
         ensureSurfaceRegularizerScratchCapacity(sensors.size(), queue);
         const auto capacity = surfaceRegularizerScratch.cameraCapacity;
         auto* sums = surfaceRegularizerScratch.sums;
@@ -1647,11 +1757,12 @@ public:
         queue.fill(counts, 0u, 2u * capacity);
         for (std::size_t i = 0; i < sensors.size(); ++i)
         {
-            launchSurfaceRegularizerLossAccumulationKernel(queue, sensors[i],
+            const float* normalWeights = batch.targets[i]->normalWeights;
+            launchSurfaceRegularizerLossAccumulationKernel(queue, sensors[i], normalWeights,
                 sums + i, sums + capacity + i, sums + 2u * capacity + i,
                 counts + i, counts + capacity + i, o);
             // In-order queue: the fill consumes the completed device counts.
-            launchSurfaceRegularizerAdjointFillKernel(queue, sensors[i], counts + i, counts + capacity + i, o);
+            launchSurfaceRegularizerAdjointFillKernel(queue, sensors[i], normalWeights, counts + i, counts + capacity + i, o);
         }
     }
 
@@ -5549,6 +5660,7 @@ private:
     static void launchSurfaceRegularizerLossAccumulationKernel(
         sycl::queue queue,
         const Pale::SensorGPU& sensor,
+        const float* normalWeights,
         float* depthDistortionSum,
         float* normalConsistencySum,
         float* intraSlabDepthSum,
@@ -5592,7 +5704,7 @@ private:
                 intraSlabDepthBuffer = sensor.intraSlabDepthBuffer,
                 intraSlabDepthCountBuffer = sensor.intraSlabDepthActiveSlabCountBuffer,
                 depthDistortionSum,
-                normalConsistencySum,
+                normalConsistencySum, normalWeights,
                 intraSlabDepthSum,
                 normalRotation = Pale::cameraNormalRotation(sensor),
                 intraSlabDepthActiveSlabCount,
@@ -5652,7 +5764,7 @@ private:
                     } else if (!(sample.loss > 0.0f)) return;
                     auto normalAtomic = sycl::atomic_ref<float, sycl::memory_order::relaxed,
                         sycl::memory_scope::device, sycl::access::address_space::global_space>(*normalConsistencySum);
-                    normalAtomic.fetch_add(sample.loss);
+                    normalAtomic.fetch_add(sample.loss * (normalWeights ? normalWeights[pixelIndex] : 1.f));
                 }
             });
     }
@@ -5660,6 +5772,7 @@ private:
     static void launchSurfaceRegularizerAdjointFillKernel(
         sycl::queue queue,
         const Pale::SensorGPU& sensor,
+        const float* normalWeights,
         const std::uint32_t* intraSlabDepthActiveSlabCount,
         const std::uint32_t* normalConsistencyValidCount,
         const SurfaceRegularizerOptions& options)
@@ -5700,7 +5813,7 @@ private:
                 normalFromDepthAdjointBuffer = sensor.normalFromDepthAdjointBuffer,
                 medianDepthAdjointBuffer = sensor.medianDepthAdjointBuffer,
                 depthScale,
-                normalPixelScale = options.normalWeight / static_cast<float>(pixelCount),
+                normalWeights, normalPixelScale = options.normalWeight / static_cast<float>(pixelCount),
                 normalRotation = Pale::cameraNormalRotation(sensor),
                 intraSlabDepthWeight = options.intraWeight,
                 normalWeight = options.normalWeight,
@@ -5739,7 +5852,8 @@ private:
                                 opacityScale * visible.z(), 0.0f};
                         }
                     } else {
-                        Pale::normalConsistencyAdjoints(normalRotation, visible, depth, normalPixelScale,
+                        const float scale = normalPixelScale * (normalWeights ? normalWeights[pixelIndex] : 1.f);
+                        Pale::normalConsistencyAdjoints(normalRotation, visible, depth, scale,
                             visibleAdjoint, depthAdjoint);
                     }
                 }
@@ -5827,6 +5941,10 @@ private:
 
     static void freeTrainingTarget(TrainingTargetDevice& target, sycl::queue queue)
     {
+        if (target.normalWeights) {
+            sycl::free(target.normalWeights, queue);
+            target.normalWeights = nullptr;
+        }
         if (target.rgbWeights) {
             sycl::free(target.rgbWeights, queue);
             target.rgbWeights = nullptr;
@@ -6131,6 +6249,7 @@ private:
     std::size_t pointQbvhRefitTaskCount{0};
 
     // Adjoint buffers
+    Pale::MultiViewWorkspace multiViewWorkspace;
     bool adjointBuffersAllocated{false};
     float* adjointFramebuffer{nullptr};
     float* adjointFramebufferGrad{nullptr};
@@ -6138,9 +6257,57 @@ private:
     size_t gradCount{1024}; // set to your point count or resize after build
 };
 
+// CPU entry point for checking the same projection and cotangents used by the GPU.
+using DepthArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
+static py::dict checkMultiViewGeometry(const DepthArray& source, const DepthArray& neighbor,
+                                       const DepthArray& sourceK, const DepthArray& neighborK,
+                                       const DepthArray& rotation, const DepthArray& translation,
+                                       float threshold)
+{
+    auto intrinsics = [](const DepthArray& k) {
+        if (k.ndim() != 1 || k.size() != 4 || !(k.at(0) > 0) || !(k.at(1) > 0))
+            throw std::invalid_argument("Expected [fx, fy, cx, cy] with positive focal lengths");
+        return Pale::MultiViewIntrinsics{k.at(0), k.at(1), k.at(2), k.at(3)};
+    };
+    if (source.ndim() != 2 || !source.size() || neighbor.ndim() != 2 || !neighbor.size() ||
+        rotation.ndim() != 2 || rotation.shape(0) != 3 || rotation.shape(1) != 3 ||
+        translation.ndim() != 1 || translation.size() != 3 ||
+        !(threshold > 0.f && std::isfinite(threshold)))
+        throw std::invalid_argument("Expected two depth images, 3x3 rotation, 3-vector and positive threshold");
+    Pale::MultiViewPair pair{intrinsics(sourceK), intrinsics(neighborK), {},
+                             {translation.at(0), translation.at(1), translation.at(2)}};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) pair.rotation.row[i][j] = rotation.at(i, j);
+    py::array_t<float> a({source.shape(0), source.shape(1)}), b({neighbor.shape(0), neighbor.shape(1)});
+    auto *da = a.mutable_data(), *db = b.mutable_data();
+    std::fill_n(db, b.size(), 0.f);
+    double loss = 0.;
+    size_t count = 0;
+    for (py::ssize_t i = 0; i < source.size(); ++i) {
+        const auto s = Pale::multiViewGeometry(pair, i % source.shape(1), i / source.shape(1),
+                                              source.data()[i], neighbor.data(), neighbor.shape(1),
+                                              neighbor.shape(0), threshold);
+        da[i] = s.sourceGrad;
+        if (!s.valid) continue;
+        ++count;
+        loss += s.loss;
+        for (int j = 0; j < 4; ++j) db[s.neighborIndex[j]] += s.neighborGrad[j];
+    }
+    if (count) {
+        loss /= count;
+        for (py::ssize_t i = 0; i < a.size(); ++i) da[i] /= count;
+        for (py::ssize_t i = 0; i < b.size(); ++i) db[i] /= count;
+    }
+    return py::dict(py::arg("loss")=loss, py::arg("valid_count")=count,
+                    py::arg("source_grad")=a, py::arg("neighbor_grad")=b);
+}
+
 // ---- pybind11 module ----
 PYBIND11_MODULE(pale, m)
 {
+    m.def("multi_view_geometry", &checkMultiViewGeometry, py::arg("source_depth"),
+          py::arg("neighbor_depth"), py::arg("source_intrinsics"), py::arg("neighbor_intrinsics"),
+          py::arg("rotation"), py::arg("translation"), py::arg("threshold")=1.f);
     m.attr("MAX_SPLAT_EVENTS_PER_RAY") = Pale::kMaxSplatEventsPerRay;
     m.attr("MAX_LOCAL_SURFEL_HITS") = Pale::kMaxLocalSurfelHits;
     py::register_local_exception_translator([](std::exception_ptr failure) {

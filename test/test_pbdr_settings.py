@@ -440,25 +440,69 @@ class ConfigurationTests(unittest.TestCase):
     def test_split_method_yaml_cli_and_checkpoint(self):
         key = "densification_split_method"
         flag = "--densification-split-method"
-        self.assertEqual(parse().densification_split_method, "ev_split")
+        defaults = parse()
+        self.assertEqual(defaults.densification_split_method, "ev_split")
+        self.assertTrue(defaults.densification_ev_split_reduce_opacity)
         with TemporaryDirectory() as tmp:
             run = Path(tmp)
             preset = run / "ev.yaml"
-            preset.write_text(f"{key}: ev_split\n")
+            preset.write_text(f"{key}: ev_split\ndensification_ev_split_reduce_opacity: false\n")
             cfg = parse("--config", str(preset))
             self.assertEqual(cfg.densification_split_method, "ev_split")
+            self.assertFalse(cfg.densification_ev_split_reduce_opacity)
             self.assertEqual(parse("--config", str(preset), flag, "beta_footprint").densification_split_method,
                              "beta_footprint")
             save_run_config(run, cfg, "test")
             (run / "points_final.ply").write_text("ply\n")
             resume = ["--checkpoint", tmp, "--iterations", str(cfg.iterations + 1)]
-            self.assertEqual(parse(*resume).densification_split_method, "ev_split")
+            restored = parse(*resume)
+            self.assertEqual(restored.densification_split_method, "ev_split")
+            self.assertFalse(restored.densification_ev_split_reduce_opacity)
+            override = parse(*resume, "--densification-ev-split-reduce-opacity")
+            self.assertTrue(override.densification_ev_split_reduce_opacity)
             path = run / RUN_CONFIG_FILENAME
             saved = load_run_config(run)
+            del saved["optimization_config"]["densification_ev_split_reduce_opacity"]
+            path.write_text(yaml.safe_dump(saved))
+            self.assertTrue(parse(*resume).densification_ev_split_reduce_opacity)
             del saved["optimization_config"][key]
             path.write_text(yaml.safe_dump(saved))
             self.assertEqual(parse(*resume).densification_split_method, "beta_footprint")
             self.assertEqual(parse(*resume, flag, "ev_split").densification_split_method, "ev_split")
+
+    def test_ev_split_opacity_reduction(self):
+        import torch
+        from training_helpers import maybe_make_densification_result
+
+        def densify(method, *flags):
+            cfg = parse("--densification-split-method", method, "--densification-clone-scale-fraction", ".1",
+                        "--densification-clone-second-view-ratio", "0", *flags)
+            return maybe_make_densification_result(
+                iteration=201, config=cfg, positions=torch.zeros(2, 3), rotations=torch.eye(4)[:2],
+                scales=torch.tensor([[.05, .05], [.5, 1.]]), albedos=torch.ones(2, 3),
+                opacities=torch.tensor([.375, .75]), betas=torch.zeros(2), powers=torch.zeros(2),
+                trainable_surfel_mask=torch.ones(2, dtype=torch.bool),
+                densify_position_grad_accum_np=np.ones(2), densify_position_grad_denom_np=np.ones(2),
+                densify_after=0, densification_interval=200, densification_verbose=False,
+                densification_grad_abs_min=1., densification_scene_extent=1.,
+                generator=torch.Generator().manual_seed(42),
+            )
+
+        for method in ("ev_split", "beta_footprint"):
+            with self.subTest(method=method):
+                default = densify(method)
+                kept = densify(method, "--no-densification-ev-split-reduce-opacity")
+                np.testing.assert_array_equal(kept["update_source"]["index"], [1])
+                np.testing.assert_array_equal(kept["update_source"]["opacity"], [.75])
+                np.testing.assert_array_equal(kept["new"]["opacity"], [.375, .75])
+                for rows in ("update_source", "new"):
+                    for field in ("position", "scale"):
+                        np.testing.assert_array_equal(kept[rows][field], default[rows][field])
+                # The split parent's major radius is 1, so the child radius gives the shrink ratio.
+                ratio = default["update_source"]["scale"][0, 1]
+                expected = .75 / (2 * ratio) if method == "ev_split" else .75
+                np.testing.assert_allclose(default["update_source"]["opacity"], [expected])
+                np.testing.assert_allclose(default["new"]["opacity"], [.375, expected])
 
     def test_yaml_preset_with_viewer_launch_arguments(self):
         with TemporaryDirectory() as tmp:
@@ -620,6 +664,20 @@ class ConfigurationTests(unittest.TestCase):
             restored = parse("--checkpoint", tmp, "--depth-distort-world-space")
             self.assertEqual({key: getattr(restored, key) for key in expected},
                              expected | {"depth_distort_world_space": True})
+
+    def test_pgsr_plane_uses_independent_normal_depth(self):
+        key = "normal_consistency_mode"
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            preset = run / "plane.yaml"
+            preset.write_text("normal_consistency_mode: pgsr_plane\nmesh_extraction_depth_key: front_depth\n")
+            cfg = parse("--config", str(preset))
+            self.assertEqual(cfg.mesh_extraction_depth_key, "front_depth")
+            self.assertEqual(cfg.renderer_settings.as_dict(cfg)[key], "pgsr_plane")
+            save_run_config(run, cfg, "test")
+            self.assertEqual(saved_renderer_settings(load_run_config(run))[key], "pgsr_plane")
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse("--normal-consistency-mode", "pgsr_plane", "--normal-from-depth-use-mean-depth")
 
     def test_normal_consistency_mode(self):
         key, flag = "normal_consistency_mode", "--normal-consistency-mode"

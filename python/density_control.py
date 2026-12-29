@@ -107,8 +107,8 @@ def _sample_beta_footprint_positions(positions, rotations, scales, betas, count,
     return positions[:, None, :] + offsets
 
 
-def _ev_split_beta_footprints(positions, rotations, scales, betas, opacities):
-    """Match the opacity moments on each side of the parent's major-axis bisector."""
+def _ev_split_beta_footprints(positions, rotations, scales, betas, opacities, *, reduce_opacity=True):
+    """Match each half's centroid and covariance, optionally conserving opacity mass."""
     # On the normalized disk, E[u^2] = 1/(2*(b+2)) and E[u | u>0] = E[|u|].
     # Use double for the log-gamma difference, particularly for sharp kernels.
     b = 4.0 * betas.reshape(-1, 1).double().exp()
@@ -122,8 +122,10 @@ def _ev_split_beta_footprints(positions, rotations, scales, betas, opacities):
     offset = direction * (major_radius * half_mean.to(scales.dtype))
     centers = torch.stack((positions - offset, positions + offset), dim=1)
     child_scales = scales.scatter(1, axis, major_radius * radius_ratio)
-    # With beta fixed, opacity mass is proportional to peak opacity * su * sv.
-    child_opacity = opacities.clamp(0.0, 1.0) / (2.0 * radius_ratio.reshape_as(opacities))
+    child_opacity = opacities.clamp(0.0, 1.0)
+    if reduce_opacity:
+        # With beta fixed, opacity mass is proportional to peak opacity * su * sv.
+        child_opacity = child_opacity / (2.0 * radius_ratio.reshape_as(opacities))
     return centers, child_scales, child_opacity
 
 
@@ -147,6 +149,7 @@ def make_under_reconstruction_clones(
         clone_view_supported=None,
         generator=None,
         split_method="beta_footprint",
+        ev_split_reduce_opacity=True,
 ):
     """Optionally clone small surfels within their footprint and split larger ones.
 
@@ -241,6 +244,7 @@ def make_under_reconstruction_clones(
             ev_centers, ev_scales, ev_opacities = _ev_split_beta_footprints(
                 positions[ev_sources], rotations[ev_sources], scales[ev_sources],
                 betas[ev_sources], opacities[ev_sources],
+                reduce_opacity=ev_split_reduce_opacity,
             )
             # Defer infeasible splits before ranking. Clipping a child after the
             # split would destroy the moment match and spend the new-point budget.

@@ -18,7 +18,7 @@ rgb_objective: relative_huber
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
 # Dark-pixel weight is bounded by the anchor divided by the floor.
 rgb_huber_delta: 0.08
-rgb_relative_huber_tail: linear  # sqrt tapers gradients above delta. Use linear for standard Huber.
+rgb_relative_huber_tail: sqrt  # sqrt tapers gradients above delta. Use linear for standard Huber.
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
 
@@ -26,7 +26,7 @@ rgb_relative_floor: 0.06
 optimizer_type: adam
 use_device_training_step: true
 learning_rate: 1
-learning_rate_position: 0.0006  # 0.00018 * 5
+learning_rate_position: 0.0008  # 0.00018 * 5
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
@@ -45,14 +45,14 @@ lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
 # Surface regularization
-normal_consistency_mode: pgsr
-normal_consistency_weight: 0.004
+normal_consistency_mode: pgsr_plane  # pgsr_plane enables blended plane depth and image edge weighting.
+normal_consistency_weight: 0.02
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
 depth_distort_weight: 0.04
 depth_distort_start_iteration: 2000
 depth_distort_world_space: true
-alpha_loss_weight: 0.001
+alpha_loss_weight: 0.0015
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # RGB alone supplies no silhouette to constrain footprint growth.
@@ -111,6 +111,7 @@ densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 
 densification_split_method: ev_split
+densification_ev_split_reduce_opacity: true  # true is default and ev_split method.
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
 densification_clone_second_view_ratio: 0.4

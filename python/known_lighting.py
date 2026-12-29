@@ -131,7 +131,10 @@ def _target_rms_percentiles(target_images):
 
 def scaled_regularizer_weights(parameters, scale):
     """Convert base weights from a preset or a partial viewer edit to training units."""
-    return {name: parameters[name] * scale for name in _REGULARIZER_WEIGHTS if name in parameters}
+    weights = {name: parameters[name] * scale for name in _REGULARIZER_WEIGHTS if name in parameters}
+    if parameters.get("multi_view_geo_weight"):
+        weights["multi_view_geo_weight"] = parameters["multi_view_geo_weight"] * scale
+    return weights
 
 
 def resolve_radiance(config, target_images):

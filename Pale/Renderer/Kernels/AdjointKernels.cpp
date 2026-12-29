@@ -8,6 +8,7 @@
 #include "CameraCoverage.h"
 #include "CameraPixelList.h"
 #include "CameraSurfaceTraversal.h"
+#include "PlaneDepth.h"
 #include "SelectedLayerDepth.h"
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "spdlog/fmt/bundled/base.h"
@@ -240,13 +241,10 @@ namespace Pale {
                 const uint32_t idxR = y * width + (x + 1u);
                 const uint32_t idxU = (y - 1u) * width + x;
                 const uint32_t idxD = (y + 1u) * width + x;
-                const float zC = useMeanDepth
-                                     ? sensor.meanDepthBuffer[pixelIndex]
-                                     : sensor.medianDepthBuffer[pixelIndex];
-                const float zL = useMeanDepth ? sensor.meanDepthBuffer[idxL] : sensor.medianDepthBuffer[idxL];
-                const float zR = useMeanDepth ? sensor.meanDepthBuffer[idxR] : sensor.medianDepthBuffer[idxR];
-                const float zU = useMeanDepth ? sensor.meanDepthBuffer[idxU] : sensor.medianDepthBuffer[idxU];
-                const float zD = useMeanDepth ? sensor.meanDepthBuffer[idxD] : sensor.medianDepthBuffer[idxD];
+                const auto* depth = sensor.normalDepth(useMeanDepth);
+                const float zC = depth[pixelIndex];
+                const float zL = depth[idxL], zR = depth[idxR];
+                const float zU = depth[idxU], zD = depth[idxD];
                 if (zC <= 0.0f || zL <= 0.0f || zR <= 0.0f || zU <= 0.0f || zD <= 0.0f) { return; }
                 const float3 pL = reconstructWorldPositionFromDepthCenter(sensor.camera, x - 1u, y, zL);
                 const float3 pR = reconstructWorldPositionFromDepthCenter(sensor.camera, x + 1u, y, zR);
@@ -590,12 +588,12 @@ namespace Pale {
                 const uint32_t pixelIndex = cameraPixelIndex(tid[0], imageWidth, imageHeight);
                 const uint32_t pixelX = pixelIndex % imageWidth;
                 const uint32_t pixelY = pixelIndex / imageWidth;
-                const float depthDistortionAdjoint = sensor.depthDistortionAdjointBuffer[pixelIndex];
-                const float intraSlabDepthAdjoint = sensor.intraSlabDepthAdjointBuffer[pixelIndex];
-                const float3 visibleNormalAdjoint{
-                    sensor.visibleNormalAdjointBuffer[pixelIndex].x(),
-                    sensor.visibleNormalAdjointBuffer[pixelIndex].y(), sensor.visibleNormalAdjointBuffer[pixelIndex].z()
-                };
+                const float depthDistortionAdjoint = sensor.planeDepthOnly ? 0.f :
+                    sensor.depthDistortionAdjointBuffer[pixelIndex];
+                const float intraSlabDepthAdjoint = sensor.planeDepthOnly ? 0.f :
+                    sensor.intraSlabDepthAdjointBuffer[pixelIndex];
+                const float3 visibleNormalAdjoint = sensor.planeDepthOnly ? float3{0.f} :
+                    loadFloat4Rgb(sensor.visibleNormalAdjointBuffer[pixelIndex]);
                 const float selectedDepthAdjoint = sensor.medianDepthAdjointBuffer[pixelIndex];
                 const bool useDepthDistortion = enableDepthDistortionRegularizer && depthDistortionAdjoint != 0.0f;
                 const bool useVisibleNormal = !isZero3(visibleNormalAdjoint);
@@ -623,6 +621,7 @@ namespace Pale {
                 float transmittance = 1.0f;
                 float accumulatedWeight = 0.0f;
                 float accumulatedWeightedDepth = 0.0f;
+                PlaneDepth plane;
 
                 auto recordRegularizerHit =
                     [&](const LocalSurfelLayerHit &surfaceHit) -> bool {
@@ -672,6 +671,8 @@ namespace Pale {
                     }
                     accumulatedWeight += compositeWeight;
                     accumulatedWeightedDepth += compositeWeight * depth;
+                    if (sensor.planeDepthBuffer)
+                        plane.add(compositeWeight, -dot(orientedNormal, rayDirection), depth);
                     ++hitCount;
                     transmittance *= 1.0f - alphaEffective;
                     return transmittance > kSurfaceAlphaEpsilon;
@@ -811,7 +812,8 @@ namespace Pale {
                     traceCameraSurfaces<false, false>(originalRay, scene, settings, query, visitLayer, stopAtMesh);
                 }
                 if (hitCount == 0u) return;
-                const bool usedConsensus = useNormalConsistency && useSelectedDepth && !normalFromDepthUseMeanDepth
+                const bool useMedian = !sensor.planeDepthBuffer && !normalFromDepthUseMeanDepth;
+                const bool usedConsensus = useNormalConsistency && useSelectedDepth && useMedian
                         && settings.surfaceDepthUseSlabConsensus && medianHitIndex != kInvalidIndex
                         && propagateSelectedLayerDepth(scene, settings, sensor.camera, originalRay,
                             hits[medianHitIndex].primitiveIndex, hits[medianHitIndex].depth,
@@ -899,13 +901,17 @@ namespace Pale {
                             barWeightNormal = dot(visibleNormalAdjoint, float3{hit.nx, hit.ny, hit.nz});
                             barOrientedNormal = hit.compositeWeight * visibleNormalAdjoint;
                         }
-                        if (useSelectedDepth && normalFromDepthUseMeanDepth && accumulatedWeight > kSurfaceAlphaEpsilon) {
+                        if (useSelectedDepth && sensor.planeDepthBuffer) {
+                            const float cosine = -dot(float3{hit.nx, hit.ny, hit.nz}, rayDirection);
+                            plane.backward(hit.compositeWeight, cosine, hit.depth, rayDirection, selectedDepthAdjoint,
+                                           barDepthNormal, barWeightNormal, barOrientedNormal);
+                        } else if (useSelectedDepth && normalFromDepthUseMeanDepth && accumulatedWeight > kSurfaceAlphaEpsilon) {
                             const float invAccumulatedWeight = 1.0f / accumulatedWeight;
                             barDepthNormal += hit.compositeWeight * invAccumulatedWeight * selectedDepthAdjoint;
                             barWeightNormal += (hit.depth - selectedMeanDepth) * invAccumulatedWeight *
                                     selectedDepthAdjoint;
                         }
-                        if (useSelectedDepth && !normalFromDepthUseMeanDepth && !usedConsensus && hitIndex == medianHitIndex) {
+                        if (useSelectedDepth && useMedian && !usedConsensus && hitIndex == medianHitIndex) {
                             barDepthNormal += selectedDepthAdjoint;
                         }
                     }
@@ -965,7 +971,7 @@ namespace Pale {
                     // =========================================================
                     float3 normalRotationGradient{0.0f};
                     if (useNormalConsistency) {
-                        // Treat opacity and profile beta as fixed in the normal loss.
+                        // Opacity participates in compositing. Profile beta stays fixed for the normal loss.
                         atomicAddFloat3(normalGradients.gradPosition[hit.primitiveIndex], normalGradient.position);
                         normalRotationGradient = computeLocalRotationGradientFromTangentGradients(
                             surfel.tanU, surfel.tanV, normalGradient.tangentU, normalGradient.tangentV);

@@ -4,7 +4,7 @@
 
 namespace Pale {
 
-enum class NormalConsistencyMode { Pgsr, TwoDgs };
+enum class NormalConsistencyMode { Pgsr, TwoDgs, PgsrPlane };
 
 // The historical 2DGS-style loss uses only pixels with both normals and treats
 // the visible normal's accumulated opacity as a detached multiplier.

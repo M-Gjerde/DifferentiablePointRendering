@@ -101,6 +101,84 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
                 renderer.set_point_translation(-3.4, 2, 1)
                 self.assertAlmostEqual(self.loss(), 0.048, delta=2e-6)
 
+    def test_pgsr_plane_blend_keeps_extraction_depths(self):
+        def render(mode):
+            renderer = self.make_renderer(normal_consistency_mode=mode, normal_consistency_weight=1.)
+            renderer.set_point_rotation_degrees(25., 1, 1)
+            return renderer.render_forward(front_depth=True)[self.camera]
+
+        old = render("pgsr")
+        plane = render("pgsr_plane")
+        self.assertNotIn("plane_depth", old)
+        for field in ("front_depth", "median_depth", "mean_depth", "depth_distortion", "visible_normal"):
+            np.testing.assert_array_equal(plane[field], old[field])
+        # Both centers lie on the central ray. Only the second plane tilts.
+        c = math.cos(math.radians(25))
+        expected = (.4 + .3 * c * 1.2) / (.4 + .3 * c)
+        self.assertAlmostEqual(plane["plane_depth"][2, 2], expected, delta=2e-6)
+        self.assertGreater(abs(plane["mean_depth"][2, 2] - expected), .001)
+
+    def test_pgsr_plane_normal_backward(self):
+        renderer = self.make_renderer(normal_consistency_mode="pgsr_plane", normal_consistency_weight=1.)
+        renderer.set_point_translation(.14, 0, 0)
+        renderer.set_point_translation(-.11, 1, 1)
+        renderer.set_point_rotation_degrees(14., 1, 1)
+        seed = np.zeros((4, 4, 3), dtype=np.float32)
+        seed[2, 2] = [.8, .7, -.5]
+
+        def objective():
+            normal = renderer.render_forward()[self.camera]["normal_from_depth"]
+            return float(np.sum(normal[..., :3].astype(float) * seed))
+
+        objective()
+        grad = renderer.render_surface_regularizers_backward(
+            [self.camera], {}, {self.camera: np.zeros_like(seed)}, {self.camera: seed}, {}
+        )["normal_consistency"]
+        for field, setter, values in (
+                ("position", renderer.set_point_translation, ((.14, 0., -1.), (0., -.11, -1.2))),
+                ("scale", renderer.set_point_scale, ((1., 1.), (1., 1.))),
+                ("rotation", lambda x, axis, index: renderer.set_point_rotation_degrees(
+                    math.degrees(x), axis, index), ((0., 0., 0.), (None, math.radians(14), None)))):
+            for index, initial in enumerate(values):
+                for axis, value in enumerate(initial):
+                    if value is None:
+                        continue
+                    with self.subTest(field=field, axis=axis, index=index):
+                        eps = .002
+                        setter(value + eps, axis, index)
+                        plus = objective()
+                        setter(value - eps, axis, index)
+                        minus = objective()
+                        setter(value, axis, index)
+                        self.assertAlmostEqual(grad[field][index, axis], (plus - minus) / (2 * eps),
+                                               delta=3.e-4)
+
+    def test_pgsr_plane_loss_matches_host_with_image_edges(self):
+        from training_helpers import compute_normal_consistency_loss_and_adjoints
+
+        renderer = self.make_renderer(normal_consistency_mode="pgsr_plane", normal_consistency_weight=.25)
+        renderer.set_point_rotation_degrees(12., 1, 1)
+        image = renderer.render_forward()[self.camera]
+        options = dict(use_normal_consistency=True, normal_consistency_weight=.25)
+        target = np.zeros((4, 4, 3), dtype=np.float32)
+        for contrast in (0., 12.):
+            target[2, 3] = contrast
+            target[1, 0] = .25 * contrast
+            renderer.upload_training_targets({self.camera: target})
+            loss, vis, dep = compute_normal_consistency_loss_and_adjoints(
+                image["visible_normal"], image["normal_from_depth"], .25, image["world_to_camera_rotation"],
+                normal_consistency_mode="pgsr_plane", target_rgb=target)
+            native = renderer.render_forward_surface_regularizer_loss_and_adjoint([self.camera], options)
+            self.assertAlmostEqual(native["total_normal_loss_weighted"], loss, delta=1.e-6)
+            if contrast:
+                np.testing.assert_array_equal(vis[2, 2], 0.)
+            fused = renderer.render_surface_regularizers_backward_from_current_adjoint(
+                [self.camera], True)["normal_consistency"]
+            explicit = renderer.render_surface_regularizers_backward(
+                [self.camera], {}, {self.camera: vis}, {self.camera: dep}, {})["normal_consistency"]
+            for field in ("position", "rotation", "scale", "opacity"):
+                np.testing.assert_allclose(fused[field], explicit[field], rtol=2.e-5, atol=1.e-6)
+
     def test_position_derivatives_and_coincident_depth_subgradient(self):
         for batch_size in (1, 6):
             with self.subTest(batch_size=batch_size):

@@ -125,7 +125,7 @@ per-camera norms, native statistics, and isolation from optimizer gradients.
 
 ## Independent beta-footprint splitting
 
-With the default `densification_split_method: beta_footprint`, both child centers independently sample the normalized
+With `densification_split_method: beta_footprint`, both child centers independently sample the normalized
 rendering kernel `K(u,v) = (1-u*u-v*v)^b` inside the unit disk, where
 `b = 4*exp(beta)` matches the renderer. Including the polar area Jacobian gives
 `r*r ~ Beta(1, b+1)` and a uniform angle. Each child draws independent uniforms
@@ -162,7 +162,7 @@ sampled positions survive topology updates in both the host and native paths.
 
 ## Moment-matched beta splitting
 
-Set `densification_split_method: ev_split` in YAML or pass
+The default split method is `ev_split`. Select it with `densification_split_method: ev_split` in YAML or pass
 `--densification-split-method ev_split` on an existing training command.
 Use `beta_footprint` for the baseline. Both modes produce two children per split
 and use the same gradient score, clone boundary and new-point budget. EV placement
@@ -171,7 +171,7 @@ same number of draws per split as the baseline, so matching event histories
 and seeds give matching clone draws. The run's `run_config.yaml` records the method.
 
 The EV variant bisects the parent through its center, perpendicular to its
-longest tangent axis (local `u` wins a tie). Each child fits the opacity mass,
+longest tangent axis (local `u` wins a tie). By default, each child fits the opacity mass,
 centroid and covariance of the corresponding half. This adapts the half-space
 moment constraints to PBdR's compact beta kernel. [Feng et al., §3.4](https://orca.cardiff.ac.uk/id/eprint/174775/1/3680528.3687592.pdf#page=4)
 
@@ -194,6 +194,12 @@ configured and renderer minima, and both centers against the optimizer's
 position bounds, before allocating the budget. The conservation applies to the
 sum of the two in-plane opacity profiles immediately after splitting. Their
 overlap and nonlinear compositing can still change individual rays and shadows.
+
+To keep the parent's peak opacity on both children, set
+`densification_ev_split_reduce_opacity: false` in YAML or pass
+`--no-densification-ev-split-reduce-opacity`. The centers and radii stay the same.
+Each child then has peak opacity $a$, so their combined opacity mass increases
+to $2kM$. This option has no effect on cloning or `beta_footprint` splitting.
 
 ## Optional cloning of small surfels
 

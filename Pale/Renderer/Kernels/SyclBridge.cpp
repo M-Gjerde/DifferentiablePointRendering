@@ -163,13 +163,13 @@ namespace Pale {
             auto& sensor = pkg.sensors[cameraIndex];
             const uint32_t pixelCount = sensor.width * sensor.height;
 
-            {
+            if (!sensor.hasPlaneDepthSeed) {
                 ScopedTimer timer("Surface regularizer clear median depth adjoint", spdlog::level::debug);
                 pkg.queue.fill(sensor.medianDepthAdjointBuffer, 0.0f, pixelCount);
                 waitForProfiling(pkg.queue);
             }
 
-            if (pkg.settings.normalConsistencyWeight != 0.0f) {
+            if (!sensor.planeDepthOnly && pkg.settings.normalConsistencyWeight != 0.0f) {
                 ScopedTimer timer("launchNormalFromDepthAdjointKernel", spdlog::level::debug);
                 launchNormalFromDepthAdjointKernel(pkg, cameraIndex);
             }

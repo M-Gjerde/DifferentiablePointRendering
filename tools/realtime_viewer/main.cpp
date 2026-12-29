@@ -3224,7 +3224,7 @@ int main(int argc, char** argv) {
         viewer::NavigationGizmo navigationGizmo;
         int viewportTool = 1;
         bool showLightMarkers = true;
-        bool showCameraGizmos = true;
+        bool showCameraGizmos = false;
         std::optional<int> pressedCameraMarker;
         viewer::ViewportClick viewportContextClick, geometryPickClick;
         enum class ViewportAction { Add, AddLight, Deselect, Delete, SelectCamera, ToggleCamera, CameraAtOrigin, CameraFromView,

@@ -70,6 +70,7 @@ densification_grad_abs_min_final: 0.00015
 densification_grad_abs_min_decay_start_iteration: 0
 densification_grad_abs_min_decay_end_iteration: 0
 densification_split_method: ev_split
+densification_ev_split_reduce_opacity: true  # Set false to keep the parent's peak opacity on both children.
 densification_split_scale_factor: 1.6
 densification_scale_min: 0.01
 densification_use_cloning: true

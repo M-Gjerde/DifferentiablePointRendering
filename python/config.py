@@ -230,6 +230,14 @@ class OptimizationConfig:
     normal_consistency_weight: float = 0.002
     normal_from_depth_use_mean_depth: bool = False
     normal_consistency_start_iteration: int = 2_000
+    # PGSR round-trip pixel reprojection on a second training view.
+    multi_view_geo_weight: float = 0.0
+    multi_view_geo_start_iteration: int = 7_001
+    multi_view_pixel_noise_th: float = 1.0
+    multi_view_num: int = 8
+    multi_view_max_angle: float = 30.0  # Degrees between camera forward directions.
+    multi_view_min_dis: float = 0.01  # Camera baseline limits in scene units.
+    multi_view_max_dis: float = 1.5
     # Differentiates opacity and footprint geometry; zero disables this term.
     alpha_loss_weight: float = 0.0
     alpha_loss_start_iteration: int = 1000  # Global iteration at which alpha loss becomes active.
@@ -371,6 +379,7 @@ class OptimizationConfig:
     mls_diagnostics: bool = False
 
     densification_split_method: str = "ev_split"
+    densification_ev_split_reduce_opacity: bool = True  # Preserve integrated opacity across both children.
 
     def delayed_refinement_window(self, total_iterations: int) -> tuple[float, float]:
         """Resolve the global interval, including steps before a checkpoint."""
@@ -413,6 +422,25 @@ class OptimizationConfig:
         self.renderer_settings.validate(self)
         if self.normal_consistency_mode not in NORMAL_CONSISTENCY_MODES:
             raise ValueError(f"normal_consistency_mode must be one of {NORMAL_CONSISTENCY_MODES}")
+        if self.normal_consistency_mode == "pgsr_plane" and self.normal_from_depth_use_mean_depth:
+            raise ValueError("pgsr_plane requires normal_from_depth_use_mean_depth: false")
+        if not math.isfinite(self.multi_view_geo_weight) or self.multi_view_geo_weight < 0:
+            raise ValueError("multi_view_geo_weight must be finite and nonnegative")
+        for name in ("multi_view_geo_start_iteration", "multi_view_num"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not math.isfinite(self.multi_view_pixel_noise_th) or self.multi_view_pixel_noise_th <= 0:
+            raise ValueError("multi_view_pixel_noise_th must be finite and positive")
+        if not 0 < self.multi_view_max_angle <= 180:
+            raise ValueError("multi_view_max_angle must be in (0, 180] degrees")
+        if not 0 <= self.multi_view_min_dis < self.multi_view_max_dis < math.inf:
+            raise ValueError("Expected finite 0 <= multi_view_min_dis < multi_view_max_dis")
+        if self.multi_view_geo_weight:
+            if not (self.one_camera_per_iteration and self.use_device_training_step and self.optimizer_type.lower() == "adam"):
+                raise ValueError("Multi-view geometry requires one_camera_per_iteration and device Adam")
+            if (self.normal_consistency_mode != "pgsr_plane" or not 0 < self.normal_consistency_weight < math.inf
+                    or self.multi_view_geo_start_iteration < self.normal_consistency_start_iteration):
+                raise ValueError("Multi-view geometry requires active pgsr_plane normal consistency from its first step")
         if self.mesh_extraction_depth_key not in MESH_DEPTH_KEYS:
             raise ValueError(f"mesh_extraction_depth_key must be one of {MESH_DEPTH_KEYS}")
         for name in ("mesh_min_free_vram_gib", "mesh_vram_wait_seconds"):
