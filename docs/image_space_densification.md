@@ -42,12 +42,12 @@ visible views. The boolean `camera_surface_visible` array has shape `(N, C)`.
 
 ### Optional absolute pixel gradients
 
-The [default GGX preset](../config/ggx_bounded_relative_default.yaml) enables
-the componentwise reduction from [AbsGS](https://arxiv.org/abs/2404.10484).
+The [default GGX preset](../config/ggx_bounded_relative_default.yaml) sums
+signed gradients and downweights motion along the surfel normal.
 Its threshold ramps from 0.00004 to 0.00006 between steps 12,000 and 20,000.
-Set `densification_absgrad: false` in YAML or pass `--no-densification-absgrad`
-to restore signed scoring with the same thresholds. Pass `--densification-absgrad`
-to enable it for a single run. Saved runs use the equivalent setting
+Set `densification_absgrad: true` in YAML or pass `--densification-absgrad`
+to use the componentwise reduction from [AbsGS](https://arxiv.org/abs/2404.10484).
+Saved runs use the equivalent setting
 `densification_abs_gradient`, also accepted in presets.
 
 For each surfel in each view, let `g[p]` be the projected translation gradient

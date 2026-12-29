@@ -508,9 +508,9 @@ are omitted from the rate chart.
   **Radiance anchor** $a$ defaults to 0.1 and **Relative floor** $f$ to 0.02.
   Known lighting scales both and the Huber threshold once. Enter values in base units.
   Use --rgb-relative-anchor and --rgb-relative-floor for CLI overrides.
-  The `ggx_bounded_relative_default.yaml` preset selects `rgb_relative_huber_tail: sqrt`.
-  This keeps the quadratic region and reduces the slope above delta.
-  Use `--rgb-relative-huber-tail linear` for standard Huber, also the default when the key is absent.
+  The `ggx_bounded_relative_default.yaml` preset uses the standard linear Huber tail.
+  Pass `--rgb-relative-huber-tail sqrt` to reduce the slope above delta while
+  keeping the quadratic region unchanged.
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported

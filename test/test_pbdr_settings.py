@@ -272,7 +272,11 @@ class ConfigurationTests(unittest.TestCase):
         preset = Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml"
         cfg = parse("--config", str(preset))
         self.assertTrue(cfg.use_position_lr_scene_scale)
-        self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.0009, .0075))
+        self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.00018, .0075))
+        self.assertEqual(cfg.radiance_scaling, "known_lighting")
+        self.assertEqual(cfg.known_lighting_weights(), ((.55, .45), (.5, .5)))
+        self.assertFalse(cfg.densification_abs_gradient)
+        self.assertTrue(cfg.densification_downweight_normal_gradients)
         self.assertEqual(cfg.densification_clone_second_view_ratio, .4)
         self.assertIsNone(cfg.prune_near_frustum)
         self.assertTrue(cfg.densification_delayed_refinement)
@@ -294,7 +298,10 @@ class ConfigurationTests(unittest.TestCase):
         args = ["--config", str(presets / "ggx_bounded_relative_default.yaml")]
         cfg = parse(*args)
         self.assertEqual((cfg.normal_consistency_mode, cfg.normal_consistency_weight,
-                          cfg.normal_consistency_start_iteration), ("pgsr", .01, 2000))
+                          cfg.normal_consistency_start_iteration), ("pgsr", .003, 2000))
+        self.assertEqual((cfg.depth_distort_weight, cfg.alpha_loss_weight), (.03, .0005))
+        self.assertTrue(cfg.alpha_loss_opacity_only)
+        self.assertFalse(cfg.use_opacity_masks)
         self.assertFalse(cfg.normal_from_depth_use_mean_depth)
         self.assertEqual(cfg.mesh_extraction_depth_key, "front_depth")
         self.assertTrue(cfg.mesh_export_learned_normals)
@@ -408,10 +415,10 @@ class ConfigurationTests(unittest.TestCase):
         ggx_path = str(Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml")
         ggx = parse("--config", ggx_path)
         self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta), ("relative_huber", .08))
-        self.assertEqual(ggx.rgb_relative_huber_tail, "sqrt")
+        self.assertEqual(ggx.rgb_relative_huber_tail, "linear")
         self.assertEqual(parse("--rgb-objective", "relative_huber").rgb_relative_huber_tail, "linear")
-        override = parse("--config", ggx_path, "--rgb-relative-huber-tail", "linear")
-        self.assertEqual(override.rgb_relative_huber_tail, "linear")
+        override = parse("--config", ggx_path, "--rgb-relative-huber-tail", "sqrt")
+        self.assertEqual(override.rgb_relative_huber_tail, "sqrt")
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse("--rgb-relative-huber-tail", "unknown")
         with TemporaryDirectory() as tmp:

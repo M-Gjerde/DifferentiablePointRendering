@@ -1999,7 +1999,7 @@ namespace viewer {
                     if(ImGui::BeginTable("RunOverview",3,ImGuiTableFlags_SizingStretchSame|ImGuiTableFlags_BordersInnerV)) {
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("Reconstruction objective");
-                        if(!lossHistory.iterations.empty())lossHistory.plot("Objective",objectiveSeries,rollingMetrics,metricWindow,logMetrics,100);
+                        if(!lossHistory.iterations.empty())lossHistory.plot("Objective",objectiveSeries,rollingMetrics,metricWindow,logMetrics,100,true);
                         else if(showingFolder) ImGui::TextDisabled("Waiting for metrics.csv");
                         else ImGui::TextWrapped("%s", process.active() ? "Waiting for the first objective measurement." :
                             "Start a reconstruction to track its objective here.");
@@ -2282,7 +2282,7 @@ namespace viewer {
                 }
                 // A separate row keeps plot tops aligned even when a legend wraps.
                 ImGui::TableNextRow();
-                ImGui::TableNextColumn();lossHistory.drawPlotArea(imageTitle,objectiveSeries,rollingMetrics,metricWindow,logMetrics);
+                ImGui::TableNextColumn();lossHistory.drawPlotArea(imageTitle,objectiveSeries,rollingMetrics,metricWindow,logMetrics,120,true);
                 ImGui::TableNextColumn();
                 lossHistory.drawPlotArea(regularizerTitle,regularizerSeries,rollingMetrics,metricWindow,logMetrics,120,true);
                 ImGui::TableNextColumn();

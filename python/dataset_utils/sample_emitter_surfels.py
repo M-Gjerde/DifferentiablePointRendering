@@ -2,6 +2,9 @@
 """Cover a reconstructed emitter with emissive PALE surfels, or sample an exact count."""
 
 import argparse
+from importlib.machinery import PathFinder
+from importlib.util import find_spec
+import os
 from pathlib import Path
 import sys
 
@@ -19,9 +22,10 @@ from dataset_utils.sample_mesh_surfels import FIELDS, area_samples, even_samples
 import cv2
 
 
-BETA = -8.0
-DEFAULT_COVERAGE = 0.995
+BETA = -1.5
+DEFAULT_COVERAGE = 0.1
 DEFAULT_MAX_COUNT = 4096
+VIEWER_BUILD = Path(__file__).resolve().parents[2] / "tools/realtime_viewer/cmake-build-release/pale-training"
 
 
 def estimate_radiance(dataset: Path) -> np.ndarray:
@@ -50,13 +54,44 @@ def estimate_radiance(dataset: Path) -> np.ndarray:
     return np.median(medians, axis=0)
 
 
-def emission_amplitudes(rgb: np.ndarray) -> np.ndarray:
-    from pale import default_emitter_response
+def _pale_directory() -> str | None:
+    """Prefer PALE_DIR, explicit Python paths, the viewer build, then site packages."""
+    if "pale" in sys.modules:
+        return None  # Loading a second native build can register duplicate pybind types.
+    if override := os.environ.get("PALE_DIR"):
+        directory = os.path.expanduser(override)
+        if PathFinder.find_spec("pale", [directory]) is None:
+            raise ValueError(f"PALE_DIR does not contain a pale module: {directory}")
+        return directory
+    spec = find_spec("pale")
+    if spec is None or {"site-packages", "dist-packages"}.intersection(Path(spec.origin or "").parts):
+        if PathFinder.find_spec("pale", [str(VIEWER_BUILD)]) is not None:
+            return str(VIEWER_BUILD)
+    return None
 
+
+def emitter_response() -> np.ndarray:
+    directory = _pale_directory()
+    if directory is not None:
+        sys.path.insert(0, directory)
+    try:
+        import pale
+    except ImportError as exc:
+        raise ValueError(f"Cannot import pale ({exc}). Set PALE_DIR to the PBdR training build directory.") from exc
+    finally:
+        if directory is not None:
+            sys.path.remove(directory)
+    if not hasattr(pale, "default_emitter_response"):
+        raise ValueError(f"{pale.__file__} lacks default_emitter_response. "
+                         "Set PALE_DIR to a current PBdR training build and restart Python.")
+    return np.asarray(pale.default_emitter_response())
+
+
+def emission_amplitudes(rgb: np.ndarray) -> np.ndarray:
     if not np.isfinite(rgb).all() or np.any(rgb < 0) or not np.any(rgb > 0):
         raise ValueError("Radiance must be finite, nonnegative and nonzero")
     # PALE stores spectral basis coefficients. Its camera response maps them to RGB.
-    response = np.asarray(default_emitter_response())
+    response = emitter_response()
     amplitudes, residual = nnls(response, rgb)
     print(f"Linear RGB {rgb}, emission amplitudes {amplitudes}")
     if residual > 1e-5 * np.linalg.norm(rgb):
@@ -147,7 +182,7 @@ def sample_emitter(mesh, count: int | None, seed: int, radius_factor: float | No
         # Hold the footprint fixed as we fill holes. Shrinking it with the
         # running count would reopen previously covered regions.
         if radius is None:
-            radius = (radius_factor or 1.0) * 0.1 * mesh.extents.max()
+            radius = (radius_factor or 1.0) * 0.3 * mesh.extents.max()
         points, normals, faces = cover_surface(mesh, radius, rng, target_coverage, max_count)
         count = len(points)
     else:

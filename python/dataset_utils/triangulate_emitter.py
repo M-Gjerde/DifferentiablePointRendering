@@ -31,6 +31,25 @@ class View:
     span: float
 
 
+def silhouette_view(camera, mask: np.ndarray) -> View:
+    """Project one isolated emitter, which may have disconnected bright regions."""
+    y, x = np.nonzero(mask)
+    if not len(x) or mask.shape != (camera.height, camera.width):
+        raise ValueError(f"Expected a nonempty camera-sized mask for {camera.name}")
+    if camera.fx <= 0 or camera.fy <= 0:
+        raise ValueError(f"Invalid focal length for {camera.name}")
+    span = max((np.ptp(x) + 1) / camera.fx, (np.ptp(y) + 1) / camera.fy)
+
+    # In scene.xml the top-left pixel center is (0.5, 0.5).
+    uv = np.array([x.mean(), y.mean()]) + 0.5
+    rotation = camera.world_to_camera[:3, :3]
+    origin = -rotation.T @ camera.world_to_camera[:3, 3]
+    direction = rotation.T @ [(uv[0] - camera.cx) / camera.fx,
+                              (uv[1] - camera.cy) / camera.fy, 1.0]
+    projection = camera.intrinsic().intrinsic_matrix @ camera.world_to_camera[:3]
+    return View(mask.astype(bool, copy=False), projection, uv, np.stack([origin, direction]), span)
+
+
 def load_views(dataset: Path) -> list[View]:
     cameras = load_scene_xml_cameras(dataset / "scene.xml")
     views = []
@@ -44,23 +63,11 @@ def load_views(dataset: Path) -> list[View]:
 
         # A fully occluded view provides no silhouette. Ignore isolated highlights
         # by using the largest foreground component for this single emitter.
-        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
         if count == 1:
             continue
         main = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-        width, height = stats[main, 2:4]
-        if camera.fx <= 0 or camera.fy <= 0:
-            raise ValueError(f"Invalid focal length for {camera.name}")
-        span = max(width / camera.fx, height / camera.fy)
-
-        # In scene.xml the top-left pixel center is (0.5, 0.5).
-        uv = centroids[main] + 0.5
-        rotation = camera.world_to_camera[:3, :3]
-        origin = -rotation.T @ camera.world_to_camera[:3, 3]
-        direction = rotation.T @ [(uv[0] - camera.cx) / camera.fx,
-                                  (uv[1] - camera.cy) / camera.fy, 1.0]
-        projection = camera.intrinsic().intrinsic_matrix @ camera.world_to_camera[:3]
-        views.append(View(labels == main, projection, uv, np.stack([origin, direction]), span))
+        views.append(silhouette_view(camera, labels == main))
 
     print(f"Using {len(views)} nonempty masks from {len(cameras)} cameras")
     if len(views) < 2:
@@ -155,7 +162,7 @@ def main() -> None:
     parser.add_argument("-s", "--dataset-path", type=Path, default=DEFAULT_DATASET,
                         help="Dataset with scene.xml and masks/ (default: %(default)s)")
     parser.add_argument("--output", type=Path, help="Output PLY (default: <dataset>/emitter_mesh.ply)")
-    parser.add_argument("--resolution", type=int, default=128, help="Voxels per axis (default: 128)")
+    parser.add_argument("--resolution", type=int, default=64, help="Voxels per axis (default: 128)")
     parser.add_argument("--grid-size", type=float, help="Cube side length in world units (default: automatic)")
     parser.add_argument("--min-support", type=float, default=0.8,
                         help="Required fraction of in-frame masks voting for a voxel (default: 0.8)")

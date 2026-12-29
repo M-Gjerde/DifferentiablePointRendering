@@ -1,5 +1,5 @@
 # Mask-free relative Huber. Use -s to override the dataset.
-# For masked Gnome with geometric mask gradients, use ggx_bounded_relative.yaml.
+# For masked Gnome with geometric mask gradients, use ggx_bounded_relative_masked.yaml.
 dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/stanford-orb/output/gnome
 
 # Camera sampling and photometric loss
@@ -10,15 +10,15 @@ camera_sampling_seed: 0
 target_color_space: linear
 # Flux scales RGB. Known lighting normalizes the two weight pairs independently.
 radiance_scaling: known_lighting
-densification_flux_weight: 0.7  # Geometric mean with the target P75 ratio.
-densification_p75_weight: 0.3
-regularization_flux_weight: 0.60
-regularization_median_weight: 0.40
+densification_flux_weight: 0.55  # Geometric mean with the target P75 ratio.
+densification_p75_weight: 0.45
+regularization_flux_weight: 0.50  # Arithmetic mean with the target median ratio.
+regularization_median_weight: 0.50
 rgb_objective: relative_huber
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
 # Dark-pixel weight is bounded by the anchor divided by the floor.
 rgb_huber_delta: 0.08
-rgb_relative_huber_tail: sqrt  # sqrt tapers gradients above delta. Use linear for standard Huber.
+rgb_relative_huber_tail: linear
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
 
@@ -26,7 +26,7 @@ rgb_relative_floor: 0.06
 optimizer_type: adam
 use_device_training_step: true
 learning_rate: 1
-learning_rate_position: 0.0008  # 0.00018 * 5
+learning_rate_position: 0.00018
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
@@ -45,14 +45,14 @@ lr_decay_start_iteration: 0
 lr_decay_max_steps: 30000
 
 # Surface regularization
-normal_consistency_mode: pgsr_plane  # pgsr_plane enables blended plane depth and image edge weighting.
-normal_consistency_weight: 0.02
+normal_consistency_mode: pgsr
+normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.04
+depth_distort_weight: 0.03
 depth_distort_start_iteration: 2000
 depth_distort_world_space: true
-alpha_loss_weight: 0.0015
+alpha_loss_weight: 0.0005
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # RGB alone supplies no silhouette to constrain footprint growth.
@@ -100,18 +100,18 @@ rebuild_bvh_interval: 0
 densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
-densification_downweight_normal_gradients: false  # Applies only when switching to signed scores. AbsGrad ignores this.
+densification_absgrad: true  # Sum signed footprint gradients per view.
+densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-# Ramp the gradient cutoff for cloning and splitting independently of the size schedule.
-densification_absgrad: true  # Set false to sum signed footprint gradients. Adam always uses signed gradients.
-densification_grad_abs_min: 0.00008
-densification_grad_abs_min_final: 0.00010
+# These cutoffs use signed gradients scaled by the scene's flux and target P75.
+densification_grad_abs_min: 0.00014
+densification_grad_abs_min_final: 0.00018
 densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 
 densification_split_method: ev_split
-densification_ev_split_reduce_opacity: true  # true is default and ev_split method.
+densification_ev_split_reduce_opacity: false  # Preserve integrated opacity across both children.
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
 densification_clone_second_view_ratio: 0.4
