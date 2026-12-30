@@ -9921,9 +9921,10 @@ int main(int argc, char** argv) {
                         if (ImGui::Button("Recompute contributions")) { transportDirty = true; renderRequested = true; }
                         ImGui::TextWrapped("%s", transportStatus.c_str());
                         bool recolor = ImGui::Combo("Score component", &transportComponent, "Camera + shadow\0Camera only\0Shadow only\0");
-                        const char* sourceLabel = transportSource < 0 || transportSource >= int(transportViews.size()) ? "All training cameras (one cycle)" : transportViews[transportSource].name.c_str();
+                        constexpr const char* trainingMeanLabel = "Mean across training cameras";
+                        const char* sourceLabel = transportSource < 0 || transportSource >= int(transportViews.size()) ? trainingMeanLabel : transportViews[transportSource].name.c_str();
                         if (ImGui::BeginCombo("Score source", sourceLabel)) {
-                            if (ImGui::Selectable("All training cameras (one cycle)", transportSource < 0)) { transportSource = -1; recolor = true; }
+                            if (ImGui::Selectable(trainingMeanLabel, transportSource < 0)) { transportSource = -1; recolor = true; }
                             for (std::size_t i = 0; i < transportViews.size(); ++i) {
                                 ImGui::PushID(static_cast<int>(i));
                                 const auto label = transportViews[i].name + (transportViews[i].training ? " [training]" : " [held out]");
@@ -9932,8 +9933,11 @@ int main(int argc, char** argv) {
                             }
                             ImGui::EndCombo();
                         }
-                        recolor |= ImGui::DragFloat("Passing score", &transportThreshold, 0.1f, 0.001f, 1e9f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-                        if (ImGui::Button("Reset passing score to 10")) { transportThreshold = 10.0f; recolor = true; }
+                        recolor |= ImGui::DragFloat("Passing score per view", &transportThreshold, 0.001f, 0.0f, 1e9f, "%.6g", ImGuiSliderFlags_AlwaysClamp);
+                        if (ImGui::Button("Reset passing score to config default")) {
+                            transportThreshold = viewer::defaults::transportMinScore;
+                            recolor = true;
+                        }
                         if (recolor) { refreshTransportSelection(); updateDisplayTexture(); }
                         ImGui::Checkbox("X-ray affected centers", &transportXray);
                         ImGui::Text("Below threshold: %zu surfels", transportAffected.size());
@@ -9941,9 +9945,10 @@ int main(int argc, char** argv) {
                             [](const auto& view) { return view.training; });
                         ImGui::Text("Training cameras: %zu / %zu", static_cast<std::size_t>(trainingCameras), transportViews.size());
                         if (!transportViews.empty() && trainingCameras == 0)
-                            ImGui::TextWrapped("No cameras are marked for training: the training total is zero. Select an individual camera to inspect its contributions.");
-                        ImGui::TextWrapped("Pink: score < threshold. Green: score >= threshold. Camera + shadow summed over training cameras matches the pruning score. Preview only; no surfels are removed.");
-                        ImGui::TextWrapped("Scores use incoming transmission and effective opacity. Hidden surfels can have zero support. X-ray shows up to 20,000 affected centers, including occluded ones; click a marker to inspect it.");
+                            ImGui::TextWrapped("No cameras are marked for training. The preview uses zero for the training mean. Select an individual camera to inspect its contributions.");
+                        ImGui::TextWrapped("Pink surfels fall below the threshold. Green surfels pass. This preview leaves all surfels in place.");
+                        ImGui::TextWrapped("The training mean includes cameras with zero support. Camera + shadow uses the same units as pruning, which averages over the views sampled during training.");
+                        ImGui::TextWrapped("Scores use incoming transmission and effective opacity. X-ray shows up to 20,000 affected centers, including occluded ones. Click a marker to inspect it.");
                         if (ImGui::Button("Select next affected surfel")) {
                             const auto handle = firstPointCloudHandle(scene);
                             const auto found = handle ? buildProducts.pointCloudIndexById.find(*handle) : buildProducts.pointCloudIndexById.end();

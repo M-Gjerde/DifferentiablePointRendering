@@ -18,6 +18,7 @@ _RGB = ("emission_r", "emission_g", "emission_b")
 _DENSIFICATION = {"densification_position_signal", "densification_position_sample_count",
                   "densification_position_threshold"}
 _DEFAULTS = {"roughness": 0.5, "ior": 1.5, "emission_cone_deg": 180.0}
+EMITTER_MESH = Path("emitters/fuse_post.ply")
 
 
 @dataclass
@@ -26,6 +27,7 @@ class FixedEmitterInputs:
     emitter_count: int
     scene: ET.ElementTree
     points: PlyData
+    mesh_ply: Path | None = None
 
     def write(self, output_dir: Path) -> tuple[str, str]:
         directory = Path(output_dir).resolve()
@@ -112,12 +114,15 @@ def _emitter_comments(ply: PlyData):
             yield line
 
 
-def _merge(scene: PlyData, keep: np.ndarray, emitters: PlyData) -> PlyData:
+def _merge(scene: PlyData, keep: np.ndarray, emitters: PlyData | None) -> PlyData:
     if not keep.any():
         raise ValueError("Regular reconstruction needs at least one non-emissive scene surfel")
     receivers = scene["vertex"].data
     if not keep.all():
         receivers = receivers[keep]
+    if emitters is None:
+        # Strip stale emitter counts and groups as well as the emitting rows.
+        return PlyData([PlyElement.describe(receivers, "vertex")], byte_order="<")
     lights = emitters["vertex"].data
     # Keep vector components contiguous and in native loader order even when
     # a legacy scene lacks RGB emission or a checkpoint adds material channels.
@@ -155,10 +160,97 @@ def scene_without_mesh_emitters(scene_xml: str | Path, assets_root: Path | None)
     return tree
 
 
+def emitter_run(points: Path) -> Path:
+    if points.parent.name == "points" and points.name.endswith("_points.ply"):
+        return points.parent.parent
+    return points.parent
+
+
+def _validated_mesh(path: Path) -> Path:
+    try:
+        mesh = PlyData.read(path, known_list_len={"face": {"vertex_indices": 3}})
+        vertices = mesh["vertex"].data
+        faces = mesh["face"]["vertex_indices"]
+        if faces.dtype.hasobject:  # ASCII PLY
+            faces = np.stack(faces)
+        if (len(vertices) < 3 or not len(faces) or faces.shape != (len(faces), 3)
+                or faces.min() < 0 or faces.max() >= len(vertices)
+                or not all(np.isfinite(vertices[c]).all() for c in "xyz")):
+            raise ValueError("Expected a nonempty triangle mesh")
+    except (PlyParseError, ValueError, KeyError) as error:
+        raise ValueError(f"Cannot read emitter mesh {path}: {error}") from error
+    return path.resolve()
+
+
+def _saved_mesh(points: Path) -> Path | None:
+    run = emitter_run(points)
+    if points.name == "points_final.ply":
+        candidates = [run / "mesh/fuse_post.ply"]
+        # A periodic export also updates the run-level copy. Never pair that
+        # earlier geometry with the fitted amplitudes of the final checkpoint.
+        if not (run / "mesh_checkpoints").is_dir():
+            candidates.append(run / "fuse_post.ply")
+    elif points.parent.name == "points" and points.name.endswith("_points.ply"):
+        step = points.name.removesuffix("_points.ply")
+        candidates = [run / "mesh_checkpoints" / step / "fuse_post.ply"]
+    else:
+        candidates = []
+    for candidate in candidates:
+        if candidate.is_file():
+            return _validated_mesh(candidate)
+    if find_run_config(run) is None or not (run / "scene.xml").is_file():
+        raise FileNotFoundError(f"No matching fuse_post.ply for {points}. Choose an emitter run with "
+                                "saved cameras to extract the mesh, or select Surfels.")
+    return None
+
+
+def restore_mesh_emitter(scene: ET.ElementTree, checkpoint: Path) -> Path:
+    """Keep the saved lamp even if the caller supplied a different scene XML."""
+    snapshot = ET.parse(checkpoint / "scene.xml")
+    shape = snapshot.find("shape[@pbdr_generated='mesh_emitter']")
+    filename = shape.find("string[@name='filename']") if shape is not None else None
+    if filename is None or not filename.get("value"):
+        raise ValueError(f"Missing fixed mesh emitter in checkpoint {checkpoint}")
+    path = _validated_mesh(checkpoint / filename.get("value"))
+    filename.set("value", EMITTER_MESH.as_posix())
+    scene.getroot().append(shape)
+    return path
+
+
+def _add_mesh_emitter(scene: ET.ElementTree, emitters: PlyData, response_matrix) -> None:
+    # TSDF vertex colors are not radiance. Average the spectral amplitudes
+    # over each beta footprint's integrated opacity, then apply the same
+    # camera response as the surfel renderer. The common pi factor cancels.
+    lights = emitters["vertex"].data
+    weights = (lights["su"].astype(float) * lights["sv"] * lights["opacity"]
+               / (1 + 4 * np.exp(np.minimum(lights["beta"].astype(float), -0.5))))
+    if np.any(weights < 0) or weights.sum() <= 0:
+        raise ValueError("Emitter mesh requires positive effective surfel area")
+    if response_matrix is None:
+        from pale import default_emitter_response
+        response_matrix = default_emitter_response()
+    amplitudes = np.column_stack([lights[c] for c in _RGB])
+    rgb = np.asarray(response_matrix) @ np.average(amplitudes, axis=0, weights=weights)
+    if not np.isfinite(rgb).all() or (rgb < 0).any() or not rgb.any():
+        raise ValueError("Emitter mesh requires positive finite radiance")
+    shape = ET.SubElement(scene.getroot(), "shape", type="ply", id="Reconstructed emitter",
+                          pbdr_generated="mesh_emitter")
+    ET.SubElement(shape, "string", name="filename", value=EMITTER_MESH.as_posix())
+    ET.SubElement(shape, "boolean", name="visible_camera", value="true")
+    emitter = ET.SubElement(shape, "emitter", type="area")
+    ET.SubElement(emitter, "rgb", name="radiance", value=", ".join(f"{v:.9g}" for v in rgb))
+    ET.SubElement(emitter, "boolean", name="two_sided", value="true")
+
+
 def prepare_fixed_emitters(scene_xml: str | Path, pointcloud_ply: str | Path,
-                           emitter_output: str | Path, assets_root: Path | None = None) -> FixedEmitterInputs:
+                           emitter_output: str | Path, assets_root: Path | None = None, *,
+                           representation: str = "surfels", response_matrix=None) -> FixedEmitterInputs:
     """Validate all inputs before the caller creates or clears the output directory."""
     path, emitters = _load_emitters(Path(emitter_output).expanduser().resolve())
     scene = scene_without_mesh_emitters(scene_xml, assets_root)
     points, lights = _read_surfels(Path(pointcloud_ply).expanduser().resolve())
+    if representation == "mesh":
+        mesh = _saved_mesh(path)
+        _add_mesh_emitter(scene, emitters, response_matrix)
+        return FixedEmitterInputs(path, emitters["vertex"].count, scene, _merge(points, ~lights, None), mesh)
     return FixedEmitterInputs(path, emitters["vertex"].count, scene, _merge(points, ~lights, emitters))

@@ -190,7 +190,7 @@ class ViewerSession:
                         patch = validate_patch(request.get("parameters"))
                         if (getattr(config, "emitter_reconstruction_output", None) is not None
                                 and patch.get("learning_rate_emission", 0) > 0):
-                            raise ValueError("The emission learning rate must stay zero for fixed emitter surfels")
+                            raise ValueError("The emission learning rate must stay zero for fixed emitters")
                         with (Path(self.state["run_dir"]) / "parameter_changes.jsonl").open("a") as history:
                             history.write(json.dumps({"iteration": iteration + 1, "sequence": sequence,
                                                       "parameters": patch}) + "\n")

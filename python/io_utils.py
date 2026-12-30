@@ -733,6 +733,7 @@ def save_run_config(
 
     run_config = {
         "run_folder_name": run_folder_name,
+        "transport_score_unit": "per_view",
         "assets_root": str(Path(config.assets_root).resolve()),
         "scene_xml": config.scene_xml,
         "initial_pointcloud_ply": config.pointcloud_ply,

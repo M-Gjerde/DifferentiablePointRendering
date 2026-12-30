@@ -30,6 +30,8 @@ def main(config: OptimizationConfig | None = None) -> None:
             config.pointcloud_ply = state["pointcloud"]
             config.pointcloud_ply_is_explicit = True
             config.assets_root = Path(state["asset_root"])
+        if session and config.emitter_representation == "mesh":
+            session.set_activity("Preparing fixed mesh emitter")
         prepare_run(config)
 
         if session:

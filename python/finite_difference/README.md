@@ -210,17 +210,10 @@ finite-difference stencil.
 
 ## Densification scores
 
-The `known_lighting` presets use the RGB objective's footprint gradient.
-For a uniform lighting change by a factor `s`, both the relative Huber
-image adjoint and the derivative of radiance with respect to geometry
-scale by `s`. The reducer multiplies each step's score by `1/d²` once. Here
-`d` is the weighted geometric mean of the flux ratio `f` and the target 75th
-percentile ratio `p`, both relative to horse. The default is `d = f^0.55 * p^0.45`.
-For uniform changes to light and targets, `f = p = s` gives `1/s²` for any
-normalized weights. This score normalization leaves optimizer gradients
-untouched. Regularization uses the squared weighted arithmetic mean of `f`
-and the median ratio `m`, defaulting to `((f + m)/2)²`. Both percentiles
-pool finite, positive linear RGB RMS values over training pixels.
+The GGX presets use the RGB objective's footprint gradient. Grouped replay
+sums the contributions from all samples at each pixel before taking absolute
+values. The reducer compares the resulting window score with the scheduled
+threshold in the preset.
 
 The window score is the sum of per-view scores divided by
 `max(visible_views, densification_min_observation_fraction * sampled_views)`.

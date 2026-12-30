@@ -94,8 +94,11 @@ def _add_inputs_arguments(parser, config) -> None:
                           help="Fit emitter_surfels.ply using only scene cameras and masks/<camera>.png. "
                                "See config/emitter_default.yaml for the associated training settings.")
     inputs.add_argument("--emitter-reconstruction-output", type=Path, metavar="RUN_OR_PLY",
-                        help="Replace scene mesh lights and prior emitting points with fixed surfels "
+                        help="Replace scene mesh lights and prior emitting points with fixed lighting "
                              "from an emitter reconstruction directory or emitter-only PLY.")
+    inputs.add_argument("--emitter-representation", choices=("mesh", "surfels"),
+                        help="Use the reconstructed mesh as one uniform two-sided area light, "
+                             "or keep the fitted surfels (default). Mesh requires an emitter run.")
     inputs.add_argument(
         "--target-color-space",
         choices=["auto", "srgb", "linear"],
@@ -201,21 +204,10 @@ def _add_objective_arguments(parser, config) -> None:
     objective.add_argument("--rgb-objective", choices=RGB_OBJECTIVES,
                            help="Linear uses radiance half-MSE. Target weights it per channel by 25 / (25 + target²). "
                                 "Relative Huber multiplies RGB residuals by anchor / hypot(target RMS, floor) before Huber.")
-    objective.add_argument("--radiance-scaling", choices=("known_lighting", "unscaled"),
-                           help="Known lighting uses emitted flux for RGB and independent normalized weight pairs "
-                                "for regularization and densification. Unscaled keeps preset units.")
-    objective.add_argument("--densification-flux-weight", type=float,
-                           help="Flux weight in the geometric mean for densification, paired with the P75 weight.")
-    objective.add_argument("--densification-p75-weight", type=float,
-                           help="Target RGB RMS 75th percentile weight in the geometric mean for densification.")
-    objective.add_argument("--regularization-flux-weight", type=float,
-                           help="Flux weight in the arithmetic mean for penalties, paired with the median weight.")
-    objective.add_argument("--regularization-median-weight", type=float,
-                           help="Target RGB RMS median weight in the arithmetic mean for penalties.")
     objective.add_argument("--rgb-relative-anchor", type=float,
-                           help="Global radiance anchor before lighting scaling (relative Huber).")
+                           help="Global radiance anchor for relative Huber.")
     objective.add_argument("--rgb-relative-floor", type=float,
-                           help="Smooth reference RMS floor before lighting scaling (relative Huber).")
+                           help="Smooth reference RMS floor for relative Huber.")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units.")
     objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),
@@ -464,15 +456,15 @@ def _add_pruning_arguments(parser) -> None:
     )
     pruning.add_argument(
         "--inactive-transport-min-score", type=float,
-        help="Fixed transport cutoff without delayed refinement. Zero disables transport pruning in either mode.",
+        help="Fixed mean transport cutoff per sampled view without delayed refinement. Zero disables transport pruning in either mode.",
     )
     pruning.add_argument(
         "--inactive-transport-min-score-start", type=float,
-        help="Transport cutoff at the beginning of delayed refinement (default 10).",
+        help="Mean per-view transport cutoff at the beginning of delayed refinement (default 0.625).",
     )
     pruning.add_argument(
         "--inactive-transport-min-score-end", type=lambda v: None if v == "auto" else float(v),
-        help="Final transport cutoff during delayed refinement. The default 'auto' scales with footprint area.",
+        help="Final mean per-view transport cutoff during delayed refinement. The default 'auto' scales with footprint area.",
     )
     pruning.add_argument(
         "--prune-near-frustum", type=float, nargs="?", const=None, metavar="DEPTH",

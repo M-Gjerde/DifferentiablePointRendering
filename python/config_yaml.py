@@ -8,19 +8,19 @@ from typing import get_args, get_origin, get_type_hints
 
 import yaml
 
-from run_config import saved_near_frustum_threshold
+from config import OptimizationConfig, RENDERER_FIELDS
+from run_config import saved_near_frustum_threshold, saved_transport_settings
 
 
-def _saved_run_preset(document):
+def _saved_run_preset(document, config_type=OptimizationConfig):
     settings = document["optimization_config"]
     renderer = document["renderer_config"]
     if not isinstance(settings, dict) or not isinstance(renderer, dict):
         raise ValueError("optimization_config and renderer_config must be mappings")
-    settings = settings.copy()
+    settings = saved_transport_settings(document)
     renderer = renderer.copy()
     # Saved runs from before quadratic MLS used no patch regularizer.
     settings.setdefault("mls_weight", 0.0)
-    settings.setdefault("radiance_scaling", "unscaled")
 
     # Older snapshots also store the resolved min_surfel_area. Reuse that area for fixed runs.
     if "min_surfel_scale_fraction" in settings:
@@ -44,7 +44,11 @@ def _saved_run_preset(document):
     # Direct lighting uses one bounce even for runs saved with the inactive defaults.
     if renderer.get("integrator") == "direct":
         renderer.update(path_bounces=1, adjoint_bounces=None)
-    return settings | {"renderer_settings": renderer}
+    # A converted preset can be saved as plain YAML, which rejects retired options.
+    names = {field.name for field in fields(config_type)} | {"densification_absgrad"}
+    return {key: value for key, value in settings.items() if key in names} | {
+        "renderer_settings": {key: value for key, value in renderer.items() if key in RENDERER_FIELDS}
+    }
 
 
 def _typed_value(value, annotation):
@@ -80,7 +84,7 @@ def load_yaml_overrides(path, config, parser):
             raise ValueError("expected a mapping of optimization settings")
         saved = "optimization_config" in document and "renderer_config" in document
         if saved:
-            document = _saved_run_preset(document)
+            document = _saved_run_preset(document, type(config))
         if "densification_absgrad" in document:
             if "densification_abs_gradient" in document:
                 raise ValueError("specify only one of densification_absgrad and densification_abs_gradient")
@@ -98,9 +102,6 @@ def load_yaml_overrides(path, config, parser):
             names = {field.name for field in fields(settings)}
             for name, value in values.items():
                 if name not in names:
-                    if saved:
-                        # Historical run snapshots can include settings the trainer no longer uses.
-                        continue
                     raise ValueError(f"unknown setting {prefix}{name}")
                 try:
                     converted = _typed_value(value, annotations[name])

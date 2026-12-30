@@ -55,7 +55,7 @@ min_surfel_opacity: 0.2
 topology_freeze_last_iterations: 0
 prune_interval: 100
 prune_after: 400
-inactive_transport_min_score: 10
+inactive_transport_min_score: 0.625  # Mean support per sampled view.
 densification_seed: 42
 densification_interval: 200
 rebuild_bvh_interval: 0

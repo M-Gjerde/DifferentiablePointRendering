@@ -219,7 +219,7 @@ namespace {
         for (const auto& file : {preset, dataset, dataset / "clustered lights.ply"})
             assert(std::count(args.begin(), args.end(), file.string()) == 1);
         for (auto flag : {"--iterations", "--checkpoint", "--viewer-workspace", "--max-splat-events-per-ray",
-                          "--emitter-reconstruction-output"})
+                          "--emitter-reconstruction-output", "--emitter-representation"})
             assert(std::find(args.begin(), args.end(), flag) == args.end());
         viewer::TrainingControls restored(root);
         assert(restored.selectedConfig == "ordinary.yaml" &&
@@ -250,9 +250,10 @@ namespace {
         controls.useFixedEmitters = true;
         assert(controls.startUnavailable(false));
         controls.openReconstructionBrowser(viewer::ReconstructionPurpose::Emitter);
-        const auto frame = [&] {
+        const auto frame = [&](const char* chooseType = nullptr) {
             ImGui::NewFrame();
             controls.drawReconstructionBrowser();
+            if (chooseType) ImGui::ActivateItemByID(ImGui::GetTopMostPopupModal()->GetID(chooseType));
             ImGui::Render();
         };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -262,6 +263,10 @@ namespace {
         } while (controls.reconstructionBrowser.scanning() && std::chrono::steady_clock::now() < deadline);
         assert(controls.reconstructionBrowser.selection() == lamp);
         assert(ImGui::GetTopMostPopupModal());
+        assert(controls.reconstructionBrowser.meshEmitter());
+        frame("Surfels");
+        frame();
+        assert(!controls.reconstructionBrowser.meshEmitter() && controls.useMeshEmitter);
         auto& tables = ImGui::GetCurrentContext()->Tables;
         for (int i = 0; i < tables.GetMapSize(); ++i)
             if (auto* table = tables.TryGetMapData(i); table && table->ColumnsCount == 5)
@@ -274,21 +279,44 @@ namespace {
         io.AddKeyEvent(ImGuiKey_Enter, false); frame();
         assert(!controls.openingSaved() && !controls.hasRun());
         assert(controls.fixedEmitterOutput.data() == lamp.string() && !controls.startUnavailable(false));
+        assert(!controls.useMeshEmitter);
+        const auto picker = [&](const char* chooseType = nullptr) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize({360, 320});
+            ImGui::Begin("Fixed lights");
+            controls.drawFixedEmitterPicker();
+            if (chooseType) ImGui::ActivateItemByID(ImGui::GetID(chooseType));
+            ImGui::End();
+            ImGui::Render();
+        };
+        picker("Mesh");
+        picker();
         controls.selectedConfig.clear();
         std::snprintf(controls.launchParameters[6].data(), controls.launchParameters[6].size(), "1");
         std::vector<std::string> manual;
         controls.addNewRunArguments(manual, root, {});
         assert(std::find(manual.begin(), manual.end(), "--lr-emission") == manual.end());
         assert(std::count(manual.begin(), manual.end(), lamp.string()) == 1);
+        const auto representation = [](const std::vector<std::string>& command) {
+            const auto arg = std::find(command.begin(), command.end(), "--emitter-representation");
+            assert(arg != command.end() && arg + 1 != command.end());
+            return arg[1];
+        };
+        assert(representation(manual) == "mesh");
+        picker("Surfels");
+        picker();
+        assert(!controls.useMeshEmitter);
         controls.selectedConfig = "ordinary.yaml";
         controls.launch();
         const auto& args = controls.process.arguments;
+        assert(representation(args) == "surfels");
         const auto flag = std::find(args.begin(), args.end(), "--emitter-reconstruction-output");
         assert(flag != args.end() && flag + 1 != args.end() && flag[1] == lamp);
         assert(std::count(args.begin(), args.end(), preset.string()) == 1);
         controls.process.shutdown();
         viewer::TrainingControls restored(root);
         assert(restored.useFixedEmitters && restored.fixedEmitterOutput == controls.fixedEmitterOutput);
+        assert(!restored.useMeshEmitter);
         restored.selectDataset(viewer::datasetEntry(root / "other dataset"));
         assert(!restored.useFixedEmitters && !restored.fixedEmitterOutput[0]);
     }

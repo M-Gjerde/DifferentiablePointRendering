@@ -601,7 +601,7 @@ namespace viewer {
                     return ImGui::InputTextWithHint("##floor", "From config (default 0.02)",
                         relativeFloor.data(), relativeFloor.size(), ImGuiInputTextFlags_CharsScientific);
                 });
-                ImGui::TextWrapped("Known lighting scales delta, anchor and floor together. Enter base values.");
+                ImGui::TextWrapped("Delta, anchor and floor use the linear radiance units of the training images.");
             }
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
                     "Use the OIDN prediction to report the forward RGB loss. The adjoint source is independent.");
@@ -631,6 +631,8 @@ namespace viewer {
         std::array<char, 2048> emitterDataset{}, emitterPly{};
         std::array<char, 2048> fixedEmitterOutput{};
         bool useFixedEmitters = false;
+        bool useMeshEmitter = true;
+        const char* emitterRepresentation() const { return useMeshEmitter ? "mesh" : "surfels"; }
         NativeFileDialog emitterFolderPicker;
         YAML::Node emitterPreset;
         std::filesystem::path configDirectory;
@@ -908,6 +910,7 @@ namespace viewer {
                      {"working_directory", &workingDirectory}, {"dataset_root", &datasetRoot}}})
                     if (saved[key]) set(*buffer, saved[key].as<std::string>());
                 useFixedEmitters = fixedEmitterOutput[0] != 0;
+                useMeshEmitter = saved["emitter_representation"].as<std::string>("mesh") == "mesh";
                 densification.restore(saved["densification"]);
                 traversal.restore(saved["traversal"]);
                 const auto filename = saved["training_config"].as<std::string>("");
@@ -1179,7 +1182,7 @@ namespace viewer {
                 auto selected=purpose==ReconstructionPurpose::Control?controlDirectory:(hasRun()?runDirectory():std::filesystem::path{});
                 if (purpose == ReconstructionPurpose::Emitter && fixedEmitterOutput[0])
                     selected = expandedPath(fixedEmitterOutput.data(), cwd);
-                reconstructionBrowser.open(expandedPath(output.data(),cwd),selected);
+                reconstructionBrowser.open(expandedPath(output.data(),cwd),selected,useMeshEmitter);
             }catch(const std::exception& error) {message=error.what();}
         }
         void requestOpenReconstruction(const std::filesystem::path& folder, bool asBasis = false) {
@@ -1207,6 +1210,7 @@ namespace viewer {
                     if (browserPurpose == ReconstructionPurpose::Emitter) {
                         set(fixedEmitterOutput, folder->string());
                         useFixedEmitters = true;
+                        useMeshEmitter = reconstructionBrowser.meshEmitter();
                     } else if(choosingControl)rememberControl(*folder);
                     else requestOpenReconstruction(*folder, browserPurpose == ReconstructionPurpose::Basis);
                 }catch(const std::exception& error) {
@@ -1524,7 +1528,8 @@ namespace viewer {
                 const auto source = expandedPath(fixedEmitterOutput.data(), cwd);
                 if (!std::filesystem::is_directory(source) && !reconstructionFile(source))
                     throw std::runtime_error("Emitter reconstruction output not found: " + source.string());
-                args.insert(args.end(), {"--emitter-reconstruction-output", source.string()});
+                args.insert(args.end(), {"--emitter-reconstruction-output", source.string(),
+                                         "--emitter-representation", emitterRepresentation()});
             }
             if (selectedConfig.empty()) {
                 addManualRunArguments(args, cwd);
@@ -1598,6 +1603,7 @@ namespace viewer {
             saved["emitter_dataset"] = std::string(emitterDataset.data());
             saved["emitter_ply"] = std::string(emitterPly.data());
             saved["emitter_reconstruction_output"] = useFixedEmitters ? fixedEmitterOutput.data() : "";
+            saved["emitter_representation"] = emitterRepresentation();
             saved["ground_truth"] = std::string(groundTruth.data());
             saved["working_directory"] = std::string(workingDirectory.data());
             if (detectedPython != python.data()) saved["python"] = std::string(python.data());
@@ -1708,7 +1714,9 @@ namespace viewer {
             if (process.active() || continuesSavedRun()) {
                 const auto source = reconstructionSetting(recordedConfig(), "emitter_reconstruction_output");
                 if (source.IsScalar()) {
-                    ImGui::TextWrapped("Fixed emitters from %s", emitterSourceLabel(source.Scalar()).c_str());
+                    const bool mesh = reconstructionSetting(recordedConfig(), "emitter_representation").as<std::string>("surfels") == "mesh";
+                    ImGui::TextWrapped("%s from %s", mesh ? "Fixed mesh emitter" : "Fixed surfel emitters",
+                                       emitterSourceLabel(source.Scalar()).c_str());
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", source.Scalar().c_str());
                 }
                 if (process.active()) return;
@@ -1716,8 +1724,9 @@ namespace viewer {
             }
             ImGui::Checkbox("Use reconstructed emitters", &useFixedEmitters);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Replace the scene's mesh lights and emitter points. Keep the selected surfels' geometry and radiance fixed.");
+                ImGui::SetTooltip("Replace the scene's mesh lights and emitter points with fixed lighting from an emitter fit.");
             if (!useFixedEmitters) return;
+            drawEmitterType(useMeshEmitter);
             if (ImGui::Button("Choose emitter reconstruction...", ImVec2(-1, 0)))
                 openReconstructionBrowser(ReconstructionPurpose::Emitter);
             if (hasCurrentRun() && reconstructionSetting(recordedConfig(), "emitter_reconstruction").as<bool>(false)
@@ -1808,6 +1817,8 @@ namespace viewer {
             if (reconstructionSetting(emitterPreset, "emitter_reconstruction").as<bool>(false)) {
                 ImGui::Text("%d iterations  ·  Emission LR %.4g", emitterPreset["iterations"].as<int>(0),
                             emitterPreset["learning_rate_emission"].as<double>(0));
+                if (emitterPreset["save_final_mesh"].as<bool>(true))
+                    ImGui::TextDisabled("Final emitter mesh  ·  mesh/fuse_post.ply");
                 ImGui::TextDisabled("Loss weights and start iterations");
                 if (ImGui::BeginTable("EmitterLosses", 3, ImGuiTableFlags_RowBg)) {
                     ImGui::TableSetupColumn("Loss");
@@ -2040,8 +2051,11 @@ namespace viewer {
                     if(disabled||stopRequested)ImGui::BeginDisabled();
                     if(ImGui::Button("Save checkpoint"))send("save");
                     ImGui::SameLine();
-                    ImGui::Checkbox("Include mesh + GLB",&includeCheckpointMesh);
-                    if(ImGui::IsItemHovered())ImGui::SetTooltip("Also extract the mesh and bake a textured GLB for this checkpoint.");
+                    const bool emitterFit = reconstructionSetting(recordedConfig(), "emitter_reconstruction").as<bool>(false);
+                    ImGui::Checkbox(emitterFit ? "Include mesh" : "Include mesh + GLB", &includeCheckpointMesh);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", emitterFit
+                        ? "Also extract a reusable emitter mesh for this checkpoint."
+                        : "Also extract the mesh and bake a textured GLB for this checkpoint.");
                     if(disabled||stopRequested)ImGui::EndDisabled();
                     for(const char* key:{"command_error","preview_error"})if(status[key].IsScalar()&&!status[key].as<std::string>().empty())ImGui::TextWrapped("%s",status[key].as<std::string>().c_str());
                     ImGui::Checkbox("Rolling window",&rollingMetrics);ImGui::SameLine();

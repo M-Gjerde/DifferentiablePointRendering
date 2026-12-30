@@ -73,7 +73,7 @@ inline void ensureDensificationCameraSums(sycl::queue &queue, DensificationAccum
 inline sycl::event launchAccumulateDensificationStatistics(
     sycl::queue &queue, const DensificationAccumulator &acc, const Point *points,
     const PointGradients &gradients, const SensorGPU &sensor, const uint8_t *trainableMask,
-    bool downweightNormal, bool trackCameraScores = false, float gradientScale = 1.0f) {
+    bool downweightNormal, bool trackCameraScores = false) {
     const auto visible = sensor.visibleSurfels;
     const auto camera = sensor.cameraSlotIndex;
     const bool densifyEmitters = sensor.densifyEmitters;
@@ -123,10 +123,10 @@ inline sycl::event launchAccumulateDensificationStatistics(
                 const float3 xy = gradients.cloneImageSignalPerPrimitivePerCamera[slot];
                 scoreNorm = sycl::sqrt(xy.x()*xy.x() + xy.y()*xy.y());
             }
-            const float score = finite(scoreNorm * weight * gradientScale);
+            const float score = finite(scoreNorm * weight);
             acc.positionSum[i] += score;
             if (trackCameraScores) acc.cameraSum[slot] += score;
-            const float3 direction = g * weight * gradientScale;
+            const float3 direction = g * weight;
             if (sycl::isfinite(dot3(direction, direction))) acc.directionSum[i] += direction;
         });
 }

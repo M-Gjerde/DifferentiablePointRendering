@@ -17,9 +17,9 @@ from vtkmodules.vtkFiltersCore import vtkMarchingCubes
 from vtkmodules.vtkIOPLY import vtkPLYWriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dataset_utils.camera_geometry import axis_center
 from dataset_utils.emitter_masks import DEFAULT_DATASET
 from extract_mesh import load_scene_xml_cameras
-from known_lighting import axis_center
 
 
 @dataclass

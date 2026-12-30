@@ -50,7 +50,10 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires --densification-image-space"):
             cfg.validate()
         cfg.densification_image_space = True
-        cfg.renderer_settings.adjoint_spp = 9
+        for spp in (8, 9, 16, 17, 32):
+            cfg.renderer_settings.adjoint_spp = spp
+            cfg.validate()
+        cfg.renderer_settings.adjoint_spp = 33
         with self.assertRaisesRegex(ValueError, "grouped path replay"):
             cfg.validate()
 
@@ -273,19 +276,17 @@ class ConfigurationTests(unittest.TestCase):
         cfg = parse("--config", str(preset))
         self.assertTrue(cfg.use_position_lr_scene_scale)
         self.assertEqual((cfg.learning_rate_position, cfg.learning_rate_rotation), (.00018, .0075))
-        self.assertEqual(cfg.radiance_scaling, "known_lighting")
-        self.assertEqual(cfg.known_lighting_weights(), ((.55, .45), (.5, .5)))
-        self.assertFalse(cfg.densification_abs_gradient)
-        self.assertTrue(cfg.densification_downweight_normal_gradients)
+        self.assertTrue(cfg.densification_abs_gradient)
+        self.assertFalse(cfg.densification_downweight_normal_gradients)
         self.assertEqual(cfg.densification_clone_second_view_ratio, .4)
         self.assertIsNone(cfg.prune_near_frustum)
         self.assertTrue(cfg.densification_delayed_refinement)
         self.assertTrue(cfg.densification_use_cloning)
         self.assertEqual(next_densification_iteration_after(0, cfg.densify_after, cfg.densification_interval), 401)
         self.assertEqual((cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final),
-                         (.00004, .00006))
-        for step, expected in ((0, .00004), (12000, .00004), (16000, .0000529289321881),
-                               (20000, .00006), (cfg.iterations, .00006)):
+                         (.00014, .00018))
+        for step, expected in ((0, .00014), (12000, .00014), (16000, .0001658578643763),
+                               (20000, .00018), (cfg.iterations, .00018)):
             with self.subTest(step=step):
                 self.assertAlmostEqual(scheduled_densification_grad_abs_min(
                     cfg.densification_grad_abs_min, cfg.densification_grad_abs_min_final, step,
@@ -579,14 +580,21 @@ class ConfigurationTests(unittest.TestCase):
             self.assertIsNone(restored.viewer_session)
 
     def test_unknown_fields_are_ignored_only_in_run_snapshots(self):
+        from config_yaml import _saved_run_preset
+
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "preset.yaml"
-            settings = {"iterations": 123, "obsolete_setting": True}
-            path.write_text(yaml.safe_dump({"optimization_config": settings, "renderer_config": {"photons": 10}}))
-            restored = parse("--config", str(path))
-            self.assertEqual(restored.iterations, 123)
-            self.assertNotIn("obsolete_setting", asdict(restored))
-            self.assertNotIn("photons", asdict(restored.renderer_settings))
+            settings = {"iterations": 123, "obsolete_setting": True, "rgb_relative_anchor": .31,
+                        "normal_consistency_weight": .004}
+            run = {"optimization_config": settings, "renderer_config": {"photons": 10}}
+            for document in (run, _saved_run_preset(run)):
+                path.write_text(yaml.safe_dump(document))
+                restored = parse("--config", str(path))
+                self.assertEqual(restored.iterations, 123)
+                self.assertEqual(restored.rgb_relative_anchor, .31)
+                self.assertEqual(restored.normal_consistency_weight, .004)
+                self.assertNotIn("obsolete_setting", asdict(restored))
+                self.assertNotIn("photons", asdict(restored.renderer_settings))
             path.write_text(yaml.safe_dump(settings))
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse("--config", str(path))
@@ -880,12 +888,17 @@ class RendererTests(unittest.TestCase):
                 del renderer
 
     def test_absolute_gradient_reduces_pixels_and_preserves_signed_adam(self):
+        for spp in (8, 9, 16, 17, 32):
+            with self.subTest(spp=spp):
+                self._check_absolute_gradient(spp)
+
+    def _check_absolute_gradient(self, spp):
         import pale
 
         with TemporaryDirectory() as tmp, chdir(tmp):
             write_scene(Path(tmp), second_receiver=True)
             settings = dict(integrator="path_tracing", surfel_bsdf="ggx", logging=5,
-                            path_samples=8, adjoint_spp=8, path_bounces=3, renderer_seed=137,
+                            path_samples=spp, adjoint_spp=spp, path_bounces=3, renderer_seed=137,
                             adjoint_short_path_cache=True, adjoint_shadow_footprint_samples=0)
             options = dict(densification_image_space=True, alpha_loss_weight=0.)
             key = "clone_image_signal_per_camera"

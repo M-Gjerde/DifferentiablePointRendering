@@ -30,7 +30,6 @@ from geometry_metrics import GeometryMetricsTrail
 from iteration_profile import profiled_step
 from mesh_subprocess import run_mesh_subprocess
 from metrics_schema import METRICS_COLUMNS, MetricsCSVWriter, flush_training_logs
-from known_lighting import resolve_radiance, scaled_regularizer_weights
 from densification_diagnostics import DensificationDiagnostics
 from terminal_output import print_status, supports_color
 from training_progress import make_training_progress_postfix
@@ -43,12 +42,17 @@ def extract_mesh_from_point_cloud(
         log_prefix: str,
         export_gltf: bool = False,
         cancel_wait: Event | None = None,
+        working_directory: Path | None = None,
 ) -> Path | None:
     extract_mesh_script = Path(__file__).resolve().with_name("extract_mesh.py")
     mesh_output_dir = config.output_dir / mesh_output_subdir
     mesh_output_dir.mkdir(parents=True, exist_ok=True)
     extraction_log_path = mesh_output_dir / "extraction.log"
 
+    # Normal transfer and texture baking require non-emissive surface surfels.
+    # An emitter fit supplies geometry here and radiance in the fitted PLY.
+    export_gltf = export_gltf and not config.emitter_reconstruction
+    learned_normals = config.mesh_export_learned_normals and not config.emitter_reconstruction
     command = [
         sys.executable,
         "-u",
@@ -61,7 +65,7 @@ def extract_mesh_from_point_cloud(
         str(mesh_output_subdir),
         "--depth-key",
         str(config.mesh_extraction_depth_key),
-        "--learned-normals" if config.mesh_export_learned_normals else "--no-learned-normals",
+        "--learned-normals" if learned_normals else "--no-learned-normals",
         "--mesh-res",
         str(int(config.mesh_extraction_mesh_res)),
         "--min-cluster-triangles", "0",
@@ -84,7 +88,7 @@ def extract_mesh_from_point_cloud(
         command.append("--export-lights" if config.mesh_export_lights else "--no-export-lights")
         command.append("--export-cameras" if config.mesh_export_cameras else "--no-export-cameras")
 
-    if not run_mesh_subprocess(config, command, extract_mesh_script.parent, extraction_log_path,
+    if not run_mesh_subprocess(config, command, working_directory or extract_mesh_script.parent, extraction_log_path,
                                log_prefix, cancel_wait or Event()):
         return None
 
@@ -547,7 +551,7 @@ def surfel_scores_from_primal_transport(
 ) -> np.ndarray:
     """Combine transmission-weighted camera and shadow support for one render.
 
-    Accumulate these scores over a complete camera cycle before thresholding.
+    Average the accumulated support over sampled cameras before thresholding.
     Counts remain diagnostic only: a nearly occluded hit must not earn a full point.
     """
     camera_score = primal_activity_stats.get("camera_surface_score")
@@ -786,6 +790,7 @@ def configure_surfel_sizes(
         "ev_split_reduce_opacity": config.densification_ev_split_reduce_opacity,
         "densification_scale_min": config.densification_scale_min,
         "min_surfel_area": config.min_surfel_area,
+        "transport_score_unit": "per_view",
         "inactive_transport_min_score": config.inactive_transport_min_score,
         "definition": "When cloning is enabled, clone if max(su, sv) <= clone_max_scale, otherwise split.",
         "minimum_definition": ("Prune at ellipse area <= pi * scheduled split radius squared."
@@ -799,7 +804,8 @@ def configure_surfel_sizes(
 
 
 def _training_surfel_groups(config: OptimizationConfig, powers: np.ndarray) -> tuple[str, ...]:
-    if not config.emitter_reconstruction and config.emitter_reconstruction_output is None:
+    if not config.emitter_reconstruction and (
+            config.emitter_reconstruction_output is None or config.emitter_representation == "mesh"):
         return ()
     # Emitters stay at the front when scene rows are pruned and children appended.
     # Ranges extending into the scene would become stale as its topology changes.
@@ -855,21 +861,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         print_status(f"Emitter visible in {len(target_images)}/{len(training_camera_ids)} training views")
         training_camera_ids = list(target_images)
         all_camera_ids = training_camera_ids
-    config, radiance = resolve_radiance(config, target_images)
-    if radiance is not None:
-        if not getattr(pale, "SUPPORTS_DENSIFICATION_GRADIENT_SCALE", False):
-            raise RuntimeError(f"Rebuild the pale module for global densification scaling at {pale.__file__}")
-        print_status(f"Known-light flux ratio {radiance['ratio']:.8g}, "
-                     f"total emitted flux {radiance['emitted_flux']:.8g}, "
-                     f"target median ratio {radiance['median_ratio']:.8g}, "
-                     f"regularization ratio {radiance['regularization_ratio']:.8g} "
-                     f"(flux {radiance['regularization_flux_weight']:.4g}, "
-                     f"median {radiance['regularization_median_weight']:.4g}), "
-                     f"densification ratio {radiance['densification_ratio']:.8g} "
-                     f"(flux {radiance['densification_flux_weight']:.4g}, "
-                     f"P75 {radiance['densification_p75_weight']:.4g}), "
-                     f"densification gradient scale {radiance['densification_gradient_scale']:.8g}, "
-                     f"Adam epsilon {radiance['adam_epsilon']:.8g}")
     rgb_weights = {}
     if config.emitter_reconstruction:
         # Fit HDR radiance only on the emitter. The alpha loss still sees the
@@ -911,8 +902,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             "Use a current pale build."
         )
     config.output_dir.mkdir(parents=True, exist_ok=True)
-    if radiance is not None:
-        (config.output_dir / "radiance_scaling.json").write_text(json.dumps(radiance, indent=2, allow_nan=False))
     (config.output_dir / "rgb_objective.json").write_text(json.dumps({
         "objective": config.rgb_objective,
         "denoise_forward": renderer_settings.denoise_forward,
@@ -1166,7 +1155,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         if refinement:
             inactive_transport_min_score = refinement.at(config, resume_iteration_offset).inactive_transport_min_score
         print_status(
-            f"Transport pruning: mean camera-pass score < {inactive_transport_min_score:g}; "
+            f"Transport pruning: mean score per sampled view < {inactive_transport_min_score:g}; "
             f"every {prune_interval} iterations; "
             "score sums transmission-weighted camera and shadow contributions."
         )
@@ -1201,8 +1190,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     if str(config.optimizer_type).lower() != "adam":
         device_training_disabled_reasons.append("device path currently matches Adam only")
     use_device_training_step = use_device_training_step and not device_training_disabled_reasons
-    if radiance is not None and not use_device_training_step:
-        raise RuntimeError("Radiance scaling requires device Adam")
     if mls_enabled and not use_device_training_step:
         raise RuntimeError("Quadratic MLS requires the fused device Adam training step")
     if config.multi_view_geo_weight and not use_device_training_step:
@@ -1496,11 +1483,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     if iteration == 1:
                         viewer_session.set_activity(f"Running first optimizer step (iteration {global_iteration})")
                     if patch:
-                        # The viewer supplies base weights. Only rescale edited values.
-                        if radiance is not None:
-                            weights = scaled_regularizer_weights(patch, radiance["regularization_weight_scale"])
-                            for name, value in weights.items():
-                                setattr(config, name, value)
                         learning_rate_schedules = optimizers.create_learning_rate_schedules(config, position_scene_scale)
                         depth_distortion_base_weight = float(config.depth_distort_weight)
                         normal_consistency_weight = float(config.normal_consistency_weight)
@@ -1536,7 +1518,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     topology_config = refinement.at(config, global_iteration)
                     inactive_transport_min_score = topology_config.inactive_transport_min_score
                 pre_topology_mesh_points_path = None
-                final_mesh_is_due = config.save_final_mesh and global_iteration == final_global_iteration
+                # The lamp mesh must match the exact surfels used to recover its
+                # radiance. Queue it after points_final.ply has been written.
+                final_mesh_is_due = (config.save_final_mesh and not config.emitter_reconstruction
+                                     and global_iteration == final_global_iteration)
                 save_checkpoint_mesh = False
                 should_save_point_cloud = helpers.should_save_point_cloud_snapshot(
                     iteration=global_iteration,
@@ -1618,9 +1603,6 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         rgb_relative_floor=rgb_relative_floor,
                         rgb_relative_huber_tail=rgb_relative_huber_tail,
                     )
-                    if radiance is not None:
-                        device_step_options["adam_epsilon"] = radiance["adam_epsilon"]
-                        device_step_options["densification_gradient_scale"] = radiance["densification_gradient_scale"]
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
                         "alpha_loss_weight": active_alpha_loss_weight,
@@ -1855,7 +1837,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                     f"near_frustum={len(near_frustum_indices)}, "
                                     f"opacity={len(opacity_prune_set)} (opacity < {config.min_surfel_opacity:g}), "
                                     f"inactive_transport={len(transport_prune_set)} "
-                                    f"(mean camera-pass score < {inactive_transport_min_score:g})"
+                                    f"(mean score per sampled view < {inactive_transport_min_score:g})"
                                 )
 
                             keep_mask_np[indices_to_remove] = False
@@ -2002,9 +1984,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         trainable_surfel_mask = helpers.make_trainable_surfel_mask_from_powers(powers)
                         frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
 
-                    if should_check_prune:
-                        transport_score_during_prune_window_np.fill(0)
-                        transport_camera_samples_np.fill(0)
+                    if should_check_inactive_prune:
+                        helpers.reset_completed_transport_windows(
+                            transport_score_during_prune_window_np, transport_camera_samples_np, len(training_camera_ids),
+                        )
                     if camera_cycle_complete:
                         visited_training_camera_ids_this_cycle.clear()
 
@@ -2510,7 +2493,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                                 f"near_frustum={len(near_frustum_indices)}, "
                                 f"opacity={len(opacity_prune_set)} (opacity < {config.min_surfel_opacity:g}), "
                                 f"inactive_transport={len(transport_prune_set)} "
-                                f"(mean camera-pass score < {inactive_transport_min_score:g})"
+                                f"(mean score per sampled view < {inactive_transport_min_score:g})"
                             )
 
                         keep_mask_np[indices_to_remove] = False
@@ -2629,9 +2612,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     trainable_surfel_mask = helpers.make_trainable_surfel_mask_from_powers(powers)
                     frozen_surfel_count = int((~trainable_surfel_mask).sum().item())
 
-                if should_check_prune:
-                    transport_score_during_prune_window_np.fill(0)
-                    transport_camera_samples_np.fill(0)
+                if should_check_inactive_prune:
+                    helpers.reset_completed_transport_windows(
+                        transport_score_during_prune_window_np, transport_camera_samples_np, len(training_camera_ids),
+                    )
                 if camera_cycle_complete:
                     visited_training_camera_ids_this_cycle.clear()
 
@@ -3019,15 +3003,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                              int(positions.shape[0]), 0.0, force=True)
 
     if config.save_final_mesh and final_mesh_future is None:
-        # A Ctrl+C save has no pre-topology job. Keep its GPU waits on the worker too.
+        # Emitter fits and Ctrl+C saves use the final saved state.
         final_mesh_future = mesh_checkpoint_worker.submit_final(ply_path)
     if final_mesh_future is not None and not final_mesh_future.done():
-        print_status(
-            "[Final] Waiting for mesh extraction and textured GLB export to finish. "
-            "This can take a few minutes; progress log: "
-            f"{config.output_dir / 'mesh' / 'extraction.log'}",
-            flush=True,
-        )
+        task = "emitter mesh extraction" if config.emitter_reconstruction else "mesh extraction and textured GLB export"
+        print_status(f"[Final] Waiting for {task}. See {config.output_dir / 'mesh' / 'extraction.log'}",
+                     flush=True)
     mesh_checkpoint_worker.wait()
 
     print_status(f"Final parameters written to PLY: {ply_path}")

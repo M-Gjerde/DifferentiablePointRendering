@@ -1,24 +1,14 @@
-# Mask-free relative Huber. Use -s to override the dataset.
-# For masked Gnome with geometric mask gradients, use ggx_bounded_relative_masked.yaml.
-dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/stanford-orb/output/gnome
-
 # Camera sampling and photometric loss
 iterations: 30000
 one_camera_per_iteration: true
 camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 target_color_space: linear
-# Flux scales RGB. Known lighting normalizes the two weight pairs independently.
-radiance_scaling: known_lighting
-densification_flux_weight: 0.55  # Geometric mean with the target P75 ratio.
-densification_p75_weight: 0.45
-regularization_flux_weight: 0.50  # Arithmetic mean with the target median ratio.
-regularization_median_weight: 0.50
 rgb_objective: relative_huber
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
 # Dark-pixel weight is bounded by the anchor divided by the floor.
 rgb_huber_delta: 0.08
-rgb_relative_huber_tail: linear
+rgb_relative_huber_tail: sqrt  # Reduce the influence of extreme light leaks.
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
 
@@ -26,7 +16,7 @@ rgb_relative_floor: 0.06
 optimizer_type: adam
 use_device_training_step: true
 learning_rate: 1
-learning_rate_position: 0.00018
+learning_rate_position: 0.00036
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
@@ -47,22 +37,22 @@ lr_decay_max_steps: 30000
 # Surface regularization
 normal_consistency_mode: pgsr
 normal_consistency_weight: 0.003
-normal_consistency_start_iteration: 2000
+normal_consistency_start_iteration: 1600
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.03
-depth_distort_start_iteration: 2000
+depth_distort_weight: 0.02
+depth_distort_start_iteration: 1200
 depth_distort_world_space: true
-alpha_loss_weight: 0.0005
+alpha_loss_weight: 0.0  # Avoid rewarding opacity on unmasked RGB targets.
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # RGB alone supplies no silhouette to constrain footprint growth.
 alpha_loss_beta_gradients: false  # Keep beta trainable through RGB.
-use_opacity_masks: false  # Set true to supervise opacity from opacity_masks/<camera>.alpha.npz.
+use_opacity_masks: false  # Mask supervision also requires a positive alpha_loss_weight.
 alpha_loss_black_background: false  # Dark pixels can belong to the scene.
 intra_slab_depth_weight: 0.0
 
 # Global quadratic patch regularizer. Set mls_weight to 0 to disable it.
-mls_weight: 0.005
+mls_weight: 0.0075
 mls_start_iteration: 7000
 mls_full_iteration: 20000
 mls_eta: 0.5
@@ -77,10 +67,10 @@ min_surfel_opacity: 0.3
 topology_freeze_last_iterations: 6000
 prune_interval: 100
 prune_after: 400
-inactive_transport_min_score: 5  # Fixed cutoff without delayed refinement. Zero disables transport pruning.
+inactive_transport_min_score: 0.3125  # Fixed per-view cutoff. Zero disables transport pruning.
 # Transport cutoffs follow the delayed refinement window. Higher scores prune more aggressively.
-inactive_transport_min_score_start: 10.0
-inactive_transport_min_score_end: 5.0  # Automatic from footprint area, or set a number for a fixed endpoint.
+inactive_transport_min_score_start: 1.0
+inactive_transport_min_score_end: 0.3125  # Use null to scale with footprint area.
 
 # Delayed refinement schedules the minimum split radius r, pruning area pi*r^2
 # and clone boundary 4*r using the training cameras. Steps are global.
@@ -100,13 +90,12 @@ rebuild_bvh_interval: 0
 densify_after: 400
 densification_stats_skip_interval_start: false
 densification_image_space: true
-densification_absgrad: true  # Sum signed footprint gradients per view.
+densification_absgrad: true  # Sum absolute pixel contributions after combining samples per pixel.
 densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-# These cutoffs use signed gradients scaled by the scene's flux and target P75.
-densification_grad_abs_min: 0.00014
-densification_grad_abs_min_final: 0.00018
+densification_grad_abs_min: 0.00018
+densification_grad_abs_min_final: 0.00022
 densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 

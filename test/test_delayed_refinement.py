@@ -38,7 +38,7 @@ class DelayedRefinementTests(unittest.TestCase):
         original = parse_args(argv=args)
         self.assertTrue(original.densification_delayed_refinement)
         self.assertEqual(original.delayed_refinement_window(30000), (7000, 15000))
-        self.assertEqual(original.inactive_transport_min_score_end, 5.)
+        self.assertEqual(original.inactive_transport_min_score_end, .3125)
         enabled = parse_args(argv=["--densification-delayed-refinement", "--iterations", "15000"])
         self.assertTrue(enabled.densification_delayed_refinement)
         fixed = parse_args(argv=args + ["--no-densification-delayed-refinement"])
@@ -54,6 +54,29 @@ class DelayedRefinementTests(unittest.TestCase):
             resumed = parse_args(argv=["--checkpoint", tmp, "--iterations", "30000"])
             self.assertTrue(resumed.densification_delayed_refinement)
             self.assertEqual((resumed.resume_iteration_offset, resumed.iterations), (15000, 15000))
+
+    def test_legacy_transport_thresholds_convert_once_for_presets_and_checkpoints(self):
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            save_run_config(run, OptimizationConfig(output_dir=run, iterations=10), "test")
+            saved = load_run_config(run)
+            self.assertEqual(saved.pop("transport_score_unit"), "per_view")
+            saved["optimization_config"].update(inactive_transport_min_score=5.,
+                                                 inactive_transport_min_score_start=10.,
+                                                 inactive_transport_min_score_end=None)
+            write_run_config(run, saved)
+            (run / "points_final.ply").write_text("ply\n")
+            for args in (["--config", str(run / RUN_CONFIG_FILENAME)],
+                         ["--checkpoint", tmp, "--iterations", "20"]):
+                restored = parse_args(argv=args)
+                self.assertEqual(restored.inactive_transport_min_score, .3125)
+                self.assertEqual(restored.inactive_transport_min_score_start, .625)
+                self.assertIsNone(restored.inactive_transport_min_score_end)
+            self.assertEqual(load_run_config(run), saved)
+            save_run_config(run, restored, "test")
+            reread = parse_args(argv=["--config", str(run / RUN_CONFIG_FILENAME)])
+            self.assertEqual(reread.inactive_transport_min_score, .3125)
+            self.assertEqual(reread.inactive_transport_min_score_start, .625)
 
     def test_old_snapshots_keep_their_resolved_area(self):
         with TemporaryDirectory() as tmp:
@@ -82,7 +105,7 @@ class DelayedRefinementTests(unittest.TestCase):
         for step, blend in [(0, 0), (4000, 0), (6000, .15625), (8000, .5), (12000, 1), (20000, 1)]:
             active = schedule.at(cfg, step)
             self.assertAlmostEqual(active.densification_scale_min, .01 * .5 ** blend)
-            self.assertAlmostEqual(active.inactive_transport_min_score, 10 * .25 ** blend)
+            self.assertAlmostEqual(active.inactive_transport_min_score, .625 * .25 ** blend)
         with TemporaryDirectory() as tmp:
             run = Path(tmp)
             save_run_config(run, cfg, "test")
@@ -162,7 +185,7 @@ class DelayedRefinementTests(unittest.TestCase):
                 self.assertAlmostEqual(active.densification_scale_min, radius)
                 self.assertAlmostEqual(active.min_surfel_area, math.pi * radius ** 2)
                 self.assertAlmostEqual(cloning_max_scale_for_config(active, 8), 4 * radius)
-                self.assertAlmostEqual(active.inactive_transport_min_score, 10 * .25 ** blend)
+                self.assertAlmostEqual(active.inactive_transport_min_score, .625 * .25 ** blend)
                 self.assertEqual(active.densification_grad_abs_min_final, config.densification_grad_abs_min_final)
                 self.assertEqual(active.min_surfel_opacity, config.min_surfel_opacity)
         self.assertEqual(config.densification_scale_min, 0)
@@ -211,5 +234,5 @@ class DelayedRefinementTests(unittest.TestCase):
             self.assertIsNone(schedule)
             self.assertEqual(cfg.min_surfel_area, .0004)
             self.assertEqual(cfg.densification_scale_min, .003)
-            self.assertEqual(cfg.inactive_transport_min_score, 5)
+            self.assertEqual(cfg.inactive_transport_min_score, .3125)
             self.assertEqual(cloning_max_scale_for_config(cfg, extent), extent * cfg.densification_clone_scale_fraction)

@@ -265,7 +265,6 @@ class PythonRenderer
         bool accumulateDensification = false;
         bool trackDensificationCameras = false;
         bool downweightNormal = false;
-        float densificationGradientScale = 1.0f;
     };
 
 
@@ -3374,7 +3373,7 @@ public:
         for (const auto& sensor : sensors)
             Pale::launchAccumulateDensificationStatistics(queue, densificationAccumulator,
                 sceneGpu.points, gradients, sensor, nullptr, options.downweightNormal,
-                options.trackDensificationCameras, options.densificationGradientScale);
+                options.trackDensificationCameras);
     }
 
     py::dict get_primal_activity_stats()
@@ -4610,9 +4609,6 @@ private:
         options.alphaLossAbsolute = get_b(optionsDictionary, "alpha_loss_absolute", false);
         if (!std::isfinite(options.alphaLossWeight) || options.alphaLossWeight < 0.0f)
             throw std::invalid_argument("alpha_loss_weight must be finite and nonnegative");
-        options.densificationGradientScale = get_f(optionsDictionary, "densification_gradient_scale", 1.0f);
-        if (!std::isfinite(options.densificationGradientScale) || options.densificationGradientScale <= 0.0f)
-            throw std::invalid_argument("densification_gradient_scale must be finite and positive");
         options.densifyEmitters = get_b(optionsDictionary, "emitter_reconstruction", false) &&
                                   get_b(optionsDictionary, "optimize_emitter_geometry", false);
         options.accumulateDensification = get_b(optionsDictionary, "accumulate_densification_stats", false);
@@ -6331,7 +6327,6 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_EMITTER_RECONSTRUCTION") = true;
     m.attr("SUPPORTS_EMITTER_DENSIFICATION") = true;
     m.attr("SUPPORTS_MLS_RADIUS_SCALE") = true;
-    m.attr("SUPPORTS_DENSIFICATION_GRADIENT_SCALE") = true;
     m.attr("SUPPORTS_ALPHA_LOSS_BETA_GRADIENTS") = true;
     m.attr("SUPPORTS_SINGLE_CAMERA_BUFFERS") = true;
     m.attr("BETA_MIN") = Pale::kBetaMin;

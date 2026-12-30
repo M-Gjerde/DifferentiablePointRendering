@@ -10,7 +10,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from config import NATIVE_RENDERER_FIELDS, REGULARIZER_FIELDS, RENDERER_FIELDS, OptimizationConfig
-from run_config import load_run_config, saved_near_frustum_threshold
+from run_config import load_run_config, saved_near_frustum_threshold, saved_transport_settings
 from terminal_output import print_status
 
 
@@ -31,7 +31,6 @@ _CHECKPOINT_DEFAULTS = {
     "alpha_loss_black_background": False,
     "use_opacity_masks": False,
     "alpha_loss_beta_gradients": True,
-    "radiance_scaling": "unscaled",
     "mls_weight": 0.0,
 }
 
@@ -53,6 +52,7 @@ def saved_renderer_settings(run: dict) -> dict:
 
 def _load_checkpoint_run_config(checkpoint_dir: Path) -> dict:
     run = load_run_config(checkpoint_dir)
+    run["optimization_config"] = saved_transport_settings(run)
     previous = run.get("renderer_settings") or {}
     if "rebuild_bvh_interval" in previous:
         run.setdefault("optimization_config", {}).setdefault("rebuild_bvh_interval", previous["rebuild_bvh_interval"])
@@ -157,6 +157,12 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
             raise ValueError("Choose the emitter reconstruction when starting a new run. "
                              "A checkpoint already contains its lighting.")
     config.emitter_reconstruction_output = lamp
+    # Older fixed-light runs always embedded their emitters in the point cloud.
+    representation = _checkpoint_config_value(run_config, "emitter_representation") or "surfels"
+    if "emitter_representation" in cli_overrides and config.emitter_representation != representation:
+        raise ValueError("Choose the emitter representation when starting a new run. "
+                         "A checkpoint already contains its lighting.")
+    config.emitter_representation = representation
     if {"pointcloud_ply", "resume_iteration_offset"} <= cli_overrides:
         checkpoint_points_path = Path(config.pointcloud_ply).expanduser().resolve()
         if not checkpoint_points_path.is_file() or checkpoint_points_path.stat().st_size == 0:
@@ -195,6 +201,7 @@ def configure_checkpoint(config: OptimizationConfig, cli_overrides: set[str]) ->
     # Restore saved training settings; paths and bookkeeping are handled below.
     excluded = {
         "checkpoint", "output_dir", "pointcloud_ply", "iterations", "emitter_reconstruction_output",
+        "emitter_representation",
         "resume_iteration_offset", "output_dir_is_explicit",
         "scene_xml_is_explicit", "pointcloud_ply_is_explicit",
         "assets_root", "scene_xml", "dataset_path", "target_color_space",

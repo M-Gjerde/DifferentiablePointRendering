@@ -10,8 +10,22 @@
 namespace viewer {
     enum class ReconstructionPurpose { Inspect, Basis, Control, Emitter };
 
+    inline void drawEmitterType(bool& mesh) {
+        ImGui::TextUnformatted("Emitter type");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Mesh", mesh)) mesh = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("One two-sided Lambertian light with area-weighted fitted radiance.\n"
+                              "A missing mesh is extracted at startup using the emitter run's cameras.");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Surfels", !mesh)) mesh = false;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Keep each fitted surfel's geometry, opacity, emission and cone angle.");
+    }
+
     class ReconstructionBrowser {
         bool requested_=false,visible_=false,runsChanged_=false,revealSelection_=false;
+        bool meshEmitter_ = true;
         std::filesystem::path root_,folder_,scanRoot_,selection_;
         std::array<char,2048> folderText_{};
         ImGuiTextFilter filter_;
@@ -70,8 +84,9 @@ namespace viewer {
             folders_=reconstructionFolders(folder_);error_.clear();
         }
     public:
-        void open(const std::filesystem::path& root,const std::filesystem::path& selected={}) {
+        void open(const std::filesystem::path& root,const std::filesystem::path& selected={},bool meshEmitter=true) {
             if(root_!=root) {root_=root;runs_.clear();}
+            meshEmitter_=meshEmitter;
             selection_=selected;revealSelection_=true;
             auto folder=root;
             std::error_code error;
@@ -80,6 +95,7 @@ namespace viewer {
             requested_=true;visible_=true;filter_.Clear();datasetFilter_.clear();refresh();
         }
         [[nodiscard]] const std::filesystem::path& selection() const {return selection_;}
+        [[nodiscard]] bool meshEmitter() const {return meshEmitter_;}
         [[nodiscard]] bool scanning() const {return scan_.valid();}
         [[nodiscard]] const std::filesystem::path& currentFolder() const {return folder_;}
         std::optional<std::filesystem::path> draw(bool enabled, ReconstructionPurpose purpose) {
@@ -101,8 +117,8 @@ namespace viewer {
             ImGui::SetNextWindowSize(ImVec2(940,600),ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSizeConstraints(ImVec2(720,440),ImVec2(FLT_MAX,FLT_MAX));
             if(ImGui::BeginPopupModal(title,&visible_)) {
-                ImGui::TextUnformatted(emitter?"Choose an emitter reconstruction to use its optimized surfels as fixed lights.":
-                    control?"Choose a run with recorded mesh CD.":
+                if (emitter) drawEmitterType(meshEmitter_);
+                else ImGui::TextUnformatted(control?"Choose a run with recorded mesh CD.":
                     basis?"Choose a starting checkpoint. Review the optimization config in Training setup before launching.":
                           "Open a saved point cloud, objective history and recorded geometry metrics.");
                 if(!enabled)ImGui::TextWrapped("Stop the current reconstruction before opening a saved run.");

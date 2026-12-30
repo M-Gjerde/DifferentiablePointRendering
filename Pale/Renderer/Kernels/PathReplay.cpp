@@ -1182,10 +1182,14 @@ namespace Pale {
         return ids ? ids[local] : local;
     }
 
+    template <uint32_t> class GroupCameraFootprintAdjoints;
+
+    template <uint32_t cameraGroupSamples>
     static void submitGroupedCameraAdjoints(sycl::queue& queue, const ReplayLaunchArguments* args,
                     uint32_t firstPixel, uint32_t activePixels, const replay::CameraAdjointDraw* draws) {
         const AdjointKernelDispatch dispatch("Group camera footprint adjoints");
-        const auto event = queue.parallel_for<class GroupCameraFootprintAdjoints>(sycl::range<1>(activePixels), [=](sycl::id<1> id) {
+        const auto event = queue.parallel_for<GroupCameraFootprintAdjoints<cameraGroupSamples>>(
+            sycl::range<1>(activePixels), [=](sycl::id<1> id) {
             const uint32_t local = id[0], pixel = replayPixel(args, firstPixel + local);
             const auto& sensor = args->sensor;
             const auto& settings = args->settings;
@@ -1194,7 +1198,7 @@ namespace Pale {
                 sycl::max(settings.surfelIndexForDebugImages, settings.lastSurfelIndexForDebugImages), false, args->primary};
             const auto ray = makePrimaryRayFromPixelJitteredFov(sensor.camera, float(pixel % sensor.width),
                                                                  float(pixel / sensor.width), 0.f, 0.f);
-            replay::groupedCameraAdjoint(sink, settings, draws + local, activePixels, ray);
+            replay::groupedCameraAdjoint<cameraGroupSamples>(sink, settings, draws + local, activePixels, ray);
         });
         dispatch.submitted(event);
     }
@@ -1485,14 +1489,14 @@ namespace Pale {
         const bool shortReplay = cached && specialize && !rims && activePixels && pkg.replayWorkspace;
         const bool bucketLights = settings.pathLightSamples == 1 && scene.shadowGroupCount > 0 &&
                                   scene.shadowGroupCount <= 16;
-        // Keep all samples of a pixel together. At 8 spp a full tile uses
-        // three 655,360-path batches, then the grouped pullback frees the
-        // draw buffer for the next tile on the in-order queue.
-        const bool groupCamera = shortReplay && settings.adjointSamplesPerPixel <= replay::cameraGroupSamples &&
+        // Keep all draws for a pixel together. Shrink tiles above 8 spp to
+        // bound the draw buffer to three path batches at every sample count.
+        const auto spp = settings.adjointSamplesPerPixel;
+        const bool groupCamera = shortReplay && spp <= replay::maxCameraGroupSamples &&
                                  (activeIds || bucketLights || sensor.densificationAbsGradient);
         constexpr uint32_t pathBatch = 655360u;
         const uint32_t tilePixels = groupCamera
-            ? std::min(activePixels, 3u * pathBatch / replay::cameraGroupSamples) : activePixels;
+            ? std::min(activePixels, 3u * pathBatch / std::max(8u, spp)) : activePixels;
         const size_t slots = size_t(tilePixels) * settings.adjointSamplesPerPixel;
         replay::PathTape tape{};
         if (shortReplay && bucketLights && (activeIds || groupCamera)) {
@@ -1542,7 +1546,7 @@ namespace Pale {
         // even when a pixel's net footprint derivative is zero.
         if (sensor.densificationAbsGradient && activePixels && !cameraDraws)
             throw std::invalid_argument("Absolute image gradients require grouped camera replay "
-                                        "(cached path tracing, <=3 bounces, <=8 adjoint spp, no shadow rim draws)");
+                                        "(cached path tracing, <=3 bounces, <=32 adjoint spp, no shadow rim draws)");
         auto launch = [&]<bool shortPath, bool pathWithoutRims, bool directOnly = false,
                           bool withRims = !pathWithoutRims, bool skipPrimaryGather = pathWithoutRims>(
                               uint32_t firstPixel = 0u, uint32_t tile = 0u) {
@@ -1628,11 +1632,15 @@ namespace Pale {
             if (rims) launch.template operator()<true, false>();
             else if (!specialize) launch.template operator()<true, false, false, false>();
             if (specialize) {
+                // Keep the original 8-draw kernel's per-thread storage for low-spp runs.
+                const auto submitCamera = spp <= 8 ? submitGroupedCameraAdjoints<8>
+                                        : spp <= 16 ? submitGroupedCameraAdjoints<16>
+                                                    : submitGroupedCameraAdjoints<replay::maxCameraGroupSamples>;
                 for (uint32_t first = 0; first < activePixels;) {
                     const auto tile = std::min(tilePixels, activePixels - first);
                     launch.template operator()<true, true>(first, tile);
                     if (cameraDraws)
-                        submitGroupedCameraAdjoints(pkg.queue, arguments, first, tile, cameraDraws);
+                        submitCamera(pkg.queue, arguments, first, tile, cameraDraws);
                     first += tile;
                 }
             }

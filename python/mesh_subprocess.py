@@ -64,11 +64,15 @@ def free_vram_gib() -> float | None:
 
 def _run_attempt(command: list[str], cwd: Path, log: BinaryIO) -> int | None:
     """Return the exit code, or None for GPU allocation failure, after reaping the child."""
+    # A private extraction directory must still resolve the launcher's pale build.
+    env = os.environ.copy()
+    if env.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in env["PYTHONPATH"].split(os.pathsep))
     # Native async errors can appear without a newline or process exit. Tail the
     # regular file independently so a full pipe cannot stall the child.
     with open(log.name, "rb") as reader:
         reader.seek(0, os.SEEK_END)
-        with subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT) as child:
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
             tail = b""
             try:
                 while True:

@@ -114,21 +114,28 @@ def select_active_training_camera_ids(
 
 
 def transport_prune_indices(scores, camera_samples, camera_count, min_score, trainable_mask):
-    """Compare interval support in camera-pass units, excluding under-observed surfels.
+    """Threshold mean support per sampled view, including views with no hits.
 
-    Per-surfel exposure handles points appended partway through the window.
+    Each surfel needs a camera pass worth of samples before its first decision.
     A zero threshold disables transport pruning.
     """
     scores = np.asarray(scores, dtype=np.float64)
     camera_samples = np.asarray(camera_samples)
     if min_score <= 0 or camera_count <= 0:
         return np.zeros(0, dtype=np.int64)
-    mean_pass_score = scores * camera_count / np.maximum(camera_samples, 1)
+    mean_view_score = scores / np.maximum(camera_samples, 1)
     return np.flatnonzero(
         np.asarray(trainable_mask, dtype=bool)
         & (camera_samples >= camera_count)
-        & (mean_pass_score < min_score)
+        & (mean_view_score < min_score)
     ).astype(np.int64)
+
+
+def reset_completed_transport_windows(scores, camera_samples, camera_count):
+    """Retain partial windows, including samples from recently appended surfels."""
+    complete = camera_samples >= camera_count
+    scores[complete] = 0
+    camera_samples[complete] = 0
 
 
 def topology_updates_allowed(iteration: int, final_iteration: int, freeze_last_iterations: int) -> bool:

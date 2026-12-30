@@ -1,5 +1,7 @@
 #pragma once
 #include "PathReplayGeometry.h"
+#include <array>
+#include <utility>
 
 namespace Pale::replay {
     constexpr float supportMix = .05f;
@@ -45,8 +47,9 @@ namespace Pale::replay {
         uint32_t slabs, member;
     };
 
-    constexpr uint32_t cameraGroupSamples = 8;
+    constexpr uint32_t maxCameraGroupSamples = 32; // One bit per draw in the live and finished masks.
 
+    template <uint32_t cameraGroupSamples>
     inline void groupedCameraFootprints(const GradientSink& sink, const Vertex& v, Ray ray,
                                         const float* compositing, uint32_t shaded, float3 slabChange,
                                         const CameraAdjointDraw* draws, float3* ends) {
@@ -110,8 +113,10 @@ namespace Pale::replay {
                                         nullptr, kInvalidIndex, sink.primaryHits, sink.pixel);
     }
 
+    template <uint32_t cameraGroupSamples>
     inline void groupedCameraAdjoint(const GradientSink& sink, const PathTracerSettings& settings,
                                      const CameraAdjointDraw* tape, uint32_t activePixels, Ray ray) {
+        static_assert(cameraGroupSamples <= 32);
         CameraAdjointDraw draws[cameraGroupSamples];
         uint32_t live = 0, cachedSlabs = 0;
         for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
@@ -125,8 +130,9 @@ namespace Pale::replay {
         if (!live) return;
         auto newRng = [&](uint32_t j) { return rng::Xorshift128(traversalSeed(settings.seed, sink.pixel, 0,
                                                                         settings.pathSampleOffset + j)); };
-        rng::Xorshift128 rngs[cameraGroupSamples] = {newRng(0), newRng(1), newRng(2), newRng(3),
-                                                     newRng(4), newRng(5), newRng(6), newRng(7)};
+        auto rngs = [&]<size_t... I>(std::index_sequence<I...>) {
+            return std::array{newRng(I)...};
+        }(std::make_index_sequence<cameraGroupSamples>{});
         float3 ends[cameraGroupSamples]{};
         uint32_t visit = 0;
         visitGroupedCameraLayers(sink, settings, ray, cachedSlabs,
@@ -183,8 +189,9 @@ namespace Pale::replay {
                         any |= compositing[j] != 0.f;
                     }
                     if (any)
-                        groupedCameraFootprints(sink, surfelVertex(sink.scene, layer.hits[i], instance), ray,
-                                                compositing, shading ? finished : 0u, change, draws, ends);
+                        groupedCameraFootprints<cameraGroupSamples>(
+                            sink, surfelVertex(sink.scene, layer.hits[i], instance), ray,
+                            compositing, shading ? finished : 0u, change, draws, ends);
                 }
                 for (uint32_t j = 0; j < settings.adjointSamplesPerPixel; ++j) {
                     if (!(finished & (1u << j)))

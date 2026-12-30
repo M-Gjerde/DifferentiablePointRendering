@@ -40,7 +40,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-s", "--dataset-path", type=Path, default=DEFAULT_DATASET,
                         help="Dataset containing images/ (default: %(default)s)")
-    parser.add_argument("--threshold", type=float, default=500,
+    parser.add_argument("--threshold", type=float, default=2000,
                         help="Minimum linear luminance for a white pixel (default: %(default)s)")
     args = parser.parse_args()
     if not np.isfinite(args.threshold):

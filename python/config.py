@@ -255,10 +255,10 @@ class OptimizationConfig:
     prune_interval: int = 100
     prune_after: int = 0
     prune_near_frustum: float | None = None  # Axial depth in scene units. None uses each near_clip, 0 disables.
-    # Mean support per camera pass over the pruning interval; 0 disables transport pruning.
-    inactive_transport_min_score: float = 10.0
+    # Mean support per sampled view, counting misses as zero. Set to 0 to disable pruning by transport.
+    inactive_transport_min_score: float = 0.625
     # Delayed refinement only. An automatic end follows the change in footprint area.
-    inactive_transport_min_score_start: float = 10.0
+    inactive_transport_min_score_start: float = 0.625
     inactive_transport_min_score_end: float | None = None
 
     # Densification: schedule
@@ -274,7 +274,6 @@ class OptimizationConfig:
     densification_stats_skip_interval_start: bool = False  # Only collect stats during the last half of the densification interval
 
     # Densification: gradient signal
-    # Known lighting divides the score by the squared weighted geometric mean of flux and P75 ratios.
     densification_image_space: bool = True  # Use normalized [-1,1] image translation coordinates.
     densification_abs_gradient: bool = False  # Rectify x and y per pixel before camera reduction.
     densification_downweight_normal_gradients: bool = False  # Signed scores only. Ignored for AbsGrad.
@@ -358,14 +357,7 @@ class OptimizationConfig:
     emitter_reconstruction: bool = False
     # Use a fitted lamp as fixed lighting for an ordinary scene reconstruction.
     emitter_reconstruction_output: Path | None = None
-
-    # Fixed lights and linear training targets. Use "unscaled" for preset units.
-    radiance_scaling: str = "known_lighting"
-    # Relative weights within each pair. The two blends are normalized independently.
-    densification_flux_weight: float = 0.55
-    densification_p75_weight: float = 0.45
-    regularization_flux_weight: float = 0.5
-    regularization_median_weight: float = 0.5
+    emitter_representation: str = "surfels"
 
     # Global quadratic patch regularizer, independent of the camera losses.
     mls_weight: float = 0.003112014732766925
@@ -398,22 +390,11 @@ class OptimizationConfig:
     def supports_mls(self) -> bool:
         return self.use_device_training_step and self.optimizer_type.lower() == "adam"
 
-    def known_lighting_weights(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        """Return normalized (flux, P75) and (flux, median) weights without changing the preset."""
-        def normalize(first: float, second: float, name: str) -> tuple[float, float]:
-            total = first + second
-            if first < 0 or second < 0 or not math.isfinite(total) or total <= 0:
-                raise ValueError(f"{name} weights must be finite and nonnegative with a positive sum")
-            return first / total, second / total
-
-        return (
-            normalize(self.densification_flux_weight, self.densification_p75_weight,
-                      "Densification flux and P75"),
-            normalize(self.regularization_flux_weight, self.regularization_median_weight,
-                      "Regularization flux and median"),
-        )
-
     def validate(self) -> None:
+        if self.emitter_representation not in ("mesh", "surfels"):
+            raise ValueError("emitter_representation must be mesh or surfels")
+        if self.emitter_representation == "mesh" and self.emitter_reconstruction_output is None:
+            raise ValueError("Mesh lighting requires --emitter-reconstruction-output")
         if self.emitter_reconstruction_output is not None:
             if self.emitter_reconstruction:
                 raise ValueError("Cannot fit emitters and use a fixed emitter reconstruction in the same run")
@@ -469,10 +450,6 @@ class OptimizationConfig:
 
         if self.rgb_objective not in RGB_OBJECTIVES:
             raise ValueError(f"rgb_objective must be one of {RGB_OBJECTIVES}")
-        if self.radiance_scaling not in ("known_lighting", "unscaled"):
-            raise ValueError("radiance_scaling must be 'known_lighting' or 'unscaled'")
-        if self.radiance_scaling == "known_lighting":
-            self.known_lighting_weights()
         if self.rgb_objective == "relative_huber" and self.target_color_space != "linear":
             raise ValueError("Relative Huber requires linear RGB targets")
         if self.rgb_relative_huber_tail not in ("linear", "sqrt"):
@@ -536,10 +513,10 @@ class OptimizationConfig:
         rs = self.renderer_settings
         if self.densification_abs_gradient and (
             rs.integrator != "path_tracing" or not rs.adjoint_short_path_cache
-            or rs.path_bounces > 3 or rs.adjoint_spp > 8 or rs.adjoint_shadow_footprint_samples
+            or rs.path_bounces > 3 or rs.adjoint_spp > 32 or rs.adjoint_shadow_footprint_samples
         ):
             raise ValueError("--densification-abs-gradient requires grouped path replay "
-                             "(cached path tracing, <=3 bounces, <=8 adjoint spp, no shadow rim draws)")
+                             "(cached path tracing, <=3 bounces, <=32 adjoint spp, no shadow rim draws)")
         if not math.isfinite(self.densification_clone_scale_fraction) or self.densification_clone_scale_fraction <= 0:
             raise ValueError("--densification-clone-scale-fraction must be finite and positive")
 

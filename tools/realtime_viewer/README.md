@@ -246,10 +246,15 @@ their parent's emission, cone angle and group name. The last 1,000 steps
 keep the surfel count fixed. These updates only affect lights during an
 emitter fit with `optimize_emitter_geometry` enabled.
 
-**Run monitor** shows progress and checkpoints. **Open output folder** takes
-you to the run containing `points_final.ply`. To launch the same preset from
-the repository's `python/` directory, use the Python environment and native
-module built for the viewer.
+**Run monitor** shows progress and checkpoints. At the end of the fit, the
+default preset extracts `mesh/fuse_post.ply` from `points_final.ply`. Keep both
+files together in the run folder. **Mesh** uses the triangles for geometry and
+the fitted surfels for radiance. **Surfels** uses the fitted surfels directly.
+The preset skips periodic extraction and texture baking.
+
+To launch the same preset from the repository's `python/` directory, use the
+Python environment and native module built for the viewer. Add
+`--no-save-final-mesh` to skip the final export.
 
 ```bash
 PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training \
@@ -261,59 +266,38 @@ PYTHONPATH=../tools/realtime_viewer/cmake-build-release/pale-training \
 Open **Reconstruction → Training setup**, select the regular scene preset and its
 dataset, then enable **Use reconstructed emitters** under **Dataset**. Click
 **Choose emitter reconstruction…** and select a run in the same world coordinates
-as the scene. You can also paste a run folder or an emitter-only PLY path.
-**Load dataset** shows the original scene before the lighting replacement.
-Click **Start reconstruction** to see the combined scene in the live preview.
+as the scene. Choose **Mesh** or **Surfels** in the dialog or under **Emitter
+type** in Training setup. The viewer starts with Mesh and remembers your choice
+after launch.
 
-The regular run uses the full scene images. It replaces mesh lights and prior
-emitter points with the fitted surfels from `points_final.ply`, falling back to
-the latest readable numbered checkpoint. The optimizer keeps their geometry,
-opacity and spectral emission fixed. The original dataset and emitter run stay
-unchanged. Continuing a scene run uses the lights in its own checkpoint.
+- **Mesh** uses the reconstructed `mesh/fuse_post.ply` as one uniform, two-sided
+  Lambertian area light. If no matching mesh exists, the trainer extracts one
+  from the fitted surfels and saved emitter cameras at startup. The new scene
+  run stores its own copy under `emitters/`. Radiance comes from the fitted
+  spectral amplitudes, weighted by effective surfel area and projected through
+  the scene's camera response. Mesh vertex colors do not set the brightness.
+- **Surfels** keeps each fitted surfel's geometry, opacity, spectral emission
+  and cone angle. Choose this for spatially varying or directional emission,
+  or when pasting a standalone emitter-only PLY without its run.
 
-The `known_lighting` preset uses the horse rig and its 16 linear training
-images as a reference. It pools each training pixel's linear RGB RMS
-(`sqrt((R² + G² + B²)/3)`), excluding zero and nonfinite values. Changing
-the training views or exposure can change the median and 75th percentile.
+Both modes use `points_final.ply` or the latest readable numbered checkpoint.
+**Load dataset** previews the original scene. **Start reconstruction** replaces
+the dataset's mesh lights and emitting points with the selected fixed lighting.
+The original dataset and emitter run stay unchanged. Continuing a scene run
+uses the lighting saved in its checkpoint.
 
-- The flux ratio `f` divides total luminance-weighted emitted flux by the
-  reference flux of approximately 750. Relative Huber anchor, floor and
-  delta scale by `f`. Adam epsilon scales by `f²`. Learning rates stay in
-  their original units.
-- The median ratio `m` divides the target median by 0.48388723. The
-  regularization ratio is the weighted arithmetic mean of `f` and `m`.
-  Its square, `((f + m)/2)²` by default, scales alpha, depth distortion,
-  normal consistency, intra-slab depth and MLS weights, including viewer edits.
-- The P75 ratio `p` divides the target 75th percentile by 0.64691631. The
-  densification ratio `d` is the weighted geometric mean of `f` and `p`,
-  defaulting to `f^0.55 * p^0.45`. The renderer multiplies the score by
-  `1/d²` once.
+On the command line, add `--emitter-representation mesh` to
+`--emitter-reconstruction-output /path/to/emitter/run`. Existing commands
+default to `surfels`.
 
-| Preset setting | CLI override | Default |
-|---|---|---:|
-| `densification_flux_weight` | `--densification-flux-weight` | 0.55 |
-| `densification_p75_weight` | `--densification-p75-weight` | 0.45 |
-| `regularization_flux_weight` | `--regularization-flux-weight` | 0.50 |
-| `regularization_median_weight` | `--regularization-median-weight` | 0.50 |
+Training uses the configured RGB loss parameters, regularization weights and
+densification thresholds directly. Camera extent still controls the separate
+position learning rate and surfel size schedules when enabled.
 
-Each pair is normalized independently. Use finite, nonnegative weights
-with a positive sum. For example, `55` and `45` give the same blend as
-`0.55` and `0.45`. To restore median-only regularization, use
-`--regularization-flux-weight 0 --regularization-median-weight 1`.
-
-Mesh lights emit on both sides. For fixed surfels, the flux integral accounts
-for opacity, beta, the emission cone and the camera response. It excludes
-occlusion. Doubling all lengths quadruples flux at constant radiance, so
-use consistent scene units.
-
-The run records these ratios, target statistics and effective weights in
-`radiance_scaling.json`. Resuming recomputes them from the fixed lights and
-training targets, including for runs created with earlier scaling methods.
-Camera extent still controls the separate position learning rate and
-surfel size schedules when enabled.
-
-The relative GGX presets start the threshold at `0.00004` and raise it to
-`0.00006` between steps 12,000 and 20,000.
+The relative GGX presets raise the gradient threshold from `0.00014` to
+`0.00018` between steps 12,000 and 20,000. With absolute image gradients,
+cached path replay groups up to 32 adjoint samples per pixel before taking
+absolute values. This mode requires at most three bounces and no shadow rim draws.
 
 The optional `densification_min_observation_fraction` limits the influence
 of sporadic gradients on cloning and splitting. At `0.6`, a 200-step window
@@ -506,7 +490,7 @@ are omitted from the rate chart.
   **Relative Huber** is the GGX default. For each pixel multiply the residual by
   $w=a/\sqrt{(T_R^2+T_G^2+T_B^2)/3+f^2}$ before applying Huber.
   **Radiance anchor** $a$ defaults to 0.1 and **Relative floor** $f$ to 0.02.
-  Known lighting scales both and the Huber threshold once. Enter values in base units.
+  Enter the anchor, floor and Huber delta in the linear units of the training images.
   Use --rgb-relative-anchor and --rgb-relative-floor for CLI overrides.
   The `ggx_bounded_relative_default.yaml` preset uses the standard linear Huber tail.
   Pass `--rgb-relative-huber-tail sqrt` to reduce the slope above delta while
@@ -1463,16 +1447,17 @@ Pass a unit RGB image to `render_backward` to obtain these sensitivities.
 
 ## Transport contribution inspection
 
-Press **R** to load an optimization snapshot, then select **Contribution scores**
-in **Display**. The first analysis
-renders every saved scene camera at its native resolution using the native
-camera/shadow activity counters. Results are cached while orbiting. In **Display → View options**, choose a camera, or **All training cameras (one cycle)**, and choose
-combined, camera-only, or shadow-only support. Held-out cameras are available
-individually but excluded from the training aggregate.
+Press **R** to load an optimization snapshot, then select **Transport contribution score**
+in **Display**. The first analysis renders every saved camera at its native
+resolution and caches the results while you orbit. In **Display → View options**,
+choose **Mean across training cameras** or an individual camera. You can inspect
+combined, camera-only or shadow-only support. The mean includes training views
+with zero support and excludes held-out cameras.
 
-**Passing score** defaults to 10. Pink surfels have scores strictly below the
-threshold; green surfels pass. Changing the threshold or score source recolors
-the cached data immediately. **X-ray affected centers** draws pink markers even
+**Passing score per view** starts at the configured default (0.625).
+**Reset passing score to config default** restores that value. Pink surfels
+fall strictly below the threshold. Green surfels pass. Changing the threshold
+or score source recolors the cached data immediately. **X-ray affected centers** draws pink markers even
 behind opaque blockers; click one to inspect its per-camera camera/shadow scores.
 Markers for the selected editable surfel have a white ring. At most 20,000
 on-screen markers are drawn; **Select next affected surfel** also reaches entries
@@ -1488,11 +1473,12 @@ training configuration, or delete points.
 
 Camera support sums incoming transmission times local-layer member opacity
 weight. Shadow support sums receiver weight times incoming shadow transmission
-times blocker opacity. The combined training-camera aggregate uses the same score
-rule as inactive-transport pruning. It recomputes the current snapshot, rather
-than recovering historical training-cycle values: geometry changed during that
-cycle, and sampled shadow rays may differ. These scores measure direct camera and
-shadow support, not indirect-light importance or exact loss change on deletion.
+times blocker opacity. **Camera + shadow** averages the combined support over
+one sample per training camera when you select the training mean. Inactive
+transport pruning averages over the views sampled during its measurement
+window. The preview can differ from past pruning decisions because the camera
+mix, geometry and sampled shadow rays can change. These scores measure direct
+camera and shadow support.
 
 ### Terminal transmittance loss preview
 

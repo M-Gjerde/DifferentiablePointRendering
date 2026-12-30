@@ -4,7 +4,7 @@ This project is a **SYCL 2020 compliant** physically based differentiable render
 
 The [PBdR development context](README_PBDR_CONTEXT.md) describes the renderer and training code, benchmark conventions, and measured behavior of sparse surfel reconstruction.
 
-Before starting a reconstruction trial, read the [GGX trial context](README_PBDR_CONTEXT.md#ggx-trial-context) for the Gnome results, radiance scaling tests and mesh scoring protocol.
+Before starting a reconstruction trial, read the [GGX trial context](README_PBDR_CONTEXT.md#ggx-trial-context) for the Gnome results and mesh scoring protocol.
 
 The [PBdR viewer](tools/realtime_viewer/README.md) opens [The Clearing](Assets/Starter/README.md), a fully editable beta-surfel scene with two spectral area emitters.
 Open **File → Example scenes** to explore the [path tracing examples](Assets/PathTracing/README.md).
@@ -292,7 +292,7 @@ With default timing for 30,000 steps, the radius stays at `r0` through step 10,0
 * **Cloning** applies to eligible parents with `max(su, sv) <= 4r` when enabled.
 * **Splitting** requires each proposed child axis to be at least `r`. A thin
   surfel can survive area pruning and still fail this check.
-* **Transport pruning** starts at `inactive_transport_min_score_start` (default 10).
+* **Transport pruning** starts at `inactive_transport_min_score_start` (default 0.625 per view).
   With `inactive_transport_min_score_end: null`, the cutoff follows
   `start_score * (r / r0)²`. A numeric end sets an independent target for
   the same refinement window. Positive endpoints interpolate in log space.
@@ -482,26 +482,29 @@ float values, including those outside the display range.
 
 ### Monitor optimization metrics
 
-Inactive-transport pruning accumulates a combined camera and shadow support score
-between pruning operations. A camera hit contributes its incoming
-transmittance times its symmetric slab member weight. A shadow hit contributes
-the receiver's camera weight times incoming shadow transmittance times the
-blocker's effective opacity. Thus ten fully effective hits score 10, while one
-hundred hits of weight 0.1 also score approximately 10. This score does not
-depend on BSDF brightness or gradient magnitude and does not change opacity.
+Inactive-transport pruning uses each surfel's **mean support per sampled view**.
+A camera hit contributes incoming transmittance times its symmetric slab member
+weight. A shadow hit contributes the receiver's camera weight times incoming
+shadow transmittance times the blocker's effective opacity. Divide the sum of
+these contributions by the number of camera samples since the surfel was added
+or last evaluated. Views with no hits count as zero. Sampling the same views
+twice leaves the mean unchanged.
 
-`--prune-interval` (default `100`) schedules transport, area, opacity and any
-enabled near-frustum pruning together. Zero disables all pruning.
-Transport scores are normalized to one camera
-pass by multiplying accumulated support by the number of training views and
-dividing by each surfel's observed camera-sample count. Thus changing the interval
-does not multiply the threshold's effective scale.
-`--inactive-transport-min-score` defaults to `10`; scores at or above this
-threshold survive, and `0` disables transport pruning alone. The former
-`--inactive-transport-prune-cycles` setting has been removed. New surfels accumulate
-their own samples and are exempt until they have at least one camera pass's worth
-of observations. This is not a guaranteed 100-iteration lifetime for new surfels.
-The existing pruning start and topology freeze still apply.
+`--prune-interval` (default `100`) schedules checks for transport, area, opacity
+and enabled near-frustum pruning. Zero disables all pruning. A surfel needs at
+least as many camera samples as there are training views before a transport
+decision. Only completed windows reset. With 104 cameras and one view per step,
+an established surfel starting a fresh window accumulates 200 samples across
+two checks. New surfels keep their own partial windows. Area, opacity and
+near-frustum checks still run every 100 steps.
+
+`--inactive-transport-min-score` defaults to `0.625` per view. Equality survives
+and zero disables transport pruning. The GGX presets schedule the cutoff from
+`0.625` to `0.3125`, preserving the previous 16-view Horse thresholds of 10 and 5.
+New run snapshots record `transport_score_unit: per_view`. Loading an older
+snapshot as a preset or checkpoint divides its stored thresholds by 16 once.
+For legacy flat YAML presets or CLI values, divide the old cutoffs by 16 when
+adopting this calibration. The pruning start and topology freeze still apply.
 When pruning and densification coincide, all scheduled removals are excluded from
 densification selection. Children are created only from surviving parents and
 begin accumulating transport support for the next pruning interval.

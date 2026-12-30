@@ -10,6 +10,17 @@ import yaml
 RUN_CONFIG_FILENAME = "run_config.yaml"
 
 
+def saved_transport_settings(run: dict) -> dict:
+    """Convert legacy snapshot cutoffs using the 16-view Horse calibration."""
+    settings = dict(run.get("optimization_config") or {})
+    if run.get("transport_score_unit") is None:
+        for name in ("inactive_transport_min_score", "inactive_transport_min_score_start",
+                     "inactive_transport_min_score_end"):
+            if settings.get(name) is not None:
+                settings[name] = float(settings[name]) / 16
+    return settings
+
+
 def saved_near_frustum_threshold(settings: dict) -> float | None:
     """Keep pruning disabled for runs that predate the switch. New runs store an explicit null or depth."""
     value = settings.get("prune_near_frustum", 0.0)

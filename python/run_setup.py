@@ -7,7 +7,9 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from terminal_output import print_status
 from config import OptimizationConfig
@@ -89,6 +91,42 @@ def _emitter_scene(scene_xml: str | Path) -> ET.ElementTree:
     return ET.ElementTree(root)
 
 
+def _extract_emitter_mesh(config: OptimizationConfig, points: Path, target: Path) -> None:
+    """Run the standard TSDF extractor against the lamp's cameras, in private output."""
+    from fixed_emitters import emitter_run
+    from run_config import load_run_config, write_run_config
+    from training import extract_mesh_from_point_cloud
+    from viewer_mesh_export import ascii_surfel_copy
+
+    run = emitter_run(points)
+    saved = load_run_config(run)
+    settings = saved.get("optimization_config") or {}
+    print_status(f"Extracting fixed emitter mesh from {points}", flush=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        work = Path(tmp)
+        # A relocated emitter run may still record its original absolute scene path.
+        saved.update(scene_xml=str(run / "scene.xml"), assets_root=str(config.assets_root))
+        write_run_config(work, saved)
+        extraction = replace(
+            config, output_dir=work, mesh_export_learned_normals=False, mesh_tsdf_settings=None,
+            mesh_extraction_depth_key=settings.get("mesh_extraction_depth_key", "front_depth"),
+            mesh_extraction_mesh_res=settings.get("mesh_extraction_mesh_res", 2048),
+            mesh_extraction_num_cluster=settings.get("mesh_extraction_num_cluster", 0),
+            mesh_extraction_use_slab_consensus=settings.get("mesh_extraction_use_slab_consensus"),
+            mesh_extraction_median_depth_retain_last_hit=settings.get("mesh_extraction_median_depth_retain_last_hit", False),
+        )
+        cloud = ascii_surfel_copy(points, work / "points.ply")
+        # Keep the raw fusion, diagnostic images and temporary asset registry
+        # out of the scene run. Only the final triangle mesh is needed.
+        mesh = extract_mesh_from_point_cloud(extraction, cloud, work / "mesh", "[Emitter]",
+                                             working_directory=work)
+        if mesh is None:
+            log = target.parent / "extraction.log"
+            shutil.copy2(work / "mesh/extraction.log", log)
+            raise RuntimeError(f"Emitter mesh extraction failed. See {log} or select Surfels.")
+        mesh.replace(target)
+
+
 def prepare_run(config: OptimizationConfig) -> None:
     configure_paths_from_dataset_folder(config)
     config.assets_root = Path(config.assets_root).expanduser().resolve()
@@ -120,31 +158,46 @@ def prepare_run(config: OptimizationConfig) -> None:
         raise ValueError(f"Viewer launches require a fresh output directory: {config.output_dir}")
     if config.mesh_tsdf_settings is not None and config.mesh_tsdf_settings.is_relative_to(config.output_dir.resolve()):
         raise ValueError("--mesh-tsdf-settings must be outside the output directory cleared at startup")
-    filtered_scene = fixed = None
+    filtered_scene = fixed = emitter_mesh = None
     if config.emitter_reconstruction or config.emitter_reconstruction_output is not None:
         sources = [dataset_image_directory(config.dataset_path), config.dataset_path / "masks",
                    config.scene_xml, config.pointcloud_ply]
         if config.emitter_reconstruction:
             filtered_scene = _emitter_scene(config.scene_xml)
         else:
-            from fixed_emitters import prepare_fixed_emitters, scene_without_mesh_emitters
+            from fixed_emitters import EMITTER_MESH, prepare_fixed_emitters, restore_mesh_emitter, scene_without_mesh_emitters
             sources.append(config.emitter_reconstruction_output)
             if config.checkpoint is None:
                 fixed = prepare_fixed_emitters(config.scene_xml, config.pointcloud_ply,
-                                               config.emitter_reconstruction_output, config.assets_root)
+                                               config.emitter_reconstruction_output, config.assets_root,
+                                               representation=config.emitter_representation,
+                                               response_matrix=config.renderer_settings.emitter_response_matrix)
                 config.emitter_reconstruction_output = fixed.emitter_ply
                 sources.append(fixed.emitter_ply)
+                emitter_mesh = fixed.mesh_ply
             else:
-                # The checkpoint already contains the lights. Filter any explicit
-                # scene override as well to avoid reintroducing a reference mesh.
+                # Even with an explicit scene override, use only the saved lighting.
                 filtered_scene = scene_without_mesh_emitters(config.scene_xml, config.assets_root)
+                if config.emitter_representation == "mesh":
+                    emitter_mesh = restore_mesh_emitter(filtered_scene, config.checkpoint)
+            if emitter_mesh is not None:
+                sources.append(emitter_mesh)
         for path in sources:
             if Path(path).expanduser().resolve().is_relative_to(config.output_dir.resolve()):
                 raise ValueError(f"Emitter input must be outside the output directory cleared at startup: {path}")
     config.output_dir = _recreate_output_dir(config.output_dir)
+    if config.emitter_reconstruction_output is not None and config.emitter_representation == "mesh":
+        target = config.output_dir / EMITTER_MESH
+        target.parent.mkdir()
+        if emitter_mesh is None:
+            _extract_emitter_mesh(config, fixed.emitter_ply, target)
+        else:
+            shutil.copy2(emitter_mesh, target)
+        print_status(f"Fixed emitter mesh     : {target}")
     if fixed is not None:
         config.scene_xml, config.pointcloud_ply = fixed.write(config.output_dir)
-        print_status(f"Fixed emitter surfels  : {fixed.emitter_count} from {fixed.emitter_ply}")
+        if config.emitter_representation == "surfels":
+            print_status(f"Fixed emitter surfels  : {fixed.emitter_count} from {fixed.emitter_ply}")
     elif filtered_scene is not None:
         config.scene_xml = str(config.output_dir / "scene.xml")
         filtered_scene.write(config.scene_xml, encoding="utf-8", xml_declaration=True)
@@ -185,6 +238,7 @@ def print_run_configuration(
         ("lr_emission", config.learning_rate_emission),
         ("emitter_reconstruction", config.emitter_reconstruction),
         ("emitter_reconstruction_output", config.emitter_reconstruction_output),
+        ("emitter_representation", config.emitter_representation if config.emitter_reconstruction_output else None),
         (
             "position_lr_decay",
             f"{config.use_position_lr_decay} "

@@ -8,12 +8,6 @@ one_camera_per_iteration: true
 camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 target_color_space: linear
-# Flux scales RGB. Known lighting normalizes the two weight pairs independently.
-radiance_scaling: known_lighting
-densification_flux_weight: 0.55  # Geometric mean with the target P75 ratio.
-densification_p75_weight: 0.45
-regularization_flux_weight: 0.50  # Arithmetic mean with the target median ratio.
-regularization_median_weight: 0.50
 rgb_objective: relative_huber
 # Huber is applied to (prediction - target) * anchor / hypot(target RGB RMS, floor).
 # Dark-pixel weight is bounded by the anchor divided by the floor.
@@ -77,10 +71,10 @@ min_surfel_opacity: 0.3
 topology_freeze_last_iterations: 6000
 prune_interval: 100
 prune_after: 400
-inactive_transport_min_score: 5  # Fixed cutoff without delayed refinement. Zero disables transport pruning.
+inactive_transport_min_score: 0.3125  # Fixed per-view cutoff. Zero disables transport pruning.
 # Transport cutoffs follow the delayed refinement window. Higher scores prune more aggressively.
-inactive_transport_min_score_start: 10.0
-inactive_transport_min_score_end: 5.0  # Automatic from footprint area, or set a number for a fixed endpoint.
+inactive_transport_min_score_start: 0.625
+inactive_transport_min_score_end: 0.3125  # Use null to scale with footprint area.
 
 # Delayed refinement schedules the minimum split radius r, pruning area pi*r^2
 # and clone boundary 4*r using the training cameras. Steps are global.
@@ -104,7 +98,6 @@ densification_absgrad: true
 densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-# The scene's flux and target P75 scale these cutoffs.
 densification_grad_abs_min: 0.00014
 densification_grad_abs_min_final: 0.00018
 densification_grad_abs_min_decay_start_iteration: 12_000

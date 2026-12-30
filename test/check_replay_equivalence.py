@@ -35,11 +35,9 @@ def capture(args):
     settings = dict(saved_renderer_settings(cfg), single_camera_buffers=True)
     dataset = Path(cfg["dataset_path"]).resolve()
     points = run / "points" / f"iter_{args.iteration:05d}_points.ply"
-    weights = json.loads((run / "radiance_scaling.json").read_text())["effective"]
-    options = {k: weights[k] for k in ("rgb_relative_anchor", "rgb_relative_floor",
-                                        "rgb_huber_delta", "alpha_loss_weight")}
-    options.update({k: opt[k] for k in ("alpha_loss_absolute", "alpha_loss_opacity_only",
-                                         "alpha_loss_beta_gradients")})
+    options = {k: opt[k] for k in ("rgb_relative_anchor", "rgb_relative_floor", "rgb_huber_delta",
+                                     "alpha_loss_weight", "alpha_loss_absolute", "alpha_loss_opacity_only",
+                                     "alpha_loss_beta_gradients")}
     options["rgb_relative_huber_tail"] = opt.get("rgb_relative_huber_tail", "linear")
     for k in ("denoise_forward", "denoise_adjoint_source"):
         options[k] = cfg["renderer_config"][k]
