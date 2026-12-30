@@ -20,7 +20,7 @@ rgb_relative_floor: 0.06
 optimizer_type: adam
 use_device_training_step: true
 learning_rate: 1
-learning_rate_position: 0.00018
+learning_rate_position: 0.00036
 use_position_lr_scene_scale: true
 learning_rate_rotation: 0.0075
 learning_rate_scale: 0.004
@@ -40,13 +40,13 @@ lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.003
+normal_consistency_weight: 0.002
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.03
+depth_distort_weight: 0.015
 depth_distort_start_iteration: 2000
 depth_distort_world_space: true
-alpha_loss_weight: 0.00075
+alpha_loss_weight: 0.001
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # Let the silhouette constrain surfel geometry.
@@ -118,7 +118,7 @@ save_interval: 0
 enable_metrics: false
 enable_image_preview: false
 auto_dataset_ground_truth: true  # Score exported meshes against dataset gt.ply when available.
-mesh_extraction_interval: 2000
+mesh_extraction_interval: 1000
 mesh_extraction_depth_key: front_depth
 mesh_extraction_use_slab_consensus: null
 mesh_extraction_median_depth_retain_last_hit: false
