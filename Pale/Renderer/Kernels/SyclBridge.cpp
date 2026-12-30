@@ -48,7 +48,10 @@ namespace Pale {
             return;
         }
         queue.fill(gradients.gradPosition, float3{0.0f, 0.0f, 0.0f}, pointCount);
-        queue.fill(gradients.cloneSignal, float3{0.0f, 0.0f, 0.0f}, pointCount);
+        // A null cloneSignal disables footprint writes and preserves the
+        // statistics of a separate density replay across the optimizer pass.
+        if (gradients.cloneSignal)
+            queue.fill(gradients.cloneSignal, float3{0.0f, 0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradRotation, float3{0.0f, 0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradScale, float2{0.0f, 0.0f}, pointCount);
         queue.fill(gradients.gradAlbedo, float3{0.0f, 0.0f, 0.0f}, pointCount);
@@ -64,9 +67,11 @@ namespace Pale {
                 queue.fill(gradients.gradPositionPerPrimitivePerCamera, float3{0.0f, 0.0f, 0.0f}, primitiveCameraCount);
                 queue.fill(gradients.gradPositionRecordCountPerPrimitivePerCamera, 0u, primitiveCameraCount);
             }
-            queue.fill(gradients.cloneSignalPerPrimitivePerCamera, float3{0.0f, 0.0f, 0.0f}, primitiveCameraCount);
-            queue.fill(gradients.cloneImageSignalPerPrimitivePerCamera, float3{0.0f, 0.0f, 0.0f}, primitiveCameraCount);
-            queue.fill(gradients.cloneSignalRecordCountPerPrimitivePerCamera, 0u, primitiveCameraCount);
+            if (gradients.cloneSignal) {
+                queue.fill(gradients.cloneSignalPerPrimitivePerCamera, float3{0.0f, 0.0f, 0.0f}, primitiveCameraCount);
+                queue.fill(gradients.cloneImageSignalPerPrimitivePerCamera, float3{0.0f, 0.0f, 0.0f}, primitiveCameraCount);
+                queue.fill(gradients.cloneSignalRecordCountPerPrimitivePerCamera, 0u, primitiveCameraCount);
+            }
         }
     }
 
@@ -105,7 +110,7 @@ namespace Pale {
             if (ScopedTimerDetail::isProfilingEnabled()) pkg.queue.wait_and_throw();
         }
 
-        if (computeCloneStatistics) {
+        if (computeCloneStatistics && pkg.gradients.cloneSignal) {
             ScopedTimer timer("Adjoint compute clone signal stats", spdlog::level::debug);
             computePerPrimitiveCloneSignalStats(pkg);
             if (ScopedTimerDetail::isProfilingEnabled()) pkg.queue.wait_and_throw();

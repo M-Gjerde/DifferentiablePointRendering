@@ -33,6 +33,8 @@ from run_config import find_run_config, read_run_config
 RUN_CONFIG_PARAMETERS = [
     "iterations",
     "optimizer_type",
+    "rgb_objective",
+    "rgb_relative_normalization",
     "learning_rate",
     "densification_delayed_refinement",
     "densification_delayed_refinement_start_iteration",
@@ -50,6 +52,7 @@ RUN_CONFIG_PARAMETERS = [
     "densification_scale_min",
     "densification_use_cloning",
     "densification_clone_scale_fraction",
+    "densification_split_max_camera_share",
     "densification_clone_second_view_ratio",
     "densification_clone_second_view_start_iteration",
     "densification_split_method",

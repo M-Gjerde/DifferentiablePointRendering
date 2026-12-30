@@ -265,6 +265,7 @@ def print_run_configuration(
         ("densification_ev_split_reduce_opacity", config.densification_ev_split_reduce_opacity),
         ("densification_use_cloning", config.densification_use_cloning),
         ("densification_clone_scale_fraction", "scheduled" if delayed else config.densification_clone_scale_fraction),
+        ("densification_split_max_camera_share", config.densification_split_max_camera_share),
         ("densification_clone_second_view_ratio", config.densification_clone_second_view_ratio),
         ("densification_clone_second_view_start_iteration", config.densification_clone_second_view_start_iteration),
         (

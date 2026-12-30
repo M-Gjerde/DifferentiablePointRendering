@@ -150,6 +150,7 @@ def make_under_reconstruction_clones(
         generator=None,
         split_method="beta_footprint",
         ev_split_reduce_opacity=True,
+        split_view_supported=None,
 ):
     """Optionally clone small surfels within their footprint and split larger ones.
 
@@ -238,6 +239,12 @@ def make_under_reconstruction_clones(
             if supported.shape != clone_mask.shape:
                 raise ValueError("Clone camera support must have one entry per surfel")
             selected &= ~clone_mask | supported
+
+        if split_view_supported is not None:
+            supported = torch.as_tensor(split_view_supported, dtype=torch.bool, device=device)
+            if supported.shape != clone_mask.shape:
+                raise ValueError("Split camera support must have one entry per surfel")
+            selected &= clone_mask | supported
 
         if split_method == "ev_split":
             ev_sources = torch.nonzero(selected & ~clone_mask, as_tuple=True)[0]

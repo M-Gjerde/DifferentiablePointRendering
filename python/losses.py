@@ -106,18 +106,24 @@ def _validate_huber_delta(delta: float, target_scale: float) -> None:
         raise ValueError("Huber delta must be finite, positive and exclusive with rgb_target_scale")
 
 
-def _relative_huber_weight(target, delta, anchor, floor, tail):
-    """Fixed per-pixel multiplier shared by the RGB channels."""
+def _relative_huber_weight(prediction, target, delta, anchor, floor, tail, normalization):
+    """One detached scale per RGB pixel. Density-only replay requests detached_max separately."""
     if tail not in ("linear", "sqrt"):
         raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
+    if normalization not in ("reference", "detached_max", "densification_only"):
+        raise ValueError("rgb_relative_normalization must be 'reference', 'detached_max' or 'densification_only'")
     if anchor == 0 and floor == 0:
         if tail == "sqrt":
             raise ValueError("The sqrt tail requires relative Huber")
+        if normalization != "reference":
+            raise ValueError("Prediction normalization requires relative Huber")
         return 1.0
     if not (delta > 0 and np.isfinite(anchor) and anchor > 0 and np.isfinite(floor) and floor > 0):
         raise ValueError("Relative Huber requires positive finite delta, anchor and floor")
-    rgb = np.asarray(target, dtype=np.float64)
-    return anchor / np.hypot(np.sqrt(np.mean(rgb ** 2, axis=-1, keepdims=True)), floor)
+    rms = np.sqrt(np.mean(target ** 2, axis=-1, keepdims=True))
+    if normalization == "detached_max":
+        rms = np.maximum(rms, np.sqrt(np.mean(prediction ** 2, axis=-1, keepdims=True)))
+    return anchor / np.hypot(rms, floor)
 
 
 def compute_l2_grad(
@@ -125,16 +131,18 @@ def compute_l2_grad(
     denoise_adjoint_source: bool | None = None, rgb_target_scale: float = 0.0, denoise_forward: bool = False,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
     rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
-    rgb_relative_huber_tail: str = "linear",
+    rgb_relative_huber_tail: str = "linear", rgb_relative_normalization: str = "reference",
 ) -> np.ndarray:
     """Camera source for independent replay. Evaluate the loss derivative at
-    the estimated linear RGB, treating OIDN as a radiance estimate only.
+    the estimated linear RGB with the per-pixel weight held fixed. Neither
+    the denoiser nor the predicted RMS contributes a derivative.
     """
     # Older callers passed only denoise_forward. Training supplies the source switch explicitly.
     prediction = _prediction(rendered, denoise_forward if denoise_adjoint_source is None else denoise_adjoint_source)
-    diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64))
-    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
-                                    rgb_relative_huber_tail)
+    target = np.asarray(target, dtype=np.float64)
+    diff = _rgb_residual(prediction, target)
+    weight = _relative_huber_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                    rgb_relative_huber_tail, rgb_relative_normalization)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_target_scale)
         diff *= weight
@@ -154,13 +162,14 @@ def compute_l2_loss(
     denoise_forward: bool = False, rgb_target_scale: float = 0.0, denoise_adjoint_source: bool | None = None,
     rgb_huber_delta: float = 0.0, rgb_weights: np.ndarray | None = None,
     rgb_relative_anchor: float = 0.0, rgb_relative_floor: float = 0.0,
-    rgb_relative_huber_tail: str = "linear",
+    rgb_relative_huber_tail: str = "linear", rgb_relative_normalization: str = "reference",
 ) -> float:
     """Mean forward RGB objective. Only denoise_forward affects the reported prediction."""
     prediction = _prediction(rendered, denoise_forward)
-    diff = _rgb_residual(prediction, np.asarray(target, dtype=np.float64))
-    weight = _relative_huber_weight(target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
-                                    rgb_relative_huber_tail)
+    target = np.asarray(target, dtype=np.float64)
+    diff = _rgb_residual(prediction, target)
+    weight = _relative_huber_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                    rgb_relative_huber_tail, rgb_relative_normalization)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_target_scale)
         magnitude = np.abs(weight * diff)

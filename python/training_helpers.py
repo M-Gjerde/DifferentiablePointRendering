@@ -1153,6 +1153,7 @@ def compute_snapshot_adjoint_images(
         rgb_relative_floor: float = 0.0,
         rgb_weights: dict[str, np.ndarray] | None = None,
         rgb_relative_huber_tail: str = "linear",
+        rgb_relative_normalization: str = "reference",
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
 
@@ -1169,6 +1170,7 @@ def compute_snapshot_adjoint_images(
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
             rgb_relative_huber_tail=rgb_relative_huber_tail,
+            rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
 
@@ -1298,6 +1300,7 @@ def compute_initial_losses_and_save_outputs(
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
         rgb_relative_huber_tail: str = "linear",
+        rgb_relative_normalization: str = "reference",
         rgb_weights: dict[str, np.ndarray] | None = None,
         surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
@@ -1355,6 +1358,7 @@ def compute_initial_losses_and_save_outputs(
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
             rgb_relative_huber_tail=rgb_relative_huber_tail,
+            rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
         )
         initial_rgb_loss += rgb_loss_value
@@ -1793,10 +1797,19 @@ def maybe_make_densification_result(
             if camera_sum is None:
                 raise ValueError("Per-camera sums are required for the clone second-view decision")
             clone_supported = clone_second_view_support(camera_sum, config.densification_clone_second_view_ratio)
+        split_supported = None
+        share_limit = config.densification_split_max_camera_share
+        if share_limit < 1.0:
+            if camera_sum is None or camera_sum.ndim != 2 or camera_sum.shape[1] == 0:
+                raise ValueError("Per-camera sums are required for the split camera share limit")
+            # Sum repeated visits per camera before testing dominance. The shared
+            # visibility denominator cancels in the ratio. Leave rankings unchanged.
+            total = camera_sum.sum(axis=1, dtype=np.float64)
+            split_supported = (total > 0) & (camera_sum.max(axis=1) <= share_limit * total)
         result = density.make_under_reconstruction_clones(
             positions=positions, rotations=rotations, scales=scales, albedos=albedos,
             opacities=opacities, betas=betas, powers=powers,
-            clone_view_supported=clone_supported,
+            clone_view_supported=clone_supported, split_view_supported=split_supported,
             generator=generator,
             split_method=config.densification_split_method,
             ev_split_reduce_opacity=config.densification_ev_split_reduce_opacity,

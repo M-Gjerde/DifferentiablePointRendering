@@ -15,6 +15,7 @@ MAX_SPLAT_EVENTS_PER_RAY = 64
 MAX_LOCAL_SURFEL_HITS = 32
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
 RGB_OBJECTIVES = ("linear", "target", "huber", "relative_huber")
+RGB_RELATIVE_NORMALIZATIONS = ("reference", "detached_max", "densification_only")
 NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs", "pgsr_plane")
 MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
 
@@ -204,11 +205,15 @@ def _add_objective_arguments(parser, config) -> None:
     objective = parser.add_argument_group("objective and regularizers")
     objective.add_argument("--rgb-objective", choices=RGB_OBJECTIVES,
                            help="Linear uses radiance half-MSE. Target weights it per channel by 25 / (25 + target²). "
-                                "Relative Huber multiplies RGB residuals by anchor / hypot(target RMS, floor) before Huber.")
+                                "Relative Huber multiplies RGB residuals by anchor / hypot(RMS, floor) before Huber.")
+    objective.add_argument("--rgb-relative-normalization", choices=RGB_RELATIVE_NORMALIZATIONS,
+                           help="Use reference RGB RMS (default), the detached maximum of reference and "
+                                "predicted RGB RMS (detached_max), or that maximum only for split and "
+                                "clone scores (densification_only).")
     objective.add_argument("--rgb-relative-anchor", type=float,
                            help="Global radiance anchor for relative Huber.")
     objective.add_argument("--rgb-relative-floor", type=float,
-                           help="Smooth reference RMS floor for relative Huber.")
+                           help="Smooth RMS floor for relative Huber.")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units.")
     objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),
@@ -429,6 +434,11 @@ def _add_densification_arguments(parser) -> None:
     densification_split.add_argument(
         "--densification-clone-second-view-start-iteration", type=int,
         help="First global densification decision subject to the second-view requirement.",
+    )
+    densification_split.add_argument(
+        "--densification-split-max-camera-share", type=float,
+        help="Largest allowed fraction of a split's total score from one camera, summed over its visits. "
+             "1 disables the limit. Clones have their own second-view requirement.",
     )
     _add_boolean_argument(densification_split, "--densification-verbose")
     _add_boolean_argument(

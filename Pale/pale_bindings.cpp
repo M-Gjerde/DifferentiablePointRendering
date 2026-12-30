@@ -16,6 +16,7 @@
 #include "Renderer/Kernels/CameraCoverage.h"
 #include "Renderer/Kernels/BvhRefitKernels.h"
 #include "Renderer/Kernels/DensificationKernels.h"
+#include "Renderer/Kernels/ForwardPathTracing.h"
 #include "Renderer/Kernels/MlsKernels.h"
 #include "Renderer/OptimizationConstraints.h"
 #include "Core/ScopedTimer.h"
@@ -246,12 +247,15 @@ class PythonRenderer
         float* loss = nullptr;
     };
 
+    enum class RelativeNormalization { Reference, DetachedMax, DensificationOnly };
+
     struct RgbLossOptions
     {
         float rgbTargetScale = 0.0f;
         float rgbHuberDelta = 0.0f;
         float rgbRelativeAnchor = 0.0f;
         float rgbRelativeFloor = 0.0f;
+        RelativeNormalization normalization = RelativeNormalization::Reference;
         bool sqrtRelativeHuberTail = false;
         bool denoiseForward = false;
         bool denoiseAdjointSource = false;
@@ -646,6 +650,7 @@ public:
             Pale::freeGradientsForScene(queue, intraSlabDepthGradients);
 
             Pale::freeDensificationAccumulator(queue, densificationAccumulator);
+            densitySourceWorkspace.release(queue);
             Pale::freePrimalActivityStats(queue, primalActivityStats);
 
             Pale::freeDebugImagesForScene(queue, debugImages.data(), debugImages.size());
@@ -1283,20 +1288,7 @@ public:
             py::gil_scoped_release release;
             const auto primaryHits = renderForwardWithVisibility(selectedBatch.sensors);
 
-            for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-            {
-                launchRgbLossAdjointKernel(
-                    syclQueue,
-                    selectedBatch.sensors[cameraIndex],
-                    *selectedBatch.targets[cameraIndex],
-                    rgbLossOptions, true, primaryHits);
-            }
-            syclQueue.wait_and_throw();
-
-            pathTracer->renderBackward(
-                selectedBatch.sensors,
-                gradients,
-                selectedBatch.debugImages.data(), true, true, primaryHits);
+            replayRgbLoss(syclQueue, selectedBatch, rgbLossOptions, true, true, primaryHits);
         }
 
         py::dict lossValues;
@@ -1347,20 +1339,7 @@ public:
 
             const auto primaryHits = renderForwardWithVisibility(selectedBatch.sensors);
 
-            for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-            {
-                launchRgbLossAdjointKernel(
-                    syclQueue,
-                    selectedBatch.sensors[cameraIndex],
-                    *selectedBatch.targets[cameraIndex],
-                    rgbLossOptions, true, primaryHits);
-            }
-            syclQueue.wait_and_throw();
-
-            pathTracer->renderBackward(
-                selectedBatch.sensors,
-                gradients,
-                selectedBatch.debugImages.data(), true, true, primaryHits);
+            replayRgbLoss(syclQueue, selectedBatch, rgbLossOptions, true, returnGradientStats, primaryHits);
             accumulateDensificationStats(syclQueue, rgbLossOptions, selectedBatch.sensors);
 
             ensureDeviceTrainingState(gradients.numPoints, syclQueue);
@@ -1422,20 +1401,7 @@ public:
         {
             py::gil_scoped_release release;
 
-            for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-            {
-                launchRgbLossAdjointKernel(
-                    syclQueue,
-                    selectedBatch.sensors[cameraIndex],
-                    *selectedBatch.targets[cameraIndex],
-                    rgbLossOptions);
-            }
-            syclQueue.wait_and_throw();
-
-            pathTracer->renderBackward(
-                selectedBatch.sensors,
-                gradients,
-                selectedBatch.debugImages.data());
+            replayRgbLoss(syclQueue, selectedBatch, rgbLossOptions, true, returnGradientStats);
             accumulateDensificationStats(syclQueue, rgbLossOptions, selectedBatch.sensors);
         }
 
@@ -1583,22 +1549,8 @@ public:
         {
             py::gil_scoped_release release;
             const auto primaryHits = renderForwardWithVisibility(batch.sensors, false);
-            {
-                Pale::ScopedTimer timer("Training: loss and cotangents");
-                if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch, regularizers);
-                for (std::size_t i = 0; i < batch.sensors.size(); ++i)
-                    launchRgbLossAdjointKernel(queue, batch.sensors[i], *batch.targets[i], rgbOptions, true, primaryHits);
-                if (Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
-            }
-            // Training consumes the summed gradient and separate clone signals.
-            // Per-camera position sums and counts are only exported on request.
-            auto stepGradients = gradients;
-            if (!returnGradientStats) {
-                stepGradients.gradPositionPerPrimitivePerCamera = nullptr;
-                stepGradients.gradPositionRecordCountPerPrimitivePerCamera = nullptr;
-            }
-            pathTracer->renderBackward(batch.sensors, stepGradients, batch.debugImages.data(), false,
-                                       returnGradientStats, primaryHits);
+            if (hasRegularizers) enqueueSurfaceRegularizerAdjoints(queue, batch, regularizers);
+            replayRgbLoss(queue, batch, rgbOptions, false, returnGradientStats, primaryHits);
             {
                 Pale::ScopedTimer timer("Training: densification statistics");
                 accumulateDensificationStats(queue, rgbOptions, batch.sensors);
@@ -4603,6 +4555,16 @@ private:
         options.sqrtRelativeHuberTail = tail == "sqrt";
         if (options.sqrtRelativeHuberTail && options.rgbRelativeAnchor == 0.f)
             throw std::invalid_argument("The sqrt tail requires relative Huber");
+        const auto normalization = get_s(optionsDictionary, "rgb_relative_normalization", "reference");
+        if (normalization == "detached_max")
+            options.normalization = RelativeNormalization::DetachedMax;
+        else if (normalization == "densification_only")
+            options.normalization = RelativeNormalization::DensificationOnly;
+        else if (normalization != "reference")
+            throw std::invalid_argument(
+                "rgb_relative_normalization must be 'reference', 'detached_max' or 'densification_only'");
+        if (options.normalization != RelativeNormalization::Reference && options.rgbRelativeAnchor == 0.f)
+            throw std::invalid_argument("Prediction-dependent normalization requires relative Huber");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossBetaGradients = get_b(optionsDictionary, "alpha_loss_beta_gradients", true);
@@ -6038,12 +6000,67 @@ private:
         surfaceRegularizerScratch = {capacity, sums, counts};
     }
 
+    void replayRgbLoss(sycl::queue& queue, SelectedTrainingBatch& batch, const RgbLossOptions& options,
+                       bool waitForCompletion, bool returnStats, Pale::PrimaryHitCache primaryHits = {})
+    {
+        const bool separateDensity = options.normalization == RelativeNormalization::DensificationOnly &&
+                                     (options.accumulateDensification || returnStats);
+        std::vector<Pale::SensorGPU> densitySensors;
+        Pale::float4* densitySource = nullptr;
+        if (separateDensity) {
+            // Reserve only the active batch, even when the dataset has many cameras.
+            std::size_t pixels = 0;
+            for (const auto& sensor : batch.sensors)
+                pixels += std::size_t(sensor.width) * sensor.height;
+            densitySource = static_cast<Pale::float4*>(
+                densitySourceWorkspace.acquire(queue, pixels * sizeof(Pale::float4)));
+            if (!densitySource) throw std::bad_alloc();
+            densitySensors.reserve(batch.sensors.size());
+        }
+        {
+            Pale::ScopedTimer timer("Training: loss and cotangents");
+            for (std::size_t i = 0; i < batch.sensors.size(); ++i) {
+                auto& sensor = batch.sensors[i];
+                launchRgbLossAdjointKernel(queue, sensor, *batch.targets[i], options, true,
+                                           primaryHits, densitySource);
+                if (separateDensity) {
+                    auto& density = densitySensors.emplace_back(sensor);
+                    density.framebuffer = densitySource;
+                    density.alphaAdjointEnabled = false;
+                    densitySource += std::size_t(sensor.width) * sensor.height;
+                }
+            }
+            if (waitForCompletion || Pale::ScopedTimerDetail::isProfilingEnabled()) queue.wait_and_throw();
+        }
+
+        auto step = gradients;
+        if (!returnStats) {
+            step.gradPositionPerPrimitivePerCamera = nullptr;
+            step.gradPositionRecordCountPerPrimitivePerCamera = nullptr;
+        }
+        if (separateDensity) {
+            // Channel-specific Huber slopes cannot be recovered by scaling a
+            // summed gradient. Replay the same samples with the density source
+            // first. The optimizer pass clears all parameter gradients and
+            // leaves only the first pass's footprint statistics intact.
+            Pale::ScopedTimer timer("Training: detached density replay");
+            auto density = step;
+            density.gradPositionPerPrimitivePerCamera = nullptr;
+            density.gradPositionRecordCountPerPrimitivePerCamera = nullptr;
+            pathTracer->renderBackward(densitySensors, density, nullptr, false, returnStats, primaryHits);
+            step.cloneSignal = nullptr;
+        }
+        pathTracer->renderBackward(batch.sensors, step, batch.debugImages.data(), waitForCompletion,
+                                   returnStats && !separateDensity, primaryHits);
+    }
+
     void launchRgbLossAdjointKernel(sycl::queue queue,
                                     Pale::SensorGPU& sensor,
                                     TrainingTargetDevice& target,
                                     const RgbLossOptions& options,
                                     bool writeAdjoints = true,
-                                    Pale::PrimaryHitCache primaryHits = {})
+                                    Pale::PrimaryHitCache primaryHits = {},
+                                    Pale::float4* densitySource = nullptr)
     {
         if (!sensor.framebuffer || !target.rgba || !target.loss)
         {
@@ -6093,7 +6110,8 @@ private:
                 invElementCount,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
                 anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
-                sqrtTail = options.sqrtRelativeHuberTail,
+                sqrtTail = options.sqrtRelativeHuberTail, densitySource,
+                detachedMax = options.normalization == RelativeNormalization::DetachedMax,
                 writeAdjoints](std::uint32_t pixelIndex)
             {
                 const auto raw = framebuffer[pixelIndex];
@@ -6106,23 +6124,27 @@ private:
                 const auto reference = targetRgba[pixelIndex];
                 const float rgbNormalization = (rgbWeights ? rgbWeights[pixelIndex] : 1.f) * invElementCount;
 
-                // One reference-only multiplier for all channels. Scale the residual before
-                // clipping, then multiply by the same factor in the camera pullback.
-                float relativeWeight = 1.f;
-                if (anchor > 0.f) {
-                    const float rms = sycl::hypot(sycl::hypot(reference.x(), reference.y()), reference.z())
-                                      * 0.57735026919f;
-                    relativeWeight = anchor / sycl::hypot(rms, relativeFloor);
-                }
+                // One scale per RGB pixel. Hold it fixed in the pullback, even
+                // when the prediction supplies the brighter of the two RMS values.
+                auto rms = [](Pale::float4 rgb) {
+                    return sycl::hypot(sycl::hypot(rgb.x(), rgb.y()), rgb.z()) * 0.57735026919f;
+                };
+                const float targetRms = anchor > 0.f ? rms(reference) : 0.f;
+                auto relativeWeight = [&](Pale::float4 estimate, bool useMax) {
+                    if (anchor == 0.f) return 1.f;
+                    const float brightness = useMax ? sycl::fmax(targetRms, rms(estimate)) : targetRms;
+                    return anchor / sycl::hypot(brightness, relativeFloor);
+                };
+                const float lossWeight = relativeWeight(rendered, detachedMax);
                 auto weight = [rgbTargetScale](float value) {
                     return rgbTargetScale > 0.f ? rgbTargetScale / sycl::hypot(value, rgbTargetScale) : 1.f;
                 };
-                auto residual = [weight, relativeWeight](float prediction, float reference) {
-                    return relativeWeight * weight(reference) * (prediction - reference);
+                auto residual = [weight](float prediction, float reference, float scale) {
+                    return scale * weight(reference) * (prediction - reference);
                 };
-                const float diffR = residual(rendered.x(), reference.x());
-                const float diffG = residual(rendered.y(), reference.y());
-                const float diffB = residual(rendered.z(), reference.z());
+                const float diffR = residual(rendered.x(), reference.x(), lossWeight);
+                const float diffG = residual(rendered.y(), reference.y(), lossWeight);
+                const float diffB = residual(rendered.z(), reference.z(), lossWeight);
                 auto channelLoss = [rgbHuberDelta, sqrtTail](float diff) {
                     const float magnitude = sycl::fabs(diff);
                     if (rgbHuberDelta > 0.0f && magnitude > rgbHuberDelta) {
@@ -6162,22 +6184,27 @@ private:
 
                 if (!writeAdjoints) return loss;
                 const auto prediction = denoiseSource ? denoised : raw;
-                auto source = [&](float value, float target, float forwardResidual) {
-                    const float diff = denoiseSource == denoiseForward ? forwardResidual : residual(value, target);
+                auto source = [&](float value, float target, float scale) {
+                    const float diff = residual(value, target, scale);
                     if (rgbHuberDelta > 0.0f) {
                         float slope = sycl::clamp(diff, -rgbHuberDelta, rgbHuberDelta);
                         if (sqrtTail && sycl::fabs(diff) > rgbHuberDelta)
                             slope *= sycl::sqrt(rgbHuberDelta / sycl::fabs(diff));
-                        return relativeWeight * slope * rgbNormalization;
+                        return scale * slope * rgbNormalization;
                     }
                     return diff * weight(target) * rgbNormalization;
                 };
-                framebuffer[pixelIndex] = Pale::float4{
-                    source(prediction.x(), reference.x(), diffR),
-                    source(prediction.y(), reference.y(), diffG),
-                    source(prediction.z(), reference.z(), diffB),
-                    barAlpha
+                auto rgbAdjoint = [&](float scale, float alpha) {
+                    return Pale::float4{
+                        source(prediction.x(), reference.x(), scale),
+                        source(prediction.y(), reference.y(), scale),
+                        source(prediction.z(), reference.z(), scale), alpha};
                 };
+                const float sourceWeight = denoiseSource == denoiseForward || !detachedMax
+                                         ? lossWeight : relativeWeight(prediction, true);
+                framebuffer[pixelIndex] = rgbAdjoint(sourceWeight, barAlpha);
+                if (densitySource)
+                    densitySource[pixelIndex] = rgbAdjoint(relativeWeight(prediction, true), 0.f);
                 return loss;
             };
 
@@ -6234,6 +6261,7 @@ private:
 #endif
     SurfaceRegularizerScratch surfaceRegularizerScratch{};
     Pale::DensificationAccumulator densificationAccumulator{};
+    Pale::ReplayWorkspace densitySourceWorkspace{};
     DeviceAdamState deviceTrainingState{};
     Pale::Mls::Workspace mlsWorkspace{};
     bool devicePointParametersDirty{false};
@@ -6334,6 +6362,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_HUBER_RGB") = true;
     m.attr("SUPPORTS_RELATIVE_HUBER_RGB") = true;
     m.attr("SUPPORTS_RELATIVE_HUBER_SQRT_TAIL") = true;
+    m.attr("SUPPORTS_RELATIVE_HUBER_NORMALIZATION") = true;
     m.attr("SUPPORTS_RGB_PIXEL_WEIGHTS") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;

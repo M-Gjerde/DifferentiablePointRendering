@@ -39,6 +39,7 @@ def capture(args):
                                      "alpha_loss_weight", "alpha_loss_absolute", "alpha_loss_opacity_only",
                                      "alpha_loss_beta_gradients")}
     options["rgb_relative_huber_tail"] = opt.get("rgb_relative_huber_tail", "linear")
+    options["rgb_relative_normalization"] = opt.get("rgb_relative_normalization", "reference")
     for k in ("denoise_forward", "denoise_adjoint_source"):
         options[k] = cfg["renderer_config"][k]
 

@@ -489,6 +489,7 @@ def make_device_training_step_options(
         rgb_relative_anchor: float = 0.0,
         rgb_relative_floor: float = 0.0,
         rgb_relative_huber_tail: str = "linear",
+        rgb_relative_normalization: str = "reference",
 ) -> dict[str, Any]:
     renderer_settings = config.renderer_settings
     return {
@@ -499,6 +500,7 @@ def make_device_training_step_options(
         "rgb_relative_anchor": rgb_relative_anchor,
         "rgb_relative_floor": rgb_relative_floor,
         "rgb_relative_huber_tail": rgb_relative_huber_tail,
+        "rgb_relative_normalization": rgb_relative_normalization,
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
@@ -608,6 +610,7 @@ def compute_iteration_gradients(
         rgb_relative_huber_tail: str = "linear",
         densification_abs_gradient: bool = False,
         target_images: dict[str, np.ndarray] | None = None,
+        rgb_relative_normalization: str = "reference",
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -621,6 +624,7 @@ def compute_iteration_gradients(
             "rgb_relative_anchor": rgb_relative_anchor,
             "rgb_relative_floor": rgb_relative_floor,
             "rgb_relative_huber_tail": rgb_relative_huber_tail,
+            "rgb_relative_normalization": rgb_relative_normalization,
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
             "densification_image_space": densification_image_space,
@@ -878,11 +882,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     rgb_relative_anchor = config.rgb_relative_anchor if relative else 0.0
     rgb_relative_floor = config.rgb_relative_floor if relative else 0.0
     rgb_relative_huber_tail = config.rgb_relative_huber_tail if relative else "linear"
+    rgb_relative_normalization = config.rgb_relative_normalization if relative else "reference"
     rgb_huber_delta = config.rgb_huber_delta if relative or config.rgb_objective == "huber" else 0.0
     if relative and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
         raise RuntimeError(f"Relative Huber requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if rgb_relative_huber_tail == "sqrt" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_SQRT_TAIL", False):
         raise RuntimeError(f"Rebuild {pale.__file__} to use the square-root relative Huber tail.")
+    if rgb_relative_normalization != "reference" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_NORMALIZATION", False):
+        raise RuntimeError(f"Rebuild {pale.__file__} to use {rgb_relative_normalization} relative Huber normalization.")
     if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
         raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if rgb_target_scale and not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
@@ -912,6 +919,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_relative_anchor": rgb_relative_anchor,
         "resolved_relative_floor": rgb_relative_floor,
         "rgb_relative_huber_tail": rgb_relative_huber_tail if relative else None,
+        "rgb_relative_normalization": rgb_relative_normalization if relative else None,
         "sensor_exposure": exposure,
         "scale_source": "rgb_huber_delta" if rgb_huber_delta else "fixed" if rgb_target_scale else "linear",
     }, indent=2))
@@ -944,7 +952,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                        f"{config.rgb_objective} half-MSE")
     if relative:
         rgb_description += (f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}, "
-                            f"tail={rgb_relative_huber_tail}")
+                            f"tail={rgb_relative_huber_tail}, normalization={rgb_relative_normalization}")
     print_status(
         "Loss terms: "
         f"rgb={rgb_description}, "
@@ -1108,6 +1116,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_relative_anchor=rgb_relative_anchor,
         rgb_relative_floor=rgb_relative_floor,
         rgb_relative_huber_tail=rgb_relative_huber_tail,
+        rgb_relative_normalization=rgb_relative_normalization,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         surfel_groups=surfel_groups,
@@ -1233,8 +1242,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     track_clone_cameras = (config.densification_use_cloning and config.densification_clone_second_view_ratio > 0
                            and densification_interval > 0
                            and topology_stop_after_iteration >= config.densification_clone_second_view_start_iteration)
-    if track_clone_cameras and use_device_training_step and not hasattr(renderer, "get_densification_camera_sums"):
-        raise RuntimeError("Rebuild the pale module to enable the per-camera clone requirement")
+    track_split_cameras = densification_interval > 0 and config.densification_split_max_camera_share < 1.0
+    if ((track_clone_cameras or track_split_cameras) and use_device_training_step
+            and not hasattr(renderer, "get_densification_camera_sums")):
+        raise RuntimeError("Rebuild the pale module to enable per-camera densification requirements")
     camera_sum = None
     densify_position_grad_accum_np = np.zeros((positions.shape[0], 1), dtype=np.float32)
     densify_position_grad_denom_np = np.zeros((positions.shape[0], 1), dtype=np.float32)
@@ -1353,6 +1364,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_huber_delta=rgb_huber_delta, rgb_relative_anchor=rgb_relative_anchor,
                     rgb_relative_floor=rgb_relative_floor,
                     rgb_relative_huber_tail=rgb_relative_huber_tail,
+                    rgb_relative_normalization=rgb_relative_normalization,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                 )
             helpers.save_iteration_outputs(
@@ -1545,8 +1557,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 needs_pre_topology_mesh = mesh_checkpoint_is_due or final_mesh_is_due
 
                 # Collect the entire window leading to the first gated decision.
-                track_camera_window = (track_clone_cameras and next_densification_iteration is not None
-                                       and next_densification_iteration >= config.densification_clone_second_view_start_iteration)
+                track_camera_window = next_densification_iteration is not None and (
+                    track_split_cameras or (
+                        track_clone_cameras
+                        and next_densification_iteration >= config.densification_clone_second_view_start_iteration
+                    )
+                )
                 active_training_camera_ids = helpers.select_active_training_camera_ids(
                     training_camera_ids=training_camera_ids,
                     iteration=global_iteration,
@@ -1602,6 +1618,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         rgb_relative_anchor=rgb_relative_anchor,
                         rgb_relative_floor=rgb_relative_floor,
                         rgb_relative_huber_tail=rgb_relative_huber_tail,
+                        rgb_relative_normalization=rgb_relative_normalization,
                     )
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
@@ -2265,6 +2282,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_relative_anchor=rgb_relative_anchor,
                     rgb_relative_floor=rgb_relative_floor,
                     rgb_relative_huber_tail=rgb_relative_huber_tail,
+                    rgb_relative_normalization=rgb_relative_normalization,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
@@ -2894,6 +2912,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             rgb_relative_anchor=rgb_relative_anchor,
             rgb_relative_floor=rgb_relative_floor,
             rgb_relative_huber_tail=rgb_relative_huber_tail,
+            rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights.get(camera_name),
         )
         final_rgb_loss += rgb_loss_cam

@@ -187,6 +187,22 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
+For `rgb_objective: relative_huber`, `rgb_relative_normalization` controls the
+per-pixel scale `anchor / hypot(RMS, floor)` applied to all three RGB residuals
+before Huber. The adjoint source holds this scale fixed during differentiation.
+
+* `reference` (default) uses the target RGB RMS.
+* `detached_max` uses the larger of the predicted and target RGB RMS for both
+  the reported loss and its adjoint source. The [lamp preset](config/ggx_bounded_relative_default_lamp.yaml)
+  enables this mode.
+* `densification_only` keeps the reference-based loss and optimizer gradients.
+  An additional backward replay uses `detached_max` for split and clone scores.
+
+Independently, `densification_split_max_camera_share` limits the fraction of a
+split's score that one camera can supply over the decision window. The default
+`1.0` disables the limit. Set it to `0.65` to reject splits when a single camera
+supplies more than 65%. Clones retain their separate second-view requirement.
+
 The current [GGX preset](config/ggx_bounded_relative_default.yaml) and Python defaults enable
 [quadratic MLS](docs/quadratic_mls.md) after step 7,000 and reach full weight
 at step 20,000. Pass `--mls-weight 0` to run a comparison without MLS,

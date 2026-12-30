@@ -8,7 +8,7 @@ from pathlib import Path
 
 from config_cli import (
     ADJOINT_QUALITY, DENSIFICATION_SPLIT_METHODS, MESH_DEPTH_KEYS, NORMAL_CONSISTENCY_MODES, RGB_OBJECTIVES,
-    MAX_LOCAL_SURFEL_HITS, MAX_SPLAT_EVENTS_PER_RAY, build_parser, parse_overrides,
+    MAX_LOCAL_SURFEL_HITS, MAX_SPLAT_EVENTS_PER_RAY, RGB_RELATIVE_NORMALIZATIONS, build_parser, parse_overrides,
 )
 
 
@@ -184,10 +184,11 @@ class OptimizationConfig:
     dataset_path: Path = Path("./Output/target")
     target_color_space: str = "linear"
     rgb_objective: str = "linear"
-    rgb_huber_delta: float = 0.1  # Threshold after any reference normalization.
+    rgb_huber_delta: float = 0.1  # Threshold after any relative normalization.
     rgb_relative_huber_tail: str = "linear"  # Above delta for relative_huber only.
+    rgb_relative_normalization: str = "reference"  # Shared RGB RMS scale for relative_huber.
     rgb_relative_anchor: float = 0.1  # Global radiance anchor for full relative Huber.
-    rgb_relative_floor: float = 0.02  # Smooth floor on reference RMS radiance.
+    rgb_relative_floor: float = 0.02  # Smooth floor on RMS radiance.
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
 
@@ -295,6 +296,7 @@ class OptimizationConfig:
     densification_clone_scale_fraction: float = 0.003  # Clone when max(su,sv) <= this * training-camera extent.
     densification_clone_second_view_ratio: float = 0.40  # Zero disables the second-view requirement.
     densification_clone_second_view_start_iteration: int = 0
+    densification_split_max_camera_share: float = 1.0  # 1 disables the split-only limit.
 
     # Mesh extraction and evaluation
     mesh_extraction_interval: int = 0  # Final export is controlled separately by save_final_mesh.
@@ -440,6 +442,8 @@ class OptimizationConfig:
             raise ValueError("densification_min_observation_fraction must be in [0, 1]")
         if not 0.0 <= self.densification_clone_second_view_ratio <= 1.0:
             raise ValueError("densification_clone_second_view_ratio must be in [0, 1]")
+        if not 0.0 < self.densification_split_max_camera_share <= 1.0:
+            raise ValueError("densification_split_max_camera_share must be in (0, 1]")
         if self.densification_clone_second_view_start_iteration < 0:
             raise ValueError("densification_clone_second_view_start_iteration must be non-negative")
 
@@ -454,6 +458,8 @@ class OptimizationConfig:
             raise ValueError("Relative Huber requires linear RGB targets")
         if self.rgb_relative_huber_tail not in ("linear", "sqrt"):
             raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
+        if self.rgb_relative_normalization not in RGB_RELATIVE_NORMALIZATIONS:
+            raise ValueError(f"rgb_relative_normalization must be one of {RGB_RELATIVE_NORMALIZATIONS}")
         for name in ("rgb_relative_anchor", "rgb_relative_floor"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
