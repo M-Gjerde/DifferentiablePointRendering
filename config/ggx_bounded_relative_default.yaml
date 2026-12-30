@@ -15,16 +15,18 @@ rgb_relative_floor: 0.06
 # Adam and learning rates
 optimizer_type: adam
 use_device_training_step: true
-learning_rate: 1
-learning_rate_position: 0.00036
+# Use explicit rates to match the 0.25x run except for log radii.
+# Restore full footprint growth while keeping position and rotation at 0.25x.
+learning_rate: 1.0
+learning_rate_position: 0.00018
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.0075
+learning_rate_rotation: 0.003
 learning_rate_scale: 0.004
-learning_rate_albedo: 0.0007
+learning_rate_albedo: 0.0002
 learning_rate_opacity: 0.004
-learning_rate_beta: 0.0005
-learning_rate_roughness: 0.002
-learning_rate_metalness: 0.002
+learning_rate_beta: 0.000125
+learning_rate_roughness: 0.001
+learning_rate_metalness: 0.001
 learning_rate_emission: 0
 optimize_emitter_geometry: false
 use_position_lr_decay: true
@@ -36,13 +38,13 @@ lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
-normal_consistency_weight: 0.003
+normal_consistency_weight: 0.005
 normal_consistency_start_iteration: 1600
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.02
+depth_distort_weight: 0.04
 depth_distort_start_iteration: 1200
 depth_distort_world_space: true
-alpha_loss_weight: 0.0  # Avoid rewarding opacity on unmasked RGB targets.
+alpha_loss_weight: 0.0005
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # RGB alone supplies no silhouette to constrain footprint growth.
@@ -53,8 +55,8 @@ intra_slab_depth_weight: 0.0
 
 # Global quadratic patch regularizer. Set mls_weight to 0 to disable it.
 mls_weight: 0.0075
-mls_start_iteration: 7000
-mls_full_iteration: 20000
+mls_start_iteration: 3000
+mls_full_iteration: 8000
 mls_eta: 0.5
 mls_radius_scale: 1.0  # Support radius = 3 * sqrt(su * sv) * scale, within the nearest candidates.
 mls_candidates: 32
@@ -94,13 +96,13 @@ densification_absgrad: true  # Sum absolute pixel contributions after combining 
 densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.00018
-densification_grad_abs_min_final: 0.00022
-densification_grad_abs_min_decay_start_iteration: 12_000
-densification_grad_abs_min_decay_end_iteration: 20_000
+densification_grad_abs_min: 0.00036
+densification_grad_abs_min_final: 0.00016
+densification_grad_abs_min_decay_start_iteration: 5_000
+densification_grad_abs_min_decay_end_iteration: 15_000
 
 densification_split_method: ev_split
-densification_ev_split_reduce_opacity: false  # Preserve integrated opacity across both children.
+densification_ev_split_reduce_opacity: true  # Preserve integrated opacity across both children.
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
 densification_clone_second_view_ratio: 0.4
@@ -118,7 +120,7 @@ mesh_extraction_interval: 2000
 mesh_extraction_depth_key: front_depth
 mesh_extraction_use_slab_consensus: null
 mesh_extraction_median_depth_retain_last_hit: false
-mesh_extraction_mesh_res: 2048
+mesh_extraction_mesh_res: 1024
 mesh_extraction_num_cluster: 0
 mesh_export_learned_normals: true
 geometry_samples: 5000000
