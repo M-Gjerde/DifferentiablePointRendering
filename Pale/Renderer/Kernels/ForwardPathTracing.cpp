@@ -92,7 +92,7 @@ namespace Pale::forward_path {
             float3 value() const { return {x, y, z}; }
         };
         Vector origin, direction, lightPosition, bsdfRadiance, throughput;
-        float absoluteCosine, emitterCosine, denominator, misWeight;
+        float absoluteCosine, emitterCosine, denominator, misWeight, minimumT;
         uint32_t triangle, lightIndex;
     };
 
@@ -147,7 +147,7 @@ namespace Pale::forward_path {
             AreaLightSample light{};
             light.positionW = draw.lightPosition.value();
             light.meshTriangleIndex = draw.triangle;
-            const Ray ray{draw.origin.value(), draw.direction.value()};
+            const Ray ray{draw.origin.value(), draw.direction.value(), draw.minimumT};
             Connection connection;
             if (shadowBatch && scene.lights[lamp].lightType == LightType::Mesh) {
                 connection = meshConnection<false>(scene, arguments->settings, ray, lamp,
@@ -174,17 +174,16 @@ namespace Pale::forward_path {
             const uint32_t index=chooseLight(scene,rng.nextFloat());
             const auto light=sampleAreaLightByIndex(scene,settings,index,rng);
             if (!light.valid) continue;
-            const float side=dot(m.n,light.positionW-hit.position)>0.f ? 1.f : -1.f;
-            auto offsetNormal = m.n;
+            const auto displacement = light.positionW - hit.position;
+            const float side = dot(m.n, displacement) > 0.f ? 1.f : -1.f;
             if (m.mesh || settings.ggxSlabShadingNormal) {
-                offsetNormal = dot(hit.normal, m.wo) >= 0.f ? hit.normal : -hit.normal;
-                if (dot(offsetNormal, light.positionW - hit.position) * side <= 0.f) continue;
+                const auto geometric = dot(hit.normal, m.wo) >= 0.f ? hit.normal : -hit.normal;
+                if (dot(geometric, displacement) * side <= 0.f) continue;
             }
-            const auto start=hit.position+(side*eps)*offsetNormal;
-            const auto displacement=light.positionW-start;
-            const float distance2=dot(displacement,displacement);
-            if (distance2<=0.f || light.pdfArea<=0.f) continue;
-            const auto wi=displacement/sycl::sqrt(distance2);
+            const float distance2 = dot(displacement, displacement);
+            if (distance2 <= RayEpsilon * RayEpsilon || light.pdfArea <= 0.f) continue;
+            const auto ray = makeEmitterShadowRay(hit.position, displacement, sycl::sqrt(distance2), eps);
+            const auto wi = ray.direction;
             const float emitterCos=light.cosine(-wi), ci=dot(m.n,wi);
             if (emitterCos<=0.f || ci*side<=0.f) continue;
             const auto bsdf=evaluate(m,wi,guide);
@@ -195,11 +194,12 @@ namespace Pale::forward_path {
             const float weight = mis(settings.pathLightSamples * lightPdf, bsdf.pdf);
             if constexpr (deferShadows) {
                 shadows.append(scene, path.sampleSlot,
-                               {start, wi, light.positionW, bsdf.f * radianceOverPdf, path.throughput,
-                                sycl::fabs(ci), emitterCos, p * distance2, weight, light.meshTriangleIndex, index});
+                               {ray.origin, wi, light.positionW, bsdf.f * radianceOverPdf, path.throughput,
+                                sycl::fabs(ci), emitterCos, p * distance2, weight, ray.minimumT,
+                                light.meshTriangleIndex, index});
             } else {
                 const auto connection =
-                    connectLight<countQueries>(scene, settings, {start, wi}, index, light,
+                    connectLight<countQueries>(scene, settings, ray, index, light,
                                                [](const PointCloudLocalLayer&, uint32_t, uint32_t, float) {});
                 sum += bsdf.f * radianceOverPdf * (connection.weight() * sycl::fabs(ci) * emitterCos /
                                                    (p * distance2) * weight);
@@ -238,7 +238,7 @@ namespace Pale::forward_path {
         const auto wo=-path.ray.direction;
         const bool front=dot(hit.normal,wo)>=0.f;
         const auto geometric=front ? hit.normal : -hit.normal;
-        // Keep the sampled disk's position, normal for offsets, and material.
+        // Keep the sampled disk's position, geometric hemisphere and material.
         auto normal = slabNormal && !hit.mesh ? *slabNormal : geometric;
         auto kind = settings.surfelBrdfKind;
         Point point;
@@ -260,7 +260,7 @@ namespace Pale::forward_path {
         const bool gatheredDirect = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
                                     !traceHybridPrimaryLighting(settings, point, material.kind);
         if (gatheredDirect && settings.pathBounces == 1) return false;
-        const float eps=material.rayOffset(hit.mesh, rendererDebugLocalLayerDepthEpsilon(settings));
+        const float eps=material.rayMinimumT(hit.mesh, rendererDebugLocalLayerDepthEpsilon(settings));
         DiffuseGuide guide;
         if (settings.surfelBrdfKind==SurfelBrdfKind::Ggx && settings.pathLightSamples &&
             depth+1<settings.pathBounces && material.opaque*(1.f-material.opaqueSpec)>0.f)
@@ -300,8 +300,7 @@ namespace Pale::forward_path {
             path.nextScatterWeight=rng.nextFloat()<survival ? 1.f/survival : 0.f;
         }
         path.previousPdf=scatter.marginalPdf;
-        path.ray={hit.position+(dot(geometric,scatter.wi)>0.f?eps:-eps)*geometric,normalize(scatter.wi)};
-        path.previousVertex=path.ray.origin;
+        path.ray = {hit.position, normalize(scatter.wi), eps};
         return true;
     }
 

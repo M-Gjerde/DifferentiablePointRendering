@@ -224,7 +224,24 @@ The PGSR training loss still uses median depth. The [Lambertian preset](config/l
 keeps median mesh extraction. See [mesh extraction](python/MESH_EXTRACTION.md#ggx-surface-options)
 for a comparison on the same saved fit.
 
-The horse run that reached 0.24477 CD × 100 used a native PRB build that
+Path replay uses the [three-point form](https://arxiv.org/pdf/2504.05750#page=4)
+for continuous scattering, including bounces onto non-emitting surfels.
+It holds the selected endpoint's local coordinates fixed and differentiates
+the world-space connection, BSDF directions and area-to-solid-angle Jacobian.
+Forward sampling, MIS and replay measure each connection between the actual
+surface hits. Secondary and shadow rays use a minimum traversal distance
+along this line to skip the launch slab. For ordinary surfels this distance
+is the local layer depth tolerance, with a floor of twice the intersection
+epsilon. The traversal cutoff is detached during differentiation.
+Camera rays keep their direction fixed. Ideal reflection and refraction
+follow the direction determined by the interface.
+
+`adjoint_shadow_footprint_samples` sets the extra samples for sharp blocker
+footprints on both shadow and continuation rays. At zero, ordinary replay
+handles the footprint derivatives. The sample count leaves the three-point
+parameterization unchanged.
+
+The horse run that reached 0.24477 CD × 100 used an older native PRB build that
 holds the sampled world direction fixed on continuous paths hitting a
 non-emitting surfel.
 From the repository's `python/` directory on the study workstation, run

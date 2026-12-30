@@ -70,16 +70,7 @@ namespace Pale {
                 !(forward_path::peak(sample.irradiance) > 0.f)) continue;
             const auto brdf = evaluateBrdf(sample.wi);
             if (!(forward_path::peak(brdf) > 0.f)) continue;
-            const auto origin = position + (cosine > 0.f ? eps : -eps) * shadowNormal;
-            Ray ray{origin, sample.wi};
-            float distance = sample.distance;
-            if (light.type != pbr::LightType::Directional) {
-                const auto segment = float3{light.position[0], light.position[1], light.position[2]} - origin;
-                distance = length(segment);
-                if (!(distance > RayEpsilon)) continue;
-                ray.direction = segment / distance;
-            }
-            const float tau = pbrVisibility<countQueries>(scene, settings, ray, distance);
+            const float tau = pbrVisibility<countQueries>(scene, settings, {position, sample.wi, eps}, sample.distance);
             radiance += brdf * sample.irradiance * (sycl::fabs(cosine) * tau);
         }
         return radiance;
@@ -121,8 +112,7 @@ namespace Pale {
                 const auto wi = normalize(scatter.wi);
                 const float cosine = dot(wi, shadowNormal);
                 if (cosine * dot(wi, material.n) <= 0.f) continue;
-                const auto origin = position + (cosine > 0.f ? eps : -eps) * shadowNormal;
-                const float tau = pbrVisibility<true>(scene, settings, {origin, wi},
+                const float tau = pbrVisibility<true>(scene, settings, {position, wi, eps},
                                                       std::numeric_limits<float>::infinity());
                 radiance += scatter.weight * pbrEnvironmentRadiance(scene, wi) * tau;
             }

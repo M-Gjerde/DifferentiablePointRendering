@@ -4,12 +4,9 @@
 namespace Pale {
     // Keep the large shadow traversal out of each camera-gather call site.
     [[gnu::noinline]] inline float cameraLightPropagation(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                        float3 position, float3 shadowNormal, uint32_t lightIndex,
-                                        const AreaLightSample& light, float eps, uint32_t* occluderHits,
+                                        const Ray& ray, uint32_t lightIndex,
+                                        const AreaLightSample& light, uint32_t* occluderHits,
                                         size_t pointCount, float* occluderScore, float receiverWeight) {
-        Ray ray;
-        if (makeEmitterShadowRay(position, shadowNormal, light.positionW, eps, ray) == 0.f)
-            return 0.f;
         float prefix = 1.f;
         const auto connection = forward_path::connectLight<true, false, true>(
             scene, settings, ray, lightIndex, light,
@@ -77,13 +74,13 @@ namespace Pale {
                 const float d2 = dot(delta, delta);
                 if (d2 <= 1.0e-12f)
                     continue;
-                const auto wi = delta / sycl::sqrt(d2);
+                const auto ray = makeEmitterShadowRay(position, delta, sycl::sqrt(d2), eps);
+                const auto wi = ray.direction;
                 const float cosX = dot(normal, wi), cosY = sample.cosine(-wi);
                 if (cosX <= 0 || cosY <= 0 || (mesh && dot(meshShadowNormal, wi) <= 0.f))
                     continue;
                 const float tau =
-                    cameraLightPropagation(scene, settings, position, mesh ? meshShadowNormal : normal,
-                                           l, sample, eps, occluderHits,
+                    cameraLightPropagation(scene, settings, ray, l, sample, occluderHits,
                                            pointCount, occluderScore, receiverWeight / samples.count);
                 const auto incident = sample.radianceOverPdf * (tau * cosX * cosY / (d2 * samples.count));
                 const auto brdf =

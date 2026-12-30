@@ -43,9 +43,10 @@ namespace Pale::forward_path {
                    point.metalness == 1.f && point.roughness == 0.f &&
                    (!mesh || (mesh->anisotropy == 0.f && mesh->clearcoat == 0.f && peak(mesh->sheenColor) == 0.f));
         }
-        float rayOffset(bool mesh, float slabWidth) const {
-            // The offset of a planar mirror shifts the virtual camera.
-            // Use just the intersection tolerance for an ideal interface.
+        // Exclude the launch slab in ray depth. Keep the physical vertex as
+        // origin for the BSDF, geometry factor and both MIS strategies.
+        float rayMinimumT(bool mesh, float slabWidth) const {
+            // Mesh and ideal interfaces need only the intersection tolerance.
             return mesh || idealConductor() ? 2.f*RayEpsilon : sycl::fmax(2.f*RayEpsilon, slabWidth);
         }
     };

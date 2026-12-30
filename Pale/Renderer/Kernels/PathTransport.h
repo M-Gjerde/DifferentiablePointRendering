@@ -8,7 +8,7 @@
 namespace Pale {
     struct ForwardPathRay {
         Ray ray{};
-        float3 throughput{1.f}, previousVertex{0.f};
+        float3 throughput{1.f};
         float previousPdf = 0.f, rouletteEtaScale = 1.f, nextScatterWeight = 1.f;
         uint32_t sampleSlot = 0, mediumCount = 0;
         bool includeHitEmission = true;
@@ -563,7 +563,7 @@ namespace Pale::forward_path {
             return 0.f;
         if ((!continuous && path.previousPdf == 0.f) || settings.pathLightSamples == 0)
             return 1.f;
-        const auto displacement = hit.position - path.previousVertex;
+        const auto displacement = hit.position - path.ray.origin;
         if (!instance.lightCount)
             return 1.f;
         uint32_t index = instance.firstLight;

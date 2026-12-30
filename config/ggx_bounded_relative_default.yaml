@@ -18,9 +18,9 @@ use_device_training_step: true
 # Use explicit rates to match the 0.25x run except for log radii.
 # Restore full footprint growth while keeping position and rotation at 0.25x.
 learning_rate: 1.0
-learning_rate_position: 0.00018
+learning_rate_position: 0.0006
 use_position_lr_scene_scale: true
-learning_rate_rotation: 0.003
+learning_rate_rotation: 0.005
 learning_rate_scale: 0.004
 learning_rate_albedo: 0.0002
 learning_rate_opacity: 0.004
@@ -40,11 +40,11 @@ lr_decay_max_steps: 30000
 normal_consistency_mode: pgsr
 normal_consistency_weight: 0.005
 normal_consistency_start_iteration: 1600
-normal_from_depth_use_mean_depth: false
+normal_from_depth_use_mean_depth: true
 depth_distort_weight: 0.04
 depth_distort_start_iteration: 1200
 depth_distort_world_space: true
-alpha_loss_weight: 0.0005
+alpha_loss_weight: 0.001
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
 alpha_loss_opacity_only: true  # RGB alone supplies no silhouette to constrain footprint growth.
@@ -98,8 +98,8 @@ densification_max_new_fraction: 1
 densification_diagnostics: true
 densification_grad_abs_min: 0.00036
 densification_grad_abs_min_final: 0.00016
-densification_grad_abs_min_decay_start_iteration: 5_000
-densification_grad_abs_min_decay_end_iteration: 15_000
+densification_grad_abs_min_decay_start_iteration: 8_000
+densification_grad_abs_min_decay_end_iteration: 17_000
 
 densification_split_method: ev_split
 densification_ev_split_reduce_opacity: true  # Preserve integrated opacity across both children.
@@ -116,8 +116,8 @@ save_interval: 0
 enable_metrics: false
 enable_image_preview: false
 auto_dataset_ground_truth: true  # Score exported meshes against dataset gt.ply when available.
-mesh_extraction_interval: 2000
-mesh_extraction_depth_key: front_depth
+mesh_extraction_interval: 1000
+mesh_extraction_depth_key: median_depth
 mesh_extraction_use_slab_consensus: null
 mesh_extraction_median_depth_retain_last_hit: false
 mesh_extraction_mesh_res: 1024

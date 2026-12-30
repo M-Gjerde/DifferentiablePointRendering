@@ -3,7 +3,7 @@
 
 namespace Pale::replay {
     struct ShadingAdjoint {
-        float3 position{}, normal{}, outgoing{}, shadowNormal{};
+        float3 position{}, normal{}, outgoing{};
     };
 
     // dT/dalpha_i = -product_{j != i}(1-alpha_j). A transmitted
@@ -92,13 +92,6 @@ namespace Pale::replay {
         }
     };
 
-    // A shadow ray gets the reciprocal of its rounded length. Keeping this
-    // operation separate prevents a fused reciprocal-square-root approximation
-    // from choosing a different triangle on a shared area-light edge.
-    [[gnu::noinline]] inline float inverseShadowDistance(float distance) {
-        return 1.f / distance;
-    }
-
     // Opaque reflection and its fitted derivatives vanish on the back side.
     // Keep zero-valued surfel writes when diagnostic record counts are observable.
     inline bool skipOpaqueBackside(const GradientSink& sink, const Material& m, float ci, bool surfelLight) {
@@ -106,13 +99,12 @@ namespace Pale::replay {
                (!surfelLight || !sink.gradients.gradPositionRecordCountPerPrimitivePerCamera);
     }
 
-    // The gather evaluates the BSDF and G at the actual primary shading point.
-    // Path MIS uses the normal-offset origin for its corresponding BSDF strategy.
-    // Both traverse the same slab propagation to the selected endpoint member.
+    // Gather and path MIS use the physical connection for shading and
+    // visibility. The traversal cutoff is detached from the path integral.
     template <bool shadowBatch = false>
     [[gnu::noinline]] inline float3 directConnection(const GradientSink& sink, const PathTracerSettings& settings,
                                    const Vertex& receiver, const Material& m, float3 position,
-                                   float3 shadowNormal, float eps, uint32_t lightIndex,
+                                   float3 geometric, float eps, uint32_t lightIndex,
                                    const AreaLightSample& light, float inverseCountPdf,
                                    const forward_path::DiffuseGuide& guide, bool useMis, bool differentiate, float3 barValue,
                                    ShadingAdjoint& bar) {
@@ -121,15 +113,15 @@ namespace Pale::replay {
         const auto& record = sink.scene.lights[lightIndex];
         const bool pointLight = record.lightType == LightType::Surfel;
         const float side = useMis && dot(m.n, light.positionW - position) < 0.f ? -1.f : 1.f;
-        if (useMis && settings.ggxSlabShadingNormal && side * dot(shadowNormal, light.positionW - position) <= 0.f)
+        if (useMis && settings.ggxSlabShadingNormal && side * dot(geometric, light.positionW - position) <= 0.f)
             return {};
-        const auto start = position + (side * eps) * shadowNormal;
-        const auto delta = light.positionW - (useMis ? start : position);
+        const auto delta = light.positionW - position;
         const float r2 = dot(delta, delta);
-        if (r2 <= (useMis ? 0.f : 1.e-12f))
+        if (r2 <= RayEpsilon * RayEpsilon)
             return {};
         const float r = sycl::sqrt(r2);
-        const auto wi = delta / r;
+        const auto shadowRay = makeEmitterShadowRay(position, delta, r, eps);
+        const auto wi = shadowRay.direction;
         const float ci = dot(m.n, wi), ce = light.cosine(-wi);
         if (ce <= 0.f || ci * side <= 0.f)
             return {};
@@ -137,11 +129,6 @@ namespace Pale::replay {
         if (useMis && skipOpaqueBackside(sink, m, ci, pointLight))
             return {};
 
-        const auto shadowSegment = light.positionW - start;
-        const float shadowDistance = length(shadowSegment);
-        if (shadowDistance <= 1.e-6f)
-            return {};
-        const Ray shadowRay{start, shadowSegment * inverseShadowDistance(shadowDistance)};
         ShadowPullbackCache cached;
         cached.overflow = sink.shadowOverflow;
         cached.stride = sink.shadowStride;
@@ -201,7 +188,7 @@ namespace Pale::replay {
                     if (factor != 0.f)
                         footprintAdjoint(sink, surfelVertex(sink.scene, member.hit(), member.instance),
                                          factor * member.derivative, member.endpoint, shadowRay.origin,
-                                         shadowRay.direction, shadowDistance, barStart, barEnd, false, separateRim);
+                                         shadowRay.direction, r, barStart, barEnd, false, separateRim);
                 }
             } else if (barWeight != 0.f && connection.hasLayers) {
                 forward_path::connectLight<false, shadowBatch>(
@@ -212,16 +199,11 @@ namespace Pale::replay {
                         shadowSlopes(layer, member, [&](uint32_t i, float derivative) {
                             footprintAdjoint(sink, surfelVertex(sink.scene, layer.hits[i], instance),
                                              factor * derivative, i == member, shadowRay.origin,
-                                             shadowRay.direction, shadowDistance, barStart, barEnd, false, separateRim);
+                                             shadowRay.direction, r, barStart, barEnd, false, separateRim);
                         });
                     });
             }
-            if (useMis)
-                barStart -= barDelta;
-            else
-                bar.position -= barDelta;
-            bar.position += barStart;
-            bar.shadowNormal += (side * eps) * barStart;
+            bar.position += barStart - barDelta;
             lamp.position = barDelta + barEnd;
             if (pointLight) {
                 Vertex y;

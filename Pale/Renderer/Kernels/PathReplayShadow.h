@@ -67,7 +67,7 @@ namespace Pale::replay {
         double weight = 0.; // sliding opacity derivative / PDF, including chart to solid angle
     };
 
-    inline FootprintDraw sampleSlidingFootprint(const GPUSceneBuffers& scene, float3 start, rng::Xorshift128& rng,
+    inline FootprintDraw sampleSlidingFootprint(const GPUSceneBuffers& scene, float3 start, float minimumT, rng::Xorshift128& rng,
                                                 const GPULightRecord* lamp = nullptr) {
         FootprintDraw draw;
         double inversePdf = 1.;
@@ -116,9 +116,9 @@ namespace Pale::replay {
         hit.setPosition(transformPoint(tf.objectToWorld, p.position) + hit.uv().x() * U + hit.uv().y() * V);
         const auto edge = hit.position() - start;
         hit.tWorld = length(edge);
-        if (!(hit.tWorld > RayEpsilon))
+        if (!(hit.tWorld > sycl::fmax(RayEpsilon, minimumT)))
             return draw;
-        draw.ray = {start, edge / hit.tWorld};
+        draw.ray = {start, edge / hit.tWorld, minimumT};
         const float projectedJacobian = dot(cross(U, V), draw.ray.direction);
         hit.emitterFrontFacing = emitterFacesRay(p, tf, draw.ray);
         draw.weight = (-2. * M_PIf * p.opacity * rimMass) * inversePdf *
@@ -143,10 +143,9 @@ namespace Pale::replay {
     // Both the camera gather and the path sampler call this BVH walk. Keeping
     // one device implementation limits JIT code size for the replay kernel.
     [[gnu::noinline]] inline void shadowRimAdjoint(const GradientSink& sink, const PathTracerSettings& settings,
-                                 const Material& m, float3 position, float3 shadowNormal, float eps,
+                                 const Material& m, float3 position, float3 geometric, float eps,
                                  uint32_t lightIndex, float inverseCountPdf, const forward_path::DiffuseGuide& guide,
-                                 bool useMis, float3 barValue, rng::Xorshift128& rng, float3& barPosition,
-                                 float3& barShadowNormal) {
+                                 bool useMis, float3 barValue, rng::Xorshift128& rng, float3& barPosition) {
         if (barValue == float3{} || !supportsShadowRim(sink.scene, settings))
             return;
         const auto& scene = sink.scene;
@@ -168,12 +167,11 @@ namespace Pale::replay {
                 return;
             surfelNormal = lampCross / lampJacobian;
         }
-        // Transmission can require the offset on the back of the receiver.
+        // Integrate both hemispheres for transmissive receivers.
         const int lastSide = useMis && m.point.alpha_t > 0.f ? -1 : 1;
         for (int side = 1; side >= lastSide; side -= 2) {
-            const auto start = position + (float(side) * eps) * shadowNormal;
             for (uint32_t j = 0; j < settings.adjointShadowFootprintSamples; ++j) {
-                const auto draw = sampleSlidingFootprint(scene, start, rng, &record);
+                const auto draw = sampleSlidingFootprint(scene, position, eps, rng, &record);
                 if (draw.weight == 0.)
                     continue;
                 const auto& ray = draw.ray;
@@ -182,10 +180,10 @@ namespace Pale::replay {
                     const float cosine = dot(surfelNormal, -ray.direction);
                     if (cosine == 0.f)
                         continue;
-                    const float t = dot(surfelNormal, start - center) / cosine;
-                    if (!(t > RayEpsilon))
+                    const float t = dot(surfelNormal, position - center) / cosine;
+                    if (!(t > ray.minimumT))
                         continue;
-                    target.positionW = start + t * ray.direction;
+                    target.positionW = position + t * ray.direction;
                     target.normalW = surfelNormal;
                     target.minEmissionCosine = light->minEmissionCosine;
                     target.uv = phiInverse(transformPoint(tf.worldToObject, target.positionW), *light);
@@ -210,23 +208,22 @@ namespace Pale::replay {
                 if (!connection.connected || dWeight == 0.f)
                     continue;
                 dWeight *= connection.excluding(ownWeight);
-                const auto delta = target.positionW - (useMis ? start : position);
+                const auto delta = target.positionW - position;
                 const float r2 = dot(delta, delta);
-                if (!(r2 > (useMis ? 0.f : 1.e-12f)))
+                if (!(r2 > RayEpsilon * RayEpsilon))
                     continue;
                 const auto wi = delta / sycl::sqrt(r2);
                 const float ci = dot(m.n, wi), ce = target.cosine(-wi);
                 const float lampCos = dot(target.normalW, -ray.direction);
-                const float t = dot(target.positionW - start, ray.direction);
+                const float t = dot(delta, ray.direction);
                 if (side * ci <= 0.f || ce <= 0.f || lampCos == 0.f || !(t > RayEpsilon) ||
-                    (useMis && settings.ggxSlabShadingNormal && side * dot(shadowNormal, target.positionW - position) <= 0.f) ||
-                    (useMis && (dot(m.n, target.positionW - position) < 0.f) != (side < 0)))
+                    (useMis && settings.ggxSlabShadingNormal && side * dot(geometric, delta) <= 0.f))
                     continue;
                 const auto bsdf = forward_path::evaluate(m, wi, guide);
                 const auto f = useMis ? bsdf.f : evaluateSurfelBrdf(settings.stableGgx, m.kind, m.point,
                                                                      m.n, wi, m.wo);
                 // Convert blocker chart to shadow solid angle, then to lamp
-                // area. The hybrid gather evaluates G at the unoffset position.
+                // area at the physical endpoint.
                 const float physical = dot(barValue, f * radiance) * sycl::fabs(ci) * ce / r2;
                 const float factor = float(draw.weight * (inverseCountPdf / settings.adjointShadowFootprintSamples) *
                                            physical * (t * t / sycl::fabs(lampCos)) * dWeight);
@@ -234,9 +231,8 @@ namespace Pale::replay {
                     continue;
                 float3 barStart{}, barEnd{};
                 slidingFootprintAdjoint(sink, surfelVertex(scene, draw.hit, draw.instance), factor,
-                                        start, ray.direction, t, barStart, barEnd);
+                                        position, ray.direction, t, barStart, barEnd);
                 barPosition += barStart;
-                barShadowNormal += (float(side) * eps) * barStart;
                 if (!light) // triangle meshes are fixed geometry
                     continue;
                 Vertex lamp;

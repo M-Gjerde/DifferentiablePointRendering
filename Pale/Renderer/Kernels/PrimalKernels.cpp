@@ -330,13 +330,6 @@ namespace Pale {
                 profile.directLightLightVisits += scene.lightCount;
             }
 
-            const LocalSurfelLayerHit &anchorHit = localLayer.hits[0];
-            float3 anchorNormalW = localLayer.referenceNormalW;
-            if (dot(anchorNormalW, anchorNormalW) <= 1.0e-16f) {
-                const Point &anchorSurfel = scene.points[anchorHit.primitiveIndex];
-                anchorNormalW = normalize(surfelChartNormal(anchorSurfel, chartTransform));
-                if (dot(anchorNormalW, -layerRay.direction) < 0.0f) anchorNormalW = -anchorNormalW;
-            }
             const float sharedDirectLightEpsilon = localLayer.directLightEpsilon[0];
             const CameraLightSamples samples(settings);
             for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
@@ -351,7 +344,9 @@ namespace Pale {
                     }
 
                     const float distance = sycl::sqrt(distanceSquared);
-                    const float3 lightDirection = toLight / distance;
+                    const auto shadowRay = makeEmitterShadowRay(
+                        sharedSlabPositionW, toLight, distance, sharedDirectLightEpsilon);
+                    const auto lightDirection = shadowRay.direction;
                     const float emitterCosine = sample.cosine(-lightDirection);
                     if (emitterCosine <= 0) continue;
                     float surfaceCosines[kMaxLocalSurfelHits]{};
@@ -375,11 +370,10 @@ namespace Pale {
                     if (!hasLightFacingMember) {
                         continue;
                     }
-                    const float shadowTransmission =
-                            cameraLightPropagation(scene, settings, sharedSlabPositionW, anchorNormalW,
-                                lightIndex, sample, sharedDirectLightEpsilon, primalActivityStats.shadowOccluderHitCount,
-                                primalActivityStats.numPoints, primalActivityStats.shadowOccluderScore,
-                                shadowReceiverWeight / samples.count);
+                    const float shadowTransmission = cameraLightPropagation(
+                        scene, settings, shadowRay, lightIndex, sample, primalActivityStats.shadowOccluderHitCount,
+                        primalActivityStats.numPoints, primalActivityStats.shadowOccluderScore,
+                        shadowReceiverWeight / samples.count);
                     if (shadowTransmission <= 0.0f) {
                         continue;
                     }
@@ -661,7 +655,7 @@ namespace Pale {
             }
             const forward_path::Material bsdf(point, SurfelBrdfKind::Ggx, surface.normal, wo,
                                               front ? point.ior : 1.f / point.ior, &surface);
-            const float eps = textured ? bsdf.rayOffset(true, inputs.localLayerDepthEpsilon)
+            const float eps = textured ? bsdf.rayMinimumT(true, inputs.localLayerDepthEpsilon)
                                        : inputs.localLayerDepthEpsilon;
             // Keep a single area-shadow traversal in the compiled mesh gather.
             auto radiance = estimateDirectAreaLights(scene, settings, inputs.pixelIndex, hit.hitPositionW,

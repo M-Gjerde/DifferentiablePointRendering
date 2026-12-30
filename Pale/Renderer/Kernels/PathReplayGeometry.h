@@ -277,14 +277,9 @@ namespace Pale::replay {
 
     // Pull back the camera-ray least-squares intersection of the member planes.
     inline void sharedGatherAdjoint(const GradientSink& sink, const Ray& ray,
-                                    const PointCloudLocalLayer& layer, uint32_t instance, float3 barPosition,
-                                    float3 barShadowNormal) {
+                                    const PointCloudLocalLayer& layer, uint32_t instance, float3 barPosition) {
         const auto anchor = surfelVertex(sink.scene, layer.hits[0], instance);
         const auto& transform = sink.scene.transforms[anchor.transform];
-        GeometryAdjoint anchorBar;
-        const float side = dot(anchor.normal, -ray.direction) >= 0.f ? 1.f : -1.f;
-        anchorBar.normal = side * barShadowNormal;
-        writeVertex(sink, anchor, anchorBar, false);
         const auto consensus = computePointCloudLocalLayerConsensus(layer, ray, sink.scene, &transform);
         if (!consensus.valid) {
             GeometryAdjoint bar;

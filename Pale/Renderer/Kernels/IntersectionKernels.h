@@ -1688,13 +1688,13 @@ namespace Pale {
         return true;
     }
 
-    inline float makeEmitterShadowRay(const float3& position, const float3& normal,
-                                      const float3& endpoint, float eps, Ray& ray) {
-        ray.origin = position + normal * eps;
-        const auto segment = endpoint - ray.origin;
-        const float distance = length(segment);
-        if (distance <= 1.0e-6f) return 0.f;
-        ray.direction = segment / distance;
-        return distance;
+    // Use the rounded length in both forward and replay. A fused reciprocal
+    // square root can select a different triangle on a shared area-light edge.
+    [[gnu::noinline]] inline float inverseShadowDistance(float distance) {
+        return 1.f / distance;
+    }
+
+    inline Ray makeEmitterShadowRay(float3 position, float3 delta, float distance, float minimumT) {
+        return {position, delta * inverseShadowDistance(distance), minimumT};
     }
 }

@@ -4,7 +4,7 @@
     // Direct-light pullbacks are evaluated in their own emitter bucket.
     struct RecordedBounce {
         StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight, slabSum;
-        float u, v, profile, minimumT, eta, normalSign, offset, roulette, emissionWeight, pdf;
+        float u, v, profile, minimumT, eta, normalSign, scatterMinimumT, roulette, emissionWeight, pdf;
         fp::WeightProduct segment;
         // The secondary segment reuses the camera words for the selected
         // weight/probability ratio and sampling probability (negative means replay).
@@ -21,8 +21,8 @@
             : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
               source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
               scatterWeight(s.scatter.weight), slabSum(s.slabSum), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
-              minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), offset(s.offset), roulette(s.roulette),
-              emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
+              minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), scatterMinimumT(s.scatterMinimumT),
+              roulette(s.roulette), emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
               instance(s.hit.instance), transform(s.hit.transform),
               cameraSlabsOrRatio(s.ray.cameraRay ? s.cameraSlabs : std::bit_cast<uint32_t>(s.selectedRatio)),
               cameraMemberOrProbability(s.ray.cameraRay ? s.cameraMember
@@ -45,7 +45,7 @@
             s.ray = {origin.value(), direction.value(), minimumT, (flags & camera) != 0};
             s.eta = eta;
             s.normalSign = normalSign;
-            s.offset = offset;
+            s.scatterMinimumT = scatterMinimumT;
         }
         void restore(Step& s) const {
             restoreVertex(s);
@@ -173,10 +173,10 @@
         const auto m = materialAt(sink.scene, settings, s);
         const auto guide = guideAt(settings, lights, s, m, d);
         ShadingAdjoint bar;
-        auto light = directConnection<shadowBatch>(sink, settings, s.hit, m, s.hit.position, s.geometric(), s.offset, task.index, task.light,
-                                      task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
-        tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal,
-                               bar.outgoing, bar.shadowNormal};
+        const auto light = directConnection<shadowBatch>(
+            sink, settings, s.hit, m, s.hit.position, s.geometric(), s.scatterMinimumT, task.index, task.light,
+            task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
+        tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal, bar.outgoing};
     }
     inline void reverseShort(const GradientSink& sink, const PathTracerSettings& settings, float3 adjoint,
                              uint32_t sample, PathTape tape, size_t lane) {
@@ -208,7 +208,6 @@
                 if (d < settings.maxAdjointBounces) {
                     s.bar.position += direct.position;
                     s.addShading(direct.normal);
-                    s.bar.normal += s.normalSign * direct.shadowNormal;
                     s.barRayDirection -= direct.outgoing;
                 }
             }
@@ -244,11 +243,8 @@
             for (uint32_t i = 0; i < depth; ++i) {
                 const auto v = tape.load(lane, i);
                 prefix *= v.segment.value() * v.continuation.value();
-                if (i + 1 == depth) {
-                    parent.hit.normal = v.normal.value();
-                    parent.offset = v.offset;
+                if (i + 1 == depth)
                     parent.delta = (v.flags & RecordedBounce::delta) != 0;
-                }
             }
         }
         const auto v = tape.load(lane, depth);
@@ -265,7 +261,6 @@
             if (depth < settings.maxAdjointBounces) {
                 s.bar.position += direct.position;
                 s.addShading(direct.normal);
-                s.bar.normal += s.normalSign * direct.shadowNormal;
             }
         }
         const float3 incident{float(tail[0]), float(tail[1]), float(tail[2])};
@@ -287,7 +282,6 @@
             const auto pull = tape.vertices[index].pull;
             Step s;
             v.restoreVertex(s);
-            s.fixedDirection = fixedIncidentDirection(sink, settings, s.hit, d ? &vertices[d - 1] : nullptr);
             s.bar.position = pull.position.value();
             s.bar.normal = pull.normal.value();
             s.barShading = pull.barShading.value();
@@ -299,7 +293,7 @@
             s.barRayDirection += nextDirection;
             s.barRayDirection += pull.rayScatter.value();
             if (d)
-                addRayOriginAdjoint(vertices[d - 1], s.ray.direction, pull.parentStart.value());
+                vertices[d - 1].bar.position += pull.parentStart.value();
             vertices[d] = static_cast<const Reconnection&>(s);
             nextDirection = pull.nextDirection.value();
         }

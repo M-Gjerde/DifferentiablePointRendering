@@ -57,7 +57,8 @@ def _add_sampling_arguments(parser) -> None:
     sampling.add_argument("--path-light-samples", type=int, help="Explicit light draws per traced vertex (0–256).")
     sampling.add_argument("--emitter-samples", type=int, help="Gather draws per emitter. 0 disables the gather.")
     sampling.add_argument("--adjoint-shadow-footprint-samples", type=int,
-                          help="Optional geometry-gradient draws near sharp surfel rims (0–256). 0 uses ordinary replay.")
+                          help="Extra samples for sharp blocker rims on shadow and continuation rays (0–256). "
+                               "0 uses ordinary replay. Continuous bounces always use the three-point form.")
     sampling.add_argument("--max-splat-events-per-ray", type=int,
                           help=f"Layer visits per ray segment (1–{MAX_SPLAT_EVENTS_PER_RAY}).")
     sampling.add_argument("--max-local-surfel-hits", type=int,
