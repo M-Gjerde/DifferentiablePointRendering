@@ -43,12 +43,15 @@ namespace {
         viewer::ViewportModeShortcuts shortcuts;
         std::size_t renderingMode=0;
         std::optional<std::size_t> queued;
-        std::string edits;
+        std::string edits, reloads;
         const auto history = [&](bool redo) { edits += redo ? 'R' : 'U'; };
+        const auto shortcut = [&](ImGuiKey key, bool shifted) {
+            if (key == ImGuiKey_R) reloads += shifted ? 'R' : 'r';
+        };
         const auto frame=[&](bool busy,bool typing=false) {
             ImGui::NewFrame();
             if(typing)io.WantTextInput=true;
-            const auto request=shortcuts.readFrame(queued.value_or(renderingMode),modes,history);
+            const auto request=shortcuts.readFrame(queued.value_or(renderingMode),modes,history,shortcut);
             if(request) {
                 if(busy)queued=request;else renderingMode=*request;
             }
@@ -143,6 +146,15 @@ namespace {
         // Pending input was consumed, not deferred until text editing ends.
         assert(!frame(false));
 
+        // A complete Shift+R tap may arrive in one poll while rendering or walking.
+        tap(ImGuiKey_R);
+        io.AddKeyEvent(ImGuiMod_Shift,true);tap(ImGuiKey_R);io.AddKeyEvent(ImGuiMod_Shift,false);
+        io.AddKeyEvent(ImGuiMod_Ctrl,true);tap(ImGuiKey_R);io.AddKeyEvent(ImGuiMod_Ctrl,false);
+        drain(true);
+        tap(ImGuiKey_R);drain(false,true);
+        assert(!frame(false) && reloads=="rR" && !queued);
+        reloads.clear();
+
         // Every history command matters, including multiple taps during a render.
         io.AddKeyEvent(ImGuiMod_Ctrl,true);
         tap(ImGuiKey_Z);
@@ -189,18 +201,18 @@ namespace {
         // run must not change the debug mode behind the modal.
         ImGui::NewFrame();ImGui::OpenPopup("Choose reconstruction");
         if(ImGui::BeginPopupModal("Choose reconstruction"))ImGui::EndPopup();
-        ImGui::Render();tap(ImGuiKey_2);undo();
+        ImGui::Render();tap(ImGuiKey_2);tap(ImGuiKey_R);undo();
         do {
             ImGui::NewFrame();
             if(ImGui::BeginPopupModal("Choose reconstruction")) {
-                assert(!shortcuts.readFrame(renderingMode,modes,history));ImGui::EndPopup();
+                assert(!shortcuts.readFrame(renderingMode,modes,history,shortcut));ImGui::EndPopup();
             } else assert(false);
             ImGui::Render();
         }while(!ImGui::GetCurrentContext()->InputEventsQueue.empty());
         ImGui::NewFrame();
         if(ImGui::BeginPopupModal("Choose reconstruction")) {ImGui::CloseCurrentPopup();ImGui::EndPopup();}
         ImGui::Render();assert(!frame(false));
-        assert(renderingMode==4 && edits.empty());
+        assert(renderingMode==4 && edits.empty() && reloads.empty());
         ImGui::DestroyContext();
     }
 }

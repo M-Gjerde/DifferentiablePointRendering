@@ -414,18 +414,22 @@ def make_rgb_loss_state(
     if rgb_loss_values is None:
         rgb_loss_values = adjoint_images.get("l2_loss_values", adjoint_images.get("loss_values", {}))
     rgb_l2_loss_values = adjoint_images.get("l2_loss_values", rgb_loss_values)
+    hdr_loss_values = adjoint_images.get("multiscale_hdr_loss_values", {})
     alpha_loss_values = adjoint_images.get("alpha_loss_values", {})
     for camera_name in active_training_camera_ids:
         rgb_loss_value = float(rgb_loss_values[camera_name])
+        hdr_loss_value = float(hdr_loss_values.get(camera_name, 0.0))
         rgb_l2_loss_value = float(rgb_l2_loss_values[camera_name])
         alpha_loss_value = float(alpha_loss_values.get(camera_name, 0.0))
         camera_loss_values = helpers.make_zero_loss_values()
         camera_loss_values["total_rgb_loss_value"] = rgb_loss_value
+        camera_loss_values["total_multiscale_hdr_loss_weighted"] = hdr_loss_value
         camera_loss_values["total_rgb_l2_loss_value"] = rgb_l2_loss_value
         camera_loss_values["total_alpha_loss_weighted"] = alpha_loss_value
         camera_loss_values["total_loss_value"] = rgb_loss_value + alpha_loss_value
         loss_state["per_camera_loss_values"][camera_name] = camera_loss_values
         loss_state["total_rgb_loss_value"] += rgb_loss_value
+        loss_state["total_multiscale_hdr_loss_weighted"] += hdr_loss_value
         loss_state["total_rgb_l2_loss_value"] += rgb_l2_loss_value
         loss_state["total_alpha_loss_weighted"] += alpha_loss_value
         loss_state["total_loss_value"] += rgb_loss_value + alpha_loss_value
@@ -501,6 +505,7 @@ def make_device_training_step_options(
         "rgb_relative_floor": rgb_relative_floor,
         "rgb_relative_huber_tail": rgb_relative_huber_tail,
         "rgb_relative_normalization": rgb_relative_normalization,
+        **config.multiscale_hdr_options(),
         "denoise_forward": renderer_settings.denoise_forward,
         "denoise_adjoint_source": renderer_settings.denoise_adjoint_source,
         "optimize_emitter_geometry": bool(config.optimize_emitter_geometry),
@@ -611,6 +616,7 @@ def compute_iteration_gradients(
         densification_abs_gradient: bool = False,
         target_images: dict[str, np.ndarray] | None = None,
         rgb_relative_normalization: str = "reference",
+        hdr_options: dict[str, Any] | None = None,
 ) -> IterationGradientResult:
     active_camera_name = active_camera_name_for_iteration(
         active_training_camera_ids,
@@ -625,6 +631,7 @@ def compute_iteration_gradients(
             "rgb_relative_floor": rgb_relative_floor,
             "rgb_relative_huber_tail": rgb_relative_huber_tail,
             "rgb_relative_normalization": rgb_relative_normalization,
+            **(hdr_options or {}),
             "denoise_forward": denoise_forward,
             "denoise_adjoint_source": denoise_adjoint_source,
             "densification_image_space": densification_image_space,
@@ -884,6 +891,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     rgb_relative_huber_tail = config.rgb_relative_huber_tail if relative else "linear"
     rgb_relative_normalization = config.rgb_relative_normalization if relative else "reference"
     rgb_huber_delta = config.rgb_huber_delta if relative or config.rgb_objective == "huber" else 0.0
+    hdr_options = config.multiscale_hdr_options()
+    if hdr_options and not getattr(pale, "SUPPORTS_MULTISCALE_HDR", False):
+        raise RuntimeError(f"Rebuild {pale.__file__} to use the multiscale HDR loss.")
     if relative and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
         raise RuntimeError(f"Relative Huber requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if rgb_relative_huber_tail == "sqrt" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_SQRT_TAIL", False):
@@ -920,6 +930,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "resolved_relative_floor": rgb_relative_floor,
         "rgb_relative_huber_tail": rgb_relative_huber_tail if relative else None,
         "rgb_relative_normalization": rgb_relative_normalization if relative else None,
+        **hdr_options,
         "sensor_exposure": exposure,
         "scale_source": "rgb_huber_delta" if rgb_huber_delta else "fixed" if rgb_target_scale else "linear",
     }, indent=2))
@@ -953,6 +964,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     if relative:
         rgb_description += (f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}, "
                             f"tail={rgb_relative_huber_tail}, normalization={rgb_relative_normalization}")
+    if hdr_options:
+        rgb_description += (f", multiscale HDR weight={config.multiscale_hdr_weight:g}, "
+                            f"scales={config.multiscale_hdr_scales}, "
+                            f"exclude emitters={config.multiscale_hdr_exclude_emitters}")
     print_status(
         "Loss terms: "
         f"rgb={rgb_description}, "
@@ -988,10 +1003,12 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         target_images, black_background=config.alpha_loss_black_background,
         opacity_mask_dir=Path(config.dataset_path) / "opacity_masks" if config.use_opacity_masks else None,
     )
-    if rgb_weights:
-        renderer.upload_training_targets(upload_targets, rgb_weights=rgb_weights)
-    else:
-        renderer.upload_training_targets(upload_targets)
+    upload_options = {"rgb_weights": rgb_weights} if rgb_weights else {}
+    emitter_masks = None
+    if hdr_options and config.multiscale_hdr_exclude_emitters:
+        emitter_masks = losses.hdr_emitter_masks(target_images, Path(config.dataset_path) / "masks")
+        upload_options["emitter_masks"] = emitter_masks
+    renderer.upload_training_targets(upload_targets, **upload_options)
     del upload_targets
 
     initial_params = render.fetch_parameters(renderer)
@@ -1117,6 +1134,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_relative_floor=rgb_relative_floor,
         rgb_relative_huber_tail=rgb_relative_huber_tail,
         rgb_relative_normalization=rgb_relative_normalization,
+        hdr_options=hdr_options, emitter_masks=emitter_masks,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
         surfel_groups=surfel_groups,
@@ -1365,6 +1383,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_relative_floor=rgb_relative_floor,
                     rgb_relative_huber_tail=rgb_relative_huber_tail,
                     rgb_relative_normalization=rgb_relative_normalization,
+                    hdr_options=hdr_options, emitter_masks=emitter_masks,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                 )
             helpers.save_iteration_outputs(
@@ -1466,7 +1485,9 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         csv_writer = csv.writer(csv_file)
         mls_topology_changed = True
         mls_columns = ("loss_mls_raw", "loss_mls_weighted", "mls_valid", "mls_rebuilt") if mls_enabled else ()
-        metrics_columns = (*METRICS_COLUMNS, *mls_columns, *(density_diagnostics.columns if density_diagnostics else ()))
+        hdr_columns = ("loss_multiscale_hdr_weighted_mean",) if hdr_options else ()
+        metrics_columns = (*METRICS_COLUMNS, *hdr_columns, *mls_columns,
+                           *(density_diagnostics.columns if density_diagnostics else ()))
         csv_writer.writerow(metrics_columns)
         metrics_writer = MetricsCSVWriter(csv_writer, metrics_columns)
         progress_bar = tqdm(
@@ -2186,6 +2207,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                             grad_position_total_max,
                             grad_opacity_total_norm,
                             grad_opacity_total_max,
+                            *([averaged_loss_state["total_multiscale_hdr_loss_weighted"]] if hdr_options else []),
                         ] + mls_values + (density_diagnostics.values if density_diagnostics else [])
                     )
                     flush_training_logs(csv_file, mls_file, iteration, flush_every, config.iterations)
@@ -2283,6 +2305,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     rgb_relative_floor=rgb_relative_floor,
                     rgb_relative_huber_tail=rgb_relative_huber_tail,
                     rgb_relative_normalization=rgb_relative_normalization,
+                    hdr_options=hdr_options,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                     alpha_loss_weight=active_alpha_loss_weight,
@@ -2777,6 +2800,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         grad_position_total_max,
                         grad_opacity_total_norm,
                         grad_opacity_total_max,
+                        *([averaged_loss_state["total_multiscale_hdr_loss_weighted"]] if hdr_options else []),
                     ]
                 )
 
@@ -2914,6 +2938,8 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
             rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights.get(camera_name),
+            emitter_mask=emitter_masks[camera_name] if emitter_masks else None,
+            **hdr_options,
         )
         final_rgb_loss += rgb_loss_cam
         final_total_loss += rgb_loss_cam

@@ -1192,14 +1192,24 @@ namespace viewer {
             loadingBasis = asBasis;
             message="Loading saved reconstruction...";
         }
-        void requestLatestReconstruction(const std::filesystem::path& folder={}) {
+        void requestLatestReconstruction(const std::filesystem::path& folder={}, bool resetToOutput=false) {
             // Repeated R presses coalesce; they never queue scene loads.
             if(openingSaved())return;
-            if(openedReconstruction) {requestOpenReconstruction(runDirectory(), usingBasis());return;}
-            if(process.launched()) {checkpointNavigation=0;return;}
+            if(process.active()) {checkpointNavigation=0;return;}
+            // Only deliberate selections pin R. A previous output search is
+            // still a search even after browsing that run's checkpoint history.
+            if(!resetToOutput && openedReconstruction && (!openedReconstruction->fromOutputSearch || usingBasis())) {
+                requestOpenReconstruction(runDirectory(), usingBasis());
+                return;
+            }
             const auto cwd=expandedPath(workingDirectory.data(),std::filesystem::current_path());
-            const auto root=folder.empty()?expandedPath(output.data(),cwd):folder;
-            reconstructionLoad=std::async(std::launch::async,[root] {return loadLatestSavedReconstruction(root);});
+            const bool global = resetToOutput || folder.empty();
+            const auto root=global?expandedPath(output.data(),cwd):folder;
+            reconstructionLoad=std::async(std::launch::async,[root, global] {
+                auto saved = loadLatestSavedReconstruction(root);
+                saved.fromOutputSearch = global;
+                return saved;
+            });
             loadingBasis = false;
             message="Finding the latest reconstruction...";
         }

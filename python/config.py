@@ -355,6 +355,11 @@ class OptimizationConfig:
     # Pass the following settings by name to preserve the existing positional arguments.
     _: KW_ONLY
 
+    # Auxiliary linear RGB loss on patch sums, normalized by each view's target energy.
+    multiscale_hdr_weight: float = 0.0
+    multiscale_hdr_scales: list[int] = field(default_factory=lambda: [4, 8, 16])
+    multiscale_hdr_exclude_emitters: bool = True  # Omit masks/<camera>.png only from this term.
+
     # Fit the emitter surfels against the camera silhouettes without any fixed scene geometry.
     emitter_reconstruction: bool = False
     # Use a fitted lamp as fixed lighting for an ordinary scene reconstruction.
@@ -391,6 +396,16 @@ class OptimizationConfig:
 
     def supports_mls(self) -> bool:
         return self.use_device_training_step and self.optimizer_type.lower() == "adam"
+
+    def multiscale_hdr_options(self) -> dict:
+        """Shared native training and NumPy snapshot settings, absent for legacy runs."""
+        if not self.multiscale_hdr_weight:
+            return {}
+        return {
+            "multiscale_hdr_weight": self.multiscale_hdr_weight,
+            "multiscale_hdr_scales": self.multiscale_hdr_scales,
+            "multiscale_hdr_exclude_emitters": self.multiscale_hdr_exclude_emitters,
+        }
 
     def validate(self) -> None:
         if self.emitter_representation not in ("mesh", "surfels"):
@@ -466,6 +481,16 @@ class OptimizationConfig:
                 raise ValueError(f"--{name.replace('_', '-')} must be finite and positive")
         if not math.isfinite(self.rgb_huber_delta) or self.rgb_huber_delta <= 0:
             raise ValueError("--rgb-huber-delta must be finite and positive")
+        if (type(self.multiscale_hdr_weight) not in (int, float)
+                or not math.isfinite(self.multiscale_hdr_weight) or self.multiscale_hdr_weight < 0):
+            raise ValueError("multiscale_hdr_weight must be finite and nonnegative")
+        scales = self.multiscale_hdr_scales
+        if (not isinstance(scales, list) or not scales
+                or any(type(side) is not int or not 1 <= side <= 65535 for side in scales)
+                or len(set(scales)) != len(scales)):
+            raise ValueError("multiscale_hdr_scales must be a nonempty list of distinct integers in [1, 65535]")
+        if type(self.multiscale_hdr_exclude_emitters) is not bool:
+            raise ValueError("multiscale_hdr_exclude_emitters must be a boolean")
         if self.densification_seed is not None and not 0 <= self.densification_seed < 2**64:
             raise ValueError("--densification-seed must be an unsigned 64-bit integer")
         if not math.isfinite(self.min_surfel_opacity) or not 0.0 <= self.min_surfel_opacity <= 1.0:

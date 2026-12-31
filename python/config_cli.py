@@ -219,6 +219,12 @@ def _add_objective_arguments(parser, config) -> None:
     objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),
                            help="Above delta, relative Huber uses a constant slope (linear) or a slope "
                                 "that falls with the inverse square root of the normalized error (sqrt).")
+    objective.add_argument("--multiscale-hdr-weight", type=float,
+                           help="Weight for the auxiliary loss on linear RGB patch sums (0 disables it).")
+    objective.add_argument("--multiscale-hdr-scales", type=int, nargs="+", metavar="PX",
+                           help="Patch side lengths in pixels, averaged equally (default 4 8 16).")
+    _add_boolean_argument(objective, "--multiscale-hdr-exclude-emitters",
+                          help="Exclude masks/<camera>.png from the auxiliary HDR term (default enabled).")
     _add_boolean_argument(
         objective, "--alpha-loss-absolute",
         help="Use absolute alpha error instead of half squared error (zero gradient at an exact match).",

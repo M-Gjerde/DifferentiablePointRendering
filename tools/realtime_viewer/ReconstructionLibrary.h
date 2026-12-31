@@ -93,11 +93,11 @@ namespace viewer {
         entry.hasGeometry=reconstructionFile(entry.directory/"geometry_metrics.csv");
         return entry;
     }
-    inline std::vector<ReconstructionEntry> scanReconstructions(const std::filesystem::path& root) {
-        std::vector<ReconstructionEntry> entries;
+    inline std::vector<std::filesystem::path> reconstructionDirectories(const std::filesystem::path& root) {
+        std::vector<std::filesystem::path> entries;
         std::error_code error;
         if(!std::filesystem::is_directory(root,error))return entries;
-        if(isReconstructionDirectory(root))entries.push_back(reconstructionEntry(root));
+        if(isReconstructionDirectory(root))entries.push_back(root);
         else {
             std::filesystem::recursive_directory_iterator it(root,std::filesystem::directory_options::skip_permission_denied,error),end;
             while(it!=end) {
@@ -107,13 +107,19 @@ namespace viewer {
                     if(name.starts_with('.')||name=="points"||name=="renders"||name=="mesh_checkpoints"||name=="mesh_inputs")
                         it.disable_recursion_pending();
                     else if(isReconstructionDirectory(path)) {
-                        entries.push_back(reconstructionEntry(path));it.disable_recursion_pending();
+                        entries.push_back(path);it.disable_recursion_pending();
                     }
                 }
                 error.clear();it.increment(error);
                 if(error)error.clear();
             }
         }
+        return entries;
+    }
+    inline std::vector<ReconstructionEntry> scanReconstructions(const std::filesystem::path& root) {
+        std::vector<ReconstructionEntry> entries;
+        for (const auto& directory : reconstructionDirectories(root))
+            entries.push_back(reconstructionEntry(directory));
         std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
             return a.created.value!=b.created.value?a.created.value>b.created.value:a.directory.string()>b.directory.string();
         });
@@ -145,6 +151,7 @@ namespace viewer {
         std::string log,launchCommand;
         uint64_t iteration=0,targetIteration=0;
         bool checkpointIterationKnown=false,manuallyCompleted=false;
+        bool fromOutputSearch=false;
 
         [[nodiscard]] bool completed() const {
             return iteration>=completionIteration(config)||manuallyCompleted;
@@ -218,12 +225,24 @@ namespace viewer {
         {std::ifstream command(commandPath);std::getline(command,saved.launchCommand);}
         return saved;
     }
+    inline std::filesystem::file_time_type reconstructionActivity(const std::filesystem::path& run) {
+        // Match folder navigation for training runs. An export can have only PLYs.
+        const auto metrics = lastWriteTimeOrMin(run / "metrics.csv");
+        if (metrics != std::filesystem::file_time_type::min()) return metrics;
+        const auto final = lastWriteTimeOrMin(run / "points_final.ply");
+        const auto snapshots = listOptimizationPointCloudSnapshots(run / "points");
+        return snapshots.empty() ? final : std::max(final, snapshots.back().writeTime);
+    }
     inline SavedReconstruction loadLatestSavedReconstruction(const std::filesystem::path& root) {
-        const auto runs=scanReconstructions(reconstructionDirectory(root));
+        // Capture each timestamp once. A running optimizer may append during the sort.
+        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> runs;
+        for (const auto& run : reconstructionDirectories(reconstructionDirectory(root)))
+            runs.emplace_back(reconstructionActivity(run), run);
         if(runs.empty())throw std::runtime_error("No saved reconstructions found in "+root.string());
+        std::sort(runs.rbegin(), runs.rend());
         std::string error;
-        for(const auto& run:runs) {
-            try {return loadSavedReconstruction(run.directory);}
+        for(const auto& [activity, run]:runs) {
+            try {return loadSavedReconstruction(run);}
             catch(const std::runtime_error& failure) {if(error.empty())error=failure.what();}
         }
         throw std::runtime_error("No loadable reconstruction found in "+root.string()+". "+error);

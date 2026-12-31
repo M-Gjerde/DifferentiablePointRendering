@@ -368,13 +368,20 @@ PLYs (a `points/` folder is also accepted).
 Opening restores the latest saved PLY, all available loss and regularizer
 history, population/runtime metrics, and recorded Chamfer, accuracy and completion
 evaluations from `geometry_metrics.csv`. Logs are restored when retained. Run
-monitor selects **Metrics** automatically; **Checkpoints** and `M`/`N` browse the
-saved scene history, while `R` reloads the selected run's newest saved PLY and
-metrics, preserving the camera. With no run selected, `R` selects the newest
-loadable reconstruction under the configured output root (or anchored folder).
-Folders without loadable outputs are skipped. The saved scene opens read-only,
-and editing creates a private working snapshot. Missing GT metrics
-are reported explicitly; opening a run does not recompute them.
+monitor selects **Metrics** automatically. **Checkpoints** and `M`/`N` browse the
+saved scene history. For a run you opened in the browser or chose as a basis,
+`R` reloads that run's newest saved PLY and metrics, preserving the camera.
+The saved scene opens read-only, and editing creates a private working snapshot.
+The viewer reports missing GT metrics without recomputing them.
+
+At startup and after viewer-launched training exits, `R` searches the configured
+output root (normally `python/OptimizationOutput`). Each subsequent `R` repeats
+the search, including while browsing the checkpoints of an automatically opened
+run. Runs are ranked by the last update to `metrics.csv`, falling back to the
+saved PLY timestamp for runs without metrics. Runs missing a scene or saved
+point cloud are skipped. The browser still sorts by folder creation time.
+An external optimizer can write metrics between checkpoints, so the plots can
+advance before the displayed surfels change.
 
 ### Continue optimizing with an edited YAML
 
@@ -547,7 +554,8 @@ The viewport's scene-source dropdown offers these modes:
 - The viewport toolbar always shows the displayed surfel iteration, including
   while the Run monitor is on Metrics. During a checkpoint change it shows, for
   example, **Iteration 6000 → 7000 (loading)** until the new image is displayed.
-  Hover the label for the displayed, requested and current run iterations.
+  Hover the label to see the displayed PLY path and compare the displayed,
+  requested and current run iterations.
   During reconstruction, uncheck **Follow live** beside the iteration to hold
   the displayed surfels while navigating. Check it again to load the latest
   live preview. Click **Update to latest** to load and hold the latest saved
@@ -813,7 +821,8 @@ Controls:
 - **Add surfel** in the inspector creates a Z-up surfel with opacity `1` at the current viewport focus and selects it for editing.
 - Drop a surfel PLY onto the viewport to replace the displayed point cloud, including after pressing `R`. Dropping geometry switches the viewport to editable **Scene files**. An active optimizer continues running.
 - Drop a training run to load `points_final.ply` or its latest numbered checkpoint and open **Run monitor → Metrics**. Drop the `points` folder to go straight to the latest numbered checkpoint. The graphs read loss and regularizer history from that run’s `metrics.csv` and geometry evaluations from `geometry_metrics.csv` when available. New rows appear as they are written. A parent folder such as `output/pbdr_blade` selects the run with the most recently updated `metrics.csv`, and checkpoint navigation stays in that run.
-- `R` chooses rotation when a mesh is selected outside walk mode. Otherwise it loads the selected run's latest scene (live while its owned optimizer is active, newest saved PLY otherwise). With no selected run, it opens the newest loadable reconstruction beneath the configured output root or anchored folder, including its plots.
+- `R` searches the output root again for the latest reconstruction and plots. It stays in a manually opened run, a selected basis or a dropped folder, and returns to live data during viewer-launched training. With a mesh selected outside walk mode, it chooses rotation.
+- `Shift+R` searches the output root even with a mesh, run or folder selected. A successful load clears the folder anchor and basis selection. While the viewer's optimizer is active, it returns to live data.
 - `N` / `M`: jump to the saved checkpoint nearest the previous/next 1,000-iteration boundary
 - `F`: jump to the earliest saved checkpoint in the selected reconstruction or active optimization folder. If a preview is rendering, the jump runs as soon as the viewer can switch scenes. During training, the view stays on that checkpoint until you resume following with `R`.
 - `L`: load the last `iter_*_points.ply` in the active optimization `points` folder
@@ -828,14 +837,12 @@ Up/down retain their scene-camera behavior when a scene camera is selected.
 An empty dropped folder stays anchored: press `R` or `F` after checkpoints appear.
 In **Scene files**, **Reset to OptimizationOutput** clears the anchor and performs
 the original global latest-run search. Loading another point-cloud PLY also clears
-the folder anchor. Without an anchor, `R` opens the newest usable full
-reconstruction from the configured output root. **Load latest run PLY** retains
-the standalone PLY search.
+the folder anchor. **Load latest run PLY** retains the standalone PLY search.
 
 With a run open and a folder dropped, **R** refreshes that folder's latest
 checkpoint and **N/M** browse its snapshots. The scene-source dropdown and the
 Checkpoints panel can still return you to the open run. After dropping a single
-surfel PLY, **R** returns to the open run's latest scene.
+surfel PLY, **R** resumes the previous run selection or output search.
 
 ### Training workflow checks
 

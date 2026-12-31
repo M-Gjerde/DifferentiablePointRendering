@@ -35,6 +35,9 @@ RUN_CONFIG_PARAMETERS = [
     "optimizer_type",
     "rgb_objective",
     "rgb_relative_normalization",
+    "multiscale_hdr_weight",
+    "multiscale_hdr_scales",
+    "multiscale_hdr_exclude_emitters",
     "learning_rate",
     "densification_delayed_refinement",
     "densification_delayed_refinement_start_iteration",
@@ -91,6 +94,7 @@ RUN_CONFIG_PARAMETERS = [
 LOSS_COLUMNS = [
     ("loss_total_mean", "total"),
     ("loss_rgb_mean", "rgb"),
+    ("loss_multiscale_hdr_weighted_mean", "multiscale HDR within RGB"),
 ]
 
 REGULARIZER_COLUMNS = [

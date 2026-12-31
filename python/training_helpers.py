@@ -36,6 +36,7 @@ PARAMETER_NAMES = (
 
 LOSS_VALUE_KEYS = (
     "total_rgb_loss_value",
+    "total_multiscale_hdr_loss_weighted",  # Breakdown only, already included in RGB.
     "total_rgb_l2_loss_value",
     "total_alpha_loss_weighted",
     "total_depth_distortion_loss_raw",
@@ -1154,6 +1155,8 @@ def compute_snapshot_adjoint_images(
         rgb_weights: dict[str, np.ndarray] | None = None,
         rgb_relative_huber_tail: str = "linear",
         rgb_relative_normalization: str = "reference",
+        hdr_options: dict[str, Any] | None = None,
+        emitter_masks: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     loss_grad_images: dict[str, np.ndarray] = {}
 
@@ -1172,6 +1175,8 @@ def compute_snapshot_adjoint_images(
             rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
+            emitter_mask=emitter_masks[camera_name] if emitter_masks else None,
+            **(hdr_options or {}),
         )
 
     if not loss_grad_images:
@@ -1301,6 +1306,8 @@ def compute_initial_losses_and_save_outputs(
         rgb_relative_floor: float = 0.0,
         rgb_relative_huber_tail: str = "linear",
         rgb_relative_normalization: str = "reference",
+        hdr_options: dict[str, Any] | None = None,
+        emitter_masks: dict[str, np.ndarray] | None = None,
         rgb_weights: dict[str, np.ndarray] | None = None,
         surfel_groups: tuple[str, ...] = (),
         emitter_amplitudes: np.ndarray | None = None,
@@ -1360,6 +1367,8 @@ def compute_initial_losses_and_save_outputs(
             rgb_relative_huber_tail=rgb_relative_huber_tail,
             rgb_relative_normalization=rgb_relative_normalization,
             rgb_weights=rgb_weights[camera_name] if rgb_weights else None,
+            emitter_mask=emitter_masks[camera_name] if emitter_masks else None,
+            **(hdr_options or {}),
         )
         initial_rgb_loss += rgb_loss_value
         io_utils.save_render(

@@ -192,6 +192,7 @@ namespace {
 
     constexpr std::size_t kFrameTimeHistoryCapacity = 240u;
     constexpr uint64_t kSnapshotIterationStep = 1000u;
+    constexpr int kResetToOutput = 4;
 
     struct AppArgs {
         std::filesystem::path assetsDir = PALE_DEFAULT_ASSET_DIR;
@@ -4357,9 +4358,12 @@ int main(int argc, char** argv) {
             const auto direction=training.checkpointNavigation;
             const auto selection=training.checkpointSelection;
             training.checkpointNavigation.reset();training.checkpointSelection.reset();
-            if(direction&&*direction==0) {
-                if(training.hasRun()&&!training.openedReconstruction)enterTrainingView(viewer::TrainingView::Live);
-                else try {training.requestLatestReconstruction(optimizationFolderAnchor.active()?optimizationFolderAnchor.folder:std::filesystem::path{});}
+            if(direction && (*direction==0 || *direction==kResetToOutput)) {
+                if(training.process.active())enterTrainingView(viewer::TrainingView::Live);
+                else try {
+                    const auto folder = training.hasRun() ? std::filesystem::path{} : optimizationFolderAnchor.runDirectory();
+                    training.requestLatestReconstruction(folder, *direction == kResetToOutput);
+                }
                 catch(const std::exception& error) {training.message=error.what();}
                 return;
             }
@@ -5793,37 +5797,35 @@ int main(int argc, char** argv) {
             const auto queueHistory = [&](bool redo) {
                 if (!walkNavigationActive && !ImGuizmo::IsUsingAny()) history.request(redo, editQueued());
             };
-            const auto selected=busy?queuedView.value_or(viewImageMode):viewImageMode;
-            const auto current = viewer::viewImageModeIndex(selected);
-            if (const auto index = viewportModeShortcuts.readFrame(current, viewer::kViewImageModes.size(), queueHistory)) {
-                const auto requested = viewer::kViewImageModes[*index].mode;
-                requestedMap.reset();
-                if(busy)queuedView=requested;else setViewImageMode(requested);
-            }
-            if (io.WantTextInput || io.KeyCtrl || io.KeyAlt || io.KeySuper || ImGui::GetTopMostPopupModal()) return;
             // Queue taps in event order, even if a preview still owns the scene.
-            for (const auto& event : ImGui::GetCurrentContext()->InputEventsTrail) {
-                if (event.Type != ImGuiInputEventType_Key || !event.Key.Down) continue;
+            const auto queueShortcut = [&](ImGuiKey key, bool shifted) {
                 if ((busy ? busySelectionKind : sceneSelectionKind) == viewer::SceneItemKind::Mesh &&
-                    !walkNavigationActive && !io.KeyShift && !ImGuizmo::IsUsingAny() &&
-                    (event.Key.Key == ImGuiKey_G || event.Key.Key == ImGuiKey_R || event.Key.Key == ImGuiKey_S)) {
-                    selectViewportTool(event.Key.Key == ImGuiKey_G ? 1 : event.Key.Key == ImGuiKey_R ? 2 : 3);
+                    !walkNavigationActive && !shifted && !ImGuizmo::IsUsingAny() &&
+                    (key == ImGuiKey_G || key == ImGuiKey_R || key == ImGuiKey_S)) {
+                    selectViewportTool(key == ImGuiKey_G ? 1 : key == ImGuiKey_R ? 2 : 3);
                     showMeshGizmo = gizmosEnabled = true;
-                    continue;
+                    return;
                 }
-                switch (event.Key.Key) {
-                    case ImGuiKey_R: viewportCheckpointShortcut = 0; break;
+                switch (key) {
+                    case ImGuiKey_R: viewportCheckpointShortcut = shifted ? kResetToOutput : 0; break;
                     case ImGuiKey_F: viewportCheckpointShortcut = viewer::kFirstSavedCheckpoint; break;
                     case ImGuiKey_L:
-                        if (!useFileShortcuts()) continue;
+                        if (!useFileShortcuts()) return;
                         viewportCheckpointShortcut = viewer::kLatestSavedCheckpoint;
                         break;
                     case ImGuiKey_N: viewportCheckpointShortcut = -2; break;
                     case ImGuiKey_M: viewportCheckpointShortcut = 2; break;
-                    default: continue;
+                    default: return;
                 }
                 training.checkpointSelection.reset();
                 training.checkpointNavigation.reset();
+            };
+            const auto selected=busy?queuedView.value_or(viewImageMode):viewImageMode;
+            const auto current = viewer::viewImageModeIndex(selected);
+            if (const auto index = viewportModeShortcuts.readFrame(current, viewer::kViewImageModes.size(), queueHistory, queueShortcut)) {
+                const auto requested = viewer::kViewImageModes[*index].mode;
+                requestedMap.reset();
+                if(busy)queuedView=requested;else setViewImageMode(requested);
             }
         };
 
@@ -6820,6 +6822,8 @@ int main(int argc, char** argv) {
                 if(ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
                     ImGui::Text("Surfel iteration: %llu",static_cast<unsigned long long>(training.viewedIteration));
+                    if (!displayedOverlayPointCloud.empty())
+                        ImGui::TextWrapped("Displayed PLY: %s", displayedOverlayPointCloud.c_str());
                     if(iterationLoading)
                         ImGui::Text("Loading checkpoint: %llu",static_cast<unsigned long long>(*requestedIteration));
                     if(training.hasCurrentRun())ImGui::Text("Run iteration: %llu",static_cast<unsigned long long>(training.integer("iteration")));
@@ -7140,6 +7144,8 @@ int main(int argc, char** argv) {
             if (!orbitVideoActive && previewWatchdog.visible()) {
                 label = viewer::previewProgressLabel(previewWatchdog, previewActivity,
                     previewStage.load(), !texture.id, previewUsesGpu);
+            } else if (training.openingSaved()) {
+                label = "Loading saved reconstruction...";
             } else if (training.process.active() && !training.stopRequested && training.view == viewer::TrainingView::Live &&
                        training.trainingActivityTimer.longRunning()) {
                 label = std::to_string(training.trainingActivityTimer.elapsedMilliseconds() / 1000) +
@@ -9186,6 +9192,7 @@ int main(int argc, char** argv) {
                     const bool preserveScene=sameRun&&modelReadOnly();
                     finishWalkNavigation(false);
                     training.openPreparedReconstruction();invalidateSceneMaterials();
+                    if (training.openedReconstruction->fromOutputSearch) clearOptimizationFolder();
                     if (training.usingBasis()) requestedReconstructionTab = viewer::ui::ReconstructionTab::TrainingSetup;
                     if(!preserveScene)loadedTrainingSceneRun.clear();
                     if(!sameRun) {previewSettingsRun.clear();framedTrainingRun.clear();}
@@ -9319,6 +9326,8 @@ int main(int argc, char** argv) {
                         next->view.channel = settings.meshDisplay;
                     }
                     const auto options = buildOptions;
+                    // Discard shortcuts for the outgoing scene, keeping taps during loading.
+                    if (changingScene) viewportCheckpointShortcut.reset();
                     startPreviewJob([&, next, products, source, options, droppedRun, changingScene, loadFinal, loadLatest, attaching] {
                         std::shared_ptr<const viewer::GltfView::Visibility> originalVisibility;
                         if (!changingScene) {
@@ -9382,7 +9391,6 @@ int main(int argc, char** argv) {
                             currentRuntimeMeshPath.clear();
                             training.checkpointNavigation.reset();
                             training.checkpointSelection.reset();
-                            viewportCheckpointShortcut.reset();
                             displayedTrainingPreview.reset();
                             pendingTrainingPreview = finalPreview;
                             loadedLivePacket.reset();
@@ -11252,7 +11260,7 @@ int main(int argc, char** argv) {
                         refreshLatestOptimizationPointCloud(optimizationFolderAnchor);
                     else if (useFileShortcuts() && (direction == viewer::kFirstSavedCheckpoint || direction == viewer::kLatestSavedCheckpoint))
                         jumpToOptimizationSnapshotBoundary(direction == viewer::kLatestSavedCheckpoint);
-                    else if (direction != 0 && useFileShortcuts())
+                    else if (direction != 0 && direction != kResetToOutput && useFileShortcuts())
                         stepLatestOptimizationSnapshot(direction, kSnapshotIterationStep);
                     else
                         training.checkpointNavigation = direction;

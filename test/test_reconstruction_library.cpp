@@ -104,6 +104,74 @@ namespace {
         std::filesystem::create_directories(path.parent_path());std::ofstream(path)<<"ply\nformat ascii 1.0\nelement vertex 0\nend_header\n";
     }
 
+    void testLatestRefresh(const std::filesystem::path& root) {
+        const auto outputs = root / "python/OptimizationOutput";
+        const auto first = outputs / "first";
+        const auto next = outputs / "nested/next";
+        const auto now = std::filesystem::file_time_type::clock::now();
+        const auto publish = [&](const auto& run, int iteration, auto stamp) {
+            point(run / "points" / ("iter_" + std::to_string(iteration) + "_points.ply"));
+            std::ofstream(run / "scene.xml") << "<scene/>";
+            std::ofstream(run / "metrics.csv") << "iteration,loss_total_mean\n" << iteration << ",0.1\n";
+            std::filesystem::last_write_time(run / "metrics.csv", stamp);
+        };
+        viewer::TrainingControls controls(root);
+        const auto refresh = [&] {
+            controls.requestLatestReconstruction();
+            waitPrepared(controls);
+            controls.openPreparedReconstruction();
+        };
+        publish(first, 5000, now);
+        refresh();
+        assert(controls.runDirectory() == first);
+
+        // A run found by R must not pin subsequent R presses to that directory.
+        publish(next, 100, now + std::chrono::seconds(1));
+        controls.view = viewer::TrainingView::History;
+        controls.loadedGeneration = 5001;
+        refresh();
+        assert(controls.runDirectory() == next && controls.view == viewer::TrainingView::Saved);
+        assert(controls.loadedGeneration == 0 && controls.latestSavedSnapshot()->iteration == 100);
+        assert(controls.metrics.latest("iteration") == 100);
+
+        // A resumed run can be newer than a more recently created directory.
+        publish(first, 6000, now + std::chrono::seconds(2));
+        refresh();
+        assert(controls.runDirectory() == first && controls.latestSavedSnapshot()->iteration == 6000);
+
+        // Explicit choices stay local, including choosing an automatic result as a basis.
+        controls.useCurrentRunAsBasis({});
+        publish(next, 200, now + std::chrono::seconds(3));
+        refresh();
+        assert(controls.usingBasis() && controls.runDirectory() == first);
+        prepare(controls, first);
+        controls.openPreparedReconstruction();
+        refresh();
+        assert(!controls.usingBasis() && controls.runDirectory() == first);
+
+        // Shift+R bypasses both an explicit choice and a dropped folder. The
+        // selection changes only on a successful handoff, then R searches again.
+        controls.requestLatestReconstruction(first, true);
+        waitPrepared(controls);
+        assert(controls.runDirectory() == first);
+        controls.openPreparedReconstruction();
+        assert(controls.runDirectory() == next);
+        const auto exported = outputs / "export";
+        point(exported / "points_final.ply");
+        std::ofstream(exported / "scene.xml") << "<scene/>";
+        std::filesystem::last_write_time(exported / "points_final.ply", now + std::chrono::seconds(4));
+        refresh();
+        assert(controls.runDirectory() == exported && controls.latestSavedSnapshot()->path == exported / "points_final.ply");
+
+        viewer::TrainingControls anchored(root);
+        anchored.requestLatestReconstruction(first / "points");
+        waitPrepared(anchored);
+        anchored.openPreparedReconstruction();
+        anchored.requestLatestReconstruction();
+        waitPrepared(anchored);
+        assert(anchored.preparedReconstruction->entry.directory == first);
+    }
+
     void testEmitterCompletion(const std::filesystem::path& root) {
         const auto run = root / "emitter";
         point(run / "points/iter_03200_points.ply");
@@ -524,6 +592,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     const auto root=viewer::reserveDirectory(std::filesystem::temp_directory_path(),"pbdr_saved_runs_");
+    testLatestRefresh(root / "refresh");
     testEmitterCompletion(root);
     const auto outputs=root/"outputs",a=outputs/"run with spaces",b=outputs/"paper/mug";
     std::filesystem::create_directories(a);
@@ -641,14 +710,15 @@ int main(int argc,char** argv) {
 
     // R at startup selects the newest usable run, skipping an incomplete newer
     // launch. Repeated taps coalesce without starting/adopting any process.
-    const auto expected=viewer::scanReconstructions(outputs).front().directory;
     const auto incomplete=outputs/"incomplete";
     viewer::writeJsonAtomic(incomplete/"run_config.json",config);
+    std::ofstream(incomplete/"metrics.csv")<<"iteration\n1\n";
+    std::filesystem::last_write_time(incomplete/"metrics.csv",stamp+std::chrono::hours(1));
     viewer::TrainingControls startup(root);startup.set(startup.output,outputs.string());
     startup.requestLatestReconstruction();startup.requestLatestReconstruction();waitPrepared(startup);
     assert(!startup.hasRun()&&!startup.process.launched());
-    assert(startup.preparedReconstruction->entry.directory==expected);
-    startup.openPreparedReconstruction();assert(startup.hasRun()&&startup.runDirectory()==expected);
+    assert(startup.preparedReconstruction->entry.directory==a);
+    startup.openPreparedReconstruction();assert(startup.hasRun()&&startup.runDirectory()==a);
     viewer::TrainingControls empty(root);empty.set(empty.output,(root/"empty outputs").string());
     empty.requestLatestReconstruction();
     const auto emptyDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
@@ -749,6 +819,11 @@ int main(int argc,char** argv) {
     const auto stopped=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     while(controls.process.active()&&std::chrono::steady_clock::now()<stopped) {controls.process.poll();std::this_thread::yield();}
     assert(!controls.process.active());
+    controls.checkpointNavigation.reset();
+    controls.requestLatestReconstruction();
+    waitPrepared(controls);
+    assert(!controls.checkpointNavigation && controls.preparedReconstruction->entry.directory == a);
+    controls.preparedReconstruction.reset();
     testBasisLaunch(controls, root);
     std::filesystem::remove_all(root);
     std::cout<<"Saved reconstructions: discovery, full histories, GT metrics, checkpoints, UI and launch isolation passed\n";

@@ -13,6 +13,7 @@
 #include <chrono>
 #include "Renderer/Kernels/KernelHelpers.h"
 #include "Renderer/Kernels/MultiViewLoss.h"
+#include "Renderer/Kernels/MultiscaleHdrLoss.h"
 #include "Renderer/Kernels/CameraCoverage.h"
 #include "Renderer/Kernels/BvhRefitKernels.h"
 #include "Renderer/Kernels/DensificationKernels.h"
@@ -235,6 +236,8 @@ static py::array_t<float> denoiseTrainingRgb(const PackedRgb& image, py::object 
 
 class PythonRenderer
 {
+    // Base RGB, weighted alpha, raw half-MSE, weighted multiscale HDR.
+    using ImageLoss = std::array<float, 4>;
     struct TrainingTargetDevice
     {
         std::string cameraName;
@@ -243,7 +246,8 @@ class PythonRenderer
         Pale::float4* rgba = nullptr;
         float* rgbWeights = nullptr; // Optional fixed weight per pixel, shared by all three RGB channels.
         float* normalWeights = nullptr;
-        // Optimized RGB objective, weighted alpha loss and raw linear RGB half-MSE.
+        float* emitterMask = nullptr;
+        double referenceEnergy = 0., receiverEnergy = 0.;
         float* loss = nullptr;
     };
 
@@ -251,6 +255,9 @@ class PythonRenderer
 
     struct RgbLossOptions
     {
+        float hdrWeight = 0.f;
+        bool hdrExcludeEmitters = true;
+        std::vector<std::uint32_t> hdrScales;
         float rgbTargetScale = 0.0f;
         float rgbHuberDelta = 0.0f;
         float rgbRelativeAnchor = 0.0f;
@@ -651,6 +658,7 @@ public:
 
             Pale::freeDensificationAccumulator(queue, densificationAccumulator);
             densitySourceWorkspace.release(queue);
+            hdrSourceWorkspace.release(queue);
             Pale::freePrimalActivityStats(queue, primalActivityStats);
 
             Pale::freeDebugImagesForScene(queue, debugImages.data(), debugImages.size());
@@ -1141,7 +1149,8 @@ public:
         return result;
     }
 
-    void upload_training_targets(const py::dict& targetImagesDictionary, const py::dict& rgbWeights)
+    void upload_training_targets(const py::dict& targetImagesDictionary, const py::dict& rgbWeights,
+                                 const py::dict& emitterMasks)
     {
         auto syclQueue = deviceSelector->getQueue();
 
@@ -1195,6 +1204,18 @@ public:
                                  [](float w) { return w >= 0.f && w <= 1.f; }))
                     throw std::invalid_argument("RGB weights must be finite and in [0, 1]");
             }
+            std::optional<WeightImage> emitterMask;
+            if (emitterMasks.size()) {
+                if (!emitterMasks.contains(py::str(cameraName)))
+                    throw std::invalid_argument("Missing emitter mask for camera '" + cameraName + "'");
+                emitterMask = emitterMasks[py::str(cameraName)].cast<WeightImage>();
+                if (emitterMask->ndim() != 2 || emitterMask->shape(0) != height || emitterMask->shape(1) != width)
+                    throw std::invalid_argument("Emitter masks must match the HxW target for camera '" + cameraName + "'");
+                if (!std::all_of(emitterMask->data(), emitterMask->data() + pixelCount,
+                                 [](float m) { return m >= 0.f && m <= 1.f; }))
+                    throw std::invalid_argument("Emitter masks must be finite and in [0, 1]");
+            }
+            double energy = 0., receiverEnergy = 0.;
             std::vector<Pale::float4> targetRgba(pixelCount);
             for (std::size_t pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex)
             {
@@ -1205,6 +1226,12 @@ public:
                     rgbPointer[rgbIndex + 2u],
                     channels == 4u ? rgbPointer[rgbIndex + 3u] : 1.0f
                 };
+                const double w = weights ? weights->data()[pixelIndex] : 1.;
+                const double value = w * (std::abs(double(rgbPointer[rgbIndex])) +
+                                         std::abs(double(rgbPointer[rgbIndex+1])) +
+                                         std::abs(double(rgbPointer[rgbIndex+2])));
+                energy += value;
+                if (!emitterMask || emitterMask->data()[pixelIndex] == 0.f) receiverEnergy += value;
                 if (!std::isfinite(targetRgba[pixelIndex].w()) || targetRgba[pixelIndex].w() < 0.0f || targetRgba[pixelIndex].w() > 1.0f)
                     throw std::invalid_argument("Target alpha must be finite and in [0, 1]");
             }
@@ -1230,6 +1257,19 @@ public:
                 sycl::free(target.rgbWeights, syclQueue);
                 target.rgbWeights = nullptr;
             }
+            target.referenceEnergy = energy;
+            target.receiverEnergy = receiverEnergy;
+            if (emitterMask) {
+                if (!target.emitterMask) {
+                    target.emitterMask = sycl::malloc_device<float>(pixelCount, syclQueue);
+                    if (!target.emitterMask) throw std::bad_alloc();
+                }
+                syclQueue.memcpy(target.emitterMask, emitterMask->data(), pixelCount * sizeof(float)).wait_and_throw();
+            } else if (target.emitterMask) {
+                syclQueue.wait_and_throw();
+                sycl::free(target.emitterMask, syclQueue);
+                target.emitterMask = nullptr;
+            }
             // targetRgba owns the upload source and is destroyed each iteration.
             // Complete the asynchronous copy while that host storage is alive.
             syclQueue.memcpy(
@@ -1248,7 +1288,7 @@ public:
         auto queue = deviceSelector->getQueue();
         auto batch = selectTrainingBatch(cameraNamesList, "evaluate_loss_from_current_forward", true);
         const auto options = parseRgbLossOptions(optionsDictionary);
-        std::vector<std::array<float, 3>> components(batch.sensors.size());
+        std::vector<ImageLoss> components(batch.sensors.size());
         try {
             py::gil_scoped_release release;
             for (std::size_t i = 0; i < batch.sensors.size(); ++i) {
@@ -1257,20 +1297,7 @@ public:
             }
             queue.wait_and_throw();
         } catch (...) { queue.wait(); throw; }
-        py::dict total, rgb, linearL2, alpha;
-        for (std::size_t i = 0; i < batch.sensors.size(); ++i) {
-            const auto name = py::str(batch.targets[i]->cameraName);
-            total[name] = components[i][0] + components[i][1];
-            rgb[name] = components[i][0];
-            linearL2[name] = components[i][2];
-            alpha[name] = components[i][1];
-        }
-        py::dict result;
-        result["loss_values"] = total;
-        result["rgb_loss_values"] = rgb;
-        result["l2_loss_values"] = linearL2;
-        result["alpha_loss_values"] = alpha;
-        return result;
+        return imageLossDictionary(batch, components);
     }
 
     py::tuple render_rgb_loss_backward(const py::list& cameraNamesList,
@@ -1291,30 +1318,7 @@ public:
             replayRgbLoss(syclQueue, selectedBatch, rgbLossOptions, true, true, primaryHits);
         }
 
-        py::dict lossValues;
-        py::dict rgbLossValues, l2LossValues;
-        py::dict alphaLossValues;
-        for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-        {
-            std::array<float, 3> lossComponents{};
-            syclQueue.memcpy(
-                lossComponents.data(),
-                selectedBatch.targets[cameraIndex]->loss,
-                lossComponents.size() * sizeof(float)).wait();
-            const std::string cameraName(
-                selectedBatch.sensors[cameraIndex].name,
-                strnlen(selectedBatch.sensors[cameraIndex].name, sizeof(selectedBatch.sensors[cameraIndex].name)));
-            lossValues[py::str(cameraName)] = lossComponents[0] + lossComponents[1];
-            alphaLossValues[py::str(cameraName)] = lossComponents[1];
-            rgbLossValues[py::str(cameraName)] = lossComponents[0];
-            l2LossValues[py::str(cameraName)] = lossComponents[2];
-        }
-
-        py::dict adjointImages;
-        adjointImages["loss_values"] = std::move(lossValues);
-        adjointImages["rgb_loss_values"] = std::move(rgbLossValues);
-        adjointImages["l2_loss_values"] = std::move(l2LossValues);
-        adjointImages["alpha_loss_values"] = std::move(alphaLossValues);
+        auto adjointImages = readImageLosses(syclQueue, selectedBatch);
         adjointImages["gradient_stats"] = makeGradientStatsDictionary(gradients, selectedBatch.sensors);
 
         return py::make_tuple(makeGradientDictionary(gradients), adjointImages);
@@ -1352,30 +1356,7 @@ public:
             syclQueue.wait_and_throw();
         }
 
-        py::dict lossValues;
-        py::dict rgbLossValues, l2LossValues;
-        py::dict alphaLossValues;
-        for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-        {
-            std::array<float, 3> lossComponents{};
-            syclQueue.memcpy(
-                lossComponents.data(),
-                selectedBatch.targets[cameraIndex]->loss,
-                lossComponents.size() * sizeof(float)).wait();
-            const std::string cameraName(
-                selectedBatch.sensors[cameraIndex].name,
-                strnlen(selectedBatch.sensors[cameraIndex].name, sizeof(selectedBatch.sensors[cameraIndex].name)));
-            lossValues[py::str(cameraName)] = lossComponents[0] + lossComponents[1];
-            alphaLossValues[py::str(cameraName)] = lossComponents[1];
-            rgbLossValues[py::str(cameraName)] = lossComponents[0];
-            l2LossValues[py::str(cameraName)] = lossComponents[2];
-        }
-
-        py::dict result;
-        result["loss_values"] = std::move(lossValues);
-        result["rgb_loss_values"] = std::move(rgbLossValues);
-        result["l2_loss_values"] = std::move(l2LossValues);
-        result["alpha_loss_values"] = std::move(alphaLossValues);
+        auto result = readImageLosses(syclQueue, selectedBatch);
         result["point_count"] = static_cast<std::uint64_t>(gradients.numPoints);
         result["optimizer_step"] = static_cast<std::uint64_t>(deviceTrainingState.step);
         if (returnGradientStats)
@@ -1405,30 +1386,7 @@ public:
             accumulateDensificationStats(syclQueue, rgbLossOptions, selectedBatch.sensors);
         }
 
-        py::dict lossValues;
-        py::dict rgbLossValues, l2LossValues;
-        py::dict alphaLossValues;
-        for (std::size_t cameraIndex = 0; cameraIndex < selectedBatch.sensors.size(); ++cameraIndex)
-        {
-            std::array<float, 3> lossComponents{};
-            syclQueue.memcpy(
-                lossComponents.data(),
-                selectedBatch.targets[cameraIndex]->loss,
-                lossComponents.size() * sizeof(float)).wait();
-            const std::string cameraName(
-                selectedBatch.sensors[cameraIndex].name,
-                strnlen(selectedBatch.sensors[cameraIndex].name, sizeof(selectedBatch.sensors[cameraIndex].name)));
-            lossValues[py::str(cameraName)] = lossComponents[0] + lossComponents[1];
-            alphaLossValues[py::str(cameraName)] = lossComponents[1];
-            rgbLossValues[py::str(cameraName)] = lossComponents[0];
-            l2LossValues[py::str(cameraName)] = lossComponents[2];
-        }
-
-        py::dict result;
-        result["loss_values"] = std::move(lossValues);
-        result["rgb_loss_values"] = std::move(rgbLossValues);
-        result["l2_loss_values"] = std::move(l2LossValues);
-        result["alpha_loss_values"] = std::move(alphaLossValues);
+        auto result = readImageLosses(syclQueue, selectedBatch);
         result["point_count"] = static_cast<std::uint64_t>(gradients.numPoints);
         if (returnGradientStats)
         {
@@ -1544,7 +1502,7 @@ public:
             pairedDebug = {batch.debugImages.front(), debugImages.at(neighbor.cameraSlotIndex)};
         }
         SurfaceRegularizerHostValues logging;
-        std::vector<std::array<float, 3>> imageLosses(batch.sensors.size());
+        std::vector<ImageLoss> imageLosses(batch.sensors.size());
         try
         {
             py::gil_scoped_release release;
@@ -1599,19 +1557,7 @@ public:
             queue.wait();
             throw;
         }
-        py::dict lossValues, rgbLossValues, l2LossValues, alphaLossValues;
-        for (std::size_t i = 0; i < batch.sensors.size(); ++i) {
-            const auto name = py::str(batch.targets[i]->cameraName);
-            lossValues[name] = imageLosses[i][0] + imageLosses[i][1];
-            rgbLossValues[name] = imageLosses[i][0];
-            l2LossValues[name] = imageLosses[i][2];
-            alphaLossValues[name] = imageLosses[i][1];
-        }
-        py::dict result;
-        result["loss_values"] = lossValues;
-        result["rgb_loss_values"] = rgbLossValues;
-        result["l2_loss_values"] = l2LossValues;
-        result["alpha_loss_values"] = alphaLossValues;
+        auto result = imageLossDictionary(batch, imageLosses);
         if (pair) {
             const float raw = geo.count ? geo.loss / geo.count : 0.f;
             result["multi_view_geo_raw"] = raw;
@@ -4533,6 +4479,26 @@ private:
         options.denoiseForward = get_b(optionsDictionary, "denoise_forward", false);
         // Older callers only supplied denoise_forward. Training always passes both.
         options.denoiseAdjointSource = get_b(optionsDictionary, "denoise_adjoint_source", options.denoiseForward);
+        options.hdrWeight = get_f(optionsDictionary, "multiscale_hdr_weight", 0.f);
+        if (!std::isfinite(options.hdrWeight) || options.hdrWeight < 0.f)
+            throw std::invalid_argument("multiscale_hdr_weight must be finite and nonnegative");
+        options.hdrExcludeEmitters = get_b(optionsDictionary, "multiscale_hdr_exclude_emitters", true);
+        if (optionsDictionary.contains("multiscale_hdr_scales")) {
+            const auto scales = optionsDictionary["multiscale_hdr_scales"];
+            if (!py::isinstance<py::sequence>(scales) || !py::len(scales))
+                throw std::invalid_argument("multiscale_hdr_scales must be a nonempty sequence");
+            for (const auto& entry : scales) {
+                if (!py::isinstance<py::int_>(entry) || py::isinstance<py::bool_>(entry))
+                    throw std::invalid_argument("multiscale_hdr_scales must contain integers");
+                const auto side = py::cast<int>(entry);
+                if (side < 1 || side > 65535 ||
+                    std::find(options.hdrScales.begin(), options.hdrScales.end(), side) != options.hdrScales.end())
+                    throw std::invalid_argument("multiscale_hdr_scales must be distinct integers in [1, 65535]");
+                options.hdrScales.push_back(side);
+            }
+        } else if (options.hdrWeight > 0.f) {
+            options.hdrScales = {4, 8, 16};
+        }
         options.rgbTargetScale = get_f(optionsDictionary, "rgb_target_scale", 0.0f);
         if (!std::isfinite(options.rgbTargetScale) || options.rgbTargetScale < 0.0f)
             throw std::invalid_argument("rgb_target_scale must be finite and nonnegative");
@@ -5897,8 +5863,41 @@ private:
         return true;
     }
 
+    static py::dict imageLossDictionary(const SelectedTrainingBatch& batch, const std::vector<ImageLoss>& losses)
+    {
+        py::dict total, rgb, linearL2, alpha, hdr;
+        for (size_t i = 0; i < losses.size(); ++i) {
+            const auto name = py::str(batch.targets[i]->cameraName);
+            const auto [base, coverage, raw, extra] = losses[i];
+            total[name] = (base + extra) + coverage;
+            rgb[name] = base + extra;
+            linearL2[name] = raw;
+            alpha[name] = coverage;
+            hdr[name] = extra;
+        }
+        py::dict result;
+        result["loss_values"] = total;
+        result["rgb_loss_values"] = rgb;
+        result["l2_loss_values"] = linearL2;
+        result["alpha_loss_values"] = alpha;
+        result["multiscale_hdr_loss_values"] = hdr;
+        return result;
+    }
+
+    static py::dict readImageLosses(sycl::queue& queue, const SelectedTrainingBatch& batch)
+    {
+        std::vector<ImageLoss> values(batch.targets.size());
+        for (size_t i = 0; i < values.size(); ++i)
+            queue.memcpy(values[i].data(), batch.targets[i]->loss, sizeof(ImageLoss)).wait_and_throw();
+        return imageLossDictionary(batch, values);
+    }
+
     static void freeTrainingTarget(TrainingTargetDevice& target, sycl::queue queue)
     {
+        if (target.emitterMask) {
+            sycl::free(target.emitterMask, queue);
+            target.emitterMask = nullptr;
+        }
         if (target.normalWeights) {
             sycl::free(target.normalWeights, queue);
             target.normalWeights = nullptr;
@@ -5956,8 +5955,7 @@ private:
 
         const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
         target.rgba = sycl::malloc_device<Pale::float4>(pixelCount, queue);
-        // Optimized RGB objective, weighted alpha loss, and linear-RGB half-MSE.
-        target.loss = sycl::malloc_device<float>(3u, queue);
+        target.loss = sycl::malloc_device<float>(ImageLoss{}.size(), queue);
         if (!target.rgba || !target.loss)
         {
             throw std::runtime_error("ensureTrainingTargetCapacity: failed to allocate device target buffers");
@@ -6098,7 +6096,25 @@ private:
             throw std::runtime_error("Denoising the forward image or adjoint source requires a pale build with PALE_TRAINING_OIDN=ON.");
 #endif
         }
-        queue.fill(target.loss, 0.0f, 3u);
+        queue.fill(target.loss, 0.0f, ImageLoss{}.size());
+        Pale::float4* hdrSource = nullptr;
+        if (options.hdrWeight > 0.f) {
+            if (options.hdrExcludeEmitters && !target.emitterMask)
+                throw std::invalid_argument("HDR emitter exclusion requires uploaded emitter_masks");
+            if (writeAdjoints) {
+                hdrSource = static_cast<Pale::float4*>(
+                    hdrSourceWorkspace.acquire(queue, size_t(pixelCount) * sizeof(Pale::float4)));
+                if (!hdrSource) throw std::bad_alloc();
+            }
+            const auto energy = options.hdrExcludeEmitters ? target.receiverEnergy : target.referenceEnergy;
+            const Pale::HdrPatchInputs inputs{
+                sensor.framebuffer, denoisedRgb, target.rgba, target.rgbWeights,
+                options.hdrExcludeEmitters ? target.emitterMask : nullptr, hdrSource,
+                sensor.width, sensor.height, options.denoiseForward, options.denoiseAdjointSource,
+                float(options.hdrWeight / (options.hdrScales.size() * (energy + 1.e-8)))};
+            for (size_t j = 0; j < options.hdrScales.size(); ++j)
+                Pale::enqueueHdrScale(queue, inputs, options.hdrScales[j], j == 0, target.loss + 3);
+        }
 
         const auto evaluatePixel =
             [framebuffer = sensor.framebuffer, denoisedRgb,
@@ -6110,7 +6126,7 @@ private:
                 invElementCount,
                 rgbTargetScale = options.rgbTargetScale, rgbHuberDelta = options.rgbHuberDelta,
                 anchor = options.rgbRelativeAnchor, relativeFloor = options.rgbRelativeFloor,
-                sqrtTail = options.sqrtRelativeHuberTail, densitySource,
+                sqrtTail = options.sqrtRelativeHuberTail, densitySource, hdrSource,
                 detachedMax = options.normalization == RelativeNormalization::DetachedMax,
                 writeAdjoints](std::uint32_t pixelIndex)
             {
@@ -6195,10 +6211,11 @@ private:
                     return diff * weight(target) * rgbNormalization;
                 };
                 auto rgbAdjoint = [&](float scale, float alpha) {
-                    return Pale::float4{
+                    const Pale::float4 base{
                         source(prediction.x(), reference.x(), scale),
                         source(prediction.y(), reference.y(), scale),
                         source(prediction.z(), reference.z(), scale), alpha};
+                    return hdrSource ? base + hdrSource[pixelIndex] : base;
                 };
                 const float sourceWeight = denoiseSource == denoiseForward || !detachedMax
                                          ? lossWeight : relativeWeight(prediction, true);
@@ -6261,7 +6278,7 @@ private:
 #endif
     SurfaceRegularizerScratch surfaceRegularizerScratch{};
     Pale::DensificationAccumulator densificationAccumulator{};
-    Pale::ReplayWorkspace densitySourceWorkspace{};
+    Pale::ReplayWorkspace densitySourceWorkspace{}, hdrSourceWorkspace{};
     DeviceAdamState deviceTrainingState{};
     Pale::Mls::Workspace mlsWorkspace{};
     bool devicePointParametersDirty{false};
@@ -6367,6 +6384,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;
     m.attr("SUPPORTS_HDR_TRAINING") = true;
+    m.attr("SUPPORTS_MULTISCALE_HDR") = true;
     m.attr("SUPPORTS_GGX_SLAB_SHADING_NORMAL") = true;
 #ifdef PALE_TRAINING_OIDN
     m.attr("SUPPORTS_OIDN_TRAINING") = true;
@@ -6421,8 +6439,8 @@ PYBIND11_MODULE(pale, m)
              "Optional front_depth reports the 35% opacity crossing on rays reaching 65%, otherwise zero.")
         .def("upload_training_targets",
              &PythonRenderer::upload_training_targets,
-             py::arg("target_images"), py::arg("rgb_weights") = py::dict(),
-             "Upload training targets and optional per-camera HxW RGB loss weights. An empty map restores unit weights for these targets.")
+             py::arg("target_images"), py::arg("rgb_weights") = py::dict(), py::arg("emitter_masks") = py::dict(),
+             "Upload targets with optional HxW RGB weights and emitter masks. Positive mask values exclude only HDR patches' emitter pixels.")
         .def("evaluate_loss_from_current_forward", &PythonRenderer::evaluate_loss_from_current_forward,
              py::arg("camera_names"), py::arg("options") = py::dict(),
              "Evaluate RGB and masked alpha losses from the current RAW forward framebuffer without overwriting it.")

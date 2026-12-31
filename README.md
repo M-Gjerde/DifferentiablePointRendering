@@ -574,6 +574,48 @@ trail instead of repeating the Chamfer calculation:
 python python/main.py -s dataset -o output --metrics --gt ground_truth.ply
 ```
 
+### Optional multiscale HDR loss
+
+The trainer can add a linear RGB patch loss to the existing RGB objective.
+The default weight is zero. To enable it, rebuild the `pale` Python module
+and add these top-level settings to a training preset.
+
+```yaml
+multiscale_hdr_weight: 0.001
+multiscale_hdr_scales: [4, 8, 16]
+multiscale_hdr_exclude_emitters: true
+```
+
+The CLI accepts `--multiscale-hdr-weight 0.001 --multiscale-hdr-scales 4 8 16`.
+Each side length defines a grid of nonoverlapping square patches starting
+at the top left. Partial patches at image boundaries count too. For each
+patch and color channel, sum the **signed** linear prediction errors, then
+take their absolute value. A bright reflection that moves inside a patch
+can keep its total intensity, while a missing reflection incurs an error.
+
+For each view, let `w` be the existing RGB pixel weights (one by default)
+with any excluded pixels set to zero. The added loss is
+
+```text
+weight * mean_over_scales(
+    sum_over_patches_and_channels(abs(sum_over_patch(w * (prediction - target)))))
+    / (sum_over_pixels_and_channels(w * abs(target)) + 1e-8)
+```
+
+By default, nonzero pixels in `masks/<camera>.png` are excluded from the patch
+sums and their denominator. Each camera needs a matching grayscale PNG.
+Use `--no-multiscale-hdr-exclude-emitters` to include the visible light,
+including on datasets without masks or when fitting only emitter pixels.
+This option leaves the base RGB and alpha masks unchanged. The patch term
+follows `denoise_forward` and `denoise_adjoint_source` independently. Masking
+happens after any denoising. The backward pass treats the denoiser as fixed.
+
+For enabled runs, `rgb_objective.json` records the settings and
+`metrics.csv` includes `loss_multiscale_hdr_weighted_mean`. This contribution
+is already included in `loss_rgb_mean` and `loss_total_mean`. The linear
+half-MSE diagnostic stays unchanged. Native calls expose the weighted
+contribution in `multiscale_hdr_loss_values`.
+
 ### Camera coverage loss
 
 `alpha_loss_weight` (CLI `--alpha-loss-weight`, default `0`) controls the
