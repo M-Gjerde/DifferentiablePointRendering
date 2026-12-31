@@ -1,26 +1,21 @@
-# Desk lamp. Trial 03's relative Huber objective plus multiscale HDR.
-# Use -s to override the dataset.
-dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/synthetic/desk_lamp/desk_lamp
+# Detached-max relative L2 with geometric silhouette gradients. Use -s to override the dataset.
+dataset_path: ${HOME}/ValeDrive/phd/pbdr/datasets/stanford-orb/output/gnome
 
 # Camera sampling and photometric loss
-iterations: 20000
+iterations: 30000
 one_camera_per_iteration: true
 camera_sampling_mode: round_robin
 camera_sampling_seed: 0
 target_color_space: linear
-rgb_objective: relative_huber
-# detached_max uses the larger of prediction and target RGB RMS, held fixed in backward.
-# reference uses target RMS. densification_only uses detached_max only for split and clone scores.
-rgb_relative_normalization: detached_max
-rgb_huber_delta: 0.08
-rgb_relative_huber_tail: sqrt
+rgb_objective: relative_l2
+# Scale by anchor / hypot(max(predicted RMS, target RMS), floor), fixed in backward.
 rgb_relative_anchor: 0.3
 rgb_relative_floor: 0.06
 
 # Linear RGB patch sums. Set the weight to 0 to disable this term.
-multiscale_hdr_weight: 0.00
-multiscale_hdr_scales: [4, 8, 16]  # Patch side lengths in pixels.
-multiscale_hdr_exclude_emitters: true  # Exclude masks/<camera>.png only from this term.
+multiscale_hdr_weight: 0.0000
+multiscale_hdr_scales: [4, 8]  # Patch side lengths in pixels.
+multiscale_hdr_exclude_emitters: false  # Exclude masks/<camera>.png only from this term.
 
 # Adam and learning rates
 optimizer_type: adam
@@ -42,22 +37,22 @@ position_lr_decay_exponential: true
 position_lr_scale_init: 1
 position_lr_scale_final: 0.01
 lr_decay_start_iteration: 0
-lr_decay_max_steps: 30000  # Trial 03 retained the 30k decay schedule.
+lr_decay_max_steps: 30000
 
 # Surface regularization
 normal_consistency_mode: pgsr
 normal_consistency_weight: 0.003
 normal_consistency_start_iteration: 2000
 normal_from_depth_use_mean_depth: false
-depth_distort_weight: 0.015
+depth_distort_weight: 0.03
 depth_distort_start_iteration: 2000
 depth_distort_world_space: true
-alpha_loss_weight: 0.0005
+alpha_loss_weight: 0.00075
 alpha_loss_start_iteration: 2000
 alpha_loss_absolute: true
-alpha_loss_opacity_only: true  # Apply the alpha loss to opacity only.
+alpha_loss_opacity_only: true  # Let the silhouette constrain surfel geometry.
 alpha_loss_beta_gradients: false  # Keep beta trainable through RGB.
-use_opacity_masks: false
+use_opacity_masks: false  # Load coverage from opacity_masks/<camera>.alpha.npz.
 alpha_loss_black_background: false  # Dark pixels can belong to the scene.
 intra_slab_depth_weight: 0.0
 
@@ -104,14 +99,13 @@ densification_absgrad: true
 densification_downweight_normal_gradients: false
 densification_max_new_fraction: 1
 densification_diagnostics: true
-densification_grad_abs_min: 0.00014
-densification_grad_abs_min_final: 0.00018
+densification_grad_abs_min: 0.00018
+densification_grad_abs_min_final: 0.00023
 densification_grad_abs_min_decay_start_iteration: 12_000
 densification_grad_abs_min_decay_end_iteration: 20_000
 
 densification_split_method: ev_split
-densification_split_max_camera_share: 1.0  # No split-only camera-share limit.
-densification_ev_split_reduce_opacity: true  # Keep the parent's peak opacity on both children.
+densification_ev_split_reduce_opacity: false  # Keep the parent's peak opacity on both children.
 densification_split_scale_factor: 1.6  # Only used by beta_footprint.
 densification_use_cloning: true
 densification_clone_second_view_ratio: 0.4

@@ -103,12 +103,11 @@ namespace Pale::forward_path {
         return true;
     }
 
-    // Queue specialization for the symmetric, unrestricted slab walk.
-    // These kernels only receive secondary rays without forced endpoints.
+    // Queued secondary rays have no forced endpoints. Normal-distance
+    // membership still uses the geometric anchor and world-space positions.
     inline bool canBatchTransport(const GPUSceneBuffers& scene, const PathTracerSettings& settings) {
         return scene.soleCloudInstance != kInvalidIndex && !scene.hasBlend &&
                rendererDebugPointHitBatchSize(settings) > 1 &&
-               settings.rendererDebugLocalLayerDepth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
                rendererDebugLocalLayerNormalCosineThreshold(settings) <= -1.f;
     }
 
@@ -152,8 +151,8 @@ namespace Pale::forward_path {
             const auto batch = rendererDebugPointHitBatchSize(settings);
             const auto capacity = rendererDebugPointHitBatchLookaheadCapacity(settings);
             constexpr bool queued = shadowBatch || secondaryBatch;
-            const bool symmetricLookahead = (queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth)) &&
-                                            capacity > batch;
+            const bool symmetric = depth.mode == LocalLayerDepthMode::SymmetricRayDepth;
+            const bool symmetricLookahead = (queued || !known) && symmetric && capacity > batch;
             // Camera replay must see exactly the gather's candidates. A rounded
             // core-depth cutoff can drop a member on the last slab's far edge
             // and invalidate the member index saved by the primary sampler.
@@ -161,8 +160,7 @@ namespace Pale::forward_path {
             // lookahead policy or change the candidates in the endpoint slab.
             const bool bounded = symmetricLookahead && computeWeights && !ray.cameraRay;
             const bool reuse = symmetricLookahead && !computeWeights;
-            const bool contiguous = queued || (!known && depth.mode == LocalLayerDepthMode::SymmetricRayDepth &&
-                                               cosine <= -1.f && !ray.cameraRay);
+            const bool useSlots = queued || (!known && symmetric && cosine <= -1.f && !ray.cameraRay);
             uint32_t visits = 0;
             while (visits < layers) {
                 uint32_t slots[kMaxPointHitBatchWithLookahead];
@@ -173,9 +171,9 @@ namespace Pale::forward_path {
                 // Terminal secondary rays still need facing to recognize emitter hits.
                 auto count = collectBLASPointCloudLocalLayer<countQueries, !shadowBatch>(
                     ray, toObjectSpace(ray, transform), instance.blasRangeIndex, transform, RayEpsilon, end, hits,
-                    capacity, scene, bounded ? batch : 0u, eps + RayEpsilon, contiguous ? slots : nullptr);
+                    capacity, scene, bounded ? batch : 0u, eps + RayEpsilon, useSlots ? slots : nullptr);
                 const auto at = [&](uint32_t n) -> const Record& {
-                    return hits[contiguous ? slots[n] : n];
+                    return hits[useSlots ? slots[n] : n];
                 };
                 // Replacing a rounded geometric hit with a known sampled endpoint can
                 // move its depth past a neighbor. Keep the original visit order in that case.
@@ -193,18 +191,30 @@ namespace Pale::forward_path {
                         at(i).tWorld + eps >= at(count - 1).tWorld)))
                         break;
                     std::conditional_t<queued, BatchedLayer<Record>, PointCloudLocalLayer> layer;
-                    if (contiguous) {
+                    if (useSlots) {
                         if constexpr (queued) layer.hits = {hits, slots + i};
-                        // For an unrestricted symmetric slab the members are exactly
-                        // a contiguous prefix. Secondary and shadow rays need no
-                        // reference normal, depth fit or per-member light offsets.
-                        const float endT = at(i).tWorld + eps;
-                        const auto stop = sycl::min(count, i + members);
-                        for (auto k = i; k < stop && at(k).tWorld <= endT; ++k) {
+                        const auto& anchor = at(i);
+                        float endT = anchor.tWorld + eps;
+                        float3 normal{};
+                        if (!symmetric && i + 1 < count && members > 1) {
+                            normal = normalize(surfelChartNormal(scene.points[anchor.primitiveIndex], &transform));
+                            if (dot(normal, -ray.direction) < 0.f) normal = -normal;
+                            endT = anchor.tWorld + pointCloudLocalLayerRayHalfWidth(normal, ray.direction, eps, depth);
+                        }
+                        for (auto k = i; k < count && layer.hitCount < members && at(k).tWorld <= endT; ++k) {
                             const auto& hit = at(k);
+                            // The projected interval is only a search bound. Roundoff can
+                            // reject an interior hit while a later candidate still qualifies.
+                            // Compact accepted slots in the consumed prefix, leaving all
+                            // hits after the last accepted depth intact for the next slab.
+                            if (!symmetric && k != i) {
+                                if (!matchesLayerSurface(scene, &transform, anchor, hit, normal, ray.direction,
+                                                         cosine, eps, depth.mode)) continue;
+                                slots[i + layer.hitCount] = slots[k];
+                            }
                             const auto a = sycl::clamp(scene.points[hit.primitiveIndex].opacity * hit.alphaGeom, 0.f, 1.f);
-                            if constexpr (!queued) layer.hits[k - i] = hit;
-                            layer.alphaEff[k - i] = a;
+                            if constexpr (!queued) layer.hits[layer.hitCount] = hit;
+                            layer.alphaEff[layer.hitCount] = a;
                             if constexpr (!deferWeights || secondaryBatch)
                                 layer.opacity += layer.transmission * a;
                             layer.transmission *= 1.f - a;

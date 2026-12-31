@@ -133,7 +133,8 @@ namespace Pale::replay {
         cached.overflow = sink.shadowOverflow;
         cached.stride = sink.shadowStride;
         forward_path::Connection connection;
-        if (shadowBatch && !pointLight) {
+        if (shadowBatch && !pointLight &&
+            settings.rendererDebugLocalLayerDepth.mode == LocalLayerDepthMode::SymmetricRayDepth) {
             connection = forward_path::meshConnection<true>(
                 sink.scene, settings, shadowRay, lightIndex, dot(light.positionW - shadowRay.origin, shadowRay.direction),
                 light.meshTriangleIndex,

@@ -713,12 +713,14 @@ namespace Pale {
     struct TransmissionHit {
         float tWorld, alpha;
     };
-    // Visibility to a surfel also needs the primitive ID for the sampled
-    // endpoint. Only replay needs the position and UV for its pullback.
+    // Normal-distance shadows need the original world positions, even
+    // in the forward pass. Only replay needs the chart coordinates.
     struct SurfelShadowHit {
         float tWorld;
         uint32_t primitiveIndex;
         float alphaGeom;
+        float px, py, pz;
+        float3 position() const { return {px, py, pz}; }
     };
 
     // Keep BVH traversal and the large hit buffers out of each inlined
@@ -763,7 +765,7 @@ namespace Pale {
             if constexpr (std::is_same_v<Record, TransmissionHit>) {
                 return TransmissionHit{t, sycl::clamp(scene.points[id].opacity * alpha, 0.f, 1.f)};
             } else if constexpr (std::is_same_v<Record, SurfelShadowHit>) {
-                return SurfelShadowHit{t, id, alpha};
+                return SurfelShadowHit{t, id, alpha, position.x(), position.y(), position.z()};
             } else {
                 // Shadows use the sampled emitter normal directly.
                 const bool facing = needEmitterFacing && surfel.isEmissive() &&
@@ -1360,6 +1362,17 @@ namespace Pale {
         return localLayerRayHalfWidth(dot(referenceNormalW, rayDirectionW), depthEpsilon, depth);
     }
 
+    template <class Hit>
+    inline bool matchesLayerSurface(const GPUSceneBuffers& scene, const Transform* transform,
+                                    const Hit& anchor, const Hit& candidate, float3 referenceNormal,
+                                    float3 direction, float cosine, float epsilon, LocalLayerDepthMode mode) {
+        const auto candidateNormal = normalize(surfelChartNormal(scene.points[candidate.primitiveIndex], transform));
+        const float agreement = localLayerFacingNormalAgreement(
+            dot(referenceNormal, candidateNormal), dot(referenceNormal, direction), dot(candidateNormal, direction));
+        const float distance = sycl::fabs(dot(candidate.position() - anchor.position(), referenceNormal));
+        return localLayerSurfaceMatches(agreement, distance, cosine, epsilon, mode);
+    }
+
     [[gnu::noinline]] SYCL_EXTERNAL static PointCloudLocalLayer
     buildPointCloudLocalLayerFromHits(const Ray& rayWorld, const LocalSurfelLayerHit& firstHit,
                                       const LocalSurfelLayerHit* candidateHits, uint32_t candidateCount,
@@ -1407,20 +1420,8 @@ namespace Pale {
             if (!localLayerDepthRangeContains(firstHit.tWorld, candidate.tWorld, raySearchDepth,
                                                depth.mode, RayEpsilon)) continue;
 
-            const Point &candidateSurfel = scene.points[candidate.primitiveIndex];
-
-            const float3 candidateNormalW = normalize(surfelChartNormal(candidateSurfel, transform));
-            // Keep the normal-consistency criterion. This prevents nearby but
-            // differently oriented surfaces from becoming one unresolved slab.
-            const float normalAgreement = localLayerFacingNormalAgreement(
-                dot(layer.referenceNormalW, candidateNormalW),
-                dot(layer.referenceNormalW, rayWorld.direction), dot(candidateNormalW, rayWorld.direction));
-
-            const float3 anchorToCandidate = candidate.position() - firstHit.position();
-
-            const float normalDistance = sycl::fabs(dot(anchorToCandidate, layer.referenceNormalW));
-            if (!localLayerSurfaceMatches(normalAgreement, normalDistance,
-                                          localLayerNormalCosineThreshold, localLayerDepthEpsilon, depth.mode)) continue;
+            if (!matchesLayerSurface(scene, transform, firstHit, candidate, layer.referenceNormalW, rayWorld.direction,
+                                     localLayerNormalCosineThreshold, localLayerDepthEpsilon, depth.mode)) continue;
 
             layer.hits[layer.hitCount] = candidate;
             ++layer.hitCount;

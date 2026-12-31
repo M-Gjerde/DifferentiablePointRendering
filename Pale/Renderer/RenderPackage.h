@@ -156,6 +156,7 @@ namespace Pale {
         const uint32_t* activePixelIds = nullptr;
         uint32_t activePixelCount = 0;
         uint32_t recordCapacity = 0;
+        uint32_t recordStride = 0; // Per-hit-ray reservation, including the end marker.
     };
 
     // Uploaded once per camera. The gather and path kernels share these

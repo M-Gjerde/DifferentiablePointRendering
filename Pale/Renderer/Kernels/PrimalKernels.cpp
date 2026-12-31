@@ -511,6 +511,7 @@ namespace Pale {
         struct CameraPrefixWriter {
             PrimaryHitRecord* next = nullptr;
             uint32_t remaining = 0;
+            uint32_t written = 0;
 
             void begin(const CameraGatherInputs& inputs, PrimaryHitCache cache) {
                 if (!cache.instances) return;
@@ -518,10 +519,10 @@ namespace Pale {
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                                  sycl::access::address_space::global_space>
                     cursor(*CameraPixelList(cache, pixels).count);
-                constexpr auto stride = PrimaryHitRecord::recordsPerActiveRay;
+                const auto stride = cache.recordStride;
                 // Count rays so even a large raster cannot wrap the record cursor.
                 const auto slot = cursor.fetch_add(1u);
-                if (slot >= cache.recordCapacity / stride) {
+                if (!stride || slot >= cache.recordCapacity / stride) {
                     cache.instances[inputs.pixelIndex] = PrimaryHitRecord::resumeTraversal;
                     return;
                 }
@@ -543,6 +544,7 @@ namespace Pale {
                 writeCameraSlab(next, instance, anchor, layer);
                 next += count;
                 remaining -= count;
+                written += count;
                 // The independent replay draw can continue past a fully opaque
                 // slab. Only a proven end of geometry may replace this marker.
                 next->payload.slab = {PrimaryHitRecord::resumeTraversal};
@@ -553,8 +555,7 @@ namespace Pale {
                 next->payload.slab = {kInvalidIndex};
                 // Publish completeness only after all slabs fit. Neither the
                 // event limit nor an opaque slab alone proves a geometric miss.
-                const auto span = PrimaryHitRecord::recordsPerActiveRay - remaining;
-                if (span) (next - span)->payload.slab.completeSpan = span;
+                if (written) (next - written)->payload.slab.completeSpan = written;
             }
         };
 

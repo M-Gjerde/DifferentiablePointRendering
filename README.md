@@ -250,6 +250,8 @@ own direction and the geometric normal of the launching surfel. A shared
 direct-light sample uses the slab anchor's normal. At 60° from the normal
 the interval is `2h`. The default cosine floor caps it at `20h`.
 Use `symmetric_ray_depth` to measure `h` along the ray for both operations.
+See the [iteration benchmarks](docs/normal_distance_performance.md) for
+normal-distance training on finished horse and desk lamp reconstructions.
 
 The GGX preset exports meshes with learned normals
 and front depth by default. It takes the depth at 35% accumulated opacity on

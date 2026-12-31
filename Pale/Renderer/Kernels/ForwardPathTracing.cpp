@@ -149,7 +149,8 @@ namespace Pale::forward_path {
             light.meshTriangleIndex = draw.triangle;
             const Ray ray{draw.origin.value(), draw.direction.value(), draw.minimumT};
             Connection connection;
-            if (shadowBatch && scene.lights[lamp].lightType == LightType::Mesh) {
+            if (shadowBatch && scene.lights[lamp].lightType == LightType::Mesh &&
+                arguments->settings.rendererDebugLocalLayerDepth.mode == LocalLayerDepthMode::SymmetricRayDepth) {
                 connection = meshConnection<false>(scene, arguments->settings, ray, lamp,
                     dot(light.positionW - ray.origin, ray.direction), draw.triangle, nullptr);
             } else {
@@ -425,7 +426,13 @@ namespace Pale {
                 if (n <= 1024u * 1024u) break;
             }
         }
-        return w.primaryHits;
+        // On dense films a full prefix for every active ray can exceed the
+        // arena. Spread the same storage across the observed working set.
+        // A short prefix still avoids retracing the first sampled slab.
+        auto cache = w.primaryHits;
+        const auto active = std::clamp<size_t>(w.peakActivePixels, 1u, pixels);
+        cache.recordStride = std::clamp<size_t>(cache.recordCapacity / active, 3u, stride);
+        return cache;
     }
 
     // A center-camera geometric miss has zero path radiance at every sample.
@@ -580,8 +587,8 @@ namespace Pale {
                     const uint32_t count=tile*batch;
                     auto* samples=w.samples;
                     const auto width = sensor.width;
-                    const auto cameraRay = [=](uint32_t pixel) {
-                        return makePrimaryRayFromPixelJitteredFov(camera, float(pixel % width),
+                    const auto cameraRay = [width](const CameraGPU& view, uint32_t pixel) {
+                        return makePrimaryRayFromPixelJitteredFov(view, float(pixel % width),
                                                                  float(pixel / width), 0.f, 0.f);
                     };
                     if (hybrid) {
@@ -590,20 +597,11 @@ namespace Pale {
                             const uint32_t slot = id[0], pixel = first + slot % tile;
                             const uint32_t sample = settings.pathSampleOffset + base + slot / tile;
                             samples[slot] = framebuffer[pixel].w() > 0.f
-                                ? forward_path::hybridSample(arguments->scene, settings, guide, camera, cameraRay(pixel), pixel, sample)
+                                ? forward_path::hybridSample(arguments->scene, settings, guide, camera, cameraRay(camera, pixel), pixel, sample)
                                 : float3{0.f};
                         });
                     } else {
-                        auto* initial=w.rays[0];
                         queue.fill(w.counts,count,1);
-                        queue.parallel_for(sycl::range<1>(count),[=](sycl::id<1> id) {
-                            const uint32_t slot=id[0], pixel=pixelId(slot%tile);
-                            ForwardPathRay ray;
-                            ray.sampleSlot=slot;
-                            ray.ray=cameraRay(pixel);
-                            initial[slot]=ray;
-                            samples[slot]=float3{0.f};
-                        });
                         for (uint32_t d=0;d<=settings.pathBounces;++d) {
                             auto* in=w.rays[d%2]; auto* out=w.rays[(d+1)%2];
                             // Capturing the two offset pointers separately makes
@@ -642,17 +640,20 @@ namespace Pale {
                                             scene.hasBlend = false;
                                         }
                                         const auto& primary = arguments->cache;
-                                        // Trace a pixel's primary draws together. The original slot
-                                        // still selects the RNG key and the final reduction order.
-                                        const uint32_t firstSlot = d ? slot : (slot % batch) * tile + slot / batch;
-                                        ray = in[order ? order[slot] : firstSlot];
+                                        // Construct the primary directly in the tracing lane. Group its
+                                        // draws by pixel but keep sample-major slots for RNG and reduction.
+                                        if (d)
+                                            ray = in[order ? order[slot] : slot];
+                                        else
+                                            ray.sampleSlot = (slot % batch) * tile + slot / batch;
                                         const uint32_t local = first + ray.sampleSlot % tile;
                                         const uint32_t pixel = primary.activePixelIds ? primary.activePixelIds[local] : local;
+                                        if (!d) ray.ray = cameraRay(camera, pixel);
                                         const uint32_t sample =
                                             settings.pathSampleOffset + base + ray.sampleSlot / tile;
                                         rng::Xorshift128 rng(
                                             rng::makeSeed(settings.seed, pixel, d, rng::kStreamTraversal, sample));
-                                        auto color = samples[ray.sampleSlot];
+                                        auto color = d ? samples[ray.sampleSlot] : float3{0.f};
                                         forward_path::Hit hit;
                                         float3 slabNormal{};
                                         auto* shading = transport.ggxSlabShadingNormal && d < settings.pathBounces
