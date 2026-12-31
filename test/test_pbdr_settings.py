@@ -213,6 +213,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_grazing_slab_limit_and_saved_config(self):
         key = "local_layer_min_view_cosine"
         self.assertEqual(RendererSettingsConfig().local_layer_min_view_cosine, .05)
+        self.assertEqual(RendererSettingsConfig().local_layer_depth_mode, "normal_distance")
         cfg = parse("--local-layer-depth-mode", "normal_distance", "--local-layer-min-view-cosine", ".25",
                     "--ggx-slab-shading-normal")
         with TemporaryDirectory() as tmp:
@@ -224,11 +225,23 @@ class ConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, key):
                 RendererSettingsConfig(local_layer_min_view_cosine=value).as_dict(cfg)
 
+    def test_slab_distance_yaml_reaches_native_renderer(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "slab.yaml"
+            for mode in ("normal_distance", "symmetric_ray_depth"):
+                settings = dict(local_layer_depth_mode=mode, local_layer_depth_epsilon=.003,
+                                local_layer_min_view_cosine=.2)
+                path.write_text(yaml.safe_dump({"renderer_settings": settings}))
+                cfg = parse("--config", str(path))
+                native = cfg.renderer_settings.as_dict(cfg)
+                self.assertEqual({key: native[key] for key in settings}, settings)
+
     def test_traversal_limits_and_saved_config(self):
         presets = Path(__file__).resolve().parents[1] / "config"
         for args in ([], ["--config", str(presets / "ggx_bounded_relative_default.yaml")],
                      ["--config", str(presets / "lambertian_default.yaml")]):
             defaults = parse(*args).renderer_settings
+            self.assertEqual(defaults.local_layer_depth_mode, "normal_distance")
             self.assertFalse(defaults.share_local_layer_direct_lighting)
             self.assertEqual((defaults.max_splat_events_per_ray, defaults.max_local_surfel_hits), (16, 20))
         flags = ("--max-splat-events-per-ray", "--max-local-surfel-hits")
@@ -300,7 +313,7 @@ class ConfigurationTests(unittest.TestCase):
         cfg = parse(*args)
         self.assertEqual((cfg.normal_consistency_mode, cfg.normal_consistency_weight,
                           cfg.normal_consistency_start_iteration), ("pgsr", .003, 2000))
-        self.assertEqual((cfg.depth_distort_weight, cfg.alpha_loss_weight), (.03, .0005))
+        self.assertEqual((cfg.depth_distort_weight, cfg.alpha_loss_weight), (.03, .00075))
         self.assertTrue(cfg.alpha_loss_opacity_only)
         self.assertFalse(cfg.use_opacity_masks)
         self.assertFalse(cfg.normal_from_depth_use_mean_depth)
@@ -415,10 +428,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(parse("--rgb-objective", "huber").rgb_huber_delta, .1)
         ggx_path = str(Path(__file__).resolve().parents[1] / "config/ggx_bounded_relative_default.yaml")
         ggx = parse("--config", ggx_path)
-        self.assertEqual((ggx.rgb_objective, ggx.rgb_huber_delta), ("relative_huber", .08))
-        self.assertEqual(ggx.rgb_relative_huber_tail, "linear")
+        self.assertEqual(ggx.rgb_objective, "relative_l2")
+        self.assertEqual((ggx.rgb_relative_anchor, ggx.rgb_relative_floor), (.3, .06))
         self.assertEqual(parse("--rgb-objective", "relative_huber").rgb_relative_huber_tail, "linear")
-        override = parse("--config", ggx_path, "--rgb-relative-huber-tail", "sqrt")
+        override = parse("--config", ggx_path, "--rgb-objective", "relative_huber",
+                         "--rgb-huber-delta", ".08", "--rgb-relative-huber-tail", "sqrt")
+        self.assertEqual((override.rgb_objective, override.rgb_huber_delta), ("relative_huber", .08))
         self.assertEqual(override.rgb_relative_huber_tail, "sqrt")
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse("--rgb-relative-huber-tail", "unknown")
@@ -1166,6 +1181,77 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(shared.get_backward_allocation_stats()["sensor_adjoint_bytes"], 44 * 11 * 5)
             finally:
                 del shared, full
+
+    def _trace_grazing_ray(self, *, continuation=False, **options):
+        import pale
+
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            write_scene(Path(tmp), second_receiver=True)
+            settings = dict(integrator="path_tracing", logging=5, surfel_bsdf="ggx",
+                            renderer_seed=137, path_bounces=1, local_layer_depth_epsilon=.005,
+                            path_samples=256 if continuation else 16, adjoint_spp=256 if continuation else 8,
+                            path_light_samples=0 if continuation else 1, emitter_samples=1,
+                            emitter_response_matrix=np.eye(3).tolist())
+            settings.update(options)
+            renderer = pale.Renderer(tmp, "scene.xml", "points.ply", settings)
+            try:
+                params = renderer.get_point_parameters()
+                params["opacity"][0] = 1.
+                if continuation:
+                    # BSDF sampling is the only way to reach this off-axis lamp.
+                    # All hits lie within h along the normal, many beyond h along the ray.
+                    params["position"][2] = [.007, 0., .003]
+                    params["scale"][2] = [.0055, .0055]
+                    params["beta"][2] = -1.
+                else:
+                    # The centre pixel sees only the lower disk. Its shadow ray
+                    # crosses the blocker at t ~ .0095 and normal distance .003.
+                    params["position"][1] = [.009, 0., .003]
+                    params["scale"][1] = [.001, .001]
+                    params["beta"][1] = -3.
+                    params["position"][2] = [.51, 0., .17]
+                    params["scale"][2] = [.025, .025]
+                renderer.apply_point_optimization(params)
+                rgb = renderer.render_forward()["camera"]["raw"][2, 2, :3].copy()
+                seed = np.zeros((5, 5, 3), np.float32)
+                seed[2, 2, 0] = 1.
+                gradients, _ = renderer.render_backward({"camera": seed})
+                return rgb, gradients
+            finally:
+                del renderer
+
+    def test_shadow_exclusion_uses_outgoing_normal_distance_in_both_passes(self):
+        for options in (dict(integrator="direct", point_hit_batch_size=1),
+                        dict(integrator="hybrid", share_local_layer_direct_lighting=True),
+                        dict(adjoint_short_path_cache=True, ggx_slab_shading_normal=True),
+                        dict(adjoint_short_path_cache=False, adjoint_shadow_footprint_samples=1)):
+            with self.subTest(options=options):
+                blocked, hit = self._trace_grazing_ray(local_layer_depth_mode="symmetric_ray_depth", **options)
+                clear, skipped = self._trace_grazing_ray(local_layer_depth_mode="normal_distance", **options)
+                self.assertGreater(clear[0], blocked[0])
+                self.assertLess(hit["opacity"][1], -1.e-6)
+                self.assertEqual(skipped["opacity"][1], 0.)
+                np.testing.assert_array_equal(skipped["position"][1], 0.)
+                self.assertGreater(skipped["albedo"][0, 0], 0.)
+
+    def test_shadow_exclusion_stops_at_normal_tolerance_or_grazing_cap(self):
+        # A .002 slab ends before the blocker. With h=.005, a .75 cosine
+        # floor also limits the exclusion to .0067 along this grazing ray.
+        for options in (dict(local_layer_depth_epsilon=.002), dict(local_layer_min_view_cosine=.75)):
+            with self.subTest(options=options):
+                _, gradients = self._trace_grazing_ray(local_layer_depth_mode="normal_distance", **options)
+                self.assertLess(gradients["opacity"][1], -1.e-6)
+
+    def test_continuation_exclusion_uses_outgoing_normal_distance_in_both_passes(self):
+        for cached in (True, False):
+            with self.subTest(cached=cached):
+                options = dict(continuation=True, adjoint_short_path_cache=cached)
+                visible, hit = self._trace_grazing_ray(local_layer_depth_mode="symmetric_ray_depth", **options)
+                hidden, skipped = self._trace_grazing_ray(local_layer_depth_mode="normal_distance", **options)
+                self.assertGreater(visible[0], 0.)
+                self.assertGreater(hit["emission"][2, 0], 0.)
+                np.testing.assert_array_equal(hidden, 0.)
+                np.testing.assert_array_equal(skipped["emission"][2], 0.)
 
     def test_parallel_slab_keeps_normal_gap_across_views(self):
         import pale

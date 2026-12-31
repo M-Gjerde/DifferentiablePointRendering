@@ -884,22 +884,26 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         total = sum(w.size for w in rgb_weights.values())
         print_status(f"Linear sensor gain {exposure['multiplier']:g}. Excluded {masked}/{total} RGB pixels ({masked/total:.2%}).")
 
-    rgb_target_scale = 5.0 if config.rgb_objective == "target" else 0.0
-    relative = config.rgb_objective == "relative_huber"
-    rgb_relative_anchor = config.rgb_relative_anchor if relative else 0.0
-    rgb_relative_floor = config.rgb_relative_floor if relative else 0.0
-    rgb_relative_huber_tail = config.rgb_relative_huber_tail if relative else "linear"
-    rgb_relative_normalization = config.rgb_relative_normalization if relative else "reference"
-    rgb_huber_delta = config.rgb_huber_delta if relative or config.rgb_objective == "huber" else 0.0
+    relative = config.rgb_objective in ("relative_huber", "relative_l2")
+    rgb_options = losses.relative_rgb_options(vars(config)) if relative else {
+        "rgb_target_scale": 5.0 if config.rgb_objective == "target" else 0.0,
+        "rgb_huber_delta": config.rgb_huber_delta if config.rgb_objective == "huber" else 0.0,
+    }
+    rgb_target_scale = rgb_options.get("rgb_target_scale", 0.0)
+    rgb_huber_delta = rgb_options["rgb_huber_delta"]
+    relative_huber = config.rgb_objective == "relative_huber"
     hdr_options = config.multiscale_hdr_options()
     if hdr_options and not getattr(pale, "SUPPORTS_MULTISCALE_HDR", False):
         raise RuntimeError(f"Rebuild {pale.__file__} to use the multiscale HDR loss.")
-    if relative and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
+    if config.rgb_objective == "relative_l2" and not getattr(pale, "SUPPORTS_RELATIVE_L2_RGB", False):
+        raise RuntimeError(f"Rebuild {pale.__file__} to use detached-max relative L2.")
+    if relative_huber and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_RGB", False):
         raise RuntimeError(f"Relative Huber requires a newer pale module than {pale.__file__}. Rebuild pale.")
-    if rgb_relative_huber_tail == "sqrt" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_SQRT_TAIL", False):
+    if rgb_options.get("rgb_relative_huber_tail") == "sqrt" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_SQRT_TAIL", False):
         raise RuntimeError(f"Rebuild {pale.__file__} to use the square-root relative Huber tail.")
-    if rgb_relative_normalization != "reference" and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_NORMALIZATION", False):
-        raise RuntimeError(f"Rebuild {pale.__file__} to use {rgb_relative_normalization} relative Huber normalization.")
+    if (relative_huber and config.rgb_relative_normalization != "reference"
+            and not getattr(pale, "SUPPORTS_RELATIVE_HUBER_NORMALIZATION", False)):
+        raise RuntimeError(f"Rebuild {pale.__file__} to use {config.rgb_relative_normalization} relative Huber normalization.")
     if rgb_huber_delta and not getattr(pale, "SUPPORTS_HUBER_RGB", False):
         raise RuntimeError(f"Huber RGB requires a newer pale module than {pale.__file__}. Rebuild pale.")
     if rgb_target_scale and not getattr(pale, "SUPPORTS_TARGET_WEIGHTED_RGB", False):
@@ -926,13 +930,14 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         "denoiser": "oidn_rt_hdr" if needs_denoiser else None,
         "resolved_target_scale": rgb_target_scale,
         "resolved_huber_delta": rgb_huber_delta,
-        "resolved_relative_anchor": rgb_relative_anchor,
-        "resolved_relative_floor": rgb_relative_floor,
-        "rgb_relative_huber_tail": rgb_relative_huber_tail if relative else None,
-        "rgb_relative_normalization": rgb_relative_normalization if relative else None,
+        "resolved_relative_anchor": rgb_options.get("rgb_relative_anchor", 0.0),
+        "resolved_relative_floor": rgb_options.get("rgb_relative_floor", 0.0),
+        "rgb_relative_huber_tail": config.rgb_relative_huber_tail if relative_huber else None,
+        "rgb_relative_normalization": rgb_options.get("rgb_relative_normalization"),
         **hdr_options,
         "sensor_exposure": exposure,
-        "scale_source": "rgb_huber_delta" if rgb_huber_delta else "fixed" if rgb_target_scale else "linear",
+        "scale_source": ("rgb_huber_delta" if rgb_huber_delta else "detached_max" if relative
+                         else "fixed" if rgb_target_scale else "linear"),
     }, indent=2))
 
     depth_distortion_base_weight = float(config.depth_distort_weight)
@@ -962,8 +967,10 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
     rgb_description = (f"{config.rgb_objective}, delta={rgb_huber_delta:.8g}" if rgb_huber_delta else
                        f"{config.rgb_objective} half-MSE")
     if relative:
-        rgb_description += (f", anchor={rgb_relative_anchor:.8g}, floor={rgb_relative_floor:.8g}, "
-                            f"tail={rgb_relative_huber_tail}, normalization={rgb_relative_normalization}")
+        rgb_description += (f", anchor={config.rgb_relative_anchor:.8g}, floor={config.rgb_relative_floor:.8g}, "
+                            f"normalization={rgb_options['rgb_relative_normalization']}")
+    if relative_huber:
+        rgb_description += f", tail={config.rgb_relative_huber_tail}"
     if hdr_options:
         rgb_description += (f", multiscale HDR weight={config.multiscale_hdr_weight:g}, "
                             f"scales={config.multiscale_hdr_scales}, "
@@ -1128,12 +1135,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         alpha_loss_weight=initial_alpha_loss_weight,
         alpha_loss_absolute=config.alpha_loss_absolute,
         rgb_weights=rgb_weights,
-        rgb_target_scale=rgb_target_scale,
-        rgb_huber_delta=rgb_huber_delta,
-        rgb_relative_anchor=rgb_relative_anchor,
-        rgb_relative_floor=rgb_relative_floor,
-        rgb_relative_huber_tail=rgb_relative_huber_tail,
-        rgb_relative_normalization=rgb_relative_normalization,
+        **rgb_options,
         hdr_options=hdr_options, emitter_masks=emitter_masks,
         denoise_forward=renderer_settings.denoise_forward,
         emitter_amplitudes=emitter_amplitudes.detach().cpu().numpy(),
@@ -1378,11 +1380,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                 adjoints = helpers.compute_snapshot_adjoint_images(
                     renderer=renderer, forward_out=images, target_images=target_images,
                     rgb_weights=rgb_weights, camera_ids=[camera_name],
-                    rgb_target_scale=rgb_target_scale,
-                    rgb_huber_delta=rgb_huber_delta, rgb_relative_anchor=rgb_relative_anchor,
-                    rgb_relative_floor=rgb_relative_floor,
-                    rgb_relative_huber_tail=rgb_relative_huber_tail,
-                    rgb_relative_normalization=rgb_relative_normalization,
+                    **rgb_options,
                     hdr_options=hdr_options, emitter_masks=emitter_masks,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
                 )
@@ -1634,12 +1632,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                         config=config,
                         active_learning_rates=active_learning_rates,
                         accumulate_densification_stats=accumulate_density,
-                        rgb_target_scale=rgb_target_scale,
-                        rgb_huber_delta=rgb_huber_delta,
-                        rgb_relative_anchor=rgb_relative_anchor,
-                        rgb_relative_floor=rgb_relative_floor,
-                        rgb_relative_huber_tail=rgb_relative_huber_tail,
-                        rgb_relative_normalization=rgb_relative_normalization,
+                        **rgb_options,
                     )
                     device_step_options.update({
                         "track_densification_cameras": track_camera_window,
@@ -2299,12 +2292,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
                     normal_consistency_weight=active_normal_consistency_weight,
                     normal_consistency_mode=config.normal_consistency_mode,
                     intra_slab_depth_weight=intra_slab_depth_weight,
-                    rgb_target_scale=rgb_target_scale,
-                    rgb_huber_delta=rgb_huber_delta,
-                    rgb_relative_anchor=rgb_relative_anchor,
-                    rgb_relative_floor=rgb_relative_floor,
-                    rgb_relative_huber_tail=rgb_relative_huber_tail,
-                    rgb_relative_normalization=rgb_relative_normalization,
+                    **rgb_options,
                     hdr_options=hdr_options,
                     denoise_forward=renderer_settings.denoise_forward,
                     denoise_adjoint_source=renderer_settings.denoise_adjoint_source,
@@ -2931,12 +2919,7 @@ def run_optimization(renderer: pale.Renderer, config: OptimizationConfig, viewer
         rgb_loss_cam = losses.compute_l2_loss(
             denoised_rgb if denoised_rgb is not None else img_linear_np,
             tgt_np[..., :3],
-            rgb_target_scale=rgb_target_scale,
-            rgb_huber_delta=rgb_huber_delta,
-            rgb_relative_anchor=rgb_relative_anchor,
-            rgb_relative_floor=rgb_relative_floor,
-            rgb_relative_huber_tail=rgb_relative_huber_tail,
-            rgb_relative_normalization=rgb_relative_normalization,
+            **rgb_options,
             rgb_weights=rgb_weights.get(camera_name),
             emitter_mask=emitter_masks[camera_name] if emitter_masks else None,
             **hdr_options,

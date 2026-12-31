@@ -33,8 +33,23 @@ static void checkEmitterCameraScene(const std::filesystem::path& directory) {
     }
 }
 
+static void checkRelativeL2Arguments() {
+    viewer::ReconstructionLighting settings;
+    settings.objective = viewer::ReconstructionLighting::RelativeL2;
+    // Delta can still contain text after switching away from a Huber objective.
+    std::snprintf(settings.huberDelta.data(), settings.huberDelta.size(), "0.08");
+    std::snprintf(settings.relativeAnchor.data(), settings.relativeAnchor.size(), "0.3");
+    std::snprintf(settings.relativeFloor.data(), settings.relativeFloor.size(), "0.06");
+    std::vector<std::string> args;
+    settings.appendArguments(args, {});
+    const std::vector<std::string> expected{
+        "--rgb-objective", "relative_l2", "--rgb-relative-anchor", "0.3", "--rgb-relative-floor", "0.06"};
+    assert(args == expected);
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
+    checkRelativeL2Arguments();
     const std::filesystem::path repository(argv[1]);
     const auto root = viewer::reserveDirectory(std::filesystem::temp_directory_path(), "pale_integration_");
     checkEmitterCameraScene(root);

@@ -23,7 +23,7 @@ namespace Pale::replay {
         GeometryAdjoint bar;
         float3 barRayDirection{};
         float3 slabSum{}, barShading{};
-        float eta = 1.f, normalSign = 1.f, scatterMinimumT = 0.f, barLogArea = 0.f;
+        float eta = 1.f, normalSign = 1.f, barLogArea = 0.f;
         bool delta = false, refracted = false;
 
         float3 geometric() const { return normalSign * hit.normal; }
@@ -90,9 +90,9 @@ namespace Pale::replay {
         float3 source{}, directLighting{}, continuation{};
         uint32_t incomingMediumCount = 0;
         float roulette = 1.f, emissionWeight = 0.f;
-        bool hasScatter = false, terminal = false, retryCamera = false;
+        bool canScatter = false, hasScatter = false, terminal = false, retryCamera = false;
         bool gatherVisible = false, cameraEmission = false;
-        float3 gatherPosition{};
+        float3 gatherPosition{}, sharedGatherNormal{};
         ShadingAdjoint gatherBar;
         Scatter scatter;
     };
@@ -132,16 +132,17 @@ namespace Pale::replay {
         float3 sum{};
         if (!sink.scene.lightCount)
             return sum;
+        const auto exclusion = m.rayExclusion(s.hit.mesh, s.geometric(), settings);
         for (uint32_t k = 0; k < settings.pathLightSamples; ++k) {
             const uint32_t index = fp::chooseLight(sink.scene, rng.nextFloat());
             const auto light = sampleAreaLightByIndex(sink.scene, settings, index, rng);
             const float inv = 1.f / (settings.pathLightSamples * fp::selectPdf(sink.scene, index));
-            sum += directConnection(sink, settings, s.hit, m, s.hit.position, s.geometric(), s.scatterMinimumT,
+            sum += directConnection(sink, settings, s.hit, m, s.hit.position, s.geometric(), exclusion,
                                     index, light, inv, guide, true, differentiate, barValue, bar);
             if (withRims && differentiate && sink.sampleRims) {
                 rng::Xorshift128 shadowRng(rng::hashCombine64(
                     (uint64_t(rng.stateX) << 32) | rng.stateY, (uint64_t(rng.stateZ) << 32) | rng.stateW));
-                shadowRimAdjoint(sink, settings, m, s.hit.position, s.geometric(), s.scatterMinimumT, index, inv, guide,
+                shadowRimAdjoint(sink, settings, m, s.hit.position, s.geometric(), exclusion, index, inv, guide,
                                  true, barValue, shadowRng, bar.position);
             }
         }
@@ -272,6 +273,7 @@ namespace Pale::replay {
                         const auto consensus = computePointCloudLocalLayerConsensus(
                             layer, s.ray, sink.scene, &sink.scene.transforms[s.hit.transform]);
                         s.gatherPosition = consensus.valid ? consensus.pointW : layer.hits[0].position();
+                        s.sharedGatherNormal = layer.referenceNormalW;
                     }
                 }
             }
@@ -505,6 +507,9 @@ namespace Pale::replay {
         const auto n = s.normalSign * s.hit.normal;
         const Material m(point, kind, n, -s.ray.direction, 1.f);
         const float eps = rendererDebugLocalLayerDepthEpsilon(settings);
+        const auto launchNormal = settings.rendererDebugShareLocalLayerDirectLighting ? s.sharedGatherNormal : n;
+        const auto exclusion = s.hit.mesh ? RayExclusion::fixed(eps)
+                                          : RayExclusion{launchNormal, eps, settings.rendererDebugLocalLayerDepth};
         float3 sum{};
         for (uint32_t l = 0; l < sink.scene.lightCount; ++l) {
             rng::Xorshift128 shadowRng(rng::makeSeed(settings.seed, sink.pixel, l, rng::kStreamShadowRim,
@@ -513,10 +518,10 @@ namespace Pale::replay {
                 const auto light = sampleDirectEmitterPass(sink.scene, settings, sink.pixel, l, j,
                                                            sample);
                 sum += directConnection(
-                    sink, settings, s.hit, m, s.gatherPosition, n, eps, l, light,
+                    sink, settings, s.hit, m, s.gatherPosition, n, exclusion, l, light,
                     1.f / settings.emitterSamples, {}, false, differentiate, barValue, s.gatherBar);
                 if (withRims && differentiate && sink.sampleRims)
-                    shadowRimAdjoint(sink, settings, m, s.gatherPosition, n, eps, l,
+                    shadowRimAdjoint(sink, settings, m, s.gatherPosition, n, exclusion, l,
                                      1.f / settings.emitterSamples, {}, false, barValue, shadowRng,
                                      s.gatherBar.position);
             }
@@ -536,7 +541,7 @@ namespace Pale::replay {
         const float r2 = dot(delta, delta);
         if (r2 <= RayEpsilon * RayEpsilon)
             return false;
-        const auto wi = makeEmitterShadowRay(s.hit.position, delta, sycl::sqrt(r2), s.scatterMinimumT).direction;
+        const auto wi = delta * inverseShadowDistance(sycl::sqrt(r2));
         const auto ci = dot(m.n, wi);
         return light.cosine(-wi) > 0.f && ci * side > 0.f &&
                !skipOpaqueBackside(sink, m, ci, sink.scene.lights[index].lightType == LightType::Surfel);
@@ -610,7 +615,8 @@ namespace Pale::replay {
         const bool gathered = primaryGather && !traceHybridPrimaryLighting(settings, point, m.kind);
         if (gathered && settings.pathBounces == 1u)
             return true;
-        s.scatterMinimumT = m.rayMinimumT(s.hit.mesh, rendererDebugLocalLayerDepthEpsilon(settings));
+        // A rim sample can contribute even when the ordinary BSDF draw fails.
+        s.canScatter = true;
         if (!gathered && !m.idealConductor()) {
             if constexpr (deferShadow) {
                 if (sink.scene.lightCount) {
@@ -666,7 +672,7 @@ namespace Pale::replay {
         }
         path.includeHitEmission = !gathered;
         path.previousPdf = s.scatter.marginalPdf;
-        path.ray = {s.hit.position, normalize(s.scatter.wi), s.scatterMinimumT};
+        path.ray = m.rayExclusion(s.hit.mesh, s.geometric(), settings).launch(s.hit.position, normalize(s.scatter.wi));
         return true;
     }
 
@@ -726,7 +732,7 @@ namespace Pale::replay {
     [[gnu::noinline]] inline void continuationRimAdjoint(
         const GradientSink& sink, const PathTracerSettings& settings, const PlanarLightGuide& lights,
         Step& parent, const ForwardPathRay& afterParent, uint32_t sample, uint32_t depth, float3 prefix) {
-        if (!sink.sampleRims || parent.scatterMinimumT == 0.f || prefix == float3{})
+        if (!sink.sampleRims || !parent.canScatter || prefix == float3{})
             return;
         const auto m = materialAt(sink.scene, settings, parent);
         if (m.idealConductor()) return;
@@ -739,9 +745,10 @@ namespace Pale::replay {
         const int lastSide = m.thin > 0.f || roughGlass ? -1 : 1;
         rng::Xorshift128 rng(rng::makeSeed(settings.seed, sink.pixel, depth, rng::kStreamContinuationRim, sample));
         const auto start = parent.hit.position;
+        const auto exclusion = m.rayExclusion(parent.hit.mesh, parent.geometric(), settings);
         for (int side = 1; side >= lastSide; side -= 2) {
             for (uint32_t j = 0; j < settings.adjointShadowFootprintSamples; ++j) {
-                const auto draw = sampleSlidingFootprint(sink.scene, start, parent.scatterMinimumT, rng);
+                const auto draw = sampleSlidingFootprint(sink.scene, start, exclusion, rng);
                 if (draw.weight == 0.)
                     continue;
                 const float cosine = dot(m.n, draw.ray.direction);

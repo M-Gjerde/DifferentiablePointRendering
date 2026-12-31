@@ -166,7 +166,7 @@ namespace Pale::forward_path {
 
     template <bool countQueries, bool deferShadows>
     inline float3 direct(const GPUSceneBuffers& scene, const PathTracerSettings& settings, const Hit& hit,
-                         const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, float eps,
+                         const Material& m, const DiffuseGuide& guide, rng::Xorshift128& rng, RayExclusion exclusion,
                          const ForwardPathRay& path, ShadowQueue shadows) {
         float3 sum{0.f};
         if (!scene.lightCount || !settings.pathLightSamples) return sum;
@@ -182,7 +182,7 @@ namespace Pale::forward_path {
             }
             const float distance2 = dot(displacement, displacement);
             if (distance2 <= RayEpsilon * RayEpsilon || light.pdfArea <= 0.f) continue;
-            const auto ray = makeEmitterShadowRay(hit.position, displacement, sycl::sqrt(distance2), eps);
+            const auto ray = makeEmitterShadowRay(hit.position, displacement, sycl::sqrt(distance2), exclusion);
             const auto wi = ray.direction;
             const float emitterCos=light.cosine(-wi), ci=dot(m.n,wi);
             if (emitterCos<=0.f || ci*side<=0.f) continue;
@@ -260,18 +260,18 @@ namespace Pale::forward_path {
         const bool gatheredDirect = depth == 0 && settings.integratorKind == IntegratorKind::hybrid &&
                                     !traceHybridPrimaryLighting(settings, point, material.kind);
         if (gatheredDirect && settings.pathBounces == 1) return false;
-        const float eps=material.rayMinimumT(hit.mesh, rendererDebugLocalLayerDepthEpsilon(settings));
+        const auto exclusion = material.rayExclusion(hit.mesh, geometric, settings);
         DiffuseGuide guide;
         if (settings.surfelBrdfKind==SurfelBrdfKind::Ggx && settings.pathLightSamples &&
             depth+1<settings.pathBounces && material.opaque*(1.f-material.opaqueSpec)>0.f)
             guide=reflectedLightDirections(lights,hit.position,normal);
         if (!gatheredDirect && !material.idealConductor()) {
             // Consume the same random numbers even for a suppressed source.
-            auto light = direct<countQueries, deferShadows>(scene, settings, hit, material, guide, rng, eps,
+            auto light = direct<countQueries, deferShadows>(scene, settings, hit, material, guide, rng, exclusion,
                                                            path, shadows);
             if constexpr (!deferShadows) {
                 if (scene.pbrLightCount) {
-                    light += estimatePbrLights<countQueries>(scene, settings, hit.position, normal, eps,
+                    light += estimatePbrLights<countQueries>(scene, settings, hit.position, normal, exclusion,
                         [&](float3 wi) { return evaluate(material, wi, guide).f; }, geometric);
                 }
                 if (settings.includesScatteringOrder(depth+1u)) radiance+=path.throughput*light;
@@ -300,7 +300,7 @@ namespace Pale::forward_path {
             path.nextScatterWeight=rng.nextFloat()<survival ? 1.f/survival : 0.f;
         }
         path.previousPdf=scatter.marginalPdf;
-        path.ray = {hit.position, normalize(scatter.wi), eps};
+        path.ray = exclusion.launch(hit.position, normalize(scatter.wi));
         return true;
     }
 

@@ -355,7 +355,7 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
         source = np.zeros((4, 4), dtype=np.float32)
         source[2, 2] = 1.0
         return self.renderer.render_surface_regularizers_backward(
-            [self.camera], {}, {}, {}, {self.camera: source}, {}
+            [self.camera], {}, {}, {}, {self.camera: source}
         )["intra_slab_depth"]
 
     def test_slab_distance_modes_at_grazing_angle_and_backward_membership(self):
@@ -372,7 +372,7 @@ class AbsoluteDepthDistortionTest(unittest.TestCase):
                         renderer.set_point_rotation_degrees(60.0, 1, index)
                     loss, count = self.slab_output()
                     gradient = np.asarray(self.slab_gradient()["position"])
-                    if mode == "normal_distance":
+                    if mode != "symmetric_ray_depth":
                         self.assertEqual(count, 1)
                         self.assertAlmostEqual(loss, 0.16, delta=2e-5)
                         np.testing.assert_allclose(gradient[:, 2], [4.0, -4.0], atol=2e-4)

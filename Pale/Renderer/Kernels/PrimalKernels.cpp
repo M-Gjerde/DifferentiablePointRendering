@@ -304,7 +304,8 @@ namespace Pale {
                     // Area connections are shared by the slab below. Punctual
                     // and environment connections still use each member's BSDF.
                     directRadiance = cameraPbrLighting(scene, settings, inputs.pixelIndex,
-                        localHit.position(), normalW, surfel.albedo, localLayer.directLightEpsilon[localHitIndex],
+                        localHit.position(), normalW, surfel.albedo,
+                        {normalW, localLayer.directLightEpsilon[localHitIndex], settings.rendererDebugLocalLayerDepth},
                         &surfel, -layerRay.direction);
                 }
                 rendering.radiance += compositeWeight * (emittedRadiance + directRadiance);
@@ -330,7 +331,8 @@ namespace Pale {
                 profile.directLightLightVisits += scene.lightCount;
             }
 
-            const float sharedDirectLightEpsilon = localLayer.directLightEpsilon[0];
+            const RayExclusion exclusion{localLayer.referenceNormalW, localLayer.directLightEpsilon[0],
+                                         settings.rendererDebugLocalLayerDepth};
             const CameraLightSamples samples(settings);
             for (uint32_t lightIndex = 0u; lightIndex < scene.lightCount; ++lightIndex) {
                 for (uint32_t j = 0; j < samples.count; ++j) {
@@ -345,7 +347,7 @@ namespace Pale {
 
                     const float distance = sycl::sqrt(distanceSquared);
                     const auto shadowRay = makeEmitterShadowRay(
-                        sharedSlabPositionW, toLight, distance, sharedDirectLightEpsilon);
+                        sharedSlabPositionW, toLight, distance, exclusion);
                     const auto lightDirection = shadowRay.direction;
                     const float emitterCosine = sample.cosine(-lightDirection);
                     if (emitterCosine <= 0) continue;
@@ -655,18 +657,18 @@ namespace Pale {
             }
             const forward_path::Material bsdf(point, SurfelBrdfKind::Ggx, surface.normal, wo,
                                               front ? point.ior : 1.f / point.ior, &surface);
-            const float eps = textured ? bsdf.rayMinimumT(true, inputs.localLayerDepthEpsilon)
-                                       : inputs.localLayerDepthEpsilon;
+            const auto exclusion = textured ? bsdf.rayExclusion(true, geometric, settings)
+                                            : RayExclusion::fixed(inputs.localLayerDepthEpsilon);
             // Keep a single area-shadow traversal in the compiled mesh gather.
             auto radiance = estimateDirectAreaLights(scene, settings, inputs.pixelIndex, hit.hitPositionW,
-                surface.normal, binding.baseColor, eps, nullptr, 0, nullptr, weight, nullptr, wo,
+                surface.normal, binding.baseColor, exclusion, nullptr, 0, nullptr, weight, nullptr, wo,
                 textured ? &bsdf : nullptr, geometric);
             if (textured) {
-                radiance += estimatePbrLights(scene, settings, hit.hitPositionW, surface.normal, eps, [&](float3 wi) {
+                radiance += estimatePbrLights(scene, settings, hit.hitPositionW, surface.normal, exclusion, [&](float3 wi) {
                     if (dot(wi, geometric) <= 0.f || dot(wi, surface.normal) <= 0.f) return float3{};
                     return forward_path::meshOpaqueReflection(bsdf, wi);
                 }, geometric);
-                radiance += estimatePbrEnvironment(scene, settings, hit.hitPositionW, eps, bsdf, inputs.pixelIndex, geometric);
+                radiance += estimatePbrEnvironment(scene, settings, hit.hitPositionW, exclusion, bsdf, inputs.pixelIndex, geometric);
             }
             rendering.radiance += weight * radiance;
         }

@@ -8,6 +8,27 @@
 namespace {
     using namespace Pale;
 
+    void launchExclusion() {
+        PathTracerSettings settings;
+        settings.rendererDebugLocalLayerDepthEpsilon = .005f;
+        settings.rendererDebugLocalLayerDepth.minViewCosine = .25f;
+        const float3 p{1.f, 2.f, 3.f}, geometric{0.f, 0.f, 1.f};
+        const float3 wi{.8f, 0.f, .6f};
+        // A blended shading normal must not change the launch slab.
+        Point point{};
+        const forward_path::Material m(point, SurfelBrdfKind::Ggx, wi, geometric, 1.f);
+        const auto exclusion = m.rayExclusion(false, geometric, settings);
+        const auto shadow = makeEmitterShadowRay(p, 2.f * wi, 2.f, exclusion);
+        assert(shadow.origin == p && shadow.direction == wi);
+        assert(std::fabs(shadow.minimumT - .005f / .6f) < 1.e-7f);
+        assert(exclusion.launch(p, -wi).minimumT == shadow.minimumT);
+        assert(exclusion.launch(p, {1.f, 0.f, 0.f}).minimumT == .02f);
+        assert(exclusion.launch(p, geometric).minimumT == .005f);
+        assert(m.rayExclusion(true, geometric, settings).launch(p, wi).minimumT == 2.f * RayEpsilon);
+        settings.rendererDebugLocalLayerDepth.mode = LocalLayerDepthMode::SymmetricRayDepth;
+        assert(m.rayExclusion(false, geometric, settings).launch(p, wi).minimumT == .005f);
+    }
+
     void punctualAttenuation() {
         pbr::Light light;
         light.position[2] = 2.f;
@@ -38,7 +59,7 @@ namespace {
         scene.pbrLights = &light;
         scene.pbrLightCount = 1;
         const auto illuminate = [&] {
-            return estimatePbrLights(scene, settings, {}, {0, 0, 1}, RayEpsilon,
+            return estimatePbrLights(scene, settings, {}, {0, 0, 1}, RayExclusion::fixed(RayEpsilon),
                                      [](float3) { return float3{1.f}; });
         };
         assert(illuminate() == float3(4));
@@ -122,16 +143,19 @@ namespace {
         const auto n = surface.normal = float3{0.f, 0.f, 1.f};
         const auto point = forward_path::meshBsdfPoint(surface);
         const forward_path::Material material(point, SurfelBrdfKind::Ggx, n, n, point.ior, &surface);
-        const auto surfel = cameraPbrLighting(scene, settings, 0, {}, n, point.albedo, RayEpsilon, &point, n);
-        const auto mesh = estimatePbrLights(scene, settings, {}, n, RayEpsilon, [&](float3 wi) {
+        const RayExclusion exclusion{n, LocalLayerDepthEpsilon, settings.rendererDebugLocalLayerDepth};
+        const auto surfel = cameraPbrLighting(scene, settings, 0, {}, n, point.albedo, exclusion, &point, n);
+        const auto fixed = RayExclusion::fixed(RayEpsilon);
+        const auto mesh = estimatePbrLights(scene, settings, {}, n, fixed, [&](float3 wi) {
             return forward_path::meshOpaqueReflection(material, wi);
-        }) + estimatePbrEnvironment(scene, settings, {}, RayEpsilon, material, 0);
+        }) + estimatePbrEnvironment(scene, settings, {}, fixed, material, 0);
         assert(length(surfel - point.albedo * 1.25f) < 1.e-5f);
         assert(length(mesh - surfel) < 1.e-5f);
     }
 }
 
 int main() {
+    launchExclusion();
     punctualAttenuation();
     shadowTransmission();
     environmentSampling();

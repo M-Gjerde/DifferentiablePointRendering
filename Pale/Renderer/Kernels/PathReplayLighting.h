@@ -104,7 +104,7 @@ namespace Pale::replay {
     template <bool shadowBatch = false>
     [[gnu::noinline]] inline float3 directConnection(const GradientSink& sink, const PathTracerSettings& settings,
                                    const Vertex& receiver, const Material& m, float3 position,
-                                   float3 geometric, float eps, uint32_t lightIndex,
+                                   float3 geometric, RayExclusion exclusion, uint32_t lightIndex,
                                    const AreaLightSample& light, float inverseCountPdf,
                                    const forward_path::DiffuseGuide& guide, bool useMis, bool differentiate, float3 barValue,
                                    ShadingAdjoint& bar) {
@@ -120,7 +120,7 @@ namespace Pale::replay {
         if (r2 <= RayEpsilon * RayEpsilon)
             return {};
         const float r = sycl::sqrt(r2);
-        const auto shadowRay = makeEmitterShadowRay(position, delta, r, eps);
+        const auto shadowRay = makeEmitterShadowRay(position, delta, r, exclusion);
         const auto wi = shadowRay.direction;
         const float ci = dot(m.n, wi), ce = light.cosine(-wi);
         if (ce <= 0.f || ci * side <= 0.f)

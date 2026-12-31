@@ -1443,15 +1443,7 @@ namespace Pale {
             layer.alphaEff[localHitIndex] = 0.0f;
             layer.weight[localHitIndex] = 0.0f;
 
-            const float3 distanceFromLayerAnchorW = localHit.position() - firstHit.position();
-
-            const float directLightingEpsilon = sycl::fmax(
-                RayEpsilon,
-                sycl::sqrt(dot(distanceFromLayerAnchorW, distanceFromLayerAnchorW)));
-
-            // Keep this per-constituent. At grazing incidence two constituents
-            // can now be far apart along the ray even though they are physically
-            // close in normal distance.
+            // Project this width only once the outgoing light direction is known.
             layer.directLightEpsilon[localHitIndex] = localLayerDepthEpsilon;
 
             layer.furthestT = sycl::fmax(layer.furthestT, localHit.tWorld);
@@ -1694,7 +1686,7 @@ namespace Pale {
         return 1.f / distance;
     }
 
-    inline Ray makeEmitterShadowRay(float3 position, float3 delta, float distance, float minimumT) {
-        return {position, delta * inverseShadowDistance(distance), minimumT};
+    inline Ray makeEmitterShadowRay(float3 position, float3 delta, float distance, RayExclusion exclusion) {
+        return exclusion.launch(position, delta * inverseShadowDistance(distance));
     }
 }

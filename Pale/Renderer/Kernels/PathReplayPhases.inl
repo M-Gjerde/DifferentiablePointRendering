@@ -4,7 +4,7 @@
     // Direct-light pullbacks are evaluated in their own emitter bucket.
     struct RecordedBounce {
         StoredVector position, normal, origin, direction, source, continuation, scatterDirection, scatterWeight, slabSum;
-        float u, v, profile, minimumT, eta, normalSign, scatterMinimumT, roulette, emissionWeight, pdf;
+        float u, v, profile, minimumT, eta, normalSign, roulette, emissionWeight, pdf;
         fp::WeightProduct segment;
         // The secondary segment reuses the camera words for the selected
         // weight/probability ratio and sampling probability (negative means replay).
@@ -21,7 +21,7 @@
             : position(s.hit.position), normal(s.hit.normal), origin(s.ray.origin), direction(s.ray.direction),
               source(s.source), continuation(s.continuation), scatterDirection(s.scatter.wi),
               scatterWeight(s.scatter.weight), slabSum(s.slabSum), u(s.hit.uv.x()), v(s.hit.uv.y()), profile(s.hit.profile),
-              minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign), scatterMinimumT(s.scatterMinimumT),
+              minimumT(s.ray.minimumT), eta(s.eta), normalSign(s.normalSign),
               roulette(s.roulette), emissionWeight(s.emissionWeight), pdf(s.scatter.pdf), segment(s.segment), primitive(s.hit.primitive),
               instance(s.hit.instance), transform(s.hit.transform),
               cameraSlabsOrRatio(s.ray.cameraRay ? s.cameraSlabs : std::bit_cast<uint32_t>(s.selectedRatio)),
@@ -45,7 +45,6 @@
             s.ray = {origin.value(), direction.value(), minimumT, (flags & camera) != 0};
             s.eta = eta;
             s.normalSign = normalSign;
-            s.scatterMinimumT = scatterMinimumT;
         }
         void restore(Step& s) const {
             restoreVertex(s);
@@ -76,7 +75,7 @@
         }
     };
     // All words contain initialized scalar fields; there are no vector or flag padding bytes.
-    static_assert(sizeof(RecordedBounce) == 45 * sizeof(uint32_t));
+    static_assert(sizeof(RecordedBounce) == 44 * sizeof(uint32_t));
     struct PathTape {
         uint32_t *sorted, *sortedCounts;
         VertexSlot* vertices;
@@ -174,7 +173,8 @@
         const auto guide = guideAt(settings, lights, s, m, d);
         ShadingAdjoint bar;
         const auto light = directConnection<shadowBatch>(
-            sink, settings, s.hit, m, s.hit.position, s.geometric(), s.scatterMinimumT, task.index, task.light,
+            sink, settings, s.hit, m, s.hit.position, s.geometric(), m.rayExclusion(s.hit.mesh, s.geometric(), settings),
+            task.index, task.light,
             task.inversePdf, guide, true, d < settings.maxAdjointBounces, task.barValue, bar);
         tape.results[index] = {v.source.value() + v.roulette * light, bar.position, bar.normal, bar.outgoing};
     }

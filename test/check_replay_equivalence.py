@@ -24,22 +24,19 @@ def capture(args):
     import pale
     from config_checkpoint import saved_renderer_settings
     from losses import camera_loss_targets
+    from replay_rgb import replay_rgb_options, upload_replay_targets
     from run_config import load_run_config
     from training_helpers import load_target_images
 
     run, output = args.run.resolve(), args.output.resolve()
     cfg = load_run_config(run)
     opt = cfg["optimization_config"]
-    if opt["rgb_objective"] != "relative_huber":
-        raise ValueError("Expected relative Huber")
     settings = dict(saved_renderer_settings(cfg), single_camera_buffers=True)
     dataset = Path(cfg["dataset_path"]).resolve()
     points = run / "points" / f"iter_{args.iteration:05d}_points.ply"
-    options = {k: opt[k] for k in ("rgb_relative_anchor", "rgb_relative_floor", "rgb_huber_delta",
-                                     "alpha_loss_weight", "alpha_loss_absolute", "alpha_loss_opacity_only",
-                                     "alpha_loss_beta_gradients")}
-    options["rgb_relative_huber_tail"] = opt.get("rgb_relative_huber_tail", "linear")
-    options["rgb_relative_normalization"] = opt.get("rgb_relative_normalization", "reference")
+    options = replay_rgb_options(opt)
+    options.update({k: opt[k] for k in ("alpha_loss_weight", "alpha_loss_absolute", "alpha_loss_opacity_only",
+                                         "alpha_loss_beta_gradients")})
     for k in ("denoise_forward", "denoise_adjoint_source"):
         options[k] = cfg["renderer_config"][k]
 
@@ -50,9 +47,10 @@ def capture(args):
             selected = {f"DatasetCam_{i:03d}" for i in args.cameras} if args.cameras else set(cameras)
             if not selected or selected.difference(cameras):
                 raise ValueError(f"Unknown or empty camera selection: {selected.difference(cameras)}")
-            renderer.upload_training_targets(camera_loss_targets(
+            targets = camera_loss_targets(
                 targets, black_background=opt["alpha_loss_black_background"],
-                opacity_mask_dir=dataset / "opacity_masks" if opt["use_opacity_masks"] else None))
+                opacity_mask_dir=dataset / "opacity_masks" if opt["use_opacity_masks"] else None)
+            upload_replay_targets(renderer, targets, dataset, options)
             print(pale.__file__, renderer.get_profiling_stats()["scene"])
             output.mkdir(parents=True)
             offsets = {}

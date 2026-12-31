@@ -67,7 +67,8 @@ namespace Pale::replay {
         double weight = 0.; // sliding opacity derivative / PDF, including chart to solid angle
     };
 
-    inline FootprintDraw sampleSlidingFootprint(const GPUSceneBuffers& scene, float3 start, float minimumT, rng::Xorshift128& rng,
+    inline FootprintDraw sampleSlidingFootprint(const GPUSceneBuffers& scene, float3 start, RayExclusion exclusion,
+                                                rng::Xorshift128& rng,
                                                 const GPULightRecord* lamp = nullptr) {
         FootprintDraw draw;
         double inversePdf = 1.;
@@ -116,9 +117,11 @@ namespace Pale::replay {
         hit.setPosition(transformPoint(tf.objectToWorld, p.position) + hit.uv().x() * U + hit.uv().y() * V);
         const auto edge = hit.position() - start;
         hit.tWorld = length(edge);
-        if (!(hit.tWorld > sycl::fmax(RayEpsilon, minimumT)))
+        if (!(hit.tWorld > RayEpsilon))
             return draw;
-        draw.ray = {start, edge / hit.tWorld, minimumT};
+        draw.ray = exclusion.launch(start, edge / hit.tWorld);
+        if (!(hit.tWorld > draw.ray.minimumT))
+            return draw;
         const float projectedJacobian = dot(cross(U, V), draw.ray.direction);
         hit.emitterFrontFacing = emitterFacesRay(p, tf, draw.ray);
         draw.weight = (-2. * M_PIf * p.opacity * rimMass) * inversePdf *
@@ -143,7 +146,7 @@ namespace Pale::replay {
     // Both the camera gather and the path sampler call this BVH walk. Keeping
     // one device implementation limits JIT code size for the replay kernel.
     [[gnu::noinline]] inline void shadowRimAdjoint(const GradientSink& sink, const PathTracerSettings& settings,
-                                 const Material& m, float3 position, float3 geometric, float eps,
+                                 const Material& m, float3 position, float3 geometric, RayExclusion exclusion,
                                  uint32_t lightIndex, float inverseCountPdf, const forward_path::DiffuseGuide& guide,
                                  bool useMis, float3 barValue, rng::Xorshift128& rng, float3& barPosition) {
         if (barValue == float3{} || !supportsShadowRim(sink.scene, settings))
@@ -171,7 +174,7 @@ namespace Pale::replay {
         const int lastSide = useMis && m.point.alpha_t > 0.f ? -1 : 1;
         for (int side = 1; side >= lastSide; side -= 2) {
             for (uint32_t j = 0; j < settings.adjointShadowFootprintSamples; ++j) {
-                const auto draw = sampleSlidingFootprint(scene, position, eps, rng, &record);
+                const auto draw = sampleSlidingFootprint(scene, position, exclusion, rng, &record);
                 if (draw.weight == 0.)
                     continue;
                 const auto& ray = draw.ray;

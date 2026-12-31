@@ -74,9 +74,9 @@ class RendererSettingsConfig:
     # Fetch up to max_local_surfel_hits - 1 additional hits to finish the last layer.
     # Disabling lookahead may split that layer at a batch boundary.
     point_hit_batch_lookahead: bool = True
-    # "symmetric_ray_depth" admits hits within ±h along the ray from the anchor hit.
-    # "normal_distance" looks forward from the anchor and tests distance to its tangent plane.
-    local_layer_depth_mode: str = "symmetric_ray_depth"
+    # Measure h along the geometric normal or along the ray. This controls both
+    # slab membership and the distance skipped by shadow and continuation rays.
+    local_layer_depth_mode: str = "normal_distance"
     local_layer_depth_epsilon: float | None = None  # h in scene units (>1e-6). None uses native 0.005.
     local_layer_min_view_cosine: float = 0.05  # normal_distance only. Cap grazing ray length at h / this value.
     local_layer_normal_cosine_threshold: float = -1.0  # Minimum dot of ray-facing normals (−1 to 1). −1 accepts all.
@@ -187,7 +187,7 @@ class OptimizationConfig:
     rgb_huber_delta: float = 0.1  # Threshold after any relative normalization.
     rgb_relative_huber_tail: str = "linear"  # Above delta for relative_huber only.
     rgb_relative_normalization: str = "reference"  # Shared RGB RMS scale for relative_huber.
-    rgb_relative_anchor: float = 0.1  # Global radiance anchor for full relative Huber.
+    rgb_relative_anchor: float = 0.1  # Residual scale for relative Huber and relative L2.
     rgb_relative_floor: float = 0.02  # Smooth floor on RMS radiance.
     output_dir: Path = Path("OptimizationOutput")
     checkpoint: Path | None = None
@@ -469,8 +469,8 @@ class OptimizationConfig:
 
         if self.rgb_objective not in RGB_OBJECTIVES:
             raise ValueError(f"rgb_objective must be one of {RGB_OBJECTIVES}")
-        if self.rgb_objective == "relative_huber" and self.target_color_space != "linear":
-            raise ValueError("Relative Huber requires linear RGB targets")
+        if self.rgb_objective in ("relative_huber", "relative_l2") and self.target_color_space != "linear":
+            raise ValueError("Relative RGB objectives require linear RGB targets")
         if self.rgb_relative_huber_tail not in ("linear", "sqrt"):
             raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
         if self.rgb_relative_normalization not in RGB_RELATIVE_NORMALIZATIONS:
@@ -607,6 +607,10 @@ def parse_args(config_type: type[OptimizationConfig] = OptimizationConfig, *,
     elif "mls_weight" not in overrides and not config.supports_mls():
         # Host training and SGD have no MLS implementation. Still reject explicit requests.
         config.mls_weight = 0.0
+
+    # Record the effective normalization even when resuming an older Huber preset.
+    if config.rgb_objective == "relative_l2":
+        config.rgb_relative_normalization = "detached_max"
 
     if config.renderer_settings.integrator == "direct" and (
         overrides.get("path_bounces", 1) != 1 or overrides.get("adjoint_bounces") not in (None, 1)

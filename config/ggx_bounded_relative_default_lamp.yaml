@@ -163,9 +163,9 @@ renderer_settings:
   max_local_surfel_hits: 20
   point_hit_batch_size: 8
   point_hit_batch_lookahead: true
-  local_layer_depth_mode: symmetric_ray_depth  # Use normal_distance to widen slabs at grazing angles.
+  local_layer_depth_mode: normal_distance  # Use the surface normal for slab membership and ray exclusion.
   local_layer_depth_epsilon: null
-  local_layer_min_view_cosine: 0.05  # normal_distance only. Limit the ray interval to 20x the tolerance.
+  local_layer_min_view_cosine: 0.05  # Cap slab search and ray exclusion at 20x the tolerance.
   local_layer_normal_cosine_threshold: -1
   share_local_layer_direct_lighting: false
   parallel_bvh_refit: true

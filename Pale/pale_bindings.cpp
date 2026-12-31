@@ -4509,17 +4509,17 @@ private:
         options.rgbRelativeAnchor = get_f(optionsDictionary, "rgb_relative_anchor", 0.0f);
         options.rgbRelativeFloor = get_f(optionsDictionary, "rgb_relative_floor", 0.0f);
         if (options.rgbRelativeAnchor != 0.f || options.rgbRelativeFloor != 0.f) {
-            if (!(options.rgbHuberDelta > 0.f && options.rgbRelativeAnchor > 0.f &&
+            if (!(options.rgbTargetScale == 0.f && options.rgbRelativeAnchor > 0.f &&
                   options.rgbRelativeFloor > 0.f && std::isfinite(options.rgbRelativeAnchor) &&
                   std::isfinite(options.rgbRelativeFloor) &&
                   std::isfinite(options.rgbRelativeAnchor / options.rgbRelativeFloor)))
-                throw std::invalid_argument("Relative Huber requires positive finite delta, anchor and floor");
+                throw std::invalid_argument("Relative RGB requires positive finite anchor and floor and no target weighting");
         }
         const auto tail = get_s(optionsDictionary, "rgb_relative_huber_tail", "linear");
         if (tail != "linear" && tail != "sqrt")
             throw std::invalid_argument("rgb_relative_huber_tail must be 'linear' or 'sqrt'");
         options.sqrtRelativeHuberTail = tail == "sqrt";
-        if (options.sqrtRelativeHuberTail && options.rgbRelativeAnchor == 0.f)
+        if (options.sqrtRelativeHuberTail && (options.rgbRelativeAnchor == 0.f || options.rgbHuberDelta == 0.f))
             throw std::invalid_argument("The sqrt tail requires relative Huber");
         const auto normalization = get_s(optionsDictionary, "rgb_relative_normalization", "reference");
         if (normalization == "detached_max")
@@ -4530,7 +4530,11 @@ private:
             throw std::invalid_argument(
                 "rgb_relative_normalization must be 'reference', 'detached_max' or 'densification_only'");
         if (options.normalization != RelativeNormalization::Reference && options.rgbRelativeAnchor == 0.f)
-            throw std::invalid_argument("Prediction-dependent normalization requires relative Huber");
+            throw std::invalid_argument("Prediction-dependent normalization requires relative Huber or relative L2");
+        // A zero Huber delta selects half-MSE. Relative L2 always uses one detached max per pixel.
+        if (options.rgbRelativeAnchor > 0.f && options.rgbHuberDelta == 0.f &&
+            options.normalization != RelativeNormalization::DetachedMax)
+            throw std::invalid_argument("Relative L2 requires detached_max normalization");
         options.alphaLossWeight = get_f(optionsDictionary, "alpha_loss_weight", 0.0f);
         options.alphaLossOpacityOnly = get_b(optionsDictionary, "alpha_loss_opacity_only", false);
         options.alphaLossBetaGradients = get_b(optionsDictionary, "alpha_loss_beta_gradients", true);
@@ -6208,7 +6212,8 @@ private:
                             slope *= sycl::sqrt(rgbHuberDelta / sycl::fabs(diff));
                         return scale * slope * rgbNormalization;
                     }
-                    return diff * weight(target) * rgbNormalization;
+                    // The detached L2 scale occurs once in diff and once in its pullback.
+                    return scale * diff * weight(target) * rgbNormalization;
                 };
                 auto rgbAdjoint = [&](float scale, float alpha) {
                     const Pale::float4 base{
@@ -6380,6 +6385,7 @@ PYBIND11_MODULE(pale, m)
     m.attr("SUPPORTS_RELATIVE_HUBER_RGB") = true;
     m.attr("SUPPORTS_RELATIVE_HUBER_SQRT_TAIL") = true;
     m.attr("SUPPORTS_RELATIVE_HUBER_NORMALIZATION") = true;
+    m.attr("SUPPORTS_RELATIVE_L2_RGB") = true;
     m.attr("SUPPORTS_RGB_PIXEL_WEIGHTS") = true;
     m.attr("BETA_MAX") = Pale::kBetaMax;
     m.attr("UNIFIED_SAMPLING") = true;

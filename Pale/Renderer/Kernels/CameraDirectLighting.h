@@ -30,10 +30,10 @@ namespace Pale {
 
     inline float3 cameraPbrLighting(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                     uint32_t pixel, float3 position, float3 normal, float3 diffuseAlbedo,
-                                    float eps, const Point* surfel, float3 outgoing) {
+                                    RayExclusion exclusion, const Point* surfel, float3 outgoing) {
         if ((!scene.pbrLightCount && !(scene.pbrEnvironmentIntensity > 0.f)) ||
             !settings.emitterSamples || !settings.includesScatteringOrder(1u)) return {};
-        auto radiance = estimatePbrLights(scene, settings, position, normal, eps, [&](float3 wi) {
+        auto radiance = estimatePbrLights(scene, settings, position, normal, exclusion, [&](float3 wi) {
             if (dot(normal, wi) <= 0.f) return float3{};
             return surfel ? evaluateSurfelBrdf(settings.stableGgx, settings.surfelBrdfKind, *surfel, normal,
                                                 wi, outgoing, nullptr)
@@ -49,14 +49,14 @@ namespace Pale {
             }
             const auto kind = surfel ? settings.surfelBrdfKind : SurfelBrdfKind::Lambertian;
             const forward_path::Material material(point, kind, normal, outgoing, point.ior);
-            radiance += estimatePbrEnvironment(scene, settings, position, eps, material, pixel);
+            radiance += estimatePbrEnvironment(scene, settings, position, exclusion, material, pixel);
         }
         return radiance;
     }
 
     inline float3 estimateDirectAreaLights(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
                                            uint32_t pixel, const float3& position, const float3& normal,
-                                           const float3& diffuseAlbedo, float eps = RayEpsilon,
+                                           const float3& diffuseAlbedo, RayExclusion exclusion,
                                            uint32_t* occluderHits = nullptr, size_t pointCount = 0,
                                            float* occluderScore = nullptr, float receiverWeight = 1.0f,
                                            const Point* surfel = nullptr,
@@ -74,7 +74,7 @@ namespace Pale {
                 const float d2 = dot(delta, delta);
                 if (d2 <= 1.0e-12f)
                     continue;
-                const auto ray = makeEmitterShadowRay(position, delta, sycl::sqrt(d2), eps);
+                const auto ray = makeEmitterShadowRay(position, delta, sycl::sqrt(d2), exclusion);
                 const auto wi = ray.direction;
                 const float cosX = dot(normal, wi), cosY = sample.cosine(-wi);
                 if (cosX <= 0 || cosY <= 0 || (mesh && dot(meshShadowNormal, wi) <= 0.f))
@@ -92,7 +92,7 @@ namespace Pale {
             }
         }
         if (!mesh)
-            radiance += cameraPbrLighting(scene, settings, pixel, position, normal, diffuseAlbedo, eps, surfel, outgoing);
+            radiance += cameraPbrLighting(scene, settings, pixel, position, normal, diffuseAlbedo, exclusion, surfel, outgoing);
         return radiance;
     }
 
@@ -103,7 +103,8 @@ namespace Pale {
                                                  float eps = RayEpsilon, uint32_t* occluderHits = nullptr,
                                                  size_t pointCount = 0, float* occluderScore = nullptr,
                                                  float receiverWeight = 1.0f) {
-        return estimateDirectAreaLights(scene, settings, pixel, position, normal, surfel.albedo, eps,
+        const RayExclusion exclusion{normal, eps, settings.rendererDebugLocalLayerDepth};
+        return estimateDirectAreaLights(scene, settings, pixel, position, normal, surfel.albedo, exclusion,
                                         occluderHits, pointCount, occluderScore, receiverWeight, &surfel,
                                         outgoing);
     }

@@ -494,14 +494,16 @@ are omitted from the rate chart.
   **Target-weighted** uses fixed weights from the original reference.
   **Huber** uses half-squared error up to **Huber delta** and grows linearly beyond it.
   Set the positive threshold in linear radiance units with --rgb-huber-delta (default 0.1).
-  **Relative Huber** is the GGX default. For each pixel multiply the residual by
-  $w=a/\sqrt{(T_R^2+T_G^2+T_B^2)/3+f^2}$ before applying Huber.
+  **Relative L2** is the default in `ggx_bounded_relative_default.yaml`. At each pixel,
+  let $B$ be the larger RGB RMS of the prediction and target. The trainer multiplies
+  each channel residual by $w=a/\sqrt{B^2+f^2}$ before computing half-squared error.
+  The backward pass holds $w$ fixed. Select it with `--rgb-objective relative_l2`.
+  **Relative Huber** applies Huber to scaled residuals using the configured normalization.
   **Radiance anchor** $a$ defaults to 0.1 and **Relative floor** $f$ to 0.02.
   Enter the anchor, floor and Huber delta in the linear units of the training images.
   Use --rgb-relative-anchor and --rgb-relative-floor for CLI overrides.
-  The `ggx_bounded_relative_default.yaml` preset uses the standard linear Huber tail.
-  Pass `--rgb-relative-huber-tail sqrt` to reduce the slope above delta while
-  keeping the quadratic region unchanged.
+  For Relative Huber, pass `--rgb-relative-huber-tail sqrt` to reduce the slope
+  above delta while keeping the quadratic region unchanged.
 - **Denoise forward** selects the OIDN prediction for the reported RGB loss.
   **Denoise adjoint source** independently selects that prediction for PRB.
   Both default to on. With the first on and the second off, the reported
@@ -1029,26 +1031,29 @@ are independent.
 
 ### Slab distance modes
 
-Under **Surfel traversal → Slab distance**, select:
+**Surfel traversal → Slab distance** controls both slab membership and how
+far shadow and continuation rays skip past a surfel when they launch.
 
-- **Along surface normal**: use the anchor-normal distance
+- **Along surface normal** (default) uses the anchor-normal distance
   `abs(dot(x_i - x_anchor, n_anchor)) <= h`. The candidate ray interval expands
   to `h / max(abs(dot(n_anchor, ray_direction)), local_layer_min_view_cosine)`
   at grazing angles. **Minimum view cosine** defaults to `0.05` (up to `20h`).
   Set it to `0.5` for at most `2h` or `1` for a fixed distance.
-- **Symmetric along ray** (default for the viewer and training): use the fixed interval
+- **Symmetric along ray** uses the fixed interval
   `[t_anchor - h, t_anchor + h]`, where `h` is the **Ray depth half-width**.
   The interval is clipped to the active ray; because the anchor is its first
   hit, the portion before the anchor normally contains no additional hits.
 
-Only the distance test changes. Both modes retain the normal-alignment filter,
-hit/member limits, order-averaged blending, transmission, and lighting rules.
-The selected mode is shared by camera rendering, adjoint traversal, and slab
-diagnostics. Changing it requests a new render, including when auto-render is
-disabled.
+For each outgoing ray, **Along surface normal** computes the interval again
+using the launching surfel's geometric normal and the outgoing ray direction.
+Shared direct lighting uses the slab anchor's normal. **Symmetric along ray**
+skips a fixed `h`. Forward rendering and adjoint replay use the same cutoff
+and keep the ray origin at the physical hit. The normal-alignment filter
+and member limit apply to slab grouping. Changing the mode requests a new
+render, including when auto-render is disabled.
 
-Python renderer settings expose the same choice as
-`local_layer_depth_mode="normal_distance"` or `"symmetric_ray_depth"`.
+In training YAML set `renderer_settings.local_layer_depth_mode` to
+`normal_distance` or `symmetric_ray_depth`. Saved runs retain their explicit mode.
 For GGX path tracing, toggle **Opacity-blended GGX normals** to compare
 shading with the same membership. The first hit's geometric normal determines
 the interval before blending. **Local layer normal cosine** separately filters
@@ -1529,6 +1534,7 @@ source. When both are on, the training step shares a single OIDN result.
 For a linear half-MSE the source is $(P-T)/(3N)$, where $T$ is the original
 target and $N$ is the pixel count. Target weighting multiplies this by
 $25/(25+T^2)$ per channel. Huber uses $\mathrm{clip}(P-T,-\delta,\delta)/(3N)$.
+Relative L2 uses $w^2(P-T)/(3N)$ with the detached scale calculated from $P$ and $T$.
 Relative Huber uses $w\,\mathrm{clip}(z,-\delta,\delta)/(3N)$ with $z=w(P-T)$.
 With the `sqrt` tail and $|z|>\delta$, the channel loss is
 $\delta^2(2\sqrt{|z|/\delta}-1.5)$ and the source above is multiplied by

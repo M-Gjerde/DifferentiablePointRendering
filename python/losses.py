@@ -120,20 +120,38 @@ def _validate_huber_delta(delta: float, target_scale: float) -> None:
         raise ValueError("Huber delta must be finite, positive and exclusive with rgb_target_scale")
 
 
-def _relative_huber_weight(prediction, target, delta, anchor, floor, tail, normalization):
+def relative_rgb_options(config: dict, weights: dict | None = None) -> dict:
+    """Resolve the same RGB options for training and replay of saved relative objectives."""
+    objective = config["rgb_objective"]
+    if objective not in ("relative_l2", "relative_huber"):
+        raise ValueError(f"Expected a relative RGB objective, got {objective!r}")
+    values = config if weights is None else weights
+    l2 = objective == "relative_l2"
+    return {
+        "rgb_relative_anchor": values["rgb_relative_anchor"],
+        "rgb_relative_floor": values["rgb_relative_floor"],
+        "rgb_huber_delta": 0.0 if l2 else values["rgb_huber_delta"],
+        "rgb_relative_huber_tail": "linear" if l2 else config.get("rgb_relative_huber_tail", "linear"),
+        "rgb_relative_normalization": "detached_max" if l2 else config.get("rgb_relative_normalization", "reference"),
+    }
+
+
+def _relative_rgb_weight(prediction, target, delta, anchor, floor, tail, normalization, target_scale):
     """One detached scale per RGB pixel. Density-only replay requests detached_max separately."""
     if tail not in ("linear", "sqrt"):
         raise ValueError("rgb_relative_huber_tail must be 'linear' or 'sqrt'")
     if normalization not in ("reference", "detached_max", "densification_only"):
         raise ValueError("rgb_relative_normalization must be 'reference', 'detached_max' or 'densification_only'")
+    if tail == "sqrt" and (anchor == 0 or delta == 0):
+        raise ValueError("The sqrt tail requires relative Huber")
     if anchor == 0 and floor == 0:
-        if tail == "sqrt":
-            raise ValueError("The sqrt tail requires relative Huber")
         if normalization != "reference":
-            raise ValueError("Prediction normalization requires relative Huber")
+            raise ValueError("Prediction normalization requires relative Huber or relative L2")
         return 1.0
-    if not (delta > 0 and np.isfinite(anchor) and anchor > 0 and np.isfinite(floor) and floor > 0):
-        raise ValueError("Relative Huber requires positive finite delta, anchor and floor")
+    if target_scale or not (np.isfinite(anchor) and anchor > 0 and np.isfinite(floor) and floor > 0):
+        raise ValueError("Relative RGB requires positive finite anchor and floor and no target weighting")
+    if delta == 0 and normalization != "detached_max":
+        raise ValueError("Relative L2 requires detached_max normalization")
     rms = np.sqrt(np.mean(target ** 2, axis=-1, keepdims=True))
     if normalization == "detached_max":
         rms = np.maximum(rms, np.sqrt(np.mean(prediction ** 2, axis=-1, keepdims=True)))
@@ -185,8 +203,8 @@ def compute_l2_grad(
     prediction = _prediction(rendered, denoise_forward if denoise_adjoint_source is None else denoise_adjoint_source)
     target = np.asarray(target, dtype=np.float64)
     diff = _rgb_residual(prediction, target)
-    weight = _relative_huber_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
-                                    rgb_relative_huber_tail, rgb_relative_normalization)
+    weight = _relative_rgb_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                  rgb_relative_huber_tail, rgb_relative_normalization, rgb_target_scale)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_target_scale)
         diff *= weight
@@ -194,7 +212,10 @@ def compute_l2_grad(
         if rgb_relative_huber_tail == "sqrt":
             slope *= np.sqrt(rgb_huber_delta / np.maximum(np.abs(diff), rgb_huber_delta))
         diff = weight * slope
-    if rgb_target_scale:
+    elif rgb_relative_anchor:
+        # Half-MSE of the scaled residual, with the scale held fixed.
+        diff *= weight ** 2
+    elif rgb_target_scale:
         diff *= _target_weight(target, rgb_target_scale) ** 2
     if rgb_weights is not None:
         diff *= rgb_weights[..., None]
@@ -218,8 +239,8 @@ def compute_l2_loss(
     prediction = _prediction(rendered, denoise_forward)
     target = np.asarray(target, dtype=np.float64)
     diff = _rgb_residual(prediction, target)
-    weight = _relative_huber_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
-                                    rgb_relative_huber_tail, rgb_relative_normalization)
+    weight = _relative_rgb_weight(prediction, target, rgb_huber_delta, rgb_relative_anchor, rgb_relative_floor,
+                                  rgb_relative_huber_tail, rgb_relative_normalization, rgb_target_scale)
     if rgb_huber_delta:
         _validate_huber_delta(rgb_huber_delta, rgb_target_scale)
         magnitude = np.abs(weight * diff)
@@ -231,7 +252,9 @@ def compute_l2_loss(
             contributions[above] = rgb_huber_delta * (
                 2 * np.sqrt(rgb_huber_delta * magnitude[above]) - 1.5 * rgb_huber_delta)
     else:
-        if rgb_target_scale:
+        if rgb_relative_anchor:
+            diff *= weight
+        elif rgb_target_scale:
             diff *= _target_weight(target, rgb_target_scale)
         contributions = 0.5 * diff ** 2
     if rgb_weights is not None:

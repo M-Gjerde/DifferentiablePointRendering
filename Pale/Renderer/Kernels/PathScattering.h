@@ -43,11 +43,11 @@ namespace Pale::forward_path {
                    point.metalness == 1.f && point.roughness == 0.f &&
                    (!mesh || (mesh->anisotropy == 0.f && mesh->clearcoat == 0.f && peak(mesh->sheenColor) == 0.f));
         }
-        // Exclude the launch slab in ray depth. Keep the physical vertex as
-        // origin for the BSDF, geometry factor and both MIS strategies.
-        float rayMinimumT(bool mesh, float slabWidth) const {
+        RayExclusion rayExclusion(bool meshHit, float3 geometric, const PathTracerSettings& settings) const {
             // Mesh and ideal interfaces need only the intersection tolerance.
-            return mesh || idealConductor() ? 2.f*RayEpsilon : sycl::fmax(2.f*RayEpsilon, slabWidth);
+            if (meshHit || idealConductor()) return RayExclusion::fixed(2.f * RayEpsilon);
+            return {geometric, rendererDebugLocalLayerDepthEpsilon(settings),
+                    settings.rendererDebugLocalLayerDepth, 2.f * RayEpsilon};
         }
     };
 

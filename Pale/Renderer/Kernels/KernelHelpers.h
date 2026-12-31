@@ -493,6 +493,24 @@ namespace Pale {
         return value * sycl::rsqrt(lengthSquared);
     }
 
+    // Project the launch slab onto each outgoing unit direction. Keep the
+    // physical vertex unchanged for shading, MIS and adjoint reconnection.
+    struct RayExclusion {
+        float3 geometric;
+        float width;
+        LocalLayerDepth depth;
+        float minimum = 0.f;
+
+        static RayExclusion fixed(float distance) {
+            return {{}, distance, {LocalLayerDepthMode::SymmetricRayDepth}};
+        }
+
+        Ray launch(float3 position, float3 direction) const {
+            const float distance = localLayerRayHalfWidth(dot(geometric, direction), width, depth);
+            return {position, direction, sycl::fmax(minimum, distance)};
+        }
+    };
+
     SYCL_EXTERNAL inline void advanceRayPast(Ray &ray, float furthestT, float epsilon = RayEpsilon) {
         // Keep intersection arithmetic identical across batches. nextafter
         // guarantees progress even when epsilon is smaller than one depth ULP.

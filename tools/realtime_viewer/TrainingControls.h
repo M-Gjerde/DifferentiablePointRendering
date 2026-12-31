@@ -448,7 +448,7 @@ namespace viewer {
     struct ReconstructionLighting {
         enum { Inherit, Direct, Hybrid, PathTracing };
         enum { DefaultMaterial, Lambertian, Ggx };
-        enum { DefaultObjective, Linear, Target, Huber, RelativeHuber };
+        enum { DefaultObjective, Linear, Target, Huber, RelativeHuber, RelativeL2 };
         enum { DefaultSnapshots, Both, Rendered, Denoised, Neither };
         enum { DefaultSwitch, Off, On };
         int integrator = Inherit, bsdf = DefaultMaterial;
@@ -462,6 +462,7 @@ namespace viewer {
         std::array<char, 10> imageInterval{}; // Empty inherits save_interval.
 
         bool multiBounce() const { return integrator == Hybrid || integrator == PathTracing; }
+        bool usesRelativeScale() const { return objective == RelativeHuber || objective == RelativeL2; }
 
         void appendArguments(std::vector<std::string>& args, const std::string& snapshotBsdf) const {
             constexpr std::array names{"", "direct", "hybrid", "path_tracing"};
@@ -483,13 +484,13 @@ namespace viewer {
             if (material == "lambertian")
                 args.insert(args.end(), {"--lr-roughness", "0", "--lr-metalness", "0"});
             if (objective != DefaultObjective) {
-                constexpr std::array objectives{"", "linear", "target", "huber", "relative_huber"};
+                constexpr std::array objectives{"", "linear", "target", "huber", "relative_huber", "relative_l2"};
                 args.insert(args.end(), {"--rgb-objective", objectives.at(objective)});
                 if ((objective == Huber || objective == RelativeHuber) && huberDelta[0])
                     args.insert(args.end(), {"--rgb-huber-delta", huberDelta.data()});
-                if (objective == RelativeHuber && relativeAnchor[0])
+                if (usesRelativeScale() && relativeAnchor[0])
                     args.insert(args.end(), {"--rgb-relative-anchor", relativeAnchor.data()});
-                if (objective == RelativeHuber && relativeFloor[0])
+                if (usesRelativeScale() && relativeFloor[0])
                     args.insert(args.end(), {"--rgb-relative-floor", relativeFloor.data()});
             }
             if (denoise != DefaultSwitch)
@@ -582,17 +583,19 @@ namespace viewer {
                     return false;
                 });
             }
-            choices("RGB objective", objective, "Python default\0Linear\0Target-weighted\0Huber\0Relative Huber\0",
+            choices("RGB objective", objective, "Python default\0Linear\0Target-weighted\0Huber\0Relative Huber\0Relative L2\0",
                     "Target weighting uses fixed HDR weights from the original reference.\n"
                     "Huber limits each channel's gradient on large radiance errors.\n"
-                    "Relative Huber scales the RGB residual by anchor / hypot(target RMS, floor) before clipping.");
+                    "Relative Huber scales each RGB residual before applying Huber.\n"
+                    "Relative L2 scales each residual by anchor / hypot(max(predicted RMS, target RMS), floor)\n"
+                    "before squaring. The backward pass holds this scale fixed.");
             if (objective == Huber || objective == RelativeHuber) {
                 ui::property("Huber delta", [&] {
                     return ImGui::InputTextWithHint("##delta", "From config (default 0.1)",
                         huberDelta.data(), huberDelta.size(), ImGuiInputTextFlags_CharsScientific);
                 });
             }
-            if (objective == RelativeHuber) {
+            if (usesRelativeScale()) {
                 ui::property("Radiance anchor", [&] {
                     return ImGui::InputTextWithHint("##anchor", "From config (default 0.1)",
                         relativeAnchor.data(), relativeAnchor.size(), ImGuiInputTextFlags_CharsScientific);
@@ -601,7 +604,7 @@ namespace viewer {
                     return ImGui::InputTextWithHint("##floor", "From config (default 0.02)",
                         relativeFloor.data(), relativeFloor.size(), ImGuiInputTextFlags_CharsScientific);
                 });
-                ImGui::TextWrapped("Delta, anchor and floor use the linear radiance units of the training images.");
+                ImGui::TextWrapped("Anchor and floor use the linear radiance units of the training images.");
             }
             choices("Denoise forward", denoise, "Python default\0Off\0On\0",
                     "Use the OIDN prediction to report the forward RGB loss. The adjoint source is independent.");
@@ -690,6 +693,7 @@ namespace viewer {
                 legacy ? "Filtered weighted half-MSE" : "Weighted half-MSE";
             if (objective == "huber") label = oidn ? "OIDN Huber" : "Huber";
             if (objective == "relative_huber") label = oidn ? "OIDN relative Huber" : "Relative Huber";
+            if (objective == "relative_l2") label = oidn ? "OIDN relative L2" : "Relative L2";
         }
         struct FolderHistory {
             std::filesystem::path directory;

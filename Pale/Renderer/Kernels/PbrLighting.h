@@ -58,7 +58,7 @@ namespace Pale {
 
     template <bool countQueries = true, class EvaluateBrdf>
     inline float3 estimatePbrLights(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                    float3 position, float3 normal, float eps, EvaluateBrdf evaluateBrdf,
+                                    float3 position, float3 normal, RayExclusion exclusion, EvaluateBrdf evaluateBrdf,
                                     float3 shadowNormal = {}) {
         float3 radiance{};
         if (dot(shadowNormal, shadowNormal) == 0.f) shadowNormal = normal;
@@ -70,7 +70,8 @@ namespace Pale {
                 !(forward_path::peak(sample.irradiance) > 0.f)) continue;
             const auto brdf = evaluateBrdf(sample.wi);
             if (!(forward_path::peak(brdf) > 0.f)) continue;
-            const float tau = pbrVisibility<countQueries>(scene, settings, {position, sample.wi, eps}, sample.distance);
+            const float tau = pbrVisibility<countQueries>(scene, settings, exclusion.launch(position, sample.wi),
+                                                          sample.distance);
             radiance += brdf * sample.irradiance * (sycl::fabs(cosine) * tau);
         }
         return radiance;
@@ -96,7 +97,7 @@ namespace Pale {
     // Direct and gathered hybrid previews need their own sample of the
     // environment. The full path tracer evaluates it when a BSDF ray escapes.
     inline float3 estimatePbrEnvironment(const GPUSceneBuffers& scene, const PathTracerSettings& settings,
-                                         float3 position, float eps, const forward_path::Material& material,
+                                         float3 position, RayExclusion exclusion, const forward_path::Material& material,
                                          uint32_t pixel, float3 shadowNormal = {}) {
         if (!(scene.pbrEnvironmentIntensity > 0.f) || !settings.emitterSamples || !settings.pathSamples)
             return {};
@@ -112,7 +113,7 @@ namespace Pale {
                 const auto wi = normalize(scatter.wi);
                 const float cosine = dot(wi, shadowNormal);
                 if (cosine * dot(wi, material.n) <= 0.f) continue;
-                const float tau = pbrVisibility<true>(scene, settings, {position, wi, eps},
+                const float tau = pbrVisibility<true>(scene, settings, exclusion.launch(position, wi),
                                                       std::numeric_limits<float>::infinity());
                 radiance += scatter.weight * pbrEnvironmentRadiance(scene, wi) * tau;
             }

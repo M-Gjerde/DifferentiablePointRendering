@@ -10,7 +10,7 @@ namespace Pale {
     };
 
     struct LocalLayerDepth {
-        LocalLayerDepthMode mode = LocalLayerDepthMode::SymmetricRayDepth;
+        LocalLayerDepthMode mode = LocalLayerDepthMode::NormalDistance;
         float minViewCosine = 0.05f; // Cap the normal-distance search at 20h by default.
 
         bool valid() const {

@@ -187,9 +187,21 @@ options under `renderer_config`. The saved `renderer_settings` block records
 the effective values sent to the renderer. Reuse starts in a fresh output
 directory by default. Pass `-o` to choose another destination.
 
-For `rgb_objective: relative_huber`, `rgb_relative_normalization` controls the
-per-pixel scale `anchor / hypot(RMS, floor)` applied to all three RGB residuals
-before Huber. The adjoint source holds this scale fixed during differentiation.
+The [standard GGX preset](config/ggx_bounded_relative_default.yaml) uses
+`rgb_objective: relative_l2`. For each pixel, compute the RMS of the three
+linear RGB channels separately for prediction and reference. With `B` the
+larger of those values, the shared scale is
+`w = rgb_relative_anchor / hypot(B, rgb_relative_floor)`. The preset uses
+an anchor of 0.3 and a floor of 0.06.
+
+Relative L2 averages `0.5 * (w * (prediction - reference))²` over pixels and
+channels. The adjoint holds `w` fixed, so the source before averaging is
+`w² * (prediction - reference)`. This objective always uses the detached
+maximum and ignores Huber settings. Set `multiscale_hdr_weight: 0` to omit the
+independent [patch loss](#optional-multiscale-hdr-loss).
+
+For `rgb_objective: relative_huber`, Huber applies to the scaled residual.
+`rgb_relative_normalization` chooses the brightness used in the same scale.
 
 * `reference` (default) uses the target RGB RMS.
 * `detached_max` uses the larger of the predicted and target RGB RMS for both
@@ -221,16 +233,23 @@ schedules the size limits separately. The second-view clone ratio is `0.40`.
 The preset uses eight forward and eight adjoint samples and per-surfel
 shading normals. To test blended shading, enable `--ggx-slab-shading-normal`.
 
-To test grazing-angle grouping with the GGX preset, add
-`--local-layer-depth-mode normal_distance --local-layer-min-view-cosine 0.25`.
-The first hit's geometric normal defines the slab.
-For tolerance `h`, the ray interval extends
-`h / max(abs(dot(n_anchor, ray_direction)), local_layer_min_view_cosine)`
-past that hit. At 60° it spans `2h`. A floor of `0.25` caps it at `4h`,
-and the default `0.05` caps it at `20h`. Parallel planes keep the same
-normal-distance test across views until the cap applies. Footprint overlap,
-which surfel comes first, and member limits can still change with the view.
-The default `symmetric_ray_depth` mode ignores the cosine floor.
+Slab membership and the distance skipped by outgoing shadow and continuation
+rays share these renderer settings in training and replay.
+
+```yaml
+renderer_settings:
+  local_layer_depth_mode: normal_distance
+  local_layer_depth_epsilon: 0.005
+  local_layer_min_view_cosine: 0.05
+```
+
+In the default `normal_distance` mode, the ray interval for tolerance `h` is
+`h / max(abs(dot(n, ray_direction)), local_layer_min_view_cosine)`.
+The first hit's geometric normal defines the slab. Each outgoing ray uses its
+own direction and the geometric normal of the launching surfel. A shared
+direct-light sample uses the slab anchor's normal. At 60° from the normal
+the interval is `2h`. The default cosine floor caps it at `20h`.
+Use `symmetric_ray_depth` to measure `h` along the ray for both operations.
 
 The GGX preset exports meshes with learned normals
 and front depth by default. It takes the depth at 35% accumulated opacity on
@@ -245,10 +264,9 @@ for continuous scattering, including bounces onto non-emitting surfels.
 It holds the selected endpoint's local coordinates fixed and differentiates
 the world-space connection, BSDF directions and area-to-solid-angle Jacobian.
 Forward sampling, MIS and replay measure each connection between the actual
-surface hits. Secondary and shadow rays use a minimum traversal distance
-along this line to skip the launch slab. For ordinary surfels this distance
-is the local layer depth tolerance, with a floor of twice the intersection
-epsilon. The traversal cutoff is detached during differentiation.
+surface hits. Path tracing applies a floor of twice the intersection epsilon
+to the launch cutoff. Mesh and ideal conductor paths use only that floor.
+The traversal cutoff is detached during differentiation.
 Camera rays keep their direction fixed. Ideal reflection and refraction
 follow the direction determined by the interface.
 

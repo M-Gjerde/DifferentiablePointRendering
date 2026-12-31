@@ -14,7 +14,7 @@ ADJOINT_QUALITY = dict(draft=1, preview=2, balanced=4, final=8)
 MAX_SPLAT_EVENTS_PER_RAY = 64
 MAX_LOCAL_SURFEL_HITS = 32
 DENSIFICATION_SPLIT_METHODS = ("beta_footprint", "ev_split")
-RGB_OBJECTIVES = ("linear", "target", "huber", "relative_huber")
+RGB_OBJECTIVES = ("linear", "target", "huber", "relative_huber", "relative_l2")
 RGB_RELATIVE_NORMALIZATIONS = ("reference", "detached_max", "densification_only")
 NORMAL_CONSISTENCY_MODES = ("pgsr", "2dgs", "pgsr_plane")
 MESH_DEPTH_KEYS = ("median_depth", "mean_depth", "front_depth")
@@ -67,7 +67,8 @@ def _add_sampling_arguments(parser) -> None:
     sampling.add_argument("--point-hit-batch-size", type=int, help="Core BVH hits per query. 1 uses scalar traversal (1–8).")
     _add_boolean_argument(sampling, "--point-hit-batch-lookahead", help="Fetch extra hits to finish the last layer in a batch.")
     sampling.add_argument("--local-layer-depth-mode", choices=["symmetric_ray_depth", "normal_distance"],
-                          help="Group hits by distance along the ray or to the anchor plane.")
+                          help="Measure slab width and shadow/continuation exclusion along the surface normal "
+                               "(default) or along the ray.")
     sampling.add_argument("--local-layer-depth-epsilon", type=float, help="Layer tolerance h in scene units (>1e-6).")
     sampling.add_argument("--local-layer-min-view-cosine", type=float,
                           help="In normal_distance mode, cap the grazing ray interval at h divided by this value "
@@ -205,15 +206,16 @@ def _add_objective_arguments(parser, config) -> None:
     objective = parser.add_argument_group("objective and regularizers")
     objective.add_argument("--rgb-objective", choices=RGB_OBJECTIVES,
                            help="Linear uses radiance half-MSE. Target weights it per channel by 25 / (25 + target²). "
-                                "Relative Huber multiplies RGB residuals by anchor / hypot(RMS, floor) before Huber.")
+                                "Relative Huber scales the residual by anchor / hypot(RMS, floor) before Huber. "
+                                "Relative L2 uses half-MSE with that scale fixed at the brighter RGB RMS.")
     objective.add_argument("--rgb-relative-normalization", choices=RGB_RELATIVE_NORMALIZATIONS,
-                           help="Use reference RGB RMS (default), the detached maximum of reference and "
+                           help="For relative Huber, use reference RGB RMS (default), the detached maximum of reference and "
                                 "predicted RGB RMS (detached_max), or that maximum only for split and "
                                 "clone scores (densification_only).")
     objective.add_argument("--rgb-relative-anchor", type=float,
-                           help="Global radiance anchor for relative Huber.")
+                           help="Global radiance anchor for relative Huber and relative L2.")
     objective.add_argument("--rgb-relative-floor", type=float,
-                           help="Smooth RMS floor for relative Huber.")
+                           help="Smooth RMS floor for relative Huber and relative L2.")
     objective.add_argument("--rgb-huber-delta", type=float,
                            help="Positive Huber threshold in linear radiance units.")
     objective.add_argument("--rgb-relative-huber-tail", choices=("linear", "sqrt"),

@@ -7733,8 +7733,8 @@ int main(int argc, char** argv) {
                 }
                 const bool symmetricSlabDepth = slabDepth.mode == Pale::LocalLayerDepthMode::SymmetricRayDepth;
                 ImGui::TextWrapped(symmetricSlabDepth
-                    ? "Fixed distance before and after the first hit along the ray."
-                    : "Distance measured along the first hit's surface normal; the ray interval widens at grazing angles.");
+                    ? "Use a fixed ray distance for slab membership and for skipping the launch slab on shadow and continuation rays."
+                    : "Measure slab thickness along the geometric normal. Shadow and continuation rays skip farther at grazing angles.");
                 ImGui::TextWrapped("Normal alignment and member limits apply in both modes.");
                 if (!symmetricSlabDepth) {
                     if (ImGui::SliderFloat("Minimum view cosine", &slabDepth.minViewCosine,
@@ -7742,8 +7742,8 @@ int main(int argc, char** argv) {
                         edits.tracer = true;
                         edits.settings = true;
                     }
-                    ImGui::SetItemTooltip("Cap the ray interval at %.2fx the normal distance tolerance.\n"
-                                          "The first hit defines the slab before GGX normal blending.",
+                    ImGui::SetItemTooltip("Cap slab search and ray exclusion at %.2fx the normal distance tolerance.\n"
+                                          "Both use geometric normals before GGX normal blending.",
                                           1.f / slabDepth.minViewCosine);
                 }
                 float localLayerDepthEpsilon = settings.rendererDebugLocalLayerDepthEpsilon;
